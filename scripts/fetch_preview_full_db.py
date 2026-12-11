@@ -1,0 +1,197 @@
+import concurrent.futures
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+AGGREGATOR = os.environ.get(
+    "PREVIEW_MITHRIL_AGGREGATOR",
+    "https://aggregator.testing-preview.api.mithril.network/aggregator",
+)
+
+thread_local = threading.local()
+
+
+def fetch_json(url):
+    req = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def get_conn(host, port):
+    conn = getattr(thread_local, "conn", None)
+    key = getattr(thread_local, "key", None)
+    if conn is None or key != (host, port):
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conn = http.client.HTTPSConnection(host, port, timeout=60)
+        thread_local.conn = conn
+        thread_local.key = (host, port)
+    return conn
+
+
+def download_bytes(url, retries=5):
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname
+    port = parsed.port or 443
+    path = parsed.path + ("?" + parsed.query if parsed.query else "")
+    last_err = None
+    for attempt in range(retries):
+        try:
+            conn = get_conn(host, port)
+            conn.request("GET", path, headers={"Connection": "keep-alive"})
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status == 200:
+                return body
+            raise RuntimeError(f"HTTP {resp.status} for {url}")
+        except Exception as exc:
+            last_err = exc
+            try:
+                thread_local.conn.close()
+            except Exception:
+                pass
+            thread_local.conn = None
+            time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(f"Failed downloading {url}: {last_err}")
+
+
+def extract_tar_zst_bytes(data, dest_dir):
+    subprocess.run(
+        ["tar", "--zstd", "--no-same-owner", "-xf", "-", "-C", dest_dir],
+        input=data,
+        check=True,
+    )
+
+
+def chunk_complete(imm_dir, chunk_str):
+    chunk_p = os.path.join(imm_dir, f"{chunk_str}.chunk")
+    prim_p = os.path.join(imm_dir, f"{chunk_str}.primary")
+    sec_p = os.path.join(imm_dir, f"{chunk_str}.secondary")
+    return (
+        os.path.isfile(chunk_p)
+        and os.path.getsize(chunk_p) > 0
+        and os.path.isfile(prim_p)
+        and os.path.getsize(prim_p) > 0
+        and os.path.isfile(sec_p)
+    )
+
+
+def download_and_extract_chunk(args):
+    chunk_str, template, db_dir = args
+    url = template.replace("{immutable_file_number}", chunk_str)
+    data = download_bytes(url)
+    extract_tar_zst_bytes(data, db_dir)
+    return chunk_str
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: fetch_preview_full_db.py <out_dir>", file=sys.stderr)
+        sys.exit(2)
+
+    out_dir = os.path.abspath(sys.argv[1])
+    db_dir = os.path.join(out_dir, "db")
+    imm_dir = os.path.join(db_dir, "immutable")
+    vol_dir = os.path.join(db_dir, "volatile")
+    snap_copy_root = os.path.join(out_dir, "snapshot_copy")
+    snap_marker = os.path.join(out_dir, "snapshot_slot.txt")
+
+    os.makedirs(imm_dir, exist_ok=True)
+    os.makedirs(vol_dir, exist_ok=True)
+    with open(os.path.join(db_dir, "protocolMagicId"), "wb") as fh:
+        fh.write(b"2")
+
+    artifacts = fetch_json(f"{AGGREGATOR}/artifact/cardano-database")
+    latest_hash = artifacts[0]["hash"]
+    detail = fetch_json(f"{AGGREGATOR}/artifact/cardano-database/{latest_hash}")
+    last_imm = int(detail["beacon"]["immutable_file_number"])
+
+    anc_uri = next(
+        (loc["uri"] for loc in detail["ancillary"]["locations"] if "uri" in loc),
+        None,
+    )
+    imm_template = next(
+        (
+            loc["uri"]["Template"]
+            for loc in detail["immutables"]["locations"]
+            if isinstance(loc.get("uri"), dict) and "Template" in loc["uri"]
+        ),
+        None,
+    )
+    if not anc_uri or not imm_template:
+        raise RuntimeError("Missing ancillary or immutable template URI in Mithril artifact")
+
+    missing = [f"{i:05d}" for i in range(last_imm + 1) if not chunk_complete(imm_dir, f"{i:05d}")]
+    print(
+        f"Mithril preview artifact {latest_hash[:12]} epoch={detail['beacon']['epoch']} imm=0..{last_imm} missing={len(missing)}",
+        flush=True,
+    )
+
+    if missing:
+        tasks = [(c, imm_template, db_dir) for c in missing]
+        done = 0
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=48) as pool:
+            futures = [pool.submit(download_and_extract_chunk, t) for t in tasks]
+            for fut in concurrent.futures.as_completed(futures):
+                fut.result()
+                done += 1
+                if done % 2000 == 0 or done == len(tasks):
+                    dt = max(time.monotonic() - t0, 0.001)
+                    print(f"Extracted {done}/{len(tasks)} immutable chunks ({done / dt:.1f} chunks/s)", flush=True)
+
+    anc_done = os.path.join(out_dir, f".ancillary_{latest_hash}")
+    if not os.path.isfile(anc_done):
+        print(f"Downloading ancillary snapshot from {anc_uri}...", flush=True)
+        anc_tmp = os.path.join(out_dir, "ancillary.tar.zst.tmp")
+        with urllib.request.urlopen(anc_uri, timeout=180) as resp, open(anc_tmp, "wb") as fh:
+            shutil.copyfileobj(resp, fh, length=1024 * 1024)
+        subprocess.run(
+            ["tar", "--zstd", "--no-same-owner", "-xf", anc_tmp, "-C", db_dir],
+            check=True,
+        )
+        os.remove(anc_tmp)
+        with open(anc_done, "w", encoding="utf-8") as fh:
+            fh.write(latest_hash)
+
+    ledger_dir = os.path.join(db_dir, "ledger")
+    slots = [
+        d
+        for d in os.listdir(ledger_dir)
+        if d.isdigit()
+        and os.path.isfile(os.path.join(ledger_dir, d, "meta"))
+        and os.path.isfile(os.path.join(ledger_dir, d, "state"))
+        and os.path.isfile(os.path.join(ledger_dir, d, "tables"))
+    ]
+    if not slots:
+        raise RuntimeError(f"No complete ledger snapshot found in {ledger_dir}")
+
+    best_slot = str(max(int(s) for s in slots))
+    src_snap = os.path.join(ledger_dir, best_slot)
+    dst_snap = os.path.join(snap_copy_root, best_slot)
+    if not (
+        os.path.isfile(os.path.join(dst_snap, "meta"))
+        and os.path.isfile(os.path.join(dst_snap, "state"))
+        and os.path.isfile(os.path.join(dst_snap, "tables"))
+    ):
+        if os.path.isdir(snap_copy_root):
+            shutil.rmtree(snap_copy_root)
+        shutil.copytree(src_snap, dst_snap)
+
+    with open(snap_marker, "w", encoding="utf-8") as fh:
+        fh.write(dst_snap + "\n")
+    print(f"Ready: db={db_dir} snapshot={dst_snap}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
