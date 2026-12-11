@@ -1,0 +1,436 @@
+defmodule Codec.Conway.Transaction do
+  alias Cbor.Annotated
+  alias Codec.Conway.{Address, Certificates, Governance, Helpers, Metadata, Plutus}
+
+  @babbage_out_keys MapSet.new(0..3)
+  @tx_wits_keys MapSet.new(0..7)
+  @tx_body_keys MapSet.new([
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  7,
+                  8,
+                  9,
+                  11,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22
+                ])
+
+  def decode_multiasset_positive_coin(%Annotated{} = ann) do
+    with {:ok, ma} <-
+           Helpers.decode_map_unique(
+             ann,
+             &Helpers.decode_fixed_bytes(&1, 28),
+             fn inner ->
+               Helpers.decode_map_unique(
+                 inner,
+                 &Helpers.decode_bounded_bytes_len(&1, 32),
+                 &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64()),
+                 nonempty: true
+               )
+             end
+           ),
+         true <- multiasset_small_enough?(ma) do
+      {:ok, ma}
+    else
+      false -> {:error, :multiasset_too_large}
+      {:error, _} = err -> err
+    end
+  end
+
+  def encode_multiasset_positive_coin(policies) do
+    sorted_policies = Enum.sort_by(policies, &elem(&1, 0))
+
+    {:map,
+     Enum.map(sorted_policies, fn {pid, assets} ->
+       sorted_assets = Enum.sort_by(assets, &elem(&1, 0))
+
+       {{:bytes, pid},
+        {:map, Enum.map(sorted_assets, fn {name, amt} -> {{:bytes, name}, {:uint, amt}} end)}}
+     end)}
+  end
+
+  def decode_mint(%Annotated{} = ann) do
+    with {:ok, ma} <-
+           Helpers.decode_map_unique(
+             ann,
+             &Helpers.decode_fixed_bytes(&1, 28),
+             fn inner ->
+               Helpers.decode_map_unique(
+                 inner,
+                 &Helpers.decode_bounded_bytes_len(&1, 32),
+                 &Helpers.decode_nonzero_int64/1,
+                 nonempty: true
+               )
+             end,
+             nonempty: true
+           ),
+         true <- multiasset_small_enough?(ma) do
+      {:ok, ma}
+    else
+      false -> {:error, :mint_too_large}
+      {:error, _} = err -> err
+    end
+  end
+
+  def encode_mint(policies) do
+    sorted_policies = Enum.sort_by(policies, &elem(&1, 0))
+
+    {:map,
+     Enum.map(sorted_policies, fn {pid, assets} ->
+       sorted_assets = Enum.sort_by(assets, &elem(&1, 0))
+
+       {{:bytes, pid},
+        {:map, Enum.map(sorted_assets, fn {name, amt} -> {{:bytes, name}, {:int, amt}} end)}}
+     end)}
+  end
+
+  def decode_value(%Annotated{term: {:uint, coin}}), do: {:ok, {:coin, coin}}
+
+  def decode_value(%Annotated{} = ann) do
+    with {:ok, [coin_a, ma_a]} <- Helpers.decode_definite_array(ann),
+         {:ok, coin} <- Helpers.decode_uint(coin_a),
+         {:ok, ma} <- decode_multiasset_positive_coin(ma_a) do
+      {:ok, {:value, coin, ma}}
+    else
+      _ -> {:error, :invalid_value}
+    end
+  end
+
+  defp multiasset_small_enough?(ma) do
+    num_policies = length(ma)
+    total_assets = Enum.reduce(ma, 0, fn {_pid, assets}, acc -> acc + length(assets) end)
+    44 * total_assets + 28 * num_policies <= 65_535
+  end
+
+  def encode_value({:coin, coin}), do: {:uint, coin}
+  def encode_value({:value, coin, []}), do: {:uint, coin}
+
+  def encode_value({:value, coin, ma}),
+    do: {:array, [{:uint, coin}, encode_multiasset_positive_coin(ma)]}
+
+  def decode_transaction_input(%Annotated{} = ann) do
+    with {:ok, [tx_a, idx_a]} <- Helpers.decode_array(ann),
+         {:ok, tx} <- Helpers.decode_fixed_bytes(tx_a, 32),
+         {:ok, idx} <- Helpers.decode_uint_range(idx_a, 0, Helpers.max_uint16()) do
+      {:ok, {tx, idx}}
+    else
+      _ -> {:error, :invalid_transaction_input}
+    end
+  end
+
+  def encode_transaction_input({tx, idx}), do: {:array, [{:bytes, tx}, {:uint, idx}]}
+
+  def decode_datum_option(%Annotated{} = ann) do
+    with {:ok, [tag_a, val_a]} <- Helpers.decode_array(ann),
+         {:ok, tag} <- Helpers.decode_uint(tag_a) do
+      case tag do
+        0 -> with {:ok, h} <- Helpers.decode_fixed_bytes(val_a, 32), do: {:ok, {:hash, h}}
+        1 -> with {:ok, d} <- Plutus.decode_data(val_a), do: {:ok, {:inline, d}}
+        _ -> {:error, :unknown_datum_option}
+      end
+    else
+      _ -> {:error, :invalid_datum_option}
+    end
+  end
+
+  def encode_datum_option({:hash, h}), do: {:array, [{:uint, 0}, {:bytes, h}]}
+  def encode_datum_option({:inline, d}), do: {:array, [{:uint, 1}, Plutus.encode_data(d)]}
+
+  def decode_script_ref(%Annotated{term: {:tag, 24, inner}}) do
+    with {:ok, bytes} <- Helpers.decode_bytes(inner),
+         {:ok, inner_ann} <- Cbor.decode(bytes, max_depth: Cbor.block_max_depth()),
+         {:ok, script} <- Plutus.decode_script(inner_ann) do
+      {:ok, {script, bytes}}
+    else
+      _ -> {:error, :invalid_script_ref}
+    end
+  end
+
+  def decode_script_ref(_), do: {:error, :expected_tag_24_script_ref}
+
+  def encode_script_ref({script, _bytes}),
+    do: {:tag, 24, {:bytes, Cbor.encode(Plutus.encode_script(script))}}
+
+  def decode_alonzo_transaction_output(%Annotated{} = ann) do
+    with {:ok, items} <- Helpers.decode_array(ann) do
+      case items do
+        [addr_a, val_a] ->
+          with {:ok, addr} <- Address.decode_address(addr_a),
+               {:ok, val} <- decode_value(val_a) do
+            {:ok, %{address: addr, value: val, datum_hash: nil}}
+          end
+
+        [addr_a, val_a, dh_a] ->
+          with {:ok, addr} <- Address.decode_address(addr_a),
+               {:ok, val} <- decode_value(val_a),
+               {:ok, dh} <- Helpers.decode_fixed_bytes(dh_a, 32) do
+            {:ok, %{address: addr, value: val, datum_hash: dh}}
+          end
+
+        _ ->
+          {:error, :invalid_alonzo_output}
+      end
+    end
+  end
+
+  def encode_alonzo_transaction_output(%{address: addr, value: val, datum_hash: nil}) do
+    {:array, [Address.encode_compact_address(addr), encode_value(val)]}
+  end
+
+  def encode_alonzo_transaction_output(%{address: addr, value: val, datum_hash: dh}) do
+    {:array, [Address.encode_compact_address(addr), encode_value(val), {:bytes, dh}]}
+  end
+
+  def decode_babbage_transaction_output(%Annotated{raw: <<0xBB, _::binary>>}),
+    do: {:error, :widest_map_head}
+
+  def decode_babbage_transaction_output(%Annotated{} = ann) do
+    with {:ok, fields} <- Helpers.decode_uint_map(ann, @babbage_out_keys),
+         {:ok, addr_a} <- fetch_req(fields, 0),
+         {:ok, val_a} <- fetch_req(fields, 1),
+         {:ok, addr} <- Address.decode_address(addr_a),
+         {:ok, val} <- decode_value(val_a),
+         {:ok, datum} <- decode_opt(fields, 2, &decode_datum_option/1),
+         {:ok, sref} <- decode_opt(fields, 3, &decode_script_ref/1) do
+      {:ok, %{address: addr, value: val, datum: datum, script_ref: sref}}
+    end
+  end
+
+  def encode_babbage_transaction_output(%{address: addr, value: val, datum: nil, script_ref: nil}) do
+    {:array, [Address.encode_compact_address(addr), encode_value(val)]}
+  end
+
+  def encode_babbage_transaction_output(%{
+        address: addr,
+        value: val,
+        datum: {:hash, h},
+        script_ref: nil
+      }) do
+    {:array, [Address.encode_compact_address(addr), encode_value(val), {:bytes, h}]}
+  end
+
+  def encode_babbage_transaction_output(out) do
+    entries =
+      [
+        {{:uint, 0}, Address.encode_compact_address(out.address)},
+        {{:uint, 1}, encode_value(out.value)}
+      ]
+      |> maybe_append(2, out.datum, &decode_or_encode_datum/1)
+      |> maybe_append(3, out.script_ref, &encode_script_ref/1)
+
+    {:map, entries}
+  end
+
+  defp decode_or_encode_datum(d), do: encode_datum_option(d)
+
+  def decode_transaction_output(%Annotated{term: {k, _}} = ann)
+      when k in [:array, :array_indef] do
+    with {:ok, out} <- decode_alonzo_transaction_output(ann), do: {:ok, {:alonzo, out}}
+  end
+
+  def decode_transaction_output(%Annotated{term: {k, _}} = ann) when k in [:map, :map_indef] do
+    with {:ok, out} <- decode_babbage_transaction_output(ann), do: {:ok, {:babbage, out}}
+  end
+
+  def decode_transaction_output(_), do: {:error, :invalid_transaction_output}
+
+  def encode_transaction_output({:alonzo, out}), do: encode_alonzo_transaction_output(out)
+  def encode_transaction_output({:babbage, out}), do: encode_babbage_transaction_output(out)
+
+  def decode_vkeywitness(%Annotated{} = ann) do
+    with {:ok, [vk_a, sig_a]} <- Helpers.decode_array(ann),
+         {:ok, vk} <- Helpers.decode_fixed_bytes(vk_a, 32),
+         {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 64) do
+      {:ok, {vk, sig}}
+    else
+      _ -> {:error, :invalid_vkeywitness}
+    end
+  end
+
+  def encode_vkeywitness({vk, sig}), do: {:array, [{:bytes, vk}, {:bytes, sig}]}
+
+  def decode_bootstrap_witness(%Annotated{} = ann) do
+    with {:ok, [vk_a, sig_a, cc_a, attr_a]} <- Helpers.decode_array(ann),
+         {:ok, vk} <- Helpers.decode_fixed_bytes(vk_a, 32),
+         {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 64),
+         {:ok, cc} <- Helpers.decode_bytes(cc_a),
+         {:ok, attr} <- Helpers.decode_bytes(attr_a) do
+      {:ok, {vk, sig, cc, attr}}
+    else
+      _ -> {:error, :invalid_bootstrap_witness}
+    end
+  end
+
+  def encode_bootstrap_witness({vk, sig, cc, attr}) do
+    {:array, [{:bytes, vk}, {:bytes, sig}, {:bytes, cc}, {:bytes, attr}]}
+  end
+
+  def decode_transaction_witness_set(%Annotated{raw: raw} = ann) do
+    with {:ok, fields} <- Helpers.decode_uint_map(ann, @tx_wits_keys),
+         {:ok, vkeys} <-
+           decode_opt(fields, 0, fn a ->
+             Helpers.decode_nonempty_list_or_set(a, &decode_vkeywitness/1)
+           end),
+         {:ok, native} <-
+           decode_opt(fields, 1, fn a ->
+             Helpers.decode_nonempty_list_or_set(a, &Plutus.decode_native_script/1)
+           end),
+         {:ok, boots} <-
+           decode_opt(fields, 2, fn a ->
+             Helpers.decode_nonempty_list_or_set(a, &decode_bootstrap_witness/1)
+           end),
+         {:ok, pv1} <-
+           decode_opt(fields, 3, fn a ->
+             Helpers.decode_set(a, &Plutus.decode_plutus_script/1, nonempty: true)
+           end),
+         {:ok, datums} <-
+           decode_opt(fields, 4, fn a ->
+             Helpers.decode_nonempty_list_or_set(a, &Plutus.decode_plutus_data/1)
+           end),
+         {:ok, redeemers} <- decode_opt(fields, 5, &Plutus.decode_redeemers/1),
+         {:ok, pv2} <-
+           decode_opt(fields, 6, fn a ->
+             Helpers.decode_set(a, &Plutus.decode_plutus_script/1, nonempty: true)
+           end),
+         {:ok, pv3} <-
+           decode_opt(fields, 7, fn a ->
+             Helpers.decode_set(a, &Plutus.decode_plutus_script/1, nonempty: true)
+           end) do
+      {:ok,
+       %{
+         vkeys: vkeys,
+         native_scripts: native,
+         bootstrap_witnesses: boots,
+         plutus_v1: pv1,
+         plutus_data: datums,
+         redeemers: redeemers,
+         plutus_v2: pv2,
+         plutus_v3: pv3,
+         raw: raw
+       }}
+    end
+  end
+
+  def encode_transaction_witness_set(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
+
+  def decode_transaction_body(%Annotated{raw: raw} = ann) do
+    with {:ok, fields} <- Helpers.decode_uint_map(ann, @tx_body_keys),
+         {:ok, inputs_a} <- fetch_req(fields, 0),
+         {:ok, outputs_a} <- fetch_req(fields, 1),
+         {:ok, fee_a} <- fetch_req(fields, 2),
+         {:ok, inputs} <-
+           Helpers.decode_set(inputs_a, &decode_transaction_input/1, nonempty: false),
+         {:ok, outputs} <- Helpers.decode_list(outputs_a, &decode_transaction_output/1),
+         {:ok, fee} <- Helpers.decode_uint(fee_a),
+         {:ok, ttl} <- decode_opt(fields, 3, &Helpers.decode_uint/1),
+         {:ok, certs} <- decode_opt(fields, 4, &Certificates.decode_certificates/1),
+         {:ok, wdrls} <- decode_opt(fields, 5, &Certificates.decode_withdrawals/1),
+         {:ok, aux_hash} <- decode_opt(fields, 7, &Helpers.decode_fixed_bytes(&1, 32)),
+         {:ok, validity_start} <- decode_opt(fields, 8, &Helpers.decode_uint/1),
+         {:ok, mint} <- decode_opt(fields, 9, &decode_mint/1),
+         {:ok, script_data_hash} <- decode_opt(fields, 11, &Helpers.decode_fixed_bytes(&1, 32)),
+         {:ok, collateral} <-
+           decode_opt(fields, 13, fn a ->
+             Helpers.decode_set(a, &decode_transaction_input/1, nonempty: true)
+           end),
+         {:ok, req_signers} <-
+           decode_opt(fields, 14, fn a ->
+             Helpers.decode_set(a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: true)
+           end),
+         {:ok, network_id} <- decode_opt(fields, 15, &Helpers.decode_uint_range(&1, 0, 1)),
+         {:ok, coll_return} <- decode_opt(fields, 16, &decode_transaction_output/1),
+         {:ok, total_coll} <- decode_opt(fields, 17, &Helpers.decode_uint/1),
+         {:ok, ref_inputs} <-
+           decode_opt(fields, 18, fn a ->
+             Helpers.decode_set(a, &decode_transaction_input/1, nonempty: true)
+           end),
+         {:ok, voting} <- decode_opt(fields, 19, &Governance.decode_voting_procedures/1),
+         {:ok, proposals} <- decode_opt(fields, 20, &Governance.decode_proposal_procedures/1),
+         {:ok, treasury} <- decode_opt(fields, 21, &Helpers.decode_uint/1),
+         {:ok, donation} <-
+           decode_opt(fields, 22, &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64())) do
+      {:ok,
+       %{
+         inputs: inputs,
+         outputs: outputs,
+         fee: fee,
+         ttl: ttl,
+         certs: certs,
+         withdrawals: wdrls,
+         aux_data_hash: aux_hash,
+         validity_start: validity_start,
+         mint: mint,
+         script_data_hash: script_data_hash,
+         collateral: collateral,
+         required_signers: req_signers,
+         network_id: network_id,
+         collateral_return: coll_return,
+         total_collateral: total_coll,
+         reference_inputs: ref_inputs,
+         voting_procedures: voting,
+         proposal_procedures: proposals,
+         current_treasury: treasury,
+         donation: donation,
+         raw: raw
+       }}
+    end
+  end
+
+  def encode_transaction_body(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
+
+  def decode_transaction(%Annotated{} = ann) do
+    with {:ok, [body_a, wits_a, valid_a, aux_a]} <- Helpers.decode_array(ann),
+         {:ok, body} <- decode_transaction_body(body_a),
+         {:ok, wits} <- decode_transaction_witness_set(wits_a),
+         {:ok, is_valid} <- Helpers.decode_bool(valid_a),
+         {:ok, aux} <- Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data/1) do
+      {:ok, %{body: body, witness_set: wits, is_valid: is_valid, auxiliary_data: aux}}
+    else
+      _ -> {:error, :invalid_transaction}
+    end
+  end
+
+  def encode_transaction(%{
+        body: body,
+        witness_set: wits,
+        is_valid: is_valid,
+        auxiliary_data: aux
+      }) do
+    {:array,
+     [
+       encode_transaction_body(body),
+       encode_transaction_witness_set(wits),
+       is_valid,
+       Helpers.encode_nullable(aux, &Metadata.encode_auxiliary_data/1)
+     ]}
+  end
+
+  defp fetch_req(fields, key) do
+    case Map.fetch(fields, key) do
+      {:ok, v} -> {:ok, v}
+      :error -> {:error, {:missing_required_key, key}}
+    end
+  end
+
+  defp decode_opt(fields, key, decoder) do
+    case Map.fetch(fields, key) do
+      :error -> {:ok, nil}
+      {:ok, ann} -> decoder.(ann)
+    end
+  end
+
+  defp maybe_append(acc, _key, nil, _enc), do: acc
+  defp maybe_append(acc, key, val, enc), do: acc ++ [{{:uint, key}, enc.(val)}]
+end

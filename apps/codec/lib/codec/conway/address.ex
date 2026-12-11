@@ -1,0 +1,176 @@
+defmodule Codec.Conway.Address do
+  alias Cbor.Annotated
+  alias Codec.Conway.Helpers
+
+  def decode_address(%Annotated{} = ann) do
+    with {:ok, bytes} <- Helpers.decode_bytes(ann) do
+      decode_payment_address(bytes)
+    end
+  end
+
+  def encode_address({:byron, _raw, canonical}) when is_binary(canonical), do: {:bytes, canonical}
+  def encode_address(bytes) when is_binary(bytes), do: {:bytes, bytes}
+
+  def encode_compact_address(addr), do: {:bytes, raw_bytes(addr)}
+
+  def raw_bytes({:byron, raw, _canonical}) when is_binary(raw), do: raw
+  def raw_bytes(bytes) when is_binary(bytes), do: bytes
+
+  def decode_reward_account(%Annotated{} = ann) do
+    with {:ok, bytes} <- Helpers.decode_bytes(ann),
+         :ok <- validate_reward_account(bytes) do
+      {:ok, bytes}
+    end
+  end
+
+  def encode_reward_account(bytes) when is_binary(bytes), do: {:bytes, bytes}
+
+  def decode_payment_address(<<header::4, network::4, rest::binary>> = bytes) do
+    cond do
+      header in 0..3 ->
+        if network in [0, 1] and byte_size(rest) == 56 do
+          {:ok, bytes}
+        else
+          {:error, :invalid_base_address}
+        end
+
+      header in 4..5 ->
+        with true <- network in [0, 1],
+             <<_pay::binary-size(28), ptr::binary>> <- rest,
+             :ok <- validate_pointer(ptr) do
+          {:ok, bytes}
+        else
+          _ -> {:error, :invalid_pointer_address}
+        end
+
+      header in 6..7 ->
+        if network in [0, 1] and byte_size(rest) == 28 do
+          {:ok, bytes}
+        else
+          {:error, :invalid_enterprise_address}
+        end
+
+      header == 8 ->
+        decode_byron_address(bytes)
+
+      true ->
+        {:error, :invalid_address_header}
+    end
+  end
+
+  def decode_payment_address(_), do: {:error, :empty_address}
+
+  def validate_reward_account(<<header::4, network::4, rest::binary>>)
+      when header in [14, 15] and network in [0, 1] and byte_size(rest) == 28 do
+    :ok
+  end
+
+  def validate_reward_account(_), do: {:error, :invalid_reward_account}
+
+  defp validate_pointer(bin) do
+    with {:ok, slot, r1} <- decode_vlq(bin),
+         {:ok, tx, r2} <- decode_vlq(r1),
+         {:ok, cert, <<>>} <- decode_vlq(r2),
+         true <- slot <= Helpers.max_uint32(),
+         true <- tx <= Helpers.max_uint16(),
+         true <- cert <= Helpers.max_uint16() do
+      :ok
+    else
+      _ -> {:error, :invalid_pointer_vlq}
+    end
+  end
+
+  defp decode_vlq(<<>>), do: {:error, :eof}
+  defp decode_vlq(bin), do: do_decode_vlq(bin, 0)
+
+  defp do_decode_vlq(<<0::1, low::7, rest::binary>>, acc) do
+    val = acc * 128 + low
+
+    if val > Helpers.max_uint32() do
+      {:error, :vlq_overflow}
+    else
+      {:ok, val, rest}
+    end
+  end
+
+  defp do_decode_vlq(<<1::1, low::7, rest::binary>>, acc) do
+    next = acc * 128 + low
+
+    if next > Helpers.max_uint32() do
+      {:error, :vlq_overflow}
+    else
+      do_decode_vlq(rest, next)
+    end
+  end
+
+  defp do_decode_vlq(<<>>, _acc), do: {:error, :truncated_vlq}
+
+  defp decode_byron_address(bytes) do
+    with {:ok, %Annotated{term: {:array, [%Annotated{term: {:tag, 24, payload_ann}}, crc_ann]}}} <-
+           Cbor.decode(bytes),
+         {:ok, payload} <- Helpers.decode_bytes(payload_ann),
+         {:ok, crc} <- Helpers.decode_uint_range(crc_ann, 0, Helpers.max_uint32()),
+         true <- :erlang.crc32(payload) == crc,
+         {:ok, %Annotated{term: {:array, [root_ann, attrs_ann, type_ann]}}} <-
+           Cbor.decode(payload),
+         {:ok, root} <- Helpers.decode_fixed_bytes(root_ann, 28),
+         {:ok, attrs} <- decode_byron_attrs(attrs_ann),
+         {:ok, addr_type} <- Helpers.decode_uint(type_ann),
+         true <- addr_type in [0, 2] do
+      canonical_payload =
+        Cbor.encode(
+          {:array,
+           [
+             {:bytes, root},
+             {:map, Enum.map(attrs, fn {k, v} -> {{:uint, k}, {:bytes, v}} end)},
+             {:uint, addr_type}
+           ]}
+        )
+
+      canonical =
+        Cbor.encode(
+          {:array,
+           [{:tag, 24, {:bytes, canonical_payload}}, {:uint, :erlang.crc32(canonical_payload)}]}
+        )
+
+      {:ok, {:byron, bytes, canonical}}
+    else
+      _ -> {:error, :invalid_byron_address}
+    end
+  end
+
+  defp decode_byron_attrs(%Annotated{term: {:map, entries}}) do
+    decode_byron_attr_entries(entries, -1, [])
+  end
+
+  defp decode_byron_attrs(_), do: {:error, :invalid_byron_attrs}
+
+  defp decode_byron_attr_entries([], _prev, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp decode_byron_attr_entries([{k_ann, v_ann} | rest], prev, acc) do
+    with {:ok, k} <- Helpers.decode_uint(k_ann),
+         true <- k > prev,
+         {:ok, v} <- Helpers.decode_bytes(v_ann),
+         :ok <- validate_byron_attr_value(k, v) do
+      decode_byron_attr_entries(rest, k, [{k, v} | acc])
+    else
+      _ -> {:error, :invalid_byron_attr_entry}
+    end
+  end
+
+  defp validate_byron_attr_value(1, v) do
+    case Cbor.decode(v) do
+      {:ok, %Annotated{term: {:bytes, _}}} -> :ok
+      _ -> {:error, :invalid_byron_path}
+    end
+  end
+
+  defp validate_byron_attr_value(2, v) do
+    case Cbor.decode(v) do
+      {:ok, %Annotated{term: {:uint, n}}} when n <= 4_294_967_295 -> :ok
+      _ -> {:error, :invalid_byron_magic}
+    end
+  end
+
+  defp validate_byron_attr_value(_k, _v), do: :ok
+end

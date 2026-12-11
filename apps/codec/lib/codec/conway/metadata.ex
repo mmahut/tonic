@@ -1,0 +1,155 @@
+defmodule Codec.Conway.Metadata do
+  alias Cbor.Annotated
+  alias Codec.Conway.{Helpers, Plutus}
+
+  @aux_map_keys MapSet.new(0..4)
+
+  def decode_metadatum(%Annotated{term: {:uint, n}}), do: {:ok, {:int, n}}
+  def decode_metadatum(%Annotated{term: {:nint, n}}), do: {:ok, {:int, n}}
+
+  def decode_metadatum(%Annotated{term: {:bytes, b}}) when byte_size(b) <= 64 do
+    {:ok, {:bytes, b}}
+  end
+
+  def decode_metadatum(%Annotated{term: {:bytes_indef, chunks}}) do
+    b = IO.iodata_to_binary(chunks)
+    if byte_size(b) <= 64, do: {:ok, {:bytes, b}}, else: {:error, :metadatum_bytes_too_long}
+  end
+
+  def decode_metadatum(%Annotated{term: {:text, t}}) when byte_size(t) <= 64 do
+    {:ok, {:text, t}}
+  end
+
+  def decode_metadatum(%Annotated{term: {:text_indef, chunks}}) do
+    t = IO.iodata_to_binary(chunks)
+    if byte_size(t) <= 64, do: {:ok, {:text, t}}, else: {:error, :metadatum_text_too_long}
+  end
+
+  def decode_metadatum(%Annotated{term: {k, _}} = ann) when k in [:array, :array_indef] do
+    with {:ok, items} <- Helpers.decode_list(ann, &decode_metadatum/1) do
+      {:ok, {:list, items}}
+    end
+  end
+
+  def decode_metadatum(%Annotated{term: {k, _}} = ann) when k in [:map, :map_indef] do
+    with {:ok, entries} <- Helpers.decode_map(ann),
+         {:ok, pairs} <-
+           Helpers.map_ok(entries, fn {ka, va} ->
+             with {:ok, kv} <- decode_metadatum(ka),
+                  {:ok, vv} <- decode_metadatum(va) do
+               {:ok, {kv, vv}}
+             end
+           end) do
+      {:ok, {:map, pairs}}
+    end
+  end
+
+  def decode_metadatum(_), do: {:error, :invalid_metadatum}
+
+  def encode_metadatum({:int, n}), do: {:int, n}
+  def encode_metadatum({:bytes, b}), do: {:bytes, b}
+  def encode_metadatum({:text, t}), do: {:text, t}
+  def encode_metadatum({:list, items}), do: {:array, Enum.map(items, &encode_metadatum/1)}
+
+  def encode_metadatum({:map, pairs}) do
+    {:map, Enum.map(pairs, fn {k, v} -> {encode_metadatum(k), encode_metadatum(v)} end)}
+  end
+
+  def decode_metadata(%Annotated{} = ann) do
+    Helpers.decode_map_unique(ann, &Helpers.decode_uint/1, &decode_metadatum/1)
+  end
+
+  def encode_metadata(pairs) do
+    {:map, Enum.map(pairs, fn {k, v} -> {{:uint, k}, encode_metadatum(v)} end)}
+  end
+
+  def decode_auxiliary_data_array(%Annotated{} = ann) do
+    with {:ok, [meta_ann, scripts_ann]} <- Helpers.decode_array(ann),
+         {:ok, meta} <- decode_metadata(meta_ann),
+         {:ok, scripts} <- Plutus.decode_auxiliary_scripts(scripts_ann) do
+      {:ok, %{metadata: meta, scripts: scripts}}
+    else
+      _ -> {:error, :invalid_auxiliary_data_array}
+    end
+  end
+
+  def encode_auxiliary_data_array(%{metadata: meta, scripts: scripts}) do
+    {:array, [encode_metadata(meta), Plutus.encode_auxiliary_scripts(scripts)]}
+  end
+
+  def decode_auxiliary_data_map(%Annotated{term: {:tag, 259, inner}}) do
+    with {:ok, fields} <- Helpers.decode_uint_map(inner, @aux_map_keys),
+         {:ok, meta} <- decode_opt(fields, 0, &decode_metadata/1),
+         {:ok, native} <- decode_opt(fields, 1, &Plutus.decode_auxiliary_scripts/1),
+         {:ok, pv1} <-
+           decode_opt(fields, 2, fn a ->
+             Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
+           end),
+         {:ok, pv2} <-
+           decode_opt(fields, 3, fn a ->
+             Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
+           end),
+         {:ok, pv3} <-
+           decode_opt(fields, 4, fn a ->
+             Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
+           end) do
+      {:ok,
+       %{
+         metadata: meta,
+         native_scripts: native,
+         plutus_v1: pv1,
+         plutus_v2: pv2,
+         plutus_v3: pv3
+       }}
+    end
+  end
+
+  def decode_auxiliary_data_map(_), do: {:error, :expected_tag_259_aux_data}
+
+  def encode_auxiliary_data_map(map) do
+    entries =
+      []
+      |> maybe_add(0, map.metadata, &encode_metadata/1)
+      |> maybe_add(1, map.native_scripts, &Plutus.encode_auxiliary_scripts/1)
+      |> maybe_add(2, map.plutus_v1, fn l -> {:array, Enum.map(l, &{:bytes, &1})} end)
+      |> maybe_add(3, map.plutus_v2, fn l -> {:array, Enum.map(l, &{:bytes, &1})} end)
+      |> maybe_add(4, map.plutus_v3, fn l -> {:array, Enum.map(l, &{:bytes, &1})} end)
+      |> Enum.reverse()
+
+    {:tag, 259, {:map, entries}}
+  end
+
+  def decode_auxiliary_data(%Annotated{term: {:tag, 259, _}, raw: raw} = ann) do
+    with {:ok, val} <- decode_auxiliary_data_map(ann) do
+      {:ok, %{format: :map, value: val, raw: raw}}
+    end
+  end
+
+  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann)
+      when k in [:array, :array_indef] do
+    with {:ok, val} <- decode_auxiliary_data_array(ann) do
+      {:ok, %{format: :array, value: val, raw: raw}}
+    end
+  end
+
+  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann)
+      when k in [:map, :map_indef] do
+    with {:ok, val} <- decode_metadata(ann) do
+      {:ok, %{format: :metadata, value: val, raw: raw}}
+    end
+  end
+
+  def decode_auxiliary_data(_), do: {:error, :invalid_auxiliary_data}
+
+  def encode_auxiliary_data(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
+
+  defp decode_opt(fields, key, decoder) do
+    case Map.fetch(fields, key) do
+      :error -> {:ok, nil}
+      {:ok, ann} -> decoder.(ann)
+    end
+  end
+
+  defp maybe_add(acc, _key, nil, _enc), do: acc
+  defp maybe_add(acc, key, val, enc), do: [{{:uint, key}, enc.(val)} | acc]
+end

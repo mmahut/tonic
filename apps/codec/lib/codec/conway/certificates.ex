@@ -1,0 +1,357 @@
+defmodule Codec.Conway.Certificates do
+  alias Cbor.Annotated
+  alias Codec.Conway.{Address, Governance, Helpers}
+
+  def decode_credential(%Annotated{} = ann) do
+    with {:ok, [tag_ann, hash_ann]} <- Helpers.decode_array(ann),
+         {:ok, tag} <- Helpers.decode_uint_range(tag_ann, 0, 1),
+         {:ok, hash} <- Helpers.decode_fixed_bytes(hash_ann, 28) do
+      {:ok, {tag, hash}}
+    else
+      _ -> {:error, :invalid_credential}
+    end
+  end
+
+  def encode_credential({tag, hash}) do
+    {:array, [{:uint, tag}, {:bytes, hash}]}
+  end
+
+  def decode_relay(%Annotated{} = ann) do
+    with {:ok, [tag_ann | rest]} <- Helpers.decode_array(ann),
+         {:ok, tag} <- Helpers.decode_uint(tag_ann) do
+      case {tag, rest} do
+        {0, [port_ann, ipv4_ann, ipv6_ann]} ->
+          with {:ok, port} <-
+                 Helpers.decode_nullable(
+                   port_ann,
+                   &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16())
+                 ),
+               {:ok, ipv4} <-
+                 Helpers.decode_nullable(ipv4_ann, &Helpers.decode_fixed_bytes(&1, 4)),
+               {:ok, ipv6} <-
+                 Helpers.decode_nullable(ipv6_ann, &Helpers.decode_fixed_bytes(&1, 16)) do
+            {:ok, {:single_host_addr, port, ipv4, ipv6}}
+          end
+
+        {1, [port_ann, dns_ann]} ->
+          with {:ok, port} <-
+                 Helpers.decode_nullable(
+                   port_ann,
+                   &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16())
+                 ),
+               {:ok, dns} <- Helpers.decode_bounded_text(dns_ann, 128) do
+            {:ok, {:single_host_name, port, dns}}
+          end
+
+        {2, [dns_ann]} ->
+          with {:ok, dns} <- Helpers.decode_bounded_text(dns_ann, 128) do
+            {:ok, {:multi_host_name, dns}}
+          end
+
+        _ ->
+          {:error, :invalid_relay}
+      end
+    else
+      _ -> {:error, :invalid_relay}
+    end
+  end
+
+  def encode_relay({:single_host_addr, port, ipv4, ipv6}) do
+    {:array,
+     [
+       {:uint, 0},
+       Helpers.encode_nullable(port, &{:uint, &1}),
+       Helpers.encode_nullable(ipv4, &{:bytes, &1}),
+       Helpers.encode_nullable(ipv6, &{:bytes, &1})
+     ]}
+  end
+
+  def encode_relay({:single_host_name, port, dns}) do
+    {:array, [{:uint, 1}, Helpers.encode_nullable(port, &{:uint, &1}), {:text, dns}]}
+  end
+
+  def encode_relay({:multi_host_name, dns}) do
+    {:array, [{:uint, 2}, {:text, dns}]}
+  end
+
+  def decode_pool_metadata(%Annotated{} = ann) do
+    with {:ok, [url_ann, hash_ann]} <- Helpers.decode_array(ann),
+         {:ok, url} <- Helpers.decode_bounded_text(url_ann, 128),
+         {:ok, hash} <- Helpers.decode_bytes(hash_ann) do
+      {:ok, {url, hash}}
+    else
+      _ -> {:error, :invalid_pool_metadata}
+    end
+  end
+
+  def encode_pool_metadata({url, hash}) do
+    {:array, [{:text, url}, {:bytes, hash}]}
+  end
+
+  def decode_certificate(%Annotated{} = ann) do
+    with {:ok, [tag_ann | rest]} <- Helpers.decode_array(ann),
+         {:ok, tag} <- Helpers.decode_uint(tag_ann) do
+      decode_cert_variant(tag, rest)
+    else
+      _ -> {:error, :invalid_certificate}
+    end
+  end
+
+  defp decode_cert_variant(0, [cred_ann]) do
+    with {:ok, cred} <- decode_credential(cred_ann), do: {:ok, {:reg_cert, cred}}
+  end
+
+  defp decode_cert_variant(1, [cred_ann]) do
+    with {:ok, cred} <- decode_credential(cred_ann), do: {:ok, {:unreg_cert, cred}}
+  end
+
+  defp decode_cert_variant(2, [cred_ann, pool_ann]) do
+    with {:ok, cred} <- decode_credential(cred_ann),
+         {:ok, pool} <- Helpers.decode_fixed_bytes(pool_ann, 28) do
+      {:ok, {:deleg_pool, cred, pool}}
+    end
+  end
+
+  defp decode_cert_variant(3, [
+         op_a,
+         vrf_a,
+         pledge_a,
+         cost_a,
+         margin_a,
+         reward_a,
+         owners_a,
+         relays_a,
+         meta_a
+       ]) do
+    with {:ok, op} <- Helpers.decode_fixed_bytes(op_a, 28),
+         {:ok, vrf} <- Helpers.decode_fixed_bytes(vrf_a, 32),
+         {:ok, pledge} <- Helpers.decode_uint(pledge_a),
+         {:ok, cost} <- Helpers.decode_uint(cost_a),
+         {:ok, margin} <- Helpers.decode_unit_interval(margin_a),
+         {:ok, reward} <- Address.decode_reward_account(reward_a),
+         {:ok, owners} <-
+           Helpers.decode_set(owners_a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: false),
+         {:ok, relays} <- Helpers.decode_list(relays_a, &decode_relay/1),
+         {:ok, meta} <- Helpers.decode_nullable(meta_a, &decode_pool_metadata/1) do
+      {:ok, {:pool_reg, op, vrf, pledge, cost, margin, reward, owners, relays, meta}}
+    end
+  end
+
+  defp decode_cert_variant(4, [pool_a, epoch_a]) do
+    with {:ok, pool} <- Helpers.decode_fixed_bytes(pool_a, 28),
+         {:ok, epoch} <- Helpers.decode_uint(epoch_a) do
+      {:ok, {:pool_retire, pool, epoch}}
+    end
+  end
+
+  defp decode_cert_variant(7, [cred_a, coin_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, coin} <- Helpers.decode_uint(coin_a) do
+      {:ok, {:reg_deposit, cred, coin}}
+    end
+  end
+
+  defp decode_cert_variant(8, [cred_a, coin_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, coin} <- Helpers.decode_uint(coin_a) do
+      {:ok, {:unreg_deposit, cred, coin}}
+    end
+  end
+
+  defp decode_cert_variant(9, [cred_a, drep_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, drep} <- Governance.decode_drep(drep_a) do
+      {:ok, {:deleg_drep, cred, drep}}
+    end
+  end
+
+  defp decode_cert_variant(10, [cred_a, pool_a, drep_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, pool} <- Helpers.decode_fixed_bytes(pool_a, 28),
+         {:ok, drep} <- Governance.decode_drep(drep_a) do
+      {:ok, {:deleg_pool_drep, cred, pool, drep}}
+    end
+  end
+
+  defp decode_cert_variant(11, [cred_a, pool_a, coin_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, pool} <- Helpers.decode_fixed_bytes(pool_a, 28),
+         {:ok, coin} <- Helpers.decode_uint(coin_a) do
+      {:ok, {:reg_deleg_pool, cred, pool, coin}}
+    end
+  end
+
+  defp decode_cert_variant(12, [cred_a, drep_a, coin_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, drep} <- Governance.decode_drep(drep_a),
+         {:ok, coin} <- Helpers.decode_uint(coin_a) do
+      {:ok, {:reg_deleg_drep, cred, drep, coin}}
+    end
+  end
+
+  defp decode_cert_variant(13, [cred_a, pool_a, drep_a, coin_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, pool} <- Helpers.decode_fixed_bytes(pool_a, 28),
+         {:ok, drep} <- Governance.decode_drep(drep_a),
+         {:ok, coin} <- Helpers.decode_uint(coin_a) do
+      {:ok, {:reg_deleg_pool_drep, cred, pool, drep, coin}}
+    end
+  end
+
+  defp decode_cert_variant(14, [cold_a, hot_a]) do
+    with {:ok, cold} <- decode_credential(cold_a),
+         {:ok, hot} <- decode_credential(hot_a) do
+      {:ok, {:auth_committee_hot, cold, hot}}
+    end
+  end
+
+  defp decode_cert_variant(15, [cold_a, anchor_a]) do
+    with {:ok, cold} <- decode_credential(cold_a),
+         {:ok, anchor} <- Helpers.decode_nullable(anchor_a, &Governance.decode_anchor/1) do
+      {:ok, {:resign_committee_cold, cold, anchor}}
+    end
+  end
+
+  defp decode_cert_variant(16, [cred_a, coin_a, anchor_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, coin} <- Helpers.decode_uint(coin_a),
+         {:ok, anchor} <- Helpers.decode_nullable(anchor_a, &Governance.decode_anchor/1) do
+      {:ok, {:reg_drep, cred, coin, anchor}}
+    end
+  end
+
+  defp decode_cert_variant(17, [cred_a, coin_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, coin} <- Helpers.decode_uint(coin_a) do
+      {:ok, {:unreg_drep, cred, coin}}
+    end
+  end
+
+  defp decode_cert_variant(18, [cred_a, anchor_a]) do
+    with {:ok, cred} <- decode_credential(cred_a),
+         {:ok, anchor} <- Helpers.decode_nullable(anchor_a, &Governance.decode_anchor/1) do
+      {:ok, {:update_drep, cred, anchor}}
+    end
+  end
+
+  defp decode_cert_variant(_, _), do: {:error, :invalid_certificate_variant}
+
+  def encode_certificate({:reg_cert, cred}), do: {:array, [{:uint, 0}, encode_credential(cred)]}
+  def encode_certificate({:unreg_cert, cred}), do: {:array, [{:uint, 1}, encode_credential(cred)]}
+
+  def encode_certificate({:deleg_pool, cred, pool}) do
+    {:array, [{:uint, 2}, encode_credential(cred), {:bytes, pool}]}
+  end
+
+  def encode_certificate({:pool_reg, op, vrf, pledge, cost, margin, reward, owners, relays, meta}) do
+    {:array,
+     [
+       {:uint, 3},
+       {:bytes, op},
+       {:bytes, vrf},
+       {:uint, pledge},
+       {:uint, cost},
+       Helpers.encode_rational(margin),
+       Address.encode_reward_account(reward),
+       Helpers.encode_set({true, Enum.sort(elem(owners, 1))}, &{:bytes, &1}),
+       {:array, Enum.map(relays, &encode_relay/1)},
+       Helpers.encode_nullable(meta, &encode_pool_metadata/1)
+     ]}
+  end
+
+  def encode_certificate({:pool_retire, pool, epoch}) do
+    {:array, [{:uint, 4}, {:bytes, pool}, {:uint, epoch}]}
+  end
+
+  def encode_certificate({:reg_deposit, cred, coin}) do
+    {:array, [{:uint, 7}, encode_credential(cred), {:uint, coin}]}
+  end
+
+  def encode_certificate({:unreg_deposit, cred, coin}) do
+    {:array, [{:uint, 8}, encode_credential(cred), {:uint, coin}]}
+  end
+
+  def encode_certificate({:deleg_drep, cred, drep}) do
+    {:array, [{:uint, 9}, encode_credential(cred), Governance.encode_drep(drep)]}
+  end
+
+  def encode_certificate({:deleg_pool_drep, cred, pool, drep}) do
+    {:array, [{:uint, 10}, encode_credential(cred), {:bytes, pool}, Governance.encode_drep(drep)]}
+  end
+
+  def encode_certificate({:reg_deleg_pool, cred, pool, coin}) do
+    {:array, [{:uint, 11}, encode_credential(cred), {:bytes, pool}, {:uint, coin}]}
+  end
+
+  def encode_certificate({:reg_deleg_drep, cred, drep, coin}) do
+    {:array, [{:uint, 12}, encode_credential(cred), Governance.encode_drep(drep), {:uint, coin}]}
+  end
+
+  def encode_certificate({:reg_deleg_pool_drep, cred, pool, drep, coin}) do
+    {:array,
+     [
+       {:uint, 13},
+       encode_credential(cred),
+       {:bytes, pool},
+       Governance.encode_drep(drep),
+       {:uint, coin}
+     ]}
+  end
+
+  def encode_certificate({:auth_committee_hot, cold, hot}) do
+    {:array, [{:uint, 14}, encode_credential(cold), encode_credential(hot)]}
+  end
+
+  def encode_certificate({:resign_committee_cold, cold, anchor}) do
+    {:array,
+     [
+       {:uint, 15},
+       encode_credential(cold),
+       Helpers.encode_nullable(anchor, &Governance.encode_anchor/1)
+     ]}
+  end
+
+  def encode_certificate({:reg_drep, cred, coin, anchor}) do
+    {:array,
+     [
+       {:uint, 16},
+       encode_credential(cred),
+       {:uint, coin},
+       Helpers.encode_nullable(anchor, &Governance.encode_anchor/1)
+     ]}
+  end
+
+  def encode_certificate({:unreg_drep, cred, coin}) do
+    {:array, [{:uint, 17}, encode_credential(cred), {:uint, coin}]}
+  end
+
+  def encode_certificate({:update_drep, cred, anchor}) do
+    {:array,
+     [
+       {:uint, 18},
+       encode_credential(cred),
+       Helpers.encode_nullable(anchor, &Governance.encode_anchor/1)
+     ]}
+  end
+
+  def decode_certificates(%Annotated{} = ann) do
+    Helpers.decode_set(ann, &decode_certificate/1, nonempty: true)
+  end
+
+  def encode_certificates(set) do
+    Helpers.encode_set(set, &encode_certificate/1)
+  end
+
+  def decode_withdrawals(%Annotated{} = ann) do
+    Helpers.decode_map_unique(ann, &Address.decode_reward_account/1, &Helpers.decode_uint/1,
+      nonempty: true
+    )
+  end
+
+  def encode_withdrawals(pairs) do
+    sorted = Enum.sort_by(pairs, fn {acct, _} -> Helpers.reward_account_sort_key(acct) end)
+
+    {:map,
+     Enum.map(sorted, fn {acct, coin} -> {Address.encode_reward_account(acct), {:uint, coin}} end)}
+  end
+end
