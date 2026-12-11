@@ -1,0 +1,3 @@
+%{
+  "rocksdb": {:hex, :rocksdb, "2.6.2", "d73f0653596b458d13b97cccfa2f89e6e23f5c8c4e23c1d84b81826c33e24ec4", [:rebar3], [], "hexpm", "b4e440bc9eb4c10add69fb0093e55f025e06a0e4677fa6412ffb72889a9fc8fa"},
+}

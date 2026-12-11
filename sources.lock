@@ -1,0 +1,174 @@
+{
+  "schema_version": 1,
+  "pinned_at": "2026-12-08T13:38:00Z",
+  "repositories": [
+    {
+      "name": "cardano-ledger",
+      "repository": "IntersectMBO/cardano-ledger",
+      "url": "https://github.com/IntersectMBO/cardano-ledger.git",
+      "commit": "9b9d78787a5c5dac4a84535e6e934949733626e5",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/cardano-ledger",
+      "purpose": "Wire format CDDL and ledger reference implementation"
+    },
+    {
+      "name": "formal-ledger-specifications",
+      "repository": "IntersectMBO/formal-ledger-specifications",
+      "url": "https://github.com/IntersectMBO/formal-ledger-specifications.git",
+      "commit": "4852c23c245b8e1ea52b25d06b1609f6dc2e982f",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/formal-ledger-specifications",
+      "purpose": "Conway formal ledger rules in Agda and PDF"
+    },
+    {
+      "name": "cardano-blueprint",
+      "repository": "cardano-scaling/cardano-blueprint",
+      "url": "https://github.com/cardano-scaling/cardano-blueprint.git",
+      "commit": "ae263d5b497577d07b1a23449413b8f63c891ba2",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/cardano-blueprint",
+      "purpose": "Node-agnostic specification and mini-protocol CDDL"
+    },
+    {
+      "name": "ouroboros-network",
+      "repository": "IntersectMBO/ouroboros-network",
+      "url": "https://github.com/IntersectMBO/ouroboros-network.git",
+      "commit": "f718e80a766b5a916e670a8ddebf3b30ceb836ff",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/ouroboros-network",
+      "purpose": "Mux, mini-protocol state machines, limits, and network-spec"
+    },
+    {
+      "name": "ouroboros-consensus",
+      "repository": "IntersectMBO/ouroboros-consensus",
+      "url": "https://github.com/IntersectMBO/ouroboros-consensus.git",
+      "commit": "89d8569de16c99bbea4d160bdd728e5c5ddd64fc",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/ouroboros-consensus",
+      "purpose": "Praos, chain selection, storage layer, and technical report"
+    },
+    {
+      "name": "cardano-node",
+      "repository": "IntersectMBO/cardano-node",
+      "url": "https://github.com/IntersectMBO/cardano-node.git",
+      "commit": "0bf75261d885b976d8ac309421896e183ed2326c",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/cardano-node",
+      "purpose": "Config and genesis files; differential testing oracle"
+    },
+    {
+      "name": "amaru",
+      "repository": "pragma-org/amaru",
+      "url": "https://github.com/pragma-org/amaru.git",
+      "commit": "163af01f71435b704e39cb895429c81e8f4c5a49",
+      "ledger_scenarios_commit": "163af01f71435b704e39cb895429c81e8f4c5a49",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/amaru",
+      "purpose": "Rust reference for ledger and consensus structure and ledger fixtures"
+    },
+    {
+      "name": "dingo",
+      "repository": "blinklabs-io/dingo",
+      "url": "https://github.com/blinklabs-io/dingo.git",
+      "commit": "125234d80057893aca2232388768ee16e0c2c479",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/dingo",
+      "purpose": "Go reference for Mithril bootstrap, storage, and node layout"
+    },
+    {
+      "name": "gouroboros",
+      "repository": "blinklabs-io/gouroboros",
+      "url": "https://github.com/blinklabs-io/gouroboros.git",
+      "commit": "c2258ee58c504d09809dd66ef9090a1a5bdfba41",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/gouroboros",
+      "purpose": "Go reference for client and server Ouroboros mini-protocols"
+    },
+    {
+      "name": "node-diversity-conformance",
+      "repository": "pragma-org/node-diversity-conformance",
+      "url": "https://github.com/pragma-org/node-diversity-conformance.git",
+      "commit": "a004ce0947bd0ad9435ef6bbdae86ff942fbcf16",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/node-diversity-conformance",
+      "purpose": "Shared conformance scenarios, fixtures, expectations, and report schemas"
+    },
+    {
+      "name": "cardano-cbor-dataset",
+      "repository": "r2rationality/cardano-cbor-dataset",
+      "url": "https://github.com/r2rationality/cardano-cbor-dataset.git",
+      "commit": "f8b238b45f1b9465e1c6bbf1212562f3e021dee7",
+      "license": "Unspecified",
+      "path": "vendor/reference/cardano-cbor-dataset",
+      "purpose": "CBOR decoding and re-encoding corpus (50,644 Conway samples at pinned commit)"
+    },
+    {
+      "name": "mithril",
+      "repository": "IntersectMBO/mithril",
+      "url": "https://github.com/IntersectMBO/mithril.git",
+      "commit": "7c452377515c831156e7880fc51967eeb1693b3f",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/mithril",
+      "purpose": "Mithril snapshot format, client, and certificate verification"
+    },
+    {
+      "name": "xander",
+      "repository": "wowica/xander",
+      "url": "https://github.com/wowica/xander.git",
+      "commit": "1c0701232a397e685e6f53c57dfcb623f431172f",
+      "license": "Apache-2.0",
+      "path": "vendor/reference/xander",
+      "purpose": "Elixir prior art for Ouroboros node-to-client mini-protocols"
+    },
+    {
+      "name": "libsodium",
+      "repository": "IntersectMBO/libsodium",
+      "url": "https://github.com/IntersectMBO/libsodium.git",
+      "commit": "dbb48cce5429cb6585c9034f002568964f1ce567",
+      "license": "ISC",
+      "path": "vendor/reference/libsodium",
+      "purpose": "Audited Cardano VRF fork of libsodium pinned to same commit as cardano-node"
+    }
+  ],
+  "unavailable": [
+    {
+      "name": "bean",
+      "repository": "zw3rk/bean",
+      "status": "private_or_not_found",
+      "checked_url": "https://api.github.com/repos/zw3rk/bean",
+      "public_site": "https://bean.zw3rk.com/",
+      "notes": "Repository returns HTTP 404; public site is reachable at https://bean.zw3rk.com/ and conformance metadata is visible in node-diversity-conformance/nodes/cardano-bean"
+    }
+  ],
+  "corpora": [
+    {
+      "name": "uplc-conformance",
+      "url": "https://pub-2239d82d9a074482b2eb2c886191cb4e.r2.dev/uplc-conformance.tar.zst",
+      "sha256": "8bd4ad4f9f4c8c6b8ffa1f06ed1db0b43043afbba77ef6a14bcfb5a52345ed3f",
+      "path": "vendor/reference/corpora/uplc-conformance.tar.zst"
+    },
+    {
+      "name": "uplc-turbo",
+      "url": "https://pub-2239d82d9a074482b2eb2c886191cb4e.r2.dev/turbo.tar.zst",
+      "sha256": "821af55e3323c826b5598c964d634b46dd468014834d0e97ebdc5edb0a158576",
+      "path": "vendor/reference/corpora/turbo.tar.zst"
+    }
+  ],
+  "oracle": {
+    "name": "cardano-node",
+    "version": "11.1.3",
+    "cardano_cli_version": "11.2.3.0",
+    "git_rev": "938cba990357ae7c4b7f95c8f75dd9d31174bbeb",
+    "license": "Apache-2.0",
+    "assets": {
+      "linux-amd64": {
+        "url": "https://github.com/IntersectMBO/cardano-node/releases/download/11.1.3/cardano-node-11.1.3-linux-amd64.tar.gz",
+        "sha256": "530fb99986fbdccc46f9ee0dd86cabb1393b015feac9173cb731d89fa748365f"
+      },
+      "linux-arm64": {
+        "url": "https://github.com/IntersectMBO/cardano-node/releases/download/11.1.3/cardano-node-11.1.3-linux-arm64.tar.gz",
+        "sha256": "3b638c87448bf08d3680f9116ca92e876579b865c0540f8f33b5c586a02ebf8a"
+      }
+    }
+  }
+}
