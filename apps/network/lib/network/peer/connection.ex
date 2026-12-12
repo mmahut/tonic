@@ -1,0 +1,221 @@
+defmodule Network.Peer.Connection do
+  use Supervisor
+
+  alias Network.Mux
+
+  alias Network.Protocol.{
+    BlockFetch,
+    BlockFetchServer,
+    ChainSync,
+    ChainSyncServer,
+    KeepAlive,
+    KeepAliveServer,
+    TxSubmission2
+  }
+
+  def start_link(opts) do
+    Supervisor.start_link(__MODULE__, opts)
+  end
+
+  def pids(conn_sup) do
+    children = Supervisor.which_children(conn_sup)
+
+    %{
+      mux: find_child(children, Mux),
+      keep_alive: find_child(children, KeepAlive),
+      keep_alive_server: find_child(children, KeepAliveServer),
+      chain_sync: find_child(children, ChainSync),
+      chain_sync_server: find_child(children, ChainSyncServer),
+      block_fetch: find_child(children, BlockFetch),
+      block_fetch_server: find_child(children, BlockFetchServer),
+      tx_submission_client: find_child(children, TxSubmission2.Client),
+      tx_submission_server: find_child(children, TxSubmission2.Server)
+    }
+  end
+
+  @impl true
+  def init(opts) do
+    peer_id = Keyword.get(opts, :peer_id, make_ref())
+    consumer = Keyword.fetch!(opts, :consumer)
+    mux_name = {:via, Registry, {Network.PeerRegistry, {peer_id, :mux}}}
+    shadow_forge = Keyword.get(opts, :shadow_forge, false) == true
+    chain_provider = Keyword.get(opts, :chain_provider)
+    mempool_provider = Keyword.get(opts, :mempool_provider)
+    initiator_only = Keyword.get(opts, :initiator_only, true)
+    effective_initiator_only = shadow_forge or initiator_only or is_nil(chain_provider)
+
+    mux_opts =
+      opts
+      |> Keyword.take([
+        :socket,
+        :handshake,
+        :host,
+        :port,
+        :network_magic,
+        :connect_timeout_ms,
+        :handshake_timeout_ms,
+        :sdu_timeout_ms,
+        :inactivity_timeout_ms,
+        :versions,
+        :peer_sharing
+      ])
+      |> Keyword.put(:initiator_only, effective_initiator_only)
+      |> Keyword.put(:name, mux_name)
+      |> Keyword.put(:auto_activate, false)
+
+    mux_opts =
+      if shadow_forge do
+        Keyword.put(mux_opts, :peer_sharing, 0)
+      else
+        mux_opts
+      end
+
+    ka_opts =
+      opts
+      |> Keyword.take([:keep_alive_interval_ms, :keep_alive_server_timeout_ms])
+      |> rename_key(:keep_alive_interval_ms, :interval_ms)
+      |> rename_key(:keep_alive_server_timeout_ms, :server_timeout_ms)
+      |> Keyword.put(:mux, mux_name)
+      |> Keyword.put_new(:auto_ping, true)
+
+    cs_opts =
+      opts
+      |> Keyword.take([:high_mark, :low_mark, :trusted, :must_reply_timeout_ms])
+      |> Keyword.put(:mux, mux_name)
+      |> Keyword.put(:consumer, consumer)
+
+    bf_opts =
+      opts
+      |> Keyword.take([:busy_timeout_ms, :streaming_timeout_ms])
+      |> Keyword.put(:mux, mux_name)
+
+    children = [
+      %{id: Mux, start: {Mux, :start_link, [mux_opts]}, restart: :temporary, significant: true},
+      %{
+        id: KeepAlive,
+        start: {KeepAlive, :start_link, [ka_opts]},
+        restart: :temporary,
+        significant: true
+      },
+      %{
+        id: ChainSync,
+        start: {ChainSync, :start_link, [cs_opts]},
+        restart: :temporary,
+        significant: true
+      },
+      %{
+        id: BlockFetch,
+        start: {BlockFetch, :start_link, [bf_opts]},
+        restart: :temporary,
+        significant: true
+      }
+    ]
+
+    chain_server_children =
+      if not effective_initiator_only do
+        cs_srv_opts =
+          opts
+          |> Keyword.take([:idle_timeout_ms, :on_headers_served])
+          |> rename_key(:on_headers_served, :on_served)
+          |> Keyword.put_new(:idle_timeout_ms, :infinity)
+          |> Keyword.put(:mux, mux_name)
+          |> Keyword.put(:mode, :headers)
+          |> Keyword.put(:provider, chain_provider)
+
+        bf_srv_opts =
+          opts
+          |> Keyword.take([:on_blocks_served])
+          |> Keyword.put(:mux, mux_name)
+          |> Keyword.put(:provider, chain_provider)
+
+        ka_srv_opts =
+          opts
+          |> Keyword.take([:keep_alive_responder_timeout_ms])
+          |> rename_key(:keep_alive_responder_timeout_ms, :client_timeout_ms)
+          |> Keyword.put_new(:client_timeout_ms, :infinity)
+          |> Keyword.put(:mux, mux_name)
+
+        [
+          %{
+            id: KeepAliveServer,
+            start: {KeepAliveServer, :start_link, [ka_srv_opts]},
+            restart: :temporary,
+            significant: true
+          },
+          %{
+            id: ChainSyncServer,
+            start: {ChainSyncServer, :start_link, [cs_srv_opts]},
+            restart: :temporary,
+            significant: true
+          },
+          %{
+            id: BlockFetchServer,
+            start: {BlockFetchServer, :start_link, [bf_srv_opts]},
+            restart: :temporary,
+            significant: true
+          }
+        ]
+      else
+        []
+      end
+
+    tx_children =
+      if mempool_provider do
+        client_provider =
+          if shadow_forge do
+            {Network.Protocol.TxSubmission2.NullProvider, nil}
+          else
+            mempool_provider
+          end
+
+        tx_client = %{
+          id: TxSubmission2.Client,
+          start:
+            {TxSubmission2.Client, :start_link,
+             [[mux: mux_name, provider: client_provider, max_unacked: 10]]},
+          restart: :temporary,
+          significant: true
+        }
+
+        tx_server =
+          if not effective_initiator_only do
+            [
+              %{
+                id: TxSubmission2.Server,
+                start:
+                  {TxSubmission2.Server, :start_link,
+                   [[mux: mux_name, provider: mempool_provider, max_unacked: 10]]},
+                restart: :temporary,
+                significant: true
+              }
+            ]
+          else
+            []
+          end
+
+        [tx_client | tx_server]
+      else
+        []
+      end
+
+    Supervisor.init(children ++ chain_server_children ++ tx_children,
+      strategy: :rest_for_one,
+      max_restarts: 0,
+      auto_shutdown: :any_significant
+    )
+  end
+
+  defp find_child(children, id) do
+    case List.keyfind(children, id, 0) do
+      {^id, pid, _type, _mods} when is_pid(pid) -> pid
+      _ -> nil
+    end
+  end
+
+  defp rename_key(opts, old, new) do
+    case Keyword.pop(opts, old) do
+      {nil, rest} -> rest
+      {val, rest} -> Keyword.put(rest, new, val)
+    end
+  end
+end
