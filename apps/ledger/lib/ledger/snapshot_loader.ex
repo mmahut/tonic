@@ -1,0 +1,649 @@
+defmodule Ledger.SnapshotLoader do
+  alias Cbor.Annotated
+  alias Codec.Conway.{Certificates, Governance}
+  alias Ledger.{PParams, State}
+  alias Storage.Snapshot
+
+  @spec load(String.t(), keyword()) ::
+          {:ok, %{state: State.t(), stake_distr: map(), tip: map(), tables_path: String.t()}}
+          | {:error, term()}
+  def load(snapshot_dir, opts \\ []) when is_binary(snapshot_dir) do
+    network_id = Keyword.get(opts, :network_id, 0)
+    slots_per_epoch = Keyword.get(opts, :slots_per_epoch, 432_000)
+    active_slot_coeff = Keyword.get(opts, :active_slot_coeff, {1, 20})
+    max_lovelace_supply = Keyword.get(opts, :max_lovelace_supply, 45_000_000_000_000_000)
+    state_path = Path.join(snapshot_dir, "state")
+    tables_path = Snapshot.resolve_tables_path(snapshot_dir)
+
+    with {:ok, snap} <- Snapshot.parse_state_file(state_path),
+         {:ok, root} <- Cbor.decode(snap.raw_state),
+         {:ok, nes_a} <- extract_nes(root),
+         {:ok, state, stake_distr} <-
+           parse_nes(nes_a, network_id, slots_per_epoch, active_slot_coeff, max_lovelace_supply) do
+      {:ok, %{state: state, stake_distr: stake_distr, tip: snap.tip, tables_path: tables_path}}
+    end
+  end
+
+  defp extract_nes(%Annotated{term: {:array, [_ver, ext_a]}}) do
+    with {:array, [ls_a | _]} <- unwrap(ext_a),
+         {:array, telescope} when telescope != [] <- unwrap(ls_a),
+         {:array, [_bound, era_wrap]} <- unwrap(List.last(telescope)),
+         {:array, [_ev, era_st]} <- unwrap(era_wrap),
+         {:array, [_tip_a, nes_a | _]} <- unwrap(era_st) do
+      {:ok, nes_a}
+    else
+      _ -> {:error, :invalid_snapshot_envelope}
+    end
+  end
+
+  defp extract_nes(_), do: {:error, :invalid_snapshot_envelope}
+
+  defp parse_nes(nes_a, network_id, slots_per_epoch, active_slot_coeff, max_lovelace_supply) do
+    with {:array, nes_fields} when length(nes_fields) >= 5 <- unwrap(nes_a),
+         {:uint, epoch} <- unwrap(Enum.at(nes_fields, 0)),
+         blocks_prev = parse_blocks_made(Enum.at(nes_fields, 1)),
+         blocks_cur = parse_blocks_made(Enum.at(nes_fields, 2)),
+         {:array, es_fields} when length(es_fields) >= 3 <- unwrap(Enum.at(nes_fields, 3)),
+         {:array, [t_a, r_a]} <- unwrap(Enum.at(es_fields, 0)),
+         {:uint, treasury} <- unwrap(t_a),
+         {:uint, reserves} <- unwrap(r_a),
+         {:array, [cert_a, utxo_st_a]} <- unwrap(Enum.at(es_fields, 1)),
+         {:array, [vstate_a, pstate_a, dstate_a]} <- unwrap(cert_a),
+         {:array, utxo_fields} when length(utxo_fields) >= 6 <- unwrap(utxo_st_a),
+         {:uint, deposited} <- unwrap(Enum.at(utxo_fields, 1)),
+         {:uint, fees} <- unwrap(Enum.at(utxo_fields, 2)),
+         {:ok, gov} <- parse_gov_state(Enum.at(utxo_fields, 3)),
+         stake_distr = parse_stake_distr(Enum.at(utxo_fields, 4)),
+         {:uint, donation} <- unwrap(Enum.at(utxo_fields, 5)),
+         {:ok, snaps} <- parse_snapshots(Enum.at(es_fields, 2)) do
+      {dreps, committee_state, dormant} = parse_vstate(vstate_a)
+      {vrf_key_hashes, pools, future_pools, retiring} = parse_pstate(pstate_a)
+      accounts = parse_dstate_accounts(dstate_a)
+      ru = parse_reward_update(Enum.at(nes_fields, 4))
+
+      state = %State{
+        epoch: epoch,
+        network_id: network_id,
+        utxo: %{},
+        stake_distr: stake_distr,
+        accounts: accounts,
+        pools: pools,
+        future_pools: future_pools,
+        retiring: retiring,
+        vrf_key_hashes: vrf_key_hashes,
+        dreps: dreps,
+        committee_present: gov.committee_present,
+        committee_members: gov.committee_members,
+        committee_quorum: gov.committee_quorum,
+        committee_state: committee_state,
+        proposals: gov.proposals,
+        proposals_roots: gov.proposals_roots,
+        drep_dormant_epochs: dormant,
+        constitution: gov.constitution,
+        treasury: treasury,
+        reserves: reserves,
+        fees: fees,
+        deposited: deposited,
+        donation: donation,
+        snapshots: snaps,
+        blocks_prev: blocks_prev,
+        blocks_cur: blocks_cur,
+        pparams: gov.cur_pparams,
+        prev_pparams: gov.prev_pparams,
+        max_lovelace_supply: max_lovelace_supply,
+        active_slot_coeff: active_slot_coeff,
+        slots_per_epoch: slots_per_epoch,
+        reward_update: ru,
+        drep_pulser_ratify: gov.drep_pulser_ratify
+      }
+
+      {:ok, state, stake_distr}
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_nes_cbor}
+    end
+  end
+
+  defp parse_blocks_made(map_a) do
+    map_entries(map_a)
+    |> Map.new(fn {k_a, v_a} ->
+      {:bytes, pid} = unwrap(k_a)
+      {:uint, count} = unwrap(v_a)
+      {pid, count}
+    end)
+  end
+
+  defp parse_vstate(vstate_a) do
+    {:array, [dreps_a, cs_a, dormant_a]} = unwrap(vstate_a)
+
+    dreps =
+      map_entries(dreps_a)
+      |> Map.new(fn {cred_a, val_a} ->
+        cred = parse_cred(cred_a)
+        {cred, parse_drep_state(val_a)}
+      end)
+
+    committee_state =
+      map_entries(cs_a)
+      |> Map.new(fn {cold_a, st_a} ->
+        cold = parse_cred(cold_a)
+
+        status =
+          case unwrap(st_a) do
+            {:array, [%{term: {:uint, 0}}, hot_a]} -> {:authorized, parse_cred(hot_a)}
+            {:array, [%{term: {:uint, 1}}, anc_a]} -> {:resigned, parse_strict_maybe_anchor(anc_a)}
+            _ -> :unknown
+          end
+
+        {cold, status}
+      end)
+
+    {:uint, dormant} = unwrap(dormant_a)
+    {dreps, committee_state, dormant}
+  end
+
+  defp parse_pstate(pstate_a) do
+    {:array, [vrfs_a, pools_a, future_a, retiring_a]} = unwrap(pstate_a)
+
+    vrf_key_hashes =
+      map_entries(vrfs_a)
+      |> Map.new(fn {vrf_a, count_a} ->
+        {:bytes, vrf} = unwrap(vrf_a)
+        {:uint, count} = unwrap(count_a)
+        {vrf, count}
+      end)
+
+    pools =
+      map_entries(pools_a)
+      |> Map.new(fn {pid_a, ps_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        {pid, parse_pool_state(pid, ps_a)}
+      end)
+
+    future_pools =
+      map_entries(future_a)
+      |> Map.new(fn {pid_a, fp_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        {pid, parse_future_pool(pid, fp_a)}
+      end)
+
+    retiring =
+      map_entries(retiring_a)
+      |> Map.new(fn {pid_a, ep_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        {:uint, ep} = unwrap(ep_a)
+        {pid, ep}
+      end)
+
+    {vrf_key_hashes, pools, future_pools, retiring}
+  end
+
+  defp parse_pool_state(pid, ps_a) do
+    {:array, fields} = unwrap(ps_a)
+    {:bytes, vrf} = unwrap(Enum.at(fields, 0))
+    {:uint, pledge} = unwrap(Enum.at(fields, 1))
+    {:uint, cost} = unwrap(Enum.at(fields, 2))
+    margin = parse_rat(Enum.at(fields, 3))
+    reward_cred = parse_cred(Enum.at(fields, 4))
+    owners = parse_bytes_set(Enum.at(fields, 5))
+    {:uint, deposit} = unwrap(Enum.at(fields, 8))
+
+    %{
+      id: pid,
+      vrf: vrf,
+      pledge: pledge,
+      cost: cost,
+      margin: margin,
+      reward_cred: reward_cred,
+      owners: owners,
+      deposit: deposit
+    }
+  end
+
+  defp parse_future_pool(pid, fp_a) do
+    {:array, fields} = unwrap(fp_a)
+    {:bytes, vrf} = unwrap(Enum.at(fields, 1))
+    {:uint, pledge} = unwrap(Enum.at(fields, 2))
+    {:uint, cost} = unwrap(Enum.at(fields, 3))
+    margin = parse_rat(Enum.at(fields, 4))
+    {:bytes, reward_acct} = unwrap(Enum.at(fields, 5))
+    {_net, reward_cred} = Ledger.TxDecoder.parse_reward_account(reward_acct)
+    owners = parse_bytes_set(Enum.at(fields, 6))
+
+    %{
+      id: pid,
+      vrf: vrf,
+      pledge: pledge,
+      cost: cost,
+      margin: margin,
+      reward_cred: reward_cred,
+      owners: owners
+    }
+  end
+
+  defp parse_dstate_accounts(dstate_a) do
+    {:array, [accts_a | _]} = unwrap(dstate_a)
+
+    map_entries(accts_a)
+    |> Map.new(fn {cred_a, val_a} ->
+      cred = parse_cred(cred_a)
+      {:array, [rew_a, dep_a, pool_a, drep_a]} = unwrap(val_a)
+      {:uint, rewards} = unwrap(rew_a)
+      {:uint, deposit} = unwrap(dep_a)
+
+      pool =
+        case unwrap(pool_a) do
+          {:simple, 22} -> nil
+          {:bytes, pid} -> pid
+        end
+
+      drep =
+        case unwrap(drep_a) do
+          {:simple, 22} ->
+            nil
+
+          _ ->
+            {:ok, d} = Governance.decode_drep(drep_a)
+            d
+        end
+
+      {cred, %{rewards: rewards, deposit: deposit, pool: pool, drep: drep}}
+    end)
+  end
+
+  defp parse_stake_distr(sd_a) do
+    map_entries(sd_a)
+    |> Map.new(fn {cred_a, val_a} ->
+      cred = parse_cred(cred_a)
+      {:uint, coin} = unwrap(val_a)
+      {cred, coin}
+    end)
+  end
+
+  defp parse_snapshots(snaps_a) do
+    {:array, [mark_a, set_a, go_a, fee_a]} = unwrap(snaps_a)
+    {:uint, fee} = unwrap(fee_a)
+
+    {:ok,
+     %{
+       mark: parse_one_snapshot(mark_a),
+       set: parse_one_snapshot(set_a),
+       go: parse_one_snapshot(go_a),
+       fee: fee
+     }}
+  end
+
+  defp parse_one_snapshot(snap_a) do
+    {:array, [stake_a, pools_a]} = unwrap(snap_a)
+
+    {stake, delegations} =
+      Enum.reduce(map_entries(stake_a), {%{}, %{}}, fn {cred_a, val_a}, {s, d} ->
+        cred = parse_cred(cred_a)
+        {:array, [coin_a, pid_a]} = unwrap(val_a)
+        {:uint, coin} = unwrap(coin_a)
+        {:bytes, pid} = unwrap(pid_a)
+        {Map.put(s, cred, coin), Map.put(d, cred, pid)}
+      end)
+
+    pools =
+      map_entries(pools_a)
+      |> Map.new(fn {pid_a, ps_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        {:array, pf} = unwrap(ps_a)
+        owners = parse_bytes_set(Enum.at(pf, 2))
+        {:bytes, vrf} = unwrap(Enum.at(pf, 4))
+        {:uint, pledge} = unwrap(Enum.at(pf, 5))
+        {:uint, cost} = unwrap(Enum.at(pf, 6))
+        margin = parse_rat(Enum.at(pf, 7))
+        {:uint, num_delegators} = unwrap(Enum.at(pf, 8))
+        reward_cred = parse_cred(Enum.at(pf, 9))
+
+        {pid,
+         %{
+           id: pid,
+           vrf: vrf,
+           owners: owners,
+           pledge: pledge,
+           cost: cost,
+           margin: margin,
+           num_delegators: num_delegators,
+           reward_cred: reward_cred
+         }}
+      end)
+
+    %{stake: stake, delegations: delegations, pools: pools}
+  end
+
+  defp parse_gov_state(gov_a) do
+    {:array, gov_fields} = unwrap(gov_a)
+    [props_a, comm_a, const_a, cur_pp_a, prev_pp_a | rest] = gov_fields
+
+    with {:ok, cur_pp} <- PParams.from_cbor_list(array_items(cur_pp_a)),
+         {:ok, prev_pp} <- PParams.from_cbor_list(array_items(prev_pp_a)) do
+      {roots, proposals} = parse_proposals(props_a)
+      {comm_present, comm_members, comm_quorum} = parse_committee(comm_a)
+      constitution = parse_constitution(const_a)
+
+      pulser =
+        case rest do
+          [_future_pp_a, pulser_a | _] -> parse_drep_pulsing_state(pulser_a)
+          _ -> nil
+        end
+
+      {:ok,
+       %{
+         proposals_roots: roots,
+         proposals: proposals,
+         committee_present: comm_present,
+         committee_members: comm_members,
+         committee_quorum: comm_quorum,
+         constitution: constitution,
+         cur_pparams: cur_pp,
+         prev_pparams: prev_pp,
+         drep_pulser_ratify: pulser
+       }}
+    end
+  end
+
+  defp parse_drep_state(val_a) do
+    case unwrap(val_a) do
+      {:array, [exp_a, anc_a, dep_a, delegs_a | _]} ->
+        {:uint, exp} = unwrap(exp_a)
+        {:uint, dep} = unwrap(dep_a)
+        anchor = parse_strict_maybe_anchor(anc_a)
+
+        delegs =
+          delegs_a
+          |> unwrap_tag258_list()
+          |> MapSet.new(&parse_cred/1)
+
+        %{expiry: exp, deposit: dep, anchor: anchor, delegs: delegs}
+
+      {:array, [exp_a, anc_a, dep_a]} ->
+        {:uint, exp} = unwrap(exp_a)
+        {:uint, dep} = unwrap(dep_a)
+        anchor = parse_strict_maybe_anchor(anc_a)
+        %{expiry: exp, deposit: dep, anchor: anchor, delegs: MapSet.new()}
+    end
+  end
+
+  defp parse_drep_pulsing_state(pulser_a) do
+    {:array, [psnap_a, rstate_a]} = unwrap(pulser_a)
+    {:array, [ps_props_a, ps_drep_distr_a, ps_drep_state_a, ps_pool_distr_a]} = unwrap(psnap_a)
+    {:array, [enact_a, enacted_a, expired_a, delayed_a]} = unwrap(rstate_a)
+
+    ps_proposals = array_items(ps_props_a) |> Enum.map(&parse_proposal_state/1)
+
+    ps_drep_distr =
+      map_entries(ps_drep_distr_a)
+      |> Map.new(fn {k_a, v_a} ->
+        {:ok, drep} = Governance.decode_drep(k_a)
+        {:uint, coin} = unwrap(v_a)
+        {drep, coin}
+      end)
+
+    ps_drep_state =
+      map_entries(ps_drep_state_a)
+      |> Map.new(fn {cred_a, val_a} -> {parse_cred(cred_a), parse_drep_state(val_a)} end)
+
+    ps_pool_distr =
+      map_entries(ps_pool_distr_a)
+      |> Map.new(fn {pid_a, coin_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        {:uint, coin} = unwrap(coin_a)
+        {pid, coin}
+      end)
+
+    enact_state = parse_enact_state(enact_a)
+    enacted = array_items(enacted_a) |> Enum.map(&parse_proposal_state/1)
+
+    expired =
+      expired_a
+      |> unwrap_tag258_list()
+      |> MapSet.new(fn gaid_a ->
+        {:ok, gaid} = Governance.decode_gov_action_id(gaid_a)
+        gaid
+      end)
+
+    delayed =
+      case unwrap(delayed_a) do
+        {:simple, 21} -> true
+        {:simple, 20} -> false
+      end
+
+    %{
+      snapshot: %{
+        proposals: ps_proposals,
+        drep_distr: ps_drep_distr,
+        drep_state: ps_drep_state,
+        pool_distr: ps_pool_distr
+      },
+      ratify_state: %{
+        enact_state: enact_state,
+        enacted: enacted,
+        expired: expired,
+        delayed: delayed
+      }
+    }
+  end
+
+  defp parse_enact_state(enact_a) do
+    {:array, [comm_a, const_a, cur_pp_a, prev_pp_a, treas_a, wdrls_a, roots_a]} = unwrap(enact_a)
+    {comm_present, comm_members, comm_quorum} = parse_committee(comm_a)
+    constitution = parse_constitution(const_a)
+    {:ok, cur_pp} = PParams.from_cbor_list(array_items(cur_pp_a))
+    {:ok, prev_pp} = PParams.from_cbor_list(array_items(prev_pp_a))
+    {:uint, treasury} = unwrap(treas_a)
+
+    withdrawals =
+      map_entries(wdrls_a)
+      |> Map.new(fn {cred_a, coin_a} ->
+        {:uint, coin} = unwrap(coin_a)
+        {parse_cred(cred_a), coin}
+      end)
+
+    [r_pp, r_hf, r_cc, r_co] = array_items(roots_a)
+
+    roots = %{
+      protocol_parameters: parse_strict_maybe_gaid(r_pp),
+      hard_fork: parse_strict_maybe_gaid(r_hf),
+      constitutional_committee: parse_strict_maybe_gaid(r_cc),
+      constitution: parse_strict_maybe_gaid(r_co)
+    }
+
+    %{
+      committee_present: comm_present,
+      committee_members: comm_members,
+      committee_quorum: comm_quorum,
+      constitution: constitution,
+      cur_pparams: cur_pp,
+      prev_pparams: prev_pp,
+      treasury: treasury,
+      withdrawals: withdrawals,
+      roots: roots
+    }
+  end
+
+  defp parse_proposals(props_a) do
+    {:array, [roots_a, list_a]} = unwrap(props_a)
+    [r_pp, r_hf, r_cc, r_co] = array_items(roots_a)
+
+    roots = %{
+      protocol_parameters: parse_strict_maybe_gaid(r_pp),
+      hard_fork: parse_strict_maybe_gaid(r_hf),
+      constitutional_committee: parse_strict_maybe_gaid(r_cc),
+      constitution: parse_strict_maybe_gaid(r_co)
+    }
+
+    proposals =
+      array_items(list_a)
+      |> Enum.map(&parse_proposal_state/1)
+
+    {roots, proposals}
+  end
+
+  defp parse_proposal_state(p_a) do
+    {:array, [id_a, cc_v_a, drep_v_a, spo_v_a, proc_a, prop_in_a, exp_a]} = unwrap(p_a)
+    {:ok, gaid} = Governance.decode_gov_action_id(id_a)
+    {:ok, {deposit, return_acct, action, anchor}} = Governance.decode_proposal_procedure(proc_a)
+    {:uint, proposed_in} = unwrap(prop_in_a)
+    {:uint, expires_after} = unwrap(exp_a)
+
+    cc_votes =
+      map_entries(cc_v_a)
+      |> Map.new(fn {k_a, v_a} -> {parse_cred(k_a), elem(unwrap(v_a), 1)} end)
+
+    drep_votes =
+      map_entries(drep_v_a)
+      |> Map.new(fn {k_a, v_a} -> {parse_cred(k_a), elem(unwrap(v_a), 1)} end)
+
+    spo_votes =
+      map_entries(spo_v_a)
+      |> Map.new(fn {k_a, v_a} -> {elem(unwrap(k_a), 1), elem(unwrap(v_a), 1)} end)
+
+    %{
+      id: gaid,
+      deposit: deposit,
+      return_account: return_acct,
+      action: action,
+      anchor: anchor,
+      proposed_in: proposed_in,
+      expires_after: expires_after,
+      committee_votes: cc_votes,
+      drep_votes: drep_votes,
+      spo_votes: spo_votes
+    }
+  end
+
+  defp parse_committee(comm_a) do
+    case unwrap(comm_a) do
+      {:array, []} ->
+        {false, %{}, {0, 1}}
+
+      {:array, [inner_a]} ->
+        {:array, [members_a, quorum_a]} = unwrap(inner_a)
+
+        members =
+          map_entries(members_a)
+          |> Map.new(fn {k_a, v_a} ->
+            {parse_cred(k_a), elem(unwrap(v_a), 1)}
+          end)
+
+        {true, members, parse_rat(quorum_a)}
+    end
+  end
+
+  defp parse_constitution(const_a) do
+    {:array, [anc_a, sh_a]} = unwrap(const_a)
+    {:ok, anchor} = Governance.decode_anchor(anc_a)
+
+    guardrails =
+      case unwrap(sh_a) do
+        {:simple, 22} -> nil
+        {:bytes, b} -> b
+        {:array, []} -> nil
+        {:array, [%{term: {:bytes, b}}]} -> b
+      end
+
+    %{anchor: anchor, guardrails_script: guardrails}
+  end
+
+  defp parse_reward_update(ru_a) do
+    case unwrap(ru_a) do
+      {:array, []} ->
+        nil
+
+      {:array, [inner_a]} ->
+        case unwrap(inner_a) do
+          {:array, [%{term: {:uint, 1}}, ru_fields_a]} ->
+            {:array, [dt_a, dr_a, rs_a, df_a | _]} = unwrap(ru_fields_a)
+            dt = decode_delta_coin(dt_a)
+            dr = -decode_delta_coin(dr_a)
+            df = -decode_delta_coin(df_a)
+
+            rs =
+              map_entries(rs_a)
+              |> Map.new(fn {cred_a, set_a} ->
+                cred = parse_cred(cred_a)
+                items = unwrap_tag258_list(set_a)
+
+                entries =
+                  Enum.map(items, fn e_a ->
+                    {:array, [t_a, pid_a, amt_a]} = unwrap(e_a)
+                    kind = if elem(unwrap(t_a), 1) == 0, do: :member, else: :leader
+                    {:bytes, pid} = unwrap(pid_a)
+                    {:uint, amt} = unwrap(amt_a)
+                    {kind, pid, amt}
+                  end)
+
+                {cred, entries}
+              end)
+
+            %{delta_t: dt, delta_r: dr, rs: rs, delta_f: df}
+
+          _ ->
+            nil
+        end
+    end
+  end
+
+  defp decode_delta_coin(%Annotated{term: {:uint, n}}), do: n
+  defp decode_delta_coin(%Annotated{term: {:nint, n}}), do: n
+
+  defp parse_strict_maybe_gaid(a) do
+    case unwrap(a) do
+      {:array, []} ->
+        nil
+
+      {:array, [gaid_a]} ->
+        {:ok, gaid} = Governance.decode_gov_action_id(gaid_a)
+        gaid
+    end
+  end
+
+  defp parse_strict_maybe_anchor(a) do
+    case unwrap(a) do
+      {:array, []} ->
+        nil
+
+      {:simple, 22} ->
+        nil
+
+      {:array, [anc_a]} ->
+        {:ok, anc} = Governance.decode_anchor(anc_a)
+        anc
+    end
+  end
+
+  defp parse_cred(a) do
+    {:ok, cred} = Certificates.decode_credential(a)
+    cred
+  end
+
+  defp parse_rat(%Annotated{term: {:tag, 30, inner}}) do
+    {:array, [n_a, d_a]} = unwrap(inner)
+    {:uint, n} = unwrap(n_a)
+    {:uint, d} = unwrap(d_a)
+    {n, d}
+  end
+
+  defp parse_bytes_set(a) do
+    unwrap_tag258_list(a)
+    |> Enum.map(fn item ->
+      {:bytes, b} = unwrap(item)
+      b
+    end)
+  end
+
+  defp unwrap_tag258_list(%Annotated{term: {:tag, 258, inner}}), do: array_items(inner)
+  defp unwrap_tag258_list(a), do: array_items(a)
+
+  defp array_items(%Annotated{term: {:array, xs}}), do: xs
+  defp array_items(%Annotated{term: {:array_indef, xs}}), do: xs
+
+  defp map_entries(%Annotated{term: {:map, xs}}), do: xs
+  defp map_entries(%Annotated{term: {:map_indef, xs}}), do: xs
+
+  defp unwrap(%Annotated{term: term}), do: term
+  defp unwrap(term), do: term
+end
