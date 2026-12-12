@@ -1,0 +1,332 @@
+defmodule Network.Point do
+  alias Cbor.Annotated
+  alias Network.Mux.CborScanner
+
+  @header_eras %{
+    0 => :byron,
+    1 => :shelley,
+    2 => :allegra,
+    3 => :mary,
+    4 => :alonzo,
+    5 => :babbage,
+    6 => :conway,
+    7 => :dijkstra
+  }
+
+  @block_eras %{
+    0 => :byron_ebb,
+    1 => :byron,
+    2 => :shelley,
+    3 => :allegra,
+    4 => :mary,
+    5 => :alonzo,
+    6 => :babbage,
+    7 => :conway,
+    8 => :dijkstra
+  }
+
+  def encode_point(:origin), do: {:array, []}
+
+  def encode_point({slot, hash})
+      when is_integer(slot) and slot >= 0 and is_binary(hash) and byte_size(hash) == 32 do
+    {:array, [{:uint, slot}, {:bytes, hash}]}
+  end
+
+  def decode_point(%Annotated{term: {k, []}}) when k in [:array, :array_indef] do
+    {:ok, :origin}
+  end
+
+  def decode_point(%Annotated{
+        term:
+          {k,
+           [
+             %Annotated{term: {:uint, slot}},
+             %Annotated{term: {:bytes, hash}}
+           ]}
+      })
+      when k in [:array, :array_indef] and byte_size(hash) == 32 do
+    {:ok, {slot, hash}}
+  end
+
+  def decode_point(_), do: {:error, :invalid_point}
+
+  def encode_tip(%{point: point, block_no: block_no})
+      when is_integer(block_no) and block_no >= 0 do
+    {:array, [encode_point(point), {:uint, block_no}]}
+  end
+
+  def encode_wrapped_header(%{
+        era_tag: 0,
+        byron_type: byron_type,
+        block_size: block_size,
+        raw: raw_header
+      })
+      when byron_type in [0, 1] and is_integer(block_size) and is_binary(raw_header) do
+    {:array,
+     [
+       {:uint, 0},
+       {:array,
+        [
+          {:array, [{:uint, byron_type}, {:uint, block_size}]},
+          {:tag, 24, {:bytes, raw_header}}
+        ]}
+     ]}
+  end
+
+  def encode_wrapped_header(%{era_tag: era_tag, raw: raw_header})
+      when era_tag in 1..7 and is_binary(raw_header) do
+    {:array, [{:uint, era_tag}, {:tag, 24, {:bytes, raw_header}}]}
+  end
+
+  def encode_wrapped_block(%{raw_wrapped: raw_wrapped}) when is_binary(raw_wrapped) do
+    {:tag, 24, {:bytes, raw_wrapped}}
+  end
+
+  def encode_wrapped_block(raw_wrapped) when is_binary(raw_wrapped) do
+    {:tag, 24, {:bytes, raw_wrapped}}
+  end
+
+  def decode_tip(%Annotated{
+        term: {k, [point_ann, %Annotated{term: {:uint, block_no}}]}
+      })
+      when k in [:array, :array_indef] do
+    with {:ok, point} <- decode_point(point_ann) do
+      {:ok, %{point: point, block_no: block_no}}
+    end
+  end
+
+  def decode_tip(_), do: {:error, :invalid_tip}
+
+  def decode_wrapped_header(%Annotated{
+        term:
+          {k,
+           [
+             %Annotated{term: {:uint, 0}},
+             %Annotated{
+               term:
+                 {k2,
+                  [
+                    %Annotated{
+                      term:
+                        {k3,
+                         [
+                           %Annotated{term: {:uint, byron_type}},
+                           %Annotated{term: {:uint, block_size}}
+                         ]}
+                    },
+                    %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, raw_header}}}}
+                  ]}
+             }
+           ]}
+      })
+      when k in [:array, :array_indef] and k2 in [:array, :array_indef] and
+             k3 in [:array, :array_indef] and byron_type in [0, 1] do
+    hash = Crypto.blake2b_256(<<0x82, byron_type>> <> raw_header)
+
+    {:ok,
+     %{
+       era: if(byron_type == 0, do: :byron_ebb, else: :byron),
+       era_tag: 0,
+       byron_type: byron_type,
+       block_size: block_size,
+       hash: hash,
+       slot: nil,
+       block_no: nil,
+       prev_hash: nil,
+       raw: raw_header
+     }}
+  end
+
+  def decode_wrapped_header(%Annotated{
+        term:
+          {k,
+           [
+             %Annotated{term: {:uint, era_tag}},
+             %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, raw_header}}}}
+           ]}
+      })
+      when k in [:array, :array_indef] and era_tag in 1..7 do
+    era = Map.fetch!(@header_eras, era_tag)
+    hash = Crypto.blake2b_256(raw_header)
+
+    with {:ok, meta} <- extract_shelley_header_meta(raw_header) do
+      {:ok,
+       %{
+         era: era,
+         era_tag: era_tag,
+         hash: hash,
+         slot: meta.slot,
+         block_no: meta.block_no,
+         prev_hash: meta.prev_hash,
+         raw: raw_header
+       }}
+    end
+  end
+
+  def decode_wrapped_header(_), do: {:error, :invalid_wrapped_header}
+
+  def verify_block_body(raw_wrapped) when is_binary(raw_wrapped) do
+    case decode_wrapped_block(raw_wrapped, verify_body: true) do
+      {:ok, _} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  def decode_wrapped_block(raw_wrapped, opts \\ []) when is_binary(raw_wrapped) do
+    verify_body = Keyword.get(opts, :verify_body, false)
+
+    with {:ok, [era_raw, block_raw]} <-
+           CborScanner.scan_array_elements(raw_wrapped, max_depth: Cbor.block_max_depth()),
+         {:ok, %Annotated{term: {:uint, era_tag}}} <- Cbor.decode(era_raw, max_depth: 4),
+         {:ok, era} <- Map.fetch(@block_eras, era_tag),
+         {:ok, [header_raw | body_parts_raw]} <-
+           CborScanner.scan_array_elements(block_raw, max_depth: Cbor.block_max_depth()) do
+      case era_tag do
+        tag when tag in [0, 1] ->
+          hash = Crypto.blake2b_256(<<0x82, tag>> <> header_raw)
+
+          {:ok,
+           %{
+             era: era,
+             era_tag: tag,
+             hash: hash,
+             slot: nil,
+             block_no: nil,
+             prev_hash: nil,
+             raw_header: header_raw,
+             raw_block: block_raw,
+             raw_wrapped: raw_wrapped
+           }}
+
+        tag ->
+          hash = Crypto.blake2b_256(header_raw)
+
+          with {:ok, meta} <- extract_shelley_header_meta(header_raw, tag),
+               :ok <-
+                 if(verify_body,
+                   do: verify_body_parts(tag, meta, body_parts_raw),
+                   else: :ok
+                 ) do
+            {:ok,
+             %{
+               era: era,
+               era_tag: tag,
+               hash: hash,
+               slot: meta.slot,
+               block_no: meta.block_no,
+               prev_hash: meta.prev_hash,
+               raw_header: header_raw,
+               raw_block: block_raw,
+               raw_wrapped: raw_wrapped
+             }}
+          end
+      end
+    else
+      _ -> {:error, :invalid_wrapped_block}
+    end
+  end
+
+  defp extract_shelley_header_meta(raw_header, era_tag \\ nil) do
+    with {:ok, ann} <- Cbor.decode(raw_header, max_depth: Cbor.block_max_depth()) do
+      extract_shelley_header_meta_ann(ann, era_tag)
+    end
+  end
+
+  defp extract_shelley_header_meta_ann(
+         %Annotated{
+           term:
+             {k1,
+              [
+                %Annotated{
+                  term:
+                    {k2,
+                     [
+                       %Annotated{term: {:uint, block_no}},
+                       %Annotated{term: {:uint, slot}},
+                       prev_ann | _
+                     ] = hb_items}
+                },
+                _sig
+              ]}
+         },
+         era_tag
+       )
+       when k1 in [:array, :array_indef] and k2 in [:array, :array_indef] do
+    prev_hash =
+      case prev_ann.term do
+        {:bytes, h} when byte_size(h) == 32 -> h
+        {:simple, 22} -> nil
+        _ -> :invalid
+      end
+
+    if prev_hash == :invalid do
+      {:error, :invalid_header_prev_hash}
+    else
+      {body_size, body_hash} = extract_body_commitment(hb_items, era_tag)
+
+      {:ok,
+       %{
+         block_no: block_no,
+         slot: slot,
+         prev_hash: prev_hash,
+         body_size: body_size,
+         body_hash: body_hash
+       }}
+    end
+  end
+
+  defp extract_shelley_header_meta_ann(_, _), do: {:error, :invalid_shelley_header}
+
+  defp extract_body_commitment(hb_items, era_tag) when era_tag in 2..5 do
+    case {Enum.at(hb_items, 7), Enum.at(hb_items, 8)} do
+      {%Annotated{term: {:uint, sz}}, %Annotated{term: {:bytes, h}}} when byte_size(h) == 32 ->
+        {sz, h}
+
+      _ ->
+        {nil, nil}
+    end
+  end
+
+  defp extract_body_commitment(hb_items, era_tag) when era_tag in 6..8 do
+    case {Enum.at(hb_items, 6), Enum.at(hb_items, 7)} do
+      {%Annotated{term: {:uint, sz}}, %Annotated{term: {:bytes, h}}} when byte_size(h) == 32 ->
+        {sz, h}
+
+      _ ->
+        {nil, nil}
+    end
+  end
+
+  defp extract_body_commitment(_hb_items, _era_tag), do: {nil, nil}
+
+  defp verify_body_parts(era_tag, %{body_size: expected_size, body_hash: expected_hash}, parts)
+       when is_integer(expected_size) and is_binary(expected_hash) do
+    valid_count? =
+      (era_tag in 2..4 and length(parts) == 3) or (era_tag in 5..8 and length(parts) == 4)
+
+    if not valid_count? do
+      {:error, :invalid_block_body_parts}
+    else
+      actual_size = Enum.reduce(parts, 0, fn p, acc -> acc + byte_size(p) end)
+
+      if actual_size != expected_size do
+        {:error, {:block_body_size_mismatch, expected_size, actual_size}}
+      else
+        section_hashes =
+          parts
+          |> Enum.map(&Crypto.blake2b_256/1)
+          |> IO.iodata_to_binary()
+
+        actual_hash = Crypto.blake2b_256(section_hashes)
+
+        if actual_hash == expected_hash do
+          :ok
+        else
+          {:error, {:block_body_hash_mismatch, expected_hash, actual_hash}}
+        end
+      end
+    end
+  end
+
+  defp verify_body_parts(_era_tag, _meta, _parts), do: {:error, :invalid_block_body_parts}
+end
