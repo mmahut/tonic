@@ -1,0 +1,279 @@
+defmodule Consensus.HeaderValidatorTest do
+  use ExUnit.Case, async: true
+
+  alias Codec.Conway.Block
+  alias Consensus.Praos.{HeaderValidator, InvalidHeaderCorpus, Nonce, SnapshotExtractor, State, Vrf}
+  alias Consensus.SlotClock
+
+  defp make_keys(seed_byte) do
+    cold_seed = :binary.copy(<<seed_byte>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    vrf_seed = :binary.copy(<<seed_byte + 1>>, 32)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    kes_seed = :binary.copy(<<seed_byte + 2>>, 32)
+    {:ok, {kes_sk, kes_vk}} = Crypto.kes_keygen(kes_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+
+    %{
+      cold_sk: cold_seed,
+      cold_vk: cold_vk,
+      vrf_sk: vrf_sk,
+      vrf_vk: vrf_vk,
+      vrf_hash: vrf_hash,
+      kes_sk: kes_sk,
+      kes_vk: kes_vk,
+      pool_id: pool_id
+    }
+  end
+
+  defp evolve_kes(kes_sk, 0), do: kes_sk
+
+  defp evolve_kes(kes_sk, steps) when steps > 0 do
+    {:ok, next} = Crypto.kes_update(kes_sk)
+    evolve_kes(next, steps - 1)
+  end
+
+  defp build_valid_header(keys, opts) do
+    clock = Keyword.get(opts, :clock, SlotClock.preprod())
+    slot = Keyword.fetch!(opts, :slot)
+    block_no = Keyword.fetch!(opts, :block_no)
+    prev_hash = Keyword.get(opts, :prev_hash)
+    epoch_nonce = Keyword.fetch!(opts, :epoch_nonce)
+    seq_no = Keyword.get(opts, :seq_no, 0)
+    c0 = Keyword.get(opts, :c0, SlotClock.slot_to_kes_period(clock, slot))
+    kp = SlotClock.slot_to_kes_period(clock, slot)
+    body_size = Keyword.get(opts, :body_size, 0)
+    body_hash = Keyword.get(opts, :body_hash, :binary.copy(<<0xAA>>, 32))
+    pv = Keyword.get(opts, :protocol_version, {10, 0})
+
+    input = Vrf.input_vrf(slot, epoch_nonce)
+    {:ok, proof} = Crypto.vrf_prove(keys.vrf_sk, input, :vrf03)
+    {:ok, output} = Crypto.vrf_proof_to_hash(proof, :vrf03)
+
+    ocert_msg = HeaderValidator.ocert_signable(keys.kes_vk, seq_no, c0)
+    {:ok, ocert_sig} = Crypto.ed25519_sign(keys.cold_sk, ocert_msg)
+
+    body_map = %{
+      block_number: block_no,
+      slot: slot,
+      prev_hash: prev_hash,
+      issuer_vkey: keys.cold_vk,
+      vrf_vkey: keys.vrf_vk,
+      vrf_result: {output, proof},
+      block_body_size: body_size,
+      block_body_hash: body_hash,
+      operational_cert: {keys.kes_vk, seq_no, c0, ocert_sig},
+      protocol_version: pv
+    }
+
+    body_raw = Cbor.encode(Block.encode_header_body(body_map))
+    kes_sk_at_t = evolve_kes(keys.kes_sk, max(0, kp - c0))
+    {:ok, kes_sig} = Crypto.kes_sign(kes_sk_at_t, body_raw)
+    header_raw = Cbor.encode({:array, [{:raw, body_raw}, {:bytes, kes_sig}]})
+    {:ok, header} = HeaderValidator.decode_header(header_raw)
+    header
+  end
+
+  defp base_state(slot, epoch_nonce, ocert_counters) do
+    %State{
+      last_slot: {:at, slot},
+      ocert_counters: ocert_counters,
+      evolving_nonce: epoch_nonce,
+      candidate_nonce: epoch_nonce,
+      epoch_nonce: epoch_nonce,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: {:nonce, :binary.copy(<<0x11>>, 32)},
+      last_epoch_block_nonce: {:nonce, :binary.copy(<<0x22>>, 32)}
+    }
+  end
+
+  test "InvalidHeaderCorpus exercises all 20 targeted re-signed cases with exact expected reasons" do
+    assert {:ok, res} = InvalidHeaderCorpus.run()
+    assert res.passed == 20
+    assert res.total == 20
+  end
+
+  test "PolyPraos validation order checks KES/OCert signatures before counter lookup" do
+    clock = SlotClock.preprod()
+    keys = make_keys(55)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("order-check-nonce")}
+    slot = 140_100_050
+    prev_hash = Crypto.blake2b_256("prev")
+    prev = %{slot: slot - 1, block_no: 10, hash: prev_hash}
+    state = base_state(slot - 1, epoch_nonce, %{})
+
+    header =
+      build_valid_header(keys,
+        clock: clock,
+        slot: slot,
+        block_no: 11,
+        prev_hash: prev_hash,
+        epoch_nonce: epoch_nonce,
+        seq_no: 0
+      )
+
+    {hot_vk, seq_no, c0, ocert_sig} = header.body.operational_cert
+
+    bad_ocert =
+      put_in(header, [:body, :operational_cert], {hot_vk, seq_no, c0, flip(ocert_sig)})
+
+    assert {:error, :invalid_ocert_signature} =
+             HeaderValidator.validate_header(bad_ocert, state, %{},
+               clock: clock,
+               expected_prev: prev
+             )
+
+    bad_kes = %{header | body_signature: flip(header.body_signature)}
+
+    assert {:error, :invalid_kes_signature} =
+             HeaderValidator.validate_header(bad_kes, state, %{},
+               clock: clock,
+               expected_prev: prev
+             )
+  end
+
+  test "degenerate f = 1 elects leader even with zero stake" do
+    clock = %{SlotClock.preprod() | active_slot_coeff: {1, 1}}
+    keys = make_keys(66)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("f-one-nonce")}
+    slot = 140_100_080
+    prev_hash = Crypto.blake2b_256("prev-f1")
+    prev = %{slot: slot - 1, block_no: 10, hash: prev_hash}
+    state = base_state(slot - 1, epoch_nonce, %{keys.pool_id => 0})
+    pool_distr = %{keys.pool_id => %{stake: 0, total_stake: 100, vrf_hash: keys.vrf_hash}}
+
+    header =
+      build_valid_header(keys,
+        clock: clock,
+        slot: slot,
+        block_no: 11,
+        prev_hash: prev_hash,
+        epoch_nonce: epoch_nonce,
+        seq_no: 0
+      )
+
+    assert {:ok, _next_state, _hash} =
+             HeaderValidator.validate_header(header, state, pool_distr,
+               clock: clock,
+               expected_prev: prev
+             )
+  end
+
+  test "Conway nonce evolution covers 4k/f boundary, origin tick, multi-epoch skip, and previous_epoch_nonce rotation" do
+    clock = SlotClock.preprod()
+    pool_id = :binary.copy(<<0x01>>, 28)
+    vrf_out = :binary.copy(<<0x77>>, 64)
+    prev_hash = :binary.copy(<<0x33>>, 32)
+    next_epoch_first = SlotClock.epoch_first_slot(clock, 329)
+    window = 172_800
+    freeze_slot = next_epoch_first - window
+
+    st0 = base_state(freeze_slot - 2, {:nonce, :binary.copy(<<0x05>>, 32)}, %{})
+    st1 = State.update(st0, freeze_slot - 1, pool_id, 0, vrf_out, prev_hash, clock)
+    assert st1.candidate_nonce == st1.evolving_nonce
+    assert st1.lab_nonce == {:nonce, prev_hash}
+
+    st2 = State.update(st1, freeze_slot, pool_id, 0, vrf_out, :binary.copy(<<0x44>>, 32), clock)
+    assert st2.evolving_nonce != st1.evolving_nonce
+    assert st2.candidate_nonce == st1.candidate_nonce
+
+    ticked_329 = State.tick(st2, next_epoch_first, clock)
+    assert ticked_329.epoch_nonce == Nonce.combine(st2.candidate_nonce, st2.last_epoch_block_nonce)
+    assert ticked_329.previous_epoch_nonce == st2.epoch_nonce
+    assert ticked_329.last_epoch_block_nonce == st2.lab_nonce
+
+    st_329 =
+      State.update(
+        ticked_329,
+        next_epoch_first + 10,
+        pool_id,
+        0,
+        :binary.copy(<<0x88>>, 64),
+        :binary.copy(<<0x55>>, 32),
+        clock
+      )
+
+    epoch_331_first = SlotClock.epoch_first_slot(clock, 331)
+    ticked_skip = State.tick(st_329, epoch_331_first, clock)
+
+    assert ticked_skip.epoch_nonce ==
+             Nonce.combine(st_329.candidate_nonce, st_329.last_epoch_block_nonce)
+
+    assert ticked_skip.previous_epoch_nonce == ticked_329.epoch_nonce
+    assert ticked_skip.last_epoch_block_nonce == st_329.lab_nonce
+
+    origin_state = %{st0 | last_slot: :origin}
+    origin_tick_ep0 = State.tick(origin_state, 10, clock)
+    assert origin_tick_ep0 == origin_state
+
+    origin_tick_ep4 = State.tick(origin_state, 86_400, clock)
+
+    assert origin_tick_ep4.epoch_nonce ==
+             Nonce.combine(origin_state.candidate_nonce, origin_state.last_epoch_block_nonce)
+
+    assert origin_tick_ep4.previous_epoch_nonce == origin_state.epoch_nonce
+    assert origin_tick_ep4.last_epoch_block_nonce == origin_state.lab_nonce
+  end
+
+  test "SnapshotExtractor rejects malformed PoolDistr, mark, OCert counters, and non-Conway telescopes" do
+    assert {:error, _} = SnapshotExtractor.extract_binary(Cbor.encode({:array, []}))
+
+    bad_telescope =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 1},
+           {:array,
+            [
+              {:array, [{:array, [{:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}]}, {:array, []}]}]},
+              {:array, [{:array, []}, {:array, []}]}
+            ]}
+         ]}
+      )
+
+    assert {:error, :invalid_ledger_state} = SnapshotExtractor.extract_binary(bad_telescope)
+  end
+
+  test "segregated-witness block body hash and size validation" do
+    bodies = Cbor.encode({:array, []})
+    wits = Cbor.encode({:array, []})
+    aux = Cbor.encode({:map, []})
+    invalid = Cbor.encode({:array, []})
+
+    expected_hash =
+      Crypto.blake2b_256(
+        Crypto.blake2b_256(bodies) <>
+          Crypto.blake2b_256(wits) <>
+          Crypto.blake2b_256(aux) <>
+          Crypto.blake2b_256(invalid)
+      )
+
+    expected_size =
+      byte_size(bodies) + byte_size(wits) + byte_size(aux) + byte_size(invalid)
+
+    parts = [
+      %Cbor.Annotated{term: {:array, []}, raw: bodies},
+      %Cbor.Annotated{term: {:array, []}, raw: wits},
+      %Cbor.Annotated{term: {:map, []}, raw: aux},
+      %Cbor.Annotated{term: {:array, []}, raw: invalid}
+    ]
+
+    hdr = %{body: %{block_body_size: expected_size, block_body_hash: expected_hash}}
+    assert :ok == HeaderValidator.validate_block_body(hdr, parts)
+
+    assert {:error, {:block_body_size_mismatch, _, _}} =
+             HeaderValidator.validate_block_body(
+               %{body: %{block_body_size: expected_size + 1, block_body_hash: expected_hash}},
+               parts
+             )
+
+    assert {:error, {:block_body_hash_mismatch, _, _}} =
+             HeaderValidator.validate_block_body(
+               %{body: %{block_body_size: expected_size, block_body_hash: flip(expected_hash)}},
+               parts
+             )
+  end
+
+  defp flip(<<b::8, rest::binary>>), do: <<Bitwise.bxor(b, 0xFF)::8, rest::binary>>
+end

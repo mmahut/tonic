@@ -1,0 +1,409 @@
+defmodule Consensus.Praos.HeaderValidator do
+  alias Cbor.Annotated
+  alias Codec.Conway.Block
+  alias Consensus.Praos.{LeaderThreshold, State, Vrf}
+  alias Consensus.SlotClock
+
+  @type pool_distr_source ::
+          %{
+            <<_::224>> => %{
+              stake: non_neg_integer(),
+              total_stake: pos_integer(),
+              vrf_hash: <<_::256>>
+            }
+          }
+          | %{non_neg_integer() => map()}
+          | (non_neg_integer() -> {:ok, map()} | {:error, term()})
+
+  @type ledger_view :: %{
+          max_header_size: pos_integer(),
+          max_body_size: pos_integer(),
+          protocol_version_major: non_neg_integer()
+        }
+
+  @type header :: %{
+          body: map(),
+          body_signature: <<_::3584>>,
+          body_raw: binary(),
+          raw: binary()
+        }
+
+  @spec default_ledger_view(SlotClock.t()) :: ledger_view()
+  def default_ledger_view(%SlotClock{} = clock) do
+    %{
+      max_header_size: clock.max_header_size,
+      max_body_size: clock.max_body_size,
+      protocol_version_major: clock.max_major_pv
+    }
+  end
+
+  @spec decode_header(binary()) :: {:ok, header()} | {:error, term()}
+  def decode_header(raw) when is_binary(raw) do
+    with {:ok, ann} <- Cbor.decode(raw) do
+      decode_header_annotated(ann)
+    end
+  end
+
+  @spec decode_block_header(binary()) :: {:ok, header(), [Annotated.t()]} | {:error, term()}
+  def decode_block_header(raw) when is_binary(raw) do
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+      case unwrap_era_block(ann) do
+        {:ok, [hdr_a, bodies_a, wits_a, aux_a, invalid_a]} ->
+          with {:ok, header} <- Block.decode_header(hdr_a) do
+            {:ok, header, [bodies_a, wits_a, aux_a, invalid_a]}
+          end
+
+        _ ->
+          {:error, :invalid_conway_block}
+      end
+    end
+  end
+
+  @spec header_hash(header()) :: <<_::256>>
+  def header_hash(%{raw: raw}) when is_binary(raw) do
+    Crypto.blake2b_256(raw)
+  end
+
+  @spec ocert_signable(<<_::256>>, non_neg_integer(), non_neg_integer()) :: <<_::384>>
+  def ocert_signable(<<hot_vk::binary-size(32)>>, seq_no, kes_period)
+      when is_integer(seq_no) and seq_no >= 0 and is_integer(kes_period) and kes_period >= 0 do
+    hot_vk <> <<seq_no::64-big, kes_period::64-big>>
+  end
+
+  @spec validate_header(header(), State.t(), pool_distr_source(), keyword()) ::
+          {:ok, State.t(), <<_::256>>} | {:error, term()}
+  def validate_header(header, %State{} = state, pool_distr_source, opts \\ [])
+      when is_map(header) and is_list(opts) do
+    clock = Keyword.get(opts, :clock, SlotClock.preprod())
+    expected_prev = Keyword.get(opts, :expected_prev)
+    now_ms = Keyword.get(opts, :now_ms)
+    max_major_pv = Keyword.get(opts, :max_major_pv, clock.max_major_pv)
+    ledger_view = resolve_ledger_view(opts, clock)
+
+    body = header.body
+    slot = body.slot
+    {hot_vk, seq_no, start_kes_period, ocert_sig} = body.operational_cert
+    {vrf_output, vrf_proof} = body.vrf_result
+    pool_id = Crypto.blake2b_224(body.issuer_vkey)
+    epoch = SlotClock.slot_to_epoch(clock, slot)
+
+    with :ok <- check_future_slot(clock, slot, now_ms),
+         :ok <- check_continuity(body, expected_prev),
+         :ok <- check_envelope(header, ledger_view, max_major_pv),
+         ticked = State.tick(state, slot, clock),
+         {:ok, pool_distr} <- resolve_pool_distr(pool_distr_source, epoch),
+         :ok <- check_kes_period(clock, slot, start_kes_period),
+         :ok <- check_ocert_signature(body.issuer_vkey, hot_vk, seq_no, start_kes_period, ocert_sig),
+         :ok <-
+           check_kes_signature(
+             hot_vk,
+             SlotClock.slot_to_kes_period(clock, slot) - start_kes_period,
+             header.body_raw,
+             header.body_signature
+           ),
+         :ok <- check_ocert_counter(ticked.ocert_counters, pool_distr, pool_id, seq_no),
+         {:ok, pool} <- lookup_pool(pool_distr, pool_id),
+         :ok <- check_vrf_key(body.vrf_vkey, pool.vrf_hash),
+         {:ok, verified_output} <-
+           Vrf.verify_vrf(
+             body.vrf_vkey,
+             slot,
+             ticked.epoch_nonce,
+             vrf_output,
+             vrf_proof
+           ),
+         :ok <-
+           check_leader_eligibility(
+             verified_output,
+             pool.stake,
+             pool.total_stake,
+             clock.active_slot_coeff
+           ) do
+      next_state =
+        State.update(
+          ticked,
+          slot,
+          pool_id,
+          seq_no,
+          verified_output,
+          body.prev_hash,
+          clock
+        )
+
+      {:ok, next_state, header_hash(header)}
+    end
+  end
+
+  @spec validate_block_body(header(), [Annotated.t()]) :: :ok | {:error, term()}
+  def validate_block_body(
+        %{body: %{block_body_size: expected_size, block_body_hash: expected_hash}},
+        [
+          %Annotated{raw: bodies_raw},
+          %Annotated{raw: wits_raw},
+          %Annotated{raw: aux_raw},
+          %Annotated{raw: invalid_raw}
+        ]
+      ) do
+    actual_size =
+      byte_size(bodies_raw) + byte_size(wits_raw) + byte_size(aux_raw) + byte_size(invalid_raw)
+
+    if actual_size != expected_size do
+      {:error, {:block_body_size_mismatch, expected_size, actual_size}}
+    else
+      actual_hash =
+        Crypto.blake2b_256(
+          Crypto.blake2b_256(bodies_raw) <>
+            Crypto.blake2b_256(wits_raw) <>
+            Crypto.blake2b_256(aux_raw) <>
+            Crypto.blake2b_256(invalid_raw)
+        )
+
+      if actual_hash == expected_hash do
+        :ok
+      else
+        {:error, {:block_body_hash_mismatch, expected_hash, actual_hash}}
+      end
+    end
+  end
+
+  def validate_block_body(_header, _body_parts), do: {:error, :invalid_block_body_parts}
+
+  defp resolve_ledger_view(opts, clock) do
+    base =
+      case Keyword.get(opts, :ledger_view) do
+        %{
+          max_header_size: mhs,
+          max_body_size: mbs,
+          protocol_version_major: pv
+        }
+        when is_integer(mhs) and is_integer(mbs) and is_integer(pv) ->
+          %{max_header_size: mhs, max_body_size: mbs, protocol_version_major: pv}
+
+        _ ->
+          default_ledger_view(clock)
+      end
+
+    %{
+      max_header_size: Keyword.get(opts, :max_header_size, base.max_header_size),
+      max_body_size: Keyword.get(opts, :max_body_size, base.max_body_size),
+      protocol_version_major: Keyword.get(opts, :ledger_pv_major, base.protocol_version_major)
+    }
+  end
+
+  defp decode_header_annotated(%Annotated{
+         term: {:array, [%Annotated{term: {:uint, 6}}, inner_a]}
+       }) do
+    case inner_a do
+      %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}} ->
+        decode_header(hdr_bytes)
+
+      %Annotated{term: {:array, [hdr_a, _b, _w, _a, _i]}} ->
+        Block.decode_header(hdr_a)
+
+      %Annotated{term: {:array, [_, _]}} ->
+        Block.decode_header(inner_a)
+
+      _ ->
+        {:error, :invalid_header}
+    end
+  end
+
+  defp decode_header_annotated(%Annotated{
+         term: {:array, [%Annotated{term: {:uint, 7}}, %Annotated{term: {:array, [hdr_a, _b, _w, _a, _i]}}]}
+       }) do
+    Block.decode_header(hdr_a)
+  end
+
+  defp decode_header_annotated(%Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}}) do
+    decode_header(hdr_bytes)
+  end
+
+  defp decode_header_annotated(%Annotated{term: {:array, [hdr_a, _b, _w, _a, _i]}}) do
+    Block.decode_header(hdr_a)
+  end
+
+  defp decode_header_annotated(%Annotated{} = ann) do
+    Block.decode_header(ann)
+  end
+
+  defp unwrap_era_block(%Annotated{
+         term: {:array, [%Annotated{term: {:uint, era}}, %Annotated{term: {:array, items}}]}
+       })
+       when era in [6, 7] and length(items) == 5 do
+    {:ok, items}
+  end
+
+  defp unwrap_era_block(%Annotated{term: {:array, items}}) when length(items) == 5 do
+    {:ok, items}
+  end
+
+  defp unwrap_era_block(_), do: {:error, :not_a_conway_block}
+
+  defp check_future_slot(_clock, _slot, nil), do: :ok
+
+  defp check_future_slot(clock, slot, now_ms) when is_integer(now_ms) do
+    case SlotClock.check_future_slot(clock, slot, now_ms) do
+      :ok -> :ok
+      {:delay, delay_ms} -> {:error, {:slot_from_near_future, delay_ms}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp check_continuity(_body, nil), do: :ok
+
+  defp check_continuity(body, :origin) do
+    cond do
+      body.prev_hash != nil -> {:error, {:unexpected_prev_hash, body.prev_hash}}
+      body.block_number != 0 -> {:error, {:invalid_block_number, 0, body.block_number}}
+      true -> :ok
+    end
+  end
+
+  defp check_continuity(body, %{slot: prev_slot, block_no: prev_bno, hash: prev_hash}) do
+    cond do
+      body.slot <= prev_slot ->
+        {:error, {:slot_not_increasing, prev_slot, body.slot}}
+
+      body.block_number != prev_bno + 1 ->
+        {:error, {:invalid_block_number, prev_bno + 1, body.block_number}}
+
+      body.prev_hash != prev_hash ->
+        {:error, {:prev_hash_mismatch, prev_hash, body.prev_hash}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_envelope(
+         header,
+         %{
+           max_header_size: max_header_size,
+           max_body_size: max_body_size,
+           protocol_version_major: ledger_pv_major
+         },
+         max_major_pv
+       ) do
+    hdr_size = byte_size(header.raw)
+    body_size = header.body.block_body_size
+
+    cond do
+      ledger_pv_major > max_major_pv ->
+        {:error, {:unsupported_protocol_version, ledger_pv_major, max_major_pv}}
+
+      hdr_size > max_header_size ->
+        {:error, {:header_too_large, hdr_size, max_header_size}}
+
+      body_size > max_body_size ->
+        {:error, {:body_too_large, body_size, max_body_size}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp resolve_pool_distr(fun, epoch) when is_function(fun, 1) do
+    fun.(epoch)
+  end
+
+  defp resolve_pool_distr(map, epoch) when is_map(map) do
+    case Map.fetch(map, epoch) do
+      {:ok, distr} when is_map(distr) ->
+        {:ok, distr}
+
+      :error ->
+        if Enum.all?(Map.keys(map), &(is_binary(&1) and byte_size(&1) == 28)) do
+          {:ok, map}
+        else
+          {:error, {:missing_pool_distr_for_epoch, epoch}}
+        end
+    end
+  end
+
+  defp check_ocert_counter(counters, pool_distr, pool_id, seq_no) do
+    current =
+      case Map.fetch(counters, pool_id) do
+        {:ok, m} -> {:ok, m}
+        :error -> if Map.has_key?(pool_distr, pool_id), do: {:ok, 0}, else: :missing
+      end
+
+    case current do
+      :missing ->
+        {:error, {:no_counter_for_key_hash, pool_id}}
+
+      {:ok, m} when seq_no < m ->
+        {:error, {:counter_too_small, m, seq_no}}
+
+      {:ok, m} when seq_no > m + 1 ->
+        {:error, {:counter_over_incremented, m, seq_no}}
+
+      {:ok, _m} ->
+        :ok
+    end
+  end
+
+  defp check_kes_period(%SlotClock{max_kes_evolutions: max_evo} = clock, slot, c0) do
+    kp = SlotClock.slot_to_kes_period(clock, slot)
+
+    cond do
+      kp < c0 -> {:error, {:kes_before_start, c0, kp}}
+      kp >= c0 + max_evo -> {:error, {:kes_after_end, c0, kp, max_evo}}
+      true -> :ok
+    end
+  end
+
+  defp check_ocert_signature(issuer_vkey, hot_vk, seq_no, c0, ocert_sig) do
+    msg = ocert_signable(hot_vk, seq_no, c0)
+
+    if Crypto.ed25519_verify(issuer_vkey, msg, ocert_sig) do
+      :ok
+    else
+      {:error, :invalid_ocert_signature}
+    end
+  end
+
+  defp check_kes_signature(hot_vk, kes_t, body_raw, kes_sig) do
+    if Crypto.kes_verify(hot_vk, kes_t, body_raw, kes_sig) do
+      :ok
+    else
+      {:error, :invalid_kes_signature}
+    end
+  end
+
+  defp lookup_pool(pool_distr, pool_id) do
+    case Map.fetch(pool_distr, pool_id) do
+      {:ok, pool} -> {:ok, pool}
+      :error -> {:error, {:unknown_vrf_key, pool_id}}
+    end
+  end
+
+  defp check_vrf_key(vrf_vkey, expected_vrf_hash) do
+    actual_hash = Crypto.blake2b_256(vrf_vkey)
+
+    if actual_hash == expected_vrf_hash do
+      :ok
+    else
+      {:error, {:wrong_vrf_key, expected_vrf_hash, actual_hash}}
+    end
+  end
+
+  defp check_leader_eligibility(_vrf_output, _stake, total_stake, {f_num, f_den})
+       when f_num >= f_den and total_stake >= 0 do
+    :ok
+  end
+
+  defp check_leader_eligibility(_vrf_output, stake, total_stake, _f)
+       when stake <= 0 or total_stake <= 0 do
+    {:error, :vrf_leader_value_too_big}
+  end
+
+  defp check_leader_eligibility(vrf_output, stake, total_stake, active_slot_coeff) do
+    cert_nat = Vrf.leader_value(vrf_output)
+
+    if LeaderThreshold.check_leader_nat_value(cert_nat, {stake, total_stake}, active_slot_coeff) do
+      :ok
+    else
+      {:error, :vrf_leader_value_too_big}
+    end
+  end
+end
