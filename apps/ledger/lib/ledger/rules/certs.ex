@@ -1,0 +1,559 @@
+defmodule Ledger.Rules.Certs do
+  alias Ledger.{State, TxDecoder}
+
+  @spec apply_certs(State.t(), [tuple()]) :: {:ok, State.t(), [tuple()]} | {:error, String.t()}
+  def apply_certs(%State{} = state, certs) when is_list(certs) do
+    Enum.reduce_while(certs, {:ok, state, []}, fn cert, {:ok, st, unreg_dreps} ->
+      case apply_cert(st, cert) do
+        {:ok, next_st, unreg} ->
+          next_unreg = if unreg, do: [unreg | unreg_dreps], else: unreg_dreps
+          {:cont, {:ok, next_st, next_unreg}}
+
+        {:error, pred} ->
+          {:halt, {:error, pred}}
+      end
+    end)
+  end
+
+  @spec cert_deposits_and_refunds(State.t(), [tuple()]) :: {non_neg_integer(), non_neg_integer()}
+  def cert_deposits_and_refunds(%State{}, []), do: {0, 0}
+
+  def cert_deposits_and_refunds(%State{} = initial_state, certs) do
+    key_dep = initial_state.pparams.key_deposit
+    pool_dep = initial_state.pparams.pool_deposit
+    drep_dep = initial_state.pparams.drep_deposit
+
+    init = %{
+      deposits: 0,
+      refunds: 0,
+      new_pools: MapSet.new(),
+      reg_creds: MapSet.new()
+    }
+
+    final =
+      Enum.reduce(certs, init, fn cert, acc ->
+        case cert do
+          {:reg_cert, cred} ->
+            %{
+              acc
+              | deposits: acc.deposits + key_dep,
+                reg_creds: MapSet.put(acc.reg_creds, cred)
+            }
+
+          {:reg_deposit, cred, _coin} ->
+            %{
+              acc
+              | deposits: acc.deposits + key_dep,
+                reg_creds: MapSet.put(acc.reg_creds, cred)
+            }
+
+          {:reg_deleg_pool, cred, _pool, _coin} ->
+            %{
+              acc
+              | deposits: acc.deposits + key_dep,
+                reg_creds: MapSet.put(acc.reg_creds, cred)
+            }
+
+          {:reg_deleg_drep, cred, _drep, _coin} ->
+            %{
+              acc
+              | deposits: acc.deposits + key_dep,
+                reg_creds: MapSet.put(acc.reg_creds, cred)
+            }
+
+          {:reg_deleg_pool_drep, cred, _pool, _drep, _coin} ->
+            %{
+              acc
+              | deposits: acc.deposits + key_dep,
+                reg_creds: MapSet.put(acc.reg_creds, cred)
+            }
+
+          {:unreg_cert, cred} ->
+            apply_unreg_refund(acc, initial_state.accounts, cred, key_dep)
+
+          {:unreg_deposit, cred, _coin} ->
+            apply_unreg_refund(acc, initial_state.accounts, cred, key_dep)
+
+          {:pool_reg, pool_id, _, _, _, _, _, _, _, _} ->
+            if Map.has_key?(initial_state.pools, pool_id) or
+                 MapSet.member?(acc.new_pools, pool_id) do
+              acc
+            else
+              %{
+                acc
+                | deposits: acc.deposits + pool_dep,
+                  new_pools: MapSet.put(acc.new_pools, pool_id)
+              }
+            end
+
+          {:reg_drep, _cred, _coin, _anchor} ->
+            %{acc | deposits: acc.deposits + drep_dep}
+
+          {:unreg_drep, _cred, coin} ->
+            %{acc | refunds: acc.refunds + coin}
+
+          _ ->
+            acc
+        end
+      end)
+
+    {final.deposits, final.refunds}
+  end
+
+  defp apply_unreg_refund(acc, accounts, cred, key_dep) do
+    if MapSet.member?(acc.reg_creds, cred) do
+      %{acc | refunds: acc.refunds + key_dep, reg_creds: MapSet.delete(acc.reg_creds, cred)}
+    else
+      ref =
+        case Map.get(accounts, cred) do
+          nil -> 0
+          acct -> Map.get(acct, :deposit, key_dep)
+        end
+
+      %{acc | refunds: acc.refunds + ref}
+    end
+  end
+
+  defp apply_cert(st, {:reg_cert, cred}) do
+    if Map.has_key?(st.accounts, cred) do
+      {:error, "StakeKeyRegistered"}
+    else
+      acct = %{deposit: st.pparams.key_deposit, rewards: 0, pool: nil, drep: nil}
+      {:ok, %{st | accounts: Map.put(st.accounts, cred, acct)}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:reg_deposit, cred, coin}) do
+    cond do
+      coin != st.pparams.key_deposit ->
+        {:error, "IncorrectDepositDELEG"}
+
+      Map.has_key?(st.accounts, cred) ->
+        {:error, "StakeKeyRegistered"}
+
+      true ->
+        acct = %{deposit: coin, rewards: 0, pool: nil, drep: nil}
+        {:ok, %{st | accounts: Map.put(st.accounts, cred, acct)}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:unreg_cert, cred}) do
+    case Map.get(st.accounts, cred) do
+      nil ->
+        {:error, "StakeKeyNotRegistered"}
+
+      %{rewards: r} when r > 0 ->
+        {:error, "StakeKeyHasNonZeroAccountBalance"}
+
+      acct ->
+        next_dreps = remove_drep_deleg(st.dreps, cred, acct.drep)
+        {:ok, %{st | accounts: Map.delete(st.accounts, cred), dreps: next_dreps}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:unreg_deposit, cred, refund}) do
+    case Map.get(st.accounts, cred) do
+      nil ->
+        {:error, "StakeKeyNotRegistered"}
+
+      %{deposit: dep} when dep != refund ->
+        {:error, "IncorrectDepositDELEG"}
+
+      %{rewards: r} when r > 0 ->
+        {:error, "StakeKeyHasNonZeroAccountBalance"}
+
+      acct ->
+        next_dreps = remove_drep_deleg(st.dreps, cred, acct.drep)
+        {:ok, %{st | accounts: Map.delete(st.accounts, cred), dreps: next_dreps}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:deleg_pool, cred, pool_id}) do
+    with {:ok, acct} <- fetch_registered_acct(st, cred, "StakeCredentialInvalidPoolDelegation"),
+         :ok <- check_pool_registered(st, pool_id) do
+      {:ok, %{st | accounts: Map.put(st.accounts, cred, %{acct | pool: pool_id})}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:deleg_drep, cred, drep}) do
+    with {:ok, acct} <- fetch_registered_acct(st, cred, "StakeCredentialInvalidVoteDelegation"),
+         :ok <- check_drep_delegatee(st, drep) do
+      next_dreps = update_drep_delegs_on_deleg(st, cred, acct, drep)
+
+      {:ok,
+       %{st | accounts: Map.put(st.accounts, cred, %{acct | drep: drep}), dreps: next_dreps},
+       nil}
+    end
+  end
+
+  defp apply_cert(st, {:deleg_pool_drep, cred, pool_id, drep}) do
+    with {:ok, acct} <- fetch_registered_acct(st, cred, "StakeCredentialInvalidVoteDelegation"),
+         :ok <- check_pool_registered(st, pool_id),
+         :ok <- check_drep_delegatee(st, drep) do
+      next_dreps = update_drep_delegs_on_deleg(st, cred, acct, drep)
+
+      {:ok,
+       %{
+         st
+         | accounts: Map.put(st.accounts, cred, %{acct | pool: pool_id, drep: drep}),
+           dreps: next_dreps
+       }, nil}
+    end
+  end
+
+  defp apply_cert(st, {:reg_deleg_pool, cred, pool_id, coin}) do
+    cond do
+      coin != st.pparams.key_deposit ->
+        {:error, "IncorrectDepositDELEG"}
+
+      Map.has_key?(st.accounts, cred) ->
+        {:error, "StakeKeyRegistered"}
+
+      not Map.has_key?(st.pools, pool_id) ->
+        {:error, "DelegateeStakePoolNotRegistered"}
+
+      true ->
+        acct = %{deposit: coin, rewards: 0, pool: pool_id, drep: nil}
+        {:ok, %{st | accounts: Map.put(st.accounts, cred, acct)}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:reg_deleg_drep, cred, drep, coin}) do
+    cond do
+      coin != st.pparams.key_deposit ->
+        {:error, "IncorrectDepositDELEG"}
+
+      Map.has_key?(st.accounts, cred) ->
+        {:error, "StakeKeyRegistered"}
+
+      true ->
+        with :ok <- check_drep_delegatee(st, drep) do
+          acct = %{deposit: coin, rewards: 0, pool: nil, drep: drep}
+          next_dreps = update_drep_delegs_on_deleg(st, cred, nil, drep)
+          {:ok, %{st | accounts: Map.put(st.accounts, cred, acct), dreps: next_dreps}, nil}
+        end
+    end
+  end
+
+  defp apply_cert(st, {:reg_deleg_pool_drep, cred, pool_id, drep, coin}) do
+    cond do
+      coin != st.pparams.key_deposit ->
+        {:error, "IncorrectDepositDELEG"}
+
+      Map.has_key?(st.accounts, cred) ->
+        {:error, "StakeKeyRegistered"}
+
+      not Map.has_key?(st.pools, pool_id) ->
+        {:error, "DelegateeStakePoolNotRegistered"}
+
+      true ->
+        with :ok <- check_drep_delegatee(st, drep) do
+          acct = %{deposit: coin, rewards: 0, pool: pool_id, drep: drep}
+          next_dreps = update_drep_delegs_on_deleg(st, cred, nil, drep)
+          {:ok, %{st | accounts: Map.put(st.accounts, cred, acct), dreps: next_dreps}, nil}
+        end
+    end
+  end
+
+  defp apply_cert(st, {:pool_reg, pool_id, vrf, pledge, cost, margin, reward_acct, owners, relays, meta}) do
+    {reward_net, reward_cred} = TxDecoder.parse_reward_account(reward_acct)
+    pv_major = elem(st.pparams.protocol_version, 0)
+
+    cond do
+      reward_net != st.network_id ->
+        {:error, "WrongNetworkPOOL"}
+
+      pool_metadata_hash_too_big?(meta) ->
+        {:error, "PoolMetadataHashTooBig"}
+
+      cost < st.pparams.min_pool_cost ->
+        {:error, "StakePoolCostTooLowPOOL"}
+
+      true ->
+        params = %{
+          id: pool_id,
+          vrf: vrf,
+          pledge: pledge,
+          cost: cost,
+          margin: margin,
+          reward_account: reward_acct,
+          reward_cred: reward_cred,
+          owners: TxDecoder.unwrap_set(owners),
+          relays: relays,
+          metadata: meta,
+          deposit: st.pparams.pool_deposit
+        }
+
+        case Map.fetch(st.pools, pool_id) do
+          :error ->
+            if pv_major >= 11 and Map.has_key?(st.vrf_key_hashes, vrf) do
+              {:error, "VRFKeyHashAlreadyRegistered"}
+            else
+              next_vrfs =
+                if pv_major >= 11 do
+                  Map.put(st.vrf_key_hashes, vrf, 1)
+                else
+                  st.vrf_key_hashes
+                end
+
+              {:ok,
+               %{
+                 st
+                 | pools: Map.put(st.pools, pool_id, params),
+                   retiring: Map.delete(st.retiring, pool_id),
+                   vrf_key_hashes: next_vrfs
+               }, nil}
+            end
+
+          {:ok, existing} ->
+            if pv_major >= 11 and vrf != existing.vrf and Map.has_key?(st.vrf_key_hashes, vrf) do
+              {:error, "VRFKeyHashAlreadyRegistered"}
+            else
+              next_vrfs =
+                if pv_major >= 11 do
+                  case Map.get(st.future_pools, pool_id) do
+                    nil ->
+                      Map.put(st.vrf_key_hashes, vrf, 1)
+
+                    %{vrf: prev_future_vrf} when prev_future_vrf != vrf ->
+                      st.vrf_key_hashes
+                      |> Map.delete(prev_future_vrf)
+                      |> Map.put(vrf, 1)
+
+                    _ ->
+                      st.vrf_key_hashes
+                  end
+                else
+                  st.vrf_key_hashes
+                end
+
+              {:ok,
+               %{
+                 st
+                 | future_pools: Map.put(st.future_pools, pool_id, params),
+                   retiring: Map.delete(st.retiring, pool_id),
+                   vrf_key_hashes: next_vrfs
+               }, nil}
+            end
+        end
+    end
+  end
+
+  defp apply_cert(st, {:pool_retire, pool_id, retire_epoch}) do
+    cond do
+      not Map.has_key?(st.pools, pool_id) ->
+        {:error, "StakePoolNotRegisteredOnKeyPOOL"}
+
+      retire_epoch <= st.epoch or retire_epoch > st.epoch + st.pparams.pool_retire_max_epoch ->
+        {:error, "StakePoolRetirementWrongEpochPOOL"}
+
+      true ->
+        {:ok, %{st | retiring: Map.put(st.retiring, pool_id, retire_epoch)}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:reg_drep, cred, coin, anchor}) do
+    cond do
+      coin != st.pparams.drep_deposit ->
+        {:error, "IncorrectDepositDRep"}
+
+      Map.has_key?(st.dreps, cred) ->
+        {:error, "DRepAlreadyRegistered"}
+
+      true ->
+        pv_major = elem(st.pparams.protocol_version, 0)
+
+        expiry =
+          if pv_major >= 10 do
+            st.epoch + st.pparams.drep_activity - st.drep_dormant_epochs
+          else
+            st.epoch + st.pparams.drep_activity
+          end
+
+        entry = %{deposit: coin, expiry: expiry, anchor: anchor, delegs: MapSet.new()}
+        {:ok, %{st | dreps: Map.put(st.dreps, cred, entry)}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:unreg_drep, cred, refund}) do
+    case Map.get(st.dreps, cred) do
+      nil ->
+        {:error, "DRepNotRegistered"}
+
+      %{deposit: dep} when dep != refund ->
+        {:error, "IncorrectDepositDRep"}
+
+      entry ->
+        next_accounts =
+          case Map.fetch(entry, :delegs) do
+            {:ok, delegs} ->
+              Enum.reduce(delegs, st.accounts, fn stake_cred, acc ->
+                case Map.get(acc, stake_cred) do
+                  nil -> acc
+                  acct -> Map.put(acc, stake_cred, %{acct | drep: nil})
+                end
+              end)
+
+            :error ->
+              drep_id = cred_to_drep(cred)
+
+              Map.new(st.accounts, fn {k, acct} ->
+                if acct.drep == drep_id, do: {k, %{acct | drep: nil}}, else: {k, acct}
+              end)
+          end
+
+        {:ok, %{st | dreps: Map.delete(st.dreps, cred), accounts: next_accounts}, cred}
+    end
+  end
+
+  defp apply_cert(st, {:update_drep, cred, anchor}) do
+    case Map.get(st.dreps, cred) do
+      nil ->
+        {:error, "DRepNotRegistered"}
+
+      entry ->
+        expiry = st.epoch + st.pparams.drep_activity - st.drep_dormant_epochs
+        updated = %{entry | expiry: expiry, anchor: anchor}
+        {:ok, %{st | dreps: Map.put(st.dreps, cred, updated)}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:auth_committee_hot, cold, hot}) do
+    with :ok <- check_committee_member_eligible(st, cold) do
+      next_cs = Map.put(st.committee_state, cold, {:authorized, hot})
+      {:ok, %{st | committee_state: next_cs}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:resign_committee_cold, cold, anchor}) do
+    with :ok <- check_committee_member_eligible(st, cold) do
+      next_cs = Map.put(st.committee_state, cold, {:resigned, anchor})
+      {:ok, %{st | committee_state: next_cs}, nil}
+    end
+  end
+
+  defp check_committee_member_eligible(st, cold) do
+    known =
+      Map.has_key?(st.committee_members, cold) or
+        proposed_committee_member?(st.proposals, cold)
+
+    cond do
+      match?({:resigned, _}, Map.get(st.committee_state, cold)) ->
+        {:error, "CommitteeHasPreviouslyResigned"}
+
+      not known ->
+        {:error, "CommitteeIsUnknown"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp proposed_committee_member?(proposals, cold) do
+    Enum.any?(proposals, fn
+      %{action: {:update_committee, _prev, _rem, add, _q}} ->
+        Enum.any?(add, fn {c, _exp} -> c == cold end)
+
+      _ ->
+        false
+    end)
+  end
+
+  defp fetch_registered_acct(st, cred, err) do
+    case Map.get(st.accounts, cred) do
+      nil -> {:error, err}
+      acct -> {:ok, acct}
+    end
+  end
+
+  defp check_pool_registered(st, pool_id) do
+    if Map.has_key?(st.pools, pool_id) do
+      :ok
+    else
+      {:error, "DelegateeStakePoolNotRegistered"}
+    end
+  end
+
+  defp check_drep_delegatee(_st, :always_abstain), do: :ok
+  defp check_drep_delegatee(_st, :always_no_confidence), do: :ok
+
+  defp check_drep_delegatee(st, drep) do
+    pv_major = elem(st.pparams.protocol_version, 0)
+
+    if pv_major < 10 do
+      :ok
+    else
+      cred = drep_to_cred(drep)
+
+      if Map.has_key?(st.dreps, cred) do
+        :ok
+      else
+        {:error, "DelegateeDRepNotRegistered"}
+      end
+    end
+  end
+
+  defp pool_metadata_hash_too_big?({_url, hash}) when is_binary(hash), do: byte_size(hash) > 32
+  defp pool_metadata_hash_too_big?(_), do: false
+
+  defp update_drep_delegs_on_deleg(st, stake_cred, prev_acct, new_drep) do
+    pv_major = elem(st.pparams.protocol_version, 0)
+    preserve_incorrect = pv_major < 10
+
+    case drep_to_cred_opt(new_drep) do
+      {:ok, new_cred} when prev_acct == nil or preserve_incorrect ->
+        add_drep_deleg(st.dreps, stake_cred, new_cred)
+
+      {:ok, new_cred} ->
+        st.dreps
+        |> remove_drep_deleg(stake_cred, prev_acct.drep)
+        |> add_drep_deleg(stake_cred, new_cred)
+
+      :none when prev_acct != nil ->
+        remove_drep_deleg(st.dreps, stake_cred, prev_acct.drep)
+
+      :none ->
+        st.dreps
+    end
+  end
+
+  defp add_drep_deleg(dreps, stake_cred, drep_cred) do
+    case Map.get(dreps, drep_cred) do
+      nil ->
+        dreps
+
+      entry ->
+        delegs = Map.get(entry, :delegs, MapSet.new())
+        Map.put(dreps, drep_cred, Map.put(entry, :delegs, MapSet.put(delegs, stake_cred)))
+    end
+  end
+
+  defp remove_drep_deleg(dreps, _stake_cred, nil), do: dreps
+
+  defp remove_drep_deleg(dreps, stake_cred, old_drep) do
+    case drep_to_cred_opt(old_drep) do
+      {:ok, old_cred} ->
+        case Map.get(dreps, old_cred) do
+          nil ->
+            dreps
+
+          entry ->
+            delegs = Map.get(entry, :delegs, MapSet.new())
+            Map.put(dreps, old_cred, Map.put(entry, :delegs, MapSet.delete(delegs, stake_cred)))
+        end
+
+      :none ->
+        dreps
+    end
+  end
+
+  defp drep_to_cred_opt({:key_hash, h}), do: {:ok, {0, h}}
+  defp drep_to_cred_opt({:script_hash, h}), do: {:ok, {1, h}}
+  defp drep_to_cred_opt(_), do: :none
+
+  defp drep_to_cred({:key_hash, h}), do: {0, h}
+  defp drep_to_cred({:script_hash, h}), do: {1, h}
+
+  defp cred_to_drep({0, h}), do: {:key_hash, h}
+  defp cred_to_drep({1, h}), do: {:script_hash, h}
+end
