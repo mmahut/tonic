@@ -1,0 +1,47 @@
+{
+  "definition_format": 0,
+  "layout_version": {
+    "bits": [20, 21],
+    "layouts": {
+      "0": {
+        "fields": [
+          {
+            "name": "release_major",
+            "type": "integer",
+            "bits": [16, 19]
+          },
+          {
+            "name": "release_minor",
+            "type": "integer",
+            "bits": [10, 15]
+          },
+          {
+            "name": "release_patch",
+            "type": "integer",
+            "bits": [4, 9]
+          },
+          {
+            "name": "crypto_backend",
+            "type": "enum",
+            "bits": [2, 3],
+            "values": {
+              "0": "unspecified",
+              "1": "rust_nif",
+              "2": "pure_elixir"
+            }
+          },
+          {
+            "name": "storage_backend",
+            "type": "enum",
+            "bits": [0, 1],
+            "values": {
+              "0": "unspecified",
+              "1": "rocksdb",
+              "2": "lmdb"
+            }
+          }
+        ]
+      }
+    }
+  }
+}
