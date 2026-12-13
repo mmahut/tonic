@@ -1,0 +1,484 @@
+defmodule TonicNode.Config do
+  alias Consensus.SlotClock
+  alias Network.Topology
+  alias TonicNode.Forge.Cip0203
+
+  @preprod_rupd_offset 172_800
+  @preview_rupd_offset 34_560
+  @mainnet_rupd_offset 172_800
+  @allowed_devnet_forge_magics [42]
+  @public_network_magics [1, 2, 4, 764_824_073]
+
+  defstruct [
+    :network,
+    :network_magic,
+    :network_id,
+    :clock,
+    :era_history,
+    :rupd_offset,
+    :genesis_config,
+    :data_dir,
+    :socket_path,
+    :listen_host,
+    :listen_port,
+    :snapshot_dir,
+    :peers,
+    :metrics_host,
+    :metrics_port,
+    :soak_report_path,
+    :log_level,
+    :validate_headers,
+    :k,
+    :forge,
+    :genesis_dir,
+    :producer_id,
+    :cip0203_payload,
+    :header_minor_version,
+    :allow_preview_forging,
+    :allow_mainnet_forging,
+    :shadow_forge
+  ]
+
+  @type t :: %__MODULE__{}
+
+  @spec load(keyword()) :: {:ok, t()} | {:error, term()}
+  def load(opts \\ []) when is_list(opts) do
+    config_path = Keyword.get(opts, :config_path)
+    topology_path = Keyword.get(opts, :topology_path)
+    genesis_dir = Keyword.get(opts, :genesis_dir)
+    forge = resolve_forge(opts)
+    producer_id = Keyword.get(opts, :producer_id, 0)
+    cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
+    allow_preview_forging = Keyword.get(opts, :allow_preview_forging, false) == true
+    allow_mainnet_forging = Keyword.get(opts, :allow_mainnet_forging, false) == true
+    shadow_forge = Keyword.get(opts, :shadow_forge, false) == true
+    forging? = forge != nil or Keyword.has_key?(opts, :credentials)
+    validate_headers = Keyword.get(opts, :validate_headers, true)
+
+    listen_host =
+      Keyword.get(opts, :listen_host) ||
+        if(shadow_forge or forging?, do: {127, 0, 0, 1}, else: {0, 0, 0, 0})
+
+    with {:ok, cfg_json, shelley_json} <- maybe_load_config_json(config_path, genesis_dir),
+         {:ok, peers} <- load_peers(topology_path, Keyword.get(opts, :peers, [])),
+         :ok <- validate_listen_host(listen_host),
+         :ok <- validate_shadow_host(listen_host, shadow_forge) do
+      network = infer_network(opts, shelley_json)
+      base_clock = base_clock_for(network)
+
+      network_magic =
+        Keyword.get(opts, :network_magic) ||
+          Map.get(shelley_json, "networkMagic") ||
+          base_clock.network_magic
+
+      network_id =
+        Keyword.get(opts, :network_id) ||
+          parse_network_id(Map.get(shelley_json, "networkId"), network)
+
+      with :ok <-
+             validate_forge_allowed(
+               network,
+               network_magic,
+               network_id,
+               forging?,
+               allow_preview_forging: allow_preview_forging,
+               allow_mainnet_forging: allow_mainnet_forging,
+               shadow_forge: shadow_forge
+             ),
+           :ok <-
+             validate_header_validation(
+               network,
+               network_magic,
+               validate_headers,
+               forging?
+             ),
+           {:ok, header_minor_version} <-
+             Cip0203.resolve_header_minor(
+               producer_id: producer_id,
+               cip0203_payload: cip0203_payload
+             ) do
+        k_opt = Keyword.get(opts, :k)
+        clock = apply_shelley_to_clock(base_clock, shelley_json, network, network_magic, k_opt)
+        k = k_opt || clock.security_param
+        clock = %{clock | security_param: k}
+
+        rupd_offset =
+          Keyword.get(opts, :rupd_offset) ||
+            default_rupd_offset(network, clock)
+
+        genesis_config = build_genesis_config(clock, network_id, shelley_json)
+        era_history = build_era_history(clock)
+
+        {:ok,
+         %__MODULE__{
+           network: network,
+           network_magic: network_magic,
+           network_id: network_id,
+           clock: clock,
+           era_history: era_history,
+           rupd_offset: rupd_offset,
+           genesis_config: genesis_config,
+           data_dir: Keyword.get(opts, :data_dir, "data/#{network}"),
+           socket_path: Keyword.get(opts, :socket_path),
+           listen_host: listen_host,
+           listen_port: Keyword.get(opts, :listen_port),
+           snapshot_dir: Keyword.get(opts, :snapshot_dir),
+           peers: peers,
+           metrics_host: Keyword.get(opts, :metrics_host, {127, 0, 0, 1}),
+           metrics_port: Keyword.get(opts, :metrics_port),
+           soak_report_path: Keyword.get(opts, :soak_report_path),
+           log_level: Keyword.get(opts, :log_level, default_log_level(cfg_json)),
+           validate_headers: validate_headers,
+           k: k,
+           forge: forge,
+           genesis_dir: genesis_dir,
+           producer_id: producer_id,
+           cip0203_payload: cip0203_payload,
+           header_minor_version: header_minor_version,
+           allow_preview_forging: allow_preview_forging,
+           allow_mainnet_forging: allow_mainnet_forging,
+           shadow_forge: shadow_forge
+         }}
+      end
+    end
+  end
+
+  @spec validate_config_forging(t(), keyword()) :: :ok | {:error, term()}
+  def validate_config_forging(%__MODULE__{} = cfg, opts \\ []) when is_list(opts) do
+    forging? = cfg.forge != nil or Keyword.has_key?(opts, :credentials)
+    allow_preview? = Keyword.get(opts, :allow_preview_forging, cfg.allow_preview_forging == true)
+    allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, cfg.allow_mainnet_forging == true)
+    shadow_forge? = Keyword.get(opts, :shadow_forge, cfg.shadow_forge == true)
+
+    with :ok <- validate_shadow_host(cfg.listen_host, shadow_forge?),
+         :ok <-
+           validate_forge_allowed(
+             cfg.network,
+             cfg.network_magic,
+             cfg.network_id,
+             forging?,
+             allow_preview_forging: allow_preview?,
+             allow_mainnet_forging: allow_mainnet?,
+             shadow_forge: shadow_forge?
+           ),
+         :ok <-
+           validate_header_validation(
+             cfg.network,
+             cfg.network_magic,
+             cfg.validate_headers != false,
+             forging?
+           ),
+         {:ok, _minor} <-
+           Cip0203.resolve_header_minor(
+             producer_id: cfg.producer_id || 0,
+             cip0203_payload: cfg.cip0203_payload || false
+           ) do
+      :ok
+    end
+  end
+
+  @spec validate_forge_allowed(atom(), non_neg_integer(), non_neg_integer(), boolean(), keyword()) ::
+          :ok | {:error, term()}
+  def validate_forge_allowed(network, network_magic, network_id, forging?, opts \\ [])
+
+  def validate_forge_allowed(_network, _network_magic, _network_id, false, _opts), do: :ok
+
+  def validate_forge_allowed(network, network_magic, network_id, true, opts) do
+    allow_preview? = Keyword.get(opts, :allow_preview_forging, false) == true
+    allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, false) == true
+    shadow_forge? = Keyword.get(opts, :shadow_forge, false) == true
+
+    cond do
+      network == :mainnet and network_magic == 764_824_073 and network_id == 1 and
+          allow_mainnet? ->
+        :ok
+
+      network == :mainnet or network_id == 1 or network_magic == 764_824_073 ->
+        {:error, :mainnet_forging_forbidden}
+
+      network == :preview and network_magic == 2 and network_id == 0 and
+          (allow_preview? or shadow_forge?) ->
+        :ok
+
+      network_magic in @public_network_magics or network != :devnet ->
+        {:error, {:public_network_forging_forbidden, network_magic}}
+
+      network_magic not in @allowed_devnet_forge_magics ->
+        {:error, {:devnet_magic_not_allowlisted, network_magic}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp validate_listen_host({a, b, c, d})
+       when is_integer(a) and a in 0..255 and is_integer(b) and b in 0..255 and is_integer(c) and
+              c in 0..255 and is_integer(d) and d in 0..255,
+       do: :ok
+
+  defp validate_listen_host({a, b, c, d, e, f, g, h})
+       when is_integer(a) and a in 0..65535 and is_integer(b) and b in 0..65535 and is_integer(c) and
+              c in 0..65535 and is_integer(d) and d in 0..65535 and is_integer(e) and
+              e in 0..65535 and is_integer(f) and f in 0..65535 and is_integer(g) and
+              g in 0..65535 and is_integer(h) and h in 0..65535,
+       do: :ok
+
+  defp validate_listen_host(host) when is_binary(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, _tuple} -> :ok
+      {:error, _} -> {:error, {:invalid_listen_host, host}}
+    end
+  end
+
+  defp validate_listen_host(host), do: {:error, {:invalid_listen_host, host}}
+
+  defp validate_header_validation(_network, _magic, true, _forging?), do: :ok
+
+  defp validate_header_validation(:mainnet, _magic, false, _forging?) do
+    {:error, :header_validation_required_on_mainnet}
+  end
+
+  defp validate_header_validation(_network, 764_824_073, false, _forging?) do
+    {:error, :header_validation_required_on_mainnet}
+  end
+
+  defp validate_header_validation(network, magic, false, true)
+       when network != :devnet or magic in @public_network_magics do
+    {:error, :header_validation_required_for_public_forging}
+  end
+
+  defp validate_header_validation(_network, _magic, false, _forging?), do: :ok
+
+  defp validate_shadow_host(_host, false), do: :ok
+
+  defp validate_shadow_host(host, true) do
+    if loopback_host?(host) do
+      :ok
+    else
+      {:error, :shadow_forge_requires_loopback_host}
+    end
+  end
+
+  defp loopback_host?({127, _, _, _}), do: true
+  defp loopback_host?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+
+  defp loopback_host?(host) when is_binary(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, tuple} -> loopback_host?(tuple)
+      _ -> false
+    end
+  end
+
+  defp loopback_host?(_), do: false
+
+  defp maybe_load_config_json(nil, nil), do: {:ok, %{}, %{}}
+
+  defp maybe_load_config_json(nil, genesis_dir) when is_binary(genesis_dir) do
+    shelley_path = Path.join(genesis_dir, "shelley-genesis.json")
+
+    with {:ok, s_raw} <- File.read(shelley_path),
+         {:ok, s_json} <- decode_json(s_raw) do
+      {:ok, %{}, s_json}
+    end
+  end
+
+  defp maybe_load_config_json(path, _genesis_dir) when is_binary(path) do
+    with {:ok, raw} <- File.read(path),
+         {:ok, cfg} <- decode_json(raw) do
+      base_dir = Path.dirname(path)
+      shelley_rel = Map.get(cfg, "ShelleyGenesisFile")
+
+      case shelley_rel do
+        rel when is_binary(rel) ->
+          shelley_path = Path.expand(rel, base_dir)
+
+          with {:ok, s_raw} <- File.read(shelley_path),
+               {:ok, s_json} <- decode_json(s_raw) do
+            {:ok, cfg, s_json}
+          end
+
+        _ ->
+          {:ok, cfg, %{}}
+      end
+    end
+  end
+
+  defp load_peers(nil, explicit_peers), do: {:ok, explicit_peers}
+
+  defp load_peers(path, explicit_peers) when is_binary(path) do
+    case Topology.load_file(path) do
+      {:ok, loaded} -> {:ok, loaded ++ explicit_peers}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp infer_network(opts, shelley_json) do
+    case Keyword.get(opts, :network) do
+      net when net in [:preprod, :preview, :sanchonet, :mainnet, :devnet] ->
+        net
+
+      nil ->
+        magic = Map.get(shelley_json, "networkMagic")
+        net_id = Map.get(shelley_json, "networkId")
+
+        cond do
+          net_id == "Mainnet" or magic == 764_824_073 ->
+            :mainnet
+
+          magic == 1 ->
+            :preprod
+
+          magic == 2 ->
+            :preview
+
+          magic == 4 ->
+            :sanchonet
+
+          Keyword.get(opts, :genesis_dir) != nil ->
+            :devnet
+
+          is_integer(magic) and magic > 0 ->
+            :devnet
+
+          true ->
+            :preprod
+        end
+    end
+  end
+
+  defp resolve_forge(opts) do
+    case Keyword.get(opts, :forge) do
+      %{} = forge ->
+        forge
+
+      nil ->
+        kes = Keyword.get(opts, :kes_path)
+        vrf = Keyword.get(opts, :vrf_path)
+        ocert = Keyword.get(opts, :ocert_path)
+
+        if is_binary(kes) or is_binary(vrf) or is_binary(ocert) do
+          %{kes_path: kes, vrf_path: vrf, ocert_path: ocert}
+        else
+          nil
+        end
+    end
+  end
+
+  defp base_clock_for(:preview), do: SlotClock.preview()
+  defp base_clock_for(:preprod), do: SlotClock.preprod()
+  defp base_clock_for(:sanchonet), do: SlotClock.preview()
+  defp base_clock_for(:devnet), do: SlotClock.devnet()
+  defp base_clock_for(:mainnet), do: SlotClock.mainnet()
+
+  defp parse_network_id("Mainnet", _net), do: 1
+  defp parse_network_id("Testnet", _net), do: 0
+  defp parse_network_id(_, :mainnet), do: 1
+  defp parse_network_id(_, _), do: 0
+
+  defp apply_shelley_to_clock(%SlotClock{} = clock, %{} = sj, :devnet, magic, k_opt)
+       when map_size(sj) == 0 do
+    if is_integer(k_opt) do
+      SlotClock.devnet(network_magic: magic, security_param: k_opt)
+    else
+      %{clock | network_magic: magic}
+    end
+  end
+
+  defp apply_shelley_to_clock(%SlotClock{} = clock, %{} = sj, _net, magic, _k_opt)
+       when map_size(sj) == 0 do
+    %{clock | network_magic: magic}
+  end
+
+  defp apply_shelley_to_clock(%SlotClock{}, sj, :devnet, magic, k_opt) do
+    opts =
+      if is_integer(k_opt),
+        do: [network_magic: magic, k: k_opt],
+        else: [network_magic: magic]
+
+    TonicNode.DevnetGenesis.clock_from_shelley(sj, opts)
+  end
+
+  defp apply_shelley_to_clock(%SlotClock{} = clock, sj, _net, magic, _k_opt) do
+    sys_start_ms =
+      case Map.get(sj, "systemStart") do
+        iso when is_binary(iso) ->
+          case DateTime.from_iso8601(iso) do
+            {:ok, dt, _} -> DateTime.to_unix(dt, :millisecond)
+            _ -> clock.system_start_ms
+          end
+
+        _ ->
+          clock.system_start_ms
+      end
+
+    spkp = Map.get(sj, "slotsPerKESPeriod", clock.slots_per_kes_period)
+    max_kes = Map.get(sj, "maxKESEvolutions", clock.max_kes_evolutions)
+    k = Map.get(sj, "securityParam", clock.security_param)
+
+    %{
+      clock
+      | network_magic: magic,
+        system_start_ms: sys_start_ms,
+        security_param: k,
+        slots_per_kes_period: spkp,
+        max_kes_evolutions: max_kes
+    }
+  end
+
+  defp build_genesis_config(%SlotClock{} = clock, network_id, sj) do
+    last_era = List.last(clock.eras)
+
+    %{
+      system_start_ms: clock.system_start_ms,
+      network_magic: clock.network_magic,
+      network_id: network_id,
+      active_slot_coeff: clock.active_slot_coeff,
+      security_param: clock.security_param,
+      epoch_length: Map.get(sj, "epochLength", last_era.epoch_size),
+      slots_per_kes_period: clock.slots_per_kes_period,
+      max_kes_evolutions: clock.max_kes_evolutions,
+      slot_length_ms: last_era.slot_length_ms,
+      update_quorum: Map.get(sj, "updateQuorum", 5),
+      max_lovelace_supply: Map.get(sj, "maxLovelaceSupply", 45_000_000_000_000_000),
+      protocol_params: %{}
+    }
+  end
+
+  def build_era_history(%SlotClock{} = clock) do
+    eras =
+      Enum.map(clock.eras, fn e ->
+        %{
+          start_slot: e.start_slot,
+          start_epoch: e.start_epoch,
+          start_time_ms: e.start_time_ms,
+          end_slot: e.end_slot,
+          epoch_size: e.epoch_size,
+          slot_length_ms: e.slot_length_ms
+        }
+      end)
+
+    %{
+      stability_window: SlotClock.stability_window(clock),
+      system_start_ms: clock.system_start_ms,
+      eras: eras
+    }
+  end
+
+  def default_rupd_offset(:preprod, _clock), do: @preprod_rupd_offset
+  def default_rupd_offset(:preview, _clock), do: @preview_rupd_offset
+  def default_rupd_offset(:sanchonet, _clock), do: @preview_rupd_offset
+  def default_rupd_offset(:mainnet, _clock), do: @mainnet_rupd_offset
+
+  def default_rupd_offset(:devnet, clock) do
+    SlotClock.randomness_stabilisation_window(clock, 0)
+  end
+
+  defp default_log_level(%{"TraceOptions" => _}), do: :info
+  defp default_log_level(_), do: :info
+
+  defp decode_json(raw) do
+    {:ok, JSON.decode!(raw)}
+  rescue
+    e -> {:error, {:invalid_json, Exception.message(e)}}
+  end
+end

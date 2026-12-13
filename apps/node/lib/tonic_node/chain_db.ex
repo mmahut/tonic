@@ -1,0 +1,4607 @@
+defmodule TonicNode.ChainDB do
+  use GenServer
+
+  alias Consensus.{ChainSelection, SlotClock}
+  alias Consensus.Praos.State, as: PraosState
+  alias Ledger.{EpochBoundary, MemPackTxOut, PParams, State, TxDecoder}
+  alias Ledger.Rules.Bbody
+  alias Network.Point
+  alias Storage.{FileLock, Immutable, LedgerStore, Snapshot, Volatile}
+  alias TonicNode.{DevnetGenesis, Log, Metrics, SnapshotUtil, StoreAccess}
+
+  @extra_ledger_state "node:ledger_state"
+  @extra_snapshots "node:snapshots"
+  @extra_ledger_state_tip "node:ledger_state_tip"
+  @extra_praos_state "node:praos_state"
+  @extra_pool_distrs "node:pool_distrs"
+  @extra_era_bounds "node:era_bounds"
+  @extra_snapshot_tip "node:snapshot_tip"
+  @extra_immutable_index "node:immutable_index"
+  @extra_imm_ledger_state "node:imm_ledger_state"
+  @extra_imm_tip "node:imm_tip"
+  @extra_ckpt_praos_state "node:ckpt_praos_state"
+  @extra_imm_praos_state "node:imm_praos_state"
+  @extra_imm_snapshots "node:imm_snapshots"
+  @extra_imm_pool_distrs "node:imm_pool_distrs"
+  @imm_slot_prefix "imm_s:"
+  @imm_hash_prefix "imm_h:"
+  @shadow_marker_file "shadow_forge.marker"
+  @default_checkpoint_interval 256
+  @max_block_fetch_range 2_160
+
+  def start_link(opts) do
+    {gen_opts, db_opts} = Keyword.split(opts, [:name])
+    GenServer.start_link(__MODULE__, db_opts, gen_opts)
+  end
+
+  def tip(db), do: GenServer.call(db, :tip, 30_000)
+  def immutable_tip(db), do: GenServer.call(db, :immutable_tip, 30_000)
+  def initial_cursor(db), do: GenServer.call(db, :initial_cursor, 30_000)
+  def clock(db), do: GenServer.call(db, :clock, 30_000)
+  def state_summary(db), do: GenServer.call(db, :state_summary, 30_000)
+  def ledger_state(db), do: GenServer.call(db, :ledger_state, 30_000)
+
+  def forging_context(db, slot) when is_integer(slot) and slot >= 0,
+    do: GenServer.call(db, {:forging_context, slot}, 30_000)
+
+  def leadership_check_context(db, slot, pool_id)
+      when is_integer(slot) and slot >= 0 and is_binary(pool_id),
+      do: GenServer.call(db, {:leadership_check_context, slot, pool_id}, 30_000)
+
+  def forging_snapshot(db, slot) when is_integer(slot) and slot >= 0,
+    do: GenServer.call(db, {:forging_snapshot, slot}, 30_000)
+
+  def release_forging_snapshot(db, handle) do
+    GenServer.call(db, {:release_forging_snapshot, handle}, 30_000)
+  catch
+    :exit, _ -> :ok
+  end
+
+  def recent_points(db, limit \\ 32), do: GenServer.call(db, {:recent_points, limit}, 30_000)
+
+  def hash_at_block_no(db, block_no),
+    do: GenServer.call(db, {:hash_at_block_no, block_no}, 30_000)
+
+  def add_block(db, block_or_raw, opts \\ []) do
+    GenServer.call(db, {:add_block, block_or_raw, opts}, 120_000)
+  end
+
+  def set_mempool(db, mempool_pid) do
+    GenServer.call(db, {:set_mempool, mempool_pid}, 30_000)
+  end
+
+  def get_utxo(db, tx_in), do: GenServer.call(db, {:get_utxo, tx_in}, 30_000)
+  def utxo_lookup_fn(db), do: fn tx_in -> get_utxo(db, tx_in) end
+
+  def find_intersect(db, points), do: GenServer.call(db, {:find_intersect, points}, 30_000)
+  def next_after(db, cursor, mode), do: GenServer.call(db, {:next_after, cursor, mode}, 30_000)
+
+  def get_block_range(db, from_pt, to_pt),
+    do: GenServer.call(db, {:get_block_range, from_pt, to_pt}, 60_000)
+
+  def get_block_range_points(db, from_pt, to_pt) do
+    GenServer.call(db, {:get_block_range_points, from_pt, to_pt}, 30_000)
+  end
+
+  def get_block_by_point(db, pt_ref),
+    do: GenServer.call(db, {:get_block_by_point, pt_ref}, 30_000)
+
+  def acquire_state(db, target), do: GenServer.call(db, {:acquire_state, target}, 30_000)
+  def release_state(db, handle), do: GenServer.call(db, {:release_state, handle}, 30_000)
+
+  def query_state(db, handle, query) do
+    case GenServer.call(db, {:get_acquired, handle}, 30_000) do
+      {:ok, store, acq} ->
+        try do
+          run_state_query(store, acq, query)
+        rescue
+          e -> {:error, {:query_error, Exception.message(e)}}
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  def subscribe(db, pid \\ self()), do: GenServer.call(db, {:subscribe, pid}, 30_000)
+  def unsubscribe(db, pid \\ self()), do: GenServer.call(db, {:unsubscribe, pid}, 30_000)
+  def sync_mempool(db), do: GenServer.call(db, :sync_mempool, 30_000)
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    config = Keyword.fetch!(opts, :config)
+    metrics = Keyword.get(opts, :metrics)
+    mempool = Keyword.get(opts, :mempool)
+    data_dir = config.data_dir
+    imm_dir = Path.join(data_dir, "immutable")
+    vol_dir = Path.join(data_dir, "volatile")
+    ledger_dir = Path.join(data_dir, "ledger")
+
+    File.mkdir_p!(data_dir)
+    ledger_store_opts = Keyword.get(opts, :ledger_store_opts, [])
+
+    case check_shadow_marker(data_dir, config.shadow_forge == true) do
+      {:error, reason} ->
+        {:stop, reason}
+
+      :ok ->
+        case acquire_data_dir_lock(data_dir) do
+          {:error, reason} ->
+            {:stop, reason}
+
+          {:ok, lock_port} ->
+            imm_by_slot = :ets.new(:tonic_imm_by_slot, [:ordered_set, :protected])
+            imm_by_hash = :ets.new(:tonic_imm_by_hash, [:set, :protected])
+
+            with {:ok, imm} <- Immutable.open(imm_dir, index_hashes: true),
+                 {:ok, vol} <- Volatile.open(vol_dir),
+                 {:ok, store} <- open_ledger_store(ledger_dir, config, ledger_store_opts),
+                 {:ok, boot} <-
+                   bootstrap_state(store, imm, vol, config, opts, imm_by_slot, imm_by_hash) do
+              chain =
+                rebuild_chain_selection(
+                  boot.clock,
+                  boot.tip,
+                  boot.praos_state,
+                  imm,
+                  vol,
+                  boot.snapshot_tip,
+                  Map.get(boot, :replayed_praos, %{}),
+                  imm_anchor_praos(boot.imm_tip_entry, imm, boot.snapshot_tip)
+                )
+
+              base_vol_ledgers =
+                case Map.get(boot, :replayed_vol_ledgers) do
+                  nil ->
+                    %{
+                      tip_map_key(boot.tip) => %{
+                        tip: boot.tip,
+                        ledger_state: boot.ledger_state,
+                        praos_state: boot.praos_state,
+                        pool_distrs: boot.pool_distrs
+                      }
+                    }
+
+                  m when is_map(m) ->
+                    m
+                end
+
+              vol_ledgers = Map.take(base_vol_ledgers, MapSet.to_list(chain.history_hashes))
+
+              state = %{
+                config: config,
+                clock: boot.clock,
+                era_history: boot.era_history,
+                genesis_config: config.genesis_config,
+                metrics: metrics,
+                mempool: mempool,
+                lock_port: lock_port,
+                imm: imm,
+                vol: vol,
+                store: store,
+                chain: chain,
+                tip: boot.tip,
+                snapshot_tip: boot.snapshot_tip,
+                imm_by_slot: imm_by_slot,
+                imm_by_hash: imm_by_hash,
+                imm_tip_entry: boot.imm_tip_entry,
+                ledger_state: %{boot.ledger_state | utxo: %{}},
+                pool_distrs: prune_pool_distrs(boot.pool_distrs, boot.ledger_state.epoch),
+                volatile_ledgers: vol_ledgers,
+                tip_utxo_undo: nil,
+                forge_ctx_cache: %{},
+                checkpoint_interval:
+                  Keyword.get(
+                    opts,
+                    :checkpoint_interval,
+                    min(@default_checkpoint_interval, max(config.k, 1))
+                  ),
+                blocks_since_ckpt: 0,
+                imm_blocks_since_persist: 0,
+                imm_persisted_epoch: imm_entry_epoch(boot.imm_tip_entry),
+                subscribers: %{},
+                acquired: %{},
+                acquired_by_ref: %{}
+              }
+
+              update_tip_metrics(state)
+              {:ok, state}
+            else
+              {:error, reason} ->
+                FileLock.release(lock_port)
+                :ets.delete(imm_by_slot)
+                :ets.delete(imm_by_hash)
+                {:stop, reason}
+            end
+        end
+    end
+  end
+
+  defp acquire_data_dir_lock(data_dir) do
+    case FileLock.acquire(Path.join(data_dir, "lock")) do
+      {:ok, port} -> {:ok, port}
+      {:error, {:locked, _}} -> {:error, {:data_dir_locked, data_dir}}
+      {:error, reason} -> {:error, {:data_dir_lock_failed, data_dir, reason}}
+    end
+  end
+
+  defp open_ledger_store(ledger_dir, config, ledger_store_opts) do
+    base_opts = Keyword.merge([k: config.k], ledger_store_opts)
+
+    case LedgerStore.open(ledger_dir, base_opts) do
+      {:error, :incomplete_snapshot_import} when is_binary(config.snapshot_dir) ->
+        Log.warning("chain_db", "recovering_incomplete_snapshot_import", %{
+          ledger_dir: ledger_dir,
+          snapshot_dir: config.snapshot_dir
+        })
+
+        LedgerStore.open(ledger_dir, Keyword.put(base_opts, :allow_incomplete_import, true))
+
+      other ->
+        other
+    end
+  end
+
+  @impl true
+  def terminate(_reason, state) do
+    Enum.each(state.acquired, fn {_ref, acq} ->
+      if acq.snap, do: StoreAccess.release_snapshot(state.store, acq.snap)
+    end)
+
+    if state.imm_tip_entry do
+      StoreAccess.put_extra_batch(
+        state.store,
+        imm_entry_extra_puts(state.imm_tip_entry, true),
+        sync: true
+      )
+    end
+
+    LedgerStore.close(state.store)
+    FileLock.release(Map.get(state, :lock_port))
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  @impl true
+  def handle_call(:tip, _from, state) do
+    {:reply, {:ok, to_net_tip(state.tip)}, state}
+  end
+
+  def handle_call(:immutable_tip, _from, state) do
+    imm_t =
+      case Immutable.tip(state.imm) do
+        %{block_or_ebb: slot, header_hash: hash} ->
+          bno =
+            case :ets.lookup(state.imm_by_hash, hash) do
+              [{^hash, ^slot, b}] -> b
+              _ -> 0
+            end
+
+          %{point: {slot, hash}, block_no: bno}
+
+        nil ->
+          to_net_tip(state.snapshot_tip)
+      end
+
+    {:reply, {:ok, imm_t}, state}
+  end
+
+  def handle_call(:initial_cursor, _from, state) do
+    cursor =
+      case state.snapshot_tip do
+        :origin -> :origin
+        %{slot: slot, hash: hash} -> {slot, hash}
+      end
+
+    {:reply, cursor, state}
+  end
+
+  def handle_call(:clock, _from, state) do
+    {:reply, state.clock, state}
+  end
+
+  def handle_call(:state_summary, _from, state) do
+    {:reply,
+     %{
+       tip: state.tip,
+       epoch: state.ledger_state.epoch,
+       immutable_tip: Immutable.tip(state.imm),
+       volatile_count: Volatile.count(state.vol),
+       snapshot_tip: state.snapshot_tip
+     }, state}
+  end
+
+  def handle_call(:ledger_state, _from, state) do
+    {:reply, state.ledger_state, state}
+  end
+
+  def handle_call({:forging_context, slot}, _from, state) do
+    case build_forging_context(slot, state) do
+      {:ok, ctx, next_state} -> {:reply, {:ok, ctx}, next_state}
+      {:error, _} = err -> {:reply, err, state}
+    end
+  end
+
+  def handle_call({:leadership_check_context, slot, pool_id}, _from, state) do
+    case build_forging_snapshot_context(slot, state) do
+      {:ok, ctx, _undo, next_state} ->
+        light = %{
+          tip: ctx.tip,
+          slot_epoch: SlotClock.slot_to_epoch(state.clock, slot),
+          epoch_nonce: ctx.praos_state.epoch_nonce,
+          pool_entry: Map.get(ctx.pool_distr, pool_id),
+          clock: state.clock
+        }
+
+        {:reply, {:ok, light}, next_state}
+
+      {:error, _} = err ->
+        {:reply, err, state}
+    end
+  end
+
+  def handle_call({:forging_snapshot, slot}, {caller_pid, _tag}, state) do
+    with {:ok, ctx, undo, ctx_state} <- build_forging_snapshot_context(slot, state),
+         {:ok, snap} <- StoreAccess.acquire_snapshot(ctx_state.store) do
+      handle = make_ref()
+      mref = Process.monitor(caller_pid)
+      store = ctx_state.store
+      utxo_lookup = build_snapshot_utxo_lookup(store, snap, undo)
+
+      acq = %{
+        snap: snap,
+        tip: ctx.tip,
+        ledger_state: ctx.ledger_state,
+        clock: ctx_state.clock,
+        genesis_config: ctx_state.genesis_config,
+        owner: caller_pid,
+        owner_ref: mref
+      }
+
+      next_state = %{
+        ctx_state
+        | acquired: Map.put(ctx_state.acquired, handle, acq),
+          acquired_by_ref: Map.put(ctx_state.acquired_by_ref, mref, handle)
+      }
+
+      trimmed_ctx = %{ctx | ledger_state: %{ctx.ledger_state | snapshots: %{}}}
+      {:reply, {:ok, trimmed_ctx, handle, utxo_lookup}, next_state}
+    else
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call({:recent_points, limit}, _from, state) do
+    pts = collect_recent_points(state, limit)
+    {:reply, pts, state}
+  end
+
+  def handle_call({:hash_at_block_no, block_no}, _from, state) do
+    {:reply, lookup_block_by_no(state, block_no), state}
+  end
+
+  def handle_call({:set_mempool, pid}, _from, state) do
+    {:reply, :ok, %{state | mempool: pid}}
+  end
+
+  def handle_call({:get_utxo, tx_in}, _from, state) do
+    {:reply, StoreAccess.get_utxo_decoded(state.store, tx_in), state}
+  end
+
+  def handle_call({:add_block, block_or_raw, opts}, _from, state) do
+    raw_wrapped = extract_raw_wrapped(block_or_raw)
+
+    case do_add_block(raw_wrapped, opts, state) do
+      {:ok, status, next_state} ->
+        {:reply, {:ok, status, next_state.tip}, next_state}
+
+      {:error, {:storage_write_failed, _op, _reason} = err} ->
+        {:stop, {:shutdown, err}, {:error, err}, state}
+
+      {:error, {:storage_inconsistent, _reason} = err} ->
+        Log.error("chain_db", "storage_inconsistent_abort", %{reason: inspect(err)})
+        {:stop, {:shutdown, err}, {:error, err}, state}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call({:find_intersect, points}, _from, state) do
+    net_tip = to_net_tip(state.tip)
+    vol_set = active_volatile_point_set(state)
+
+    found =
+      Enum.find(points, fn
+        :origin -> state.snapshot_tip == :origin
+        {slot, hash} -> point_on_active_chain_fast?(state, vol_set, slot, hash)
+      end)
+
+    case found do
+      nil -> {:reply, {:not_found, net_tip}, state}
+      pt -> {:reply, {:found, pt, net_tip}, state}
+    end
+  end
+
+  def handle_call({:next_after, cursor, mode}, _from, state) do
+    {:reply, compute_next_after(state, cursor, mode), state}
+  end
+
+  def handle_call({:get_block_range, from_pt, to_pt}, _from, state) do
+    case compute_block_range_points(state, from_pt, to_pt) do
+      {:ok, pt_refs} ->
+        blocks =
+          Enum.reduce_while(pt_refs, {:ok, []}, fn ref, {:ok, acc} ->
+            case read_block_by_ref(state, ref) do
+              {:ok, bytes} -> {:cont, {:ok, [bytes | acc]}}
+              :not_found -> {:halt, :not_found}
+            end
+          end)
+
+        case blocks do
+          {:ok, rev} -> {:reply, {:ok, Enum.reverse(rev)}, state}
+          :not_found -> {:reply, :not_found, state}
+        end
+
+      :not_found ->
+        {:reply, :not_found, state}
+    end
+  end
+
+  def handle_call({:get_block_range_points, from_pt, to_pt}, _from, state) do
+    {:reply, compute_block_range_points(state, from_pt, to_pt), state}
+  end
+
+  def handle_call({:get_block_by_point, pt_ref}, _from, state) do
+    {:reply, read_block_by_ref(state, pt_ref), state}
+  end
+
+  def handle_call({:acquire_state, :volatile_tip}, {caller_pid, _tag}, state) do
+    acquire_with_snapshot(state, state.tip, state.ledger_state, state.pool_distrs, caller_pid)
+  end
+
+  def handle_call({:acquire_state, :immutable_tip}, {caller_pid, _tag}, state) do
+    {imm_tip, imm_ls, imm_pds} =
+      case state.imm_tip_entry do
+        %{tip: t, ledger_state: ls} = entry ->
+          {t, %{ls | snapshots: Map.get(entry, :snapshots, ls.snapshots)},
+           Map.get(entry, :pool_distrs, state.pool_distrs)}
+
+        _ ->
+          {state.tip, state.ledger_state, state.pool_distrs}
+      end
+
+    acquire_with_snapshot(state, imm_tip, imm_ls, imm_pds, caller_pid)
+  end
+
+  def handle_call({:acquire_state, {:point, :origin}}, {caller_pid, _tag}, state) do
+    cond do
+      state.tip == :origin ->
+        acquire_with_snapshot(state, state.tip, state.ledger_state, state.pool_distrs, caller_pid)
+
+      state.snapshot_tip == :origin ->
+        {:reply, {:error, :point_too_old}, state}
+
+      true ->
+        {:reply, {:error, :point_not_on_chain}, state}
+    end
+  end
+
+  def handle_call({:acquire_state, {:point, {slot, hash}}}, {caller_pid, _tag}, state) do
+    cond do
+      match?(%{tip: %{slot: ^slot, hash: ^hash}}, Map.get(state.volatile_ledgers, hash)) ->
+        entry = Map.fetch!(state.volatile_ledgers, hash)
+
+        acquire_with_snapshot(
+          state,
+          entry.tip,
+          entry.ledger_state,
+          Map.get(entry, :pool_distrs, state.pool_distrs),
+          caller_pid
+        )
+
+      match?(%{tip: %{slot: ^slot, hash: ^hash}}, state.imm_tip_entry) ->
+        imm_entry = state.imm_tip_entry
+
+        imm_ls = %{
+          imm_entry.ledger_state
+          | snapshots: Map.get(imm_entry, :snapshots, imm_entry.ledger_state.snapshots)
+        }
+
+        acquire_with_snapshot(
+          state,
+          imm_entry.tip,
+          imm_ls,
+          Map.get(imm_entry, :pool_distrs, state.pool_distrs),
+          caller_pid
+        )
+
+      point_on_active_chain?(state, slot, hash) ->
+        {:reply, {:error, :point_too_old}, state}
+
+      true ->
+        {:reply, {:error, :point_not_on_chain}, state}
+    end
+  end
+
+  def handle_call({:get_acquired, handle}, _from, state) do
+    case Map.get(state.acquired, handle) do
+      nil -> {:reply, {:error, :not_acquired}, state}
+      acq -> {:reply, {:ok, state.store, acq}, state}
+    end
+  end
+
+  def handle_call({:release_state, handle}, _from, state) do
+    {:reply, :ok, release_acquired_handle(state, handle)}
+  end
+
+  def handle_call({:release_forging_snapshot, handle}, _from, state) do
+    {:reply, :ok, release_acquired_handle(state, handle)}
+  end
+
+  def handle_call({:query_state, handle, query}, _from, state) do
+    case Map.get(state.acquired, handle) do
+      nil -> {:reply, {:error, :not_acquired}, state}
+      acq -> {:reply, run_state_query(state.store, acq, query), state}
+    end
+  end
+
+  def handle_call({:subscribe, pid}, _from, state) do
+    if Map.has_key?(state.subscribers, pid) do
+      {:reply, :ok, state}
+    else
+      ref = Process.monitor(pid)
+      {:reply, :ok, %{state | subscribers: Map.put(state.subscribers, pid, ref)}}
+    end
+  end
+
+  def handle_call({:unsubscribe, pid}, _from, state) do
+    case Map.pop(state.subscribers, pid) do
+      {nil, _} ->
+        {:reply, :ok, state}
+
+      {ref, rest} ->
+        Process.demonitor(ref, [:flush])
+        {:reply, :ok, %{state | subscribers: rest}}
+    end
+  end
+
+  def handle_call(:sync_mempool, _from, state) do
+    do_sync_mempool(state)
+    {:reply, :ok, state}
+  end
+
+  defp build_forging_snapshot_context(slot, state) do
+    tip_slot = if state.tip == :origin, do: -1, else: state.tip.slot
+
+    cond do
+      slot > tip_slot ->
+        with {:ok, ctx, next_state} <- build_forging_context(slot, state) do
+          {:ok, ctx, nil, next_state}
+        end
+
+      slot == tip_slot and state.tip != :origin ->
+        predecessor_forging_context(slot, state)
+
+      true ->
+        {:error, {:slot_not_ahead_of_tip, slot, state.tip.slot}}
+    end
+  end
+
+  defp predecessor_forging_context(slot, state) do
+    tip_hash = state.tip.hash
+
+    with %{tip_hash: ^tip_hash} = undo <- state.tip_utxo_undo,
+         {:ok, info} <- Volatile.get_info(state.vol, tip_hash),
+         pred_key = if(info.prev_hash == <<0::256>>, do: :origin, else: info.prev_hash),
+         {:ok, pred_entry} <- Map.fetch(state.volatile_ledgers, pred_key),
+         true <- pred_entry.tip == :origin or pred_entry.tip.slot < slot do
+      ctx =
+        compute_forging_context(
+          slot,
+          pred_entry.tip,
+          pred_entry.ledger_state,
+          pred_entry.praos_state,
+          pred_entry.pool_distrs,
+          state
+        )
+
+      {:ok, ctx, undo, state}
+    else
+      _ -> {:error, {:slot_not_ahead_of_tip, slot, state.tip.slot}}
+    end
+  end
+
+  defp build_snapshot_utxo_lookup(store, snap, nil) do
+    fn tx_in -> StoreAccess.snapshot_get_utxo(store, snap, tx_in) end
+  end
+
+  defp build_snapshot_utxo_lookup(store, snap, %{spent: spent, created: created}) do
+    fn tx_in ->
+      case Map.fetch(spent, tx_in) do
+        {:ok, out} ->
+          {:ok, out}
+
+        :error ->
+          if MapSet.member?(created, tx_in) do
+            :not_found
+          else
+            StoreAccess.snapshot_get_utxo(store, snap, tx_in)
+          end
+      end
+    end
+  end
+
+  defp compute_forging_context(slot, tip, ledger_state, praos_state, pool_distrs, state) do
+    slot_epoch = SlotClock.slot_to_epoch(state.clock, slot)
+    {st1, pds1} = advance_epochs_and_distrs(ledger_state, pool_distrs, slot_epoch)
+    st2 = maybe_compute_rupd(st1, state.clock, slot, state.config.rupd_offset)
+    pd = Map.get(pds1, slot_epoch, %{})
+    ticked_ps = PraosState.tick(praos_state, slot, state.clock)
+
+    %{
+      tip: tip,
+      praos_state: ticked_ps,
+      raw_praos_state: praos_state,
+      ledger_state: st2,
+      pool_distr: pd,
+      pool_distrs: pds1,
+      clock: state.clock,
+      era_history: state.era_history,
+      network_id: state.config.network_id
+    }
+  end
+
+  defp build_forging_context(slot, state) do
+    tip_slot = if state.tip == :origin, do: -1, else: state.tip.slot
+
+    if slot <= tip_slot do
+      {:error, {:slot_not_ahead_of_tip, slot, state.tip.slot}}
+    else
+      slot_epoch = SlotClock.slot_to_epoch(state.clock, slot)
+      tip_key = if state.tip == :origin, do: :origin, else: {state.tip.slot, state.tip.hash}
+      ep_start = SlotClock.epoch_first_slot(state.clock, slot_epoch)
+      rupd_ready? = EpochBoundary.rupd_ready?(slot, ep_start, state.config.rupd_offset)
+      cache_key = {tip_key, slot_epoch, rupd_ready?}
+      cache = if is_map(state.forge_ctx_cache), do: state.forge_ctx_cache, else: %{}
+
+      {ctx_parts, next_cache} =
+        case Map.get(cache, cache_key) do
+          %{
+            ledger_state: cached_st,
+            pool_distrs: cached_pds,
+            pool_distr: cached_pd
+          } ->
+            {{cached_st, cached_pds, cached_pd}, cache}
+
+          nil ->
+            {st1, pds1} =
+              advance_epochs_and_distrs(state.ledger_state, state.pool_distrs, slot_epoch)
+
+            computed_st = maybe_compute_rupd(st1, state.clock, slot, state.config.rupd_offset)
+            pd = Map.get(pds1, slot_epoch, %{})
+
+            cache_entry = %{
+              ledger_state: computed_st,
+              pool_distrs: pds1,
+              pool_distr: pd
+            }
+
+            trimmed_cache = if map_size(cache) >= 4, do: %{}, else: cache
+            {{computed_st, pds1, pd}, Map.put(trimmed_cache, cache_key, cache_entry)}
+        end
+
+      {st2, pool_distrs1, pool_distr} = ctx_parts
+      ticked_ps = PraosState.tick(state.chain.praos_state, slot, state.clock)
+
+      ctx = %{
+        tip: state.tip,
+        praos_state: ticked_ps,
+        raw_praos_state: state.chain.praos_state,
+        ledger_state: st2,
+        pool_distr: pool_distr,
+        pool_distrs: pool_distrs1,
+        clock: state.clock,
+        era_history: state.era_history,
+        network_id: state.config.network_id
+      }
+
+      {:ok, ctx, %{state | forge_ctx_cache: next_cache}}
+    end
+  end
+
+  defp release_acquired_handle(state, handle) do
+    case Map.pop(state.acquired, handle) do
+      {nil, _} ->
+        state
+
+      {acq, rest} ->
+        Process.demonitor(acq.owner_ref, [:flush])
+        if acq.snap, do: StoreAccess.release_snapshot(state.store, acq.snap)
+
+        %{
+          state
+          | acquired: rest,
+            acquired_by_ref: Map.delete(state.acquired_by_ref, acq.owner_ref)
+        }
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
+    state =
+      case Map.get(state.subscribers, pid) do
+        ^ref -> %{state | subscribers: Map.delete(state.subscribers, pid)}
+        _ -> state
+      end
+
+    state =
+      case Map.pop(state.acquired_by_ref, ref) do
+        {nil, _} ->
+          state
+
+        {handle, rest_refs} ->
+          case Map.pop(state.acquired, handle) do
+            {nil, _} ->
+              %{state | acquired_by_ref: rest_refs}
+
+            {acq, rest_acq} ->
+              if acq.snap, do: StoreAccess.release_snapshot(state.store, acq.snap)
+              %{state | acquired: rest_acq, acquired_by_ref: rest_refs}
+          end
+      end
+
+    {:noreply, state}
+  end
+
+  def handle_info(:promote_immutable, state) do
+    case state.tip do
+      %{hash: tip_hash} ->
+        imm_persist = imm_persist_opts(state)
+
+        case maybe_promote_immutable(
+               state.vol,
+               state.imm,
+               state.imm_by_slot,
+               state.imm_by_hash,
+               tip_hash,
+               state.snapshot_tip,
+               state.config.k,
+               state.store,
+               state.volatile_ledgers,
+               state.imm_tip_entry,
+               state.clock,
+               state.era_history,
+               state.config,
+               imm_persist
+             ) do
+          {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep} ->
+            {:noreply,
+             %{
+               state
+               | vol: vol3,
+                 imm: imm2,
+                 imm_tip_entry: next_imm_tip_entry,
+                 imm_blocks_since_persist: next_imm_since,
+                 imm_persisted_epoch: next_imm_ep
+             }}
+
+          {:error, {:storage_write_failed, _op, _reason} = err} ->
+            {:stop, {:shutdown, err}, state}
+        end
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  defp acquire_with_snapshot(state, tip, ledger_state, pool_distrs, caller_pid) do
+    overlay_res =
+      if tip == state.tip do
+        {:ok, nil}
+      else
+        LedgerStore.read_undo_overlay(state.store, tip)
+      end
+
+    case overlay_res do
+      {:ok, overlay} ->
+        case StoreAccess.acquire_snapshot(state.store) do
+          {:ok, snap} ->
+            handle = make_ref()
+            mref = Process.monitor(caller_pid)
+
+            acq = %{
+              snap: snap,
+              utxo_overlay: overlay,
+              tip: tip,
+              ledger_state: ledger_state,
+              pool_distrs: pool_distrs,
+              clock: state.clock,
+              genesis_config: state.genesis_config,
+              owner: caller_pid,
+              owner_ref: mref
+            }
+
+            {:reply, {:ok, handle},
+             %{
+               state
+               | acquired: Map.put(state.acquired, handle, acq),
+                 acquired_by_ref: Map.put(state.acquired_by_ref, mref, handle)
+             }}
+
+          {:error, reason} ->
+            {:reply, {:error, reason}, state}
+        end
+
+      {:error, _reason} ->
+        {:reply, {:error, :point_too_old}, state}
+    end
+  end
+
+  defp bootstrap_state(store, imm, vol, config, opts, imm_by_slot, imm_by_hash) do
+    case {StoreAccess.get_extra(store, @extra_ledger_state),
+          StoreAccess.get_extra(store, @extra_praos_state)} do
+      {{:ok, ls_bin}, {:ok, ps_bin}} ->
+        clock =
+          case StoreAccess.get_extra(store, @extra_era_bounds) do
+            {:ok, bin} ->
+              bounds = :erlang.binary_to_term(bin)
+
+              case SlotClock.with_era_bounds(config.clock, bounds) do
+                {:ok, updated} -> updated
+                _ -> config.clock
+              end
+
+            _ ->
+              config.clock
+          end
+
+        raw_ledger_state = attach_snapshots(:erlang.binary_to_term(ls_bin), store)
+        ledger_state = sync_network_state_params(raw_ledger_state, config, clock, true)
+        praos_state = :erlang.binary_to_term(ps_bin)
+
+        pool_distrs =
+          case StoreAccess.get_extra(store, @extra_pool_distrs) do
+            {:ok, bin} -> :erlang.binary_to_term(bin)
+            _ -> SnapshotUtil.pool_distrs_from_ledger_state(ledger_state)
+          end
+
+        era_history = TonicNode.Config.build_era_history(clock)
+
+        snapshot_tip =
+          case StoreAccess.get_extra(store, @extra_snapshot_tip) do
+            {:ok, bin} -> :erlang.binary_to_term(bin)
+            _ -> :origin
+          end
+
+        raw_imm_tip_entry =
+          load_imm_tip_entry(store, snapshot_tip, ledger_state, praos_state, pool_distrs)
+
+        imm_tip_entry = %{
+          raw_imm_tip_entry
+          | ledger_state:
+              sync_network_state_params(raw_imm_tip_entry.ledger_state, config, clock, false)
+        }
+
+        with :ok <- load_and_reconcile_imm_index(store, imm, imm_by_slot, imm_by_hash),
+             {:ok, store_tip} <- LedgerStore.tip(store),
+             ckpt_tip =
+               (case StoreAccess.get_extra(store, @extra_ledger_state_tip) do
+                  {:ok, bin} -> :erlang.binary_to_term(bin)
+                  _ -> store_tip
+                end) do
+          if store_tip == :origin and ckpt_tip == :origin and config.snapshot_dir != nil do
+            bootstrap_fresh(store, config, opts)
+          else
+            imm_tip_entry =
+              maybe_catch_up_imm_tip_entry(
+                imm_tip_entry,
+                store,
+                imm,
+                vol,
+                imm_by_slot,
+                imm_by_hash,
+                snapshot_tip,
+                store_tip,
+                clock,
+                era_history,
+                config
+              )
+
+            with ckpt_praos_decoded =
+                   (case StoreAccess.get_extra(store, @extra_ckpt_praos_state) do
+                      {:ok, ps_ckpt_bin} ->
+                        ps_ckpt_bin |> :erlang.binary_to_term() |> decode_ckpt_praos()
+
+                      _ when ckpt_tip == store_tip ->
+                        {store_tip, praos_state}
+
+                      _ ->
+                        nil
+                    end),
+                 {:ok, r_tip, r_ls, r_ps, r_pds} <-
+                   select_recovery_base(
+                     store,
+                     imm,
+                     vol,
+                     config,
+                     clock,
+                     era_history,
+                     snapshot_tip,
+                     imm_by_slot,
+                     imm_by_hash,
+                     store_tip,
+                     ckpt_tip,
+                     ledger_state,
+                     ckpt_praos_decoded,
+                     praos_state,
+                     pool_distrs,
+                     imm_tip_entry
+                   ),
+                 {:ok, rec} <-
+                   recover_from_checkpoint(
+                     store,
+                     imm,
+                     vol,
+                     config,
+                     clock,
+                     era_history,
+                     snapshot_tip,
+                     imm_by_slot,
+                     imm_by_hash,
+                     store_tip,
+                     r_tip,
+                     r_ls,
+                     r_ps,
+                     r_pds
+                   ) do
+              {:ok, Map.put(rec, :imm_tip_entry, imm_tip_entry)}
+            end
+          end
+        end
+
+      _ ->
+        bootstrap_fresh(store, config, opts)
+    end
+  end
+
+  defp select_recovery_base(
+         store,
+         imm,
+         vol,
+         config,
+         _clock,
+         _era_history,
+         snapshot_tip,
+         imm_by_slot,
+         imm_by_hash,
+         store_tip,
+         ckpt_tip,
+         ledger_state,
+         ckpt_ps_decoded,
+         tip_ps,
+         pool_distrs,
+         imm_tip_entry
+       ) do
+    cond do
+      ckpt_ps_decoded != nil and ckpt_praos_matches_tip?(ckpt_ps_decoded, ckpt_tip) ->
+        {:ok, ckpt_tip, ledger_state, unwrap_ckpt_praos(ckpt_ps_decoded), pool_distrs}
+
+      imm_tip_entry != nil and imm_tip_entry.praos_state != nil and
+          praos_matches_tip?(imm_tip_entry.praos_state, imm_tip_entry.tip) ->
+        Log.warning("chain_db", "praos_checkpoint_mismatch_fallback_imm", %{
+          ckpt_tip: inspect(ckpt_tip),
+          imm_tip: inspect(imm_tip_entry.tip),
+          store_tip: inspect(store_tip)
+        })
+
+        imm_ls = %{imm_tip_entry.ledger_state | utxo: %{}, snapshots: imm_tip_entry.snapshots}
+        {:ok, imm_tip_entry.tip, imm_ls, imm_tip_entry.praos_state, imm_tip_entry.pool_distrs}
+
+      ckpt_tip == store_tip and praos_matches_tip?(tip_ps, store_tip) ->
+        {:ok, ckpt_tip, ledger_state, tip_ps, pool_distrs}
+
+      ckpt_ps_decoded == nil and ckpt_tip != store_tip ->
+        case migrate_legacy_praos_checkpoint(
+               store,
+               imm,
+               vol,
+               config,
+               snapshot_tip,
+               imm_by_slot,
+               imm_by_hash,
+               store_tip,
+               ckpt_tip,
+               ledger_state,
+               pool_distrs
+             ) do
+          {:ok, _, _, _, _} = ok ->
+            ok
+
+          _ ->
+            Log.error("chain_db", "praos_checkpoint_mismatch", %{
+              ckpt_tip: inspect(ckpt_tip),
+              ckpt_praos_last_slot: nil,
+              store_tip: inspect(store_tip)
+            })
+
+            {:error, {:praos_checkpoint_mismatch, ckpt_tip, nil}}
+        end
+
+      true ->
+        ps_only = unwrap_ckpt_praos(ckpt_ps_decoded)
+
+        Log.error("chain_db", "praos_checkpoint_mismatch", %{
+          ckpt_tip: inspect(ckpt_tip),
+          ckpt_praos_last_slot: inspect(ps_only && ps_only.last_slot),
+          store_tip: inspect(store_tip)
+        })
+
+        {:error, {:praos_checkpoint_mismatch, ckpt_tip, ps_only && ps_only.last_slot}}
+    end
+  end
+
+  defp migrate_legacy_praos_checkpoint(
+         store,
+         imm,
+         vol,
+         _config,
+         snapshot_tip,
+         imm_by_slot,
+         imm_by_hash,
+         store_tip,
+         ckpt_tip,
+         ledger_state,
+         pool_distrs
+       ) do
+    with {:ok, _tail_raws} <-
+           collect_blocks_between(
+             imm,
+             vol,
+             imm_by_slot,
+             imm_by_hash,
+             snapshot_tip,
+             ckpt_tip,
+             store_tip
+           ),
+         {:ok, ^ckpt_tip} <- rollback_store_to(store, tip_hash_or_origin(ckpt_tip)),
+         {:ok, ps_bin} <- StoreAccess.get_extra(store, @extra_praos_state),
+         restored_ps = :erlang.binary_to_term(ps_bin),
+         true <- praos_matches_tip?(restored_ps, ckpt_tip),
+         :ok <- persist_checkpoint(store, ledger_state, ckpt_tip, restored_ps, pool_distrs, true) do
+      Log.info("chain_db", "migrated_legacy_praos_checkpoint", %{
+        ckpt_tip: inspect(ckpt_tip),
+        store_tip: inspect(store_tip)
+      })
+
+      {:ok, ckpt_tip, ledger_state, restored_ps, pool_distrs}
+    else
+      _ -> {:error, :legacy_praos_migration_failed}
+    end
+  end
+
+  defp load_imm_tip_entry(store, snapshot_tip, fallback_ls, fallback_ps, fallback_pds) do
+    imm_tip =
+      case StoreAccess.get_extra(store, @extra_imm_tip) do
+        {:ok, bin} -> :erlang.binary_to_term(bin)
+        _ -> snapshot_tip
+      end
+
+    imm_ls =
+      case StoreAccess.get_extra(store, @extra_imm_ledger_state) do
+        {:ok, bin} -> :erlang.binary_to_term(bin)
+        _ -> %{fallback_ls | utxo: %{}, snapshots: %{}}
+      end
+
+    imm_snaps =
+      case StoreAccess.get_extra(store, @extra_imm_snapshots) do
+        {:ok, bin} -> :erlang.binary_to_term(bin)
+        _ -> fallback_ls.snapshots
+      end
+
+    imm_ps =
+      case StoreAccess.get_extra(store, @extra_imm_praos_state) do
+        {:ok, bin} ->
+          :erlang.binary_to_term(bin)
+
+        _ ->
+          if(imm_tip == :origin,
+            do: default_praos_state(),
+            else: if(praos_matches_tip?(fallback_ps, imm_tip), do: fallback_ps, else: nil)
+          )
+      end
+
+    imm_pds =
+      case StoreAccess.get_extra(store, @extra_imm_pool_distrs) do
+        {:ok, bin} -> :erlang.binary_to_term(bin)
+        _ -> fallback_pds
+      end
+
+    %{
+      tip: imm_tip,
+      ledger_state: imm_ls,
+      snapshots: imm_snaps,
+      praos_state: imm_ps,
+      pool_distrs: imm_pds
+    }
+  end
+
+  defp load_and_reconcile_imm_index(store, imm, imm_by_slot, imm_by_hash) do
+    case StoreAccess.list_prefix(store, @imm_slot_prefix) do
+      {:ok, kvs} ->
+        Enum.each(kvs, fn {<<@imm_slot_prefix, slot::64-big>>, val} ->
+          {block_no, hash} = :erlang.binary_to_term(val)
+          :ets.insert(imm_by_slot, {slot, block_no, hash})
+          :ets.insert(imm_by_hash, {hash, slot, block_no})
+        end)
+
+      _ ->
+        :ok
+    end
+
+    with :ok <-
+           (if :ets.info(imm_by_slot, :size) == 0 do
+              case StoreAccess.get_extra(store, @extra_immutable_index) do
+                {:ok, bin} ->
+                  legacy = :erlang.binary_to_term(bin)
+
+                  if is_list(legacy) and legacy != [] do
+                    persist_imm_entries(store, imm_by_slot, imm_by_hash, legacy, true)
+                  else
+                    :ok
+                  end
+
+                _ ->
+                  :ok
+              end
+            else
+              :ok
+            end),
+         :ok <-
+           (case Immutable.tip(imm) do
+              %{block_or_ebb: imm_tip_slot} ->
+                if :ets.lookup(imm_by_slot, imm_tip_slot) == [] do
+                  last_slot =
+                    case :ets.last(imm_by_slot) do
+                      :"$end_of_table" -> -1
+                      s -> s
+                    end
+
+                  missing =
+                    Immutable.chunks(imm)
+                    |> Enum.filter(fn chunk_no -> (chunk_no + 1) * 21_600 > last_slot end)
+                    |> Enum.flat_map(fn chunk_no ->
+                      case Immutable.iter_chunk(imm.dir, chunk_no, [], fn {bytes, sec}, acc ->
+                             if sec.block_or_ebb > last_slot do
+                               case Point.decode_wrapped_block(bytes) do
+                                 {:ok, dw} ->
+                                   [%{slot: dw.slot, block_no: dw.block_no, hash: dw.hash} | acc]
+
+                                 _ ->
+                                   acc
+                               end
+                             else
+                               acc
+                             end
+                           end) do
+                        {:ok, rev} -> Enum.reverse(rev)
+                        _ -> []
+                      end
+                    end)
+
+                  if missing != [] do
+                    persist_imm_entries(store, imm_by_slot, imm_by_hash, missing, true)
+                  else
+                    :ok
+                  end
+                else
+                  :ok
+                end
+
+              nil ->
+                :ok
+            end) do
+      :ok
+    end
+  end
+
+  defp persist_imm_entries(_store, _imm_by_slot, _imm_by_hash, [], _sync?), do: :ok
+
+  defp persist_imm_entries(store, imm_by_slot, imm_by_hash, entries, sync?) do
+    puts =
+      Enum.flat_map(entries, fn e ->
+        :ets.insert(imm_by_slot, {e.slot, e.block_no, e.hash})
+        :ets.insert(imm_by_hash, {e.hash, e.slot, e.block_no})
+
+        [
+          {@imm_slot_prefix <> <<e.slot::64-big>>, :erlang.term_to_binary({e.block_no, e.hash})},
+          {@imm_hash_prefix <> e.hash, <<e.slot::64-big, e.block_no::64-big>>}
+        ]
+      end)
+
+    StoreAccess.put_extra_batch(store, puts, sync: sync?)
+    |> check_storage_write(:put_extra_batch, store.path)
+  end
+
+  defp recover_from_checkpoint(
+         _store,
+         _imm,
+         _vol,
+         _config,
+         clock,
+         era_history,
+         snapshot_tip,
+         _imm_by_slot,
+         _imm_by_hash,
+         store_tip,
+         ckpt_tip,
+         ledger_state,
+         praos_state,
+         pool_distrs
+       )
+       when ckpt_tip == store_tip do
+    {:ok,
+     %{
+       clock: clock,
+       era_history: era_history,
+       tip: store_tip,
+       snapshot_tip: snapshot_tip,
+       ledger_state: ledger_state,
+       praos_state: praos_state,
+       pool_distrs: pool_distrs,
+       replayed_vol_ledgers: %{
+         tip_map_key(store_tip) => %{
+           tip: store_tip,
+           ledger_state: ledger_state,
+           praos_state: praos_state,
+           pool_distrs: pool_distrs
+         }
+       },
+       replayed_praos: %{tip_map_key(store_tip) => praos_state}
+     }}
+  end
+
+  defp recover_from_checkpoint(
+         store,
+         imm,
+         vol,
+         config,
+         clock,
+         era_history,
+         snapshot_tip,
+         imm_by_slot,
+         imm_by_hash,
+         store_tip,
+         ckpt_tip,
+         ledger_state,
+         praos_state,
+         pool_distrs
+       ) do
+    with {:ok, tail_raws} <-
+           collect_blocks_between(
+             imm,
+             vol,
+             imm_by_slot,
+             imm_by_hash,
+             snapshot_tip,
+             ckpt_tip,
+             store_tip
+           ),
+         {:ok, ^ckpt_tip} <- rollback_store_to(store, tip_hash_or_origin(ckpt_tip)) do
+      init_vl = %{
+        tip_map_key(ckpt_tip) => %{
+          tip: ckpt_tip,
+          ledger_state: %{ledger_state | utxo: %{}},
+          praos_state: praos_state,
+          pool_distrs: pool_distrs
+        }
+      }
+
+      init_praos = %{tip_map_key(ckpt_tip) => praos_state}
+      last_idx = length(tail_raws) - 1
+
+      replay_res =
+        tail_raws
+        |> Enum.with_index()
+        |> Enum.reduce_while(
+          {:ok,
+           {ckpt_tip, %{ledger_state | utxo: %{}}, praos_state, pool_distrs, init_vl, init_praos}},
+          fn {raw_wrapped, idx}, {:ok, {cur_tip, cur_ls, cur_ps, cur_pds, acc_vl, acc_ps}} ->
+            {:ok, dw} = Point.decode_wrapped_block(raw_wrapped)
+            {:ok, hdr, _body_parts} = Consensus.decode_block_header(raw_wrapped)
+            {:ok, bbody} = Bbody.decode_block_raw(raw_wrapped)
+            slot_epoch = SlotClock.slot_to_epoch(clock, dw.slot)
+            {st1, pds1} = advance_epochs_and_distrs(cur_ls, cur_pds, slot_epoch)
+            st2 = maybe_compute_rupd(st1, clock, dw.slot, config.rupd_offset)
+            chain_tmp = ChainSelection.new(clock, cur_tip, cur_ps)
+
+            {:ok, chain2} =
+              validate_and_step_chain(chain_tmp, hdr, %{}, st2.pparams, pds1, false, [])
+
+            fetched = fetch_needed_utxos(store, bbody.txs)
+            ctx = build_block_ctx(dw.slot, cur_tip, st2.epoch, config.network_id, era_history)
+            {:ok, next_ls} = Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx)
+            clean_ls = %{next_ls | utxo: %{}}
+            {dels, ins} = compute_utxo_delta(fetched, next_ls.utxo)
+            next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
+            final_step? = idx == last_idx
+
+            step_puts =
+              [{@extra_praos_state, :erlang.term_to_binary(chain2.praos_state)}]
+              |> maybe_prepend_checkpoint_puts(
+                final_step?,
+                clean_ls,
+                next_tip,
+                chain2.praos_state
+              )
+              |> maybe_prepend_epoch_puts(
+                final_step? or clean_ls.epoch != cur_ls.epoch,
+                clean_ls.snapshots,
+                pds1
+              )
+
+            case LedgerStore.apply_block(
+                   store,
+                   next_tip,
+                   %{
+                     utxo_deletes: dels,
+                     utxo_inserts: ins,
+                     extra_puts: step_puts,
+                     epoch: clean_ls.epoch
+                   },
+                   sync: final_step?
+                 )
+                 |> check_storage_write(:apply_block, store.path) do
+              :ok ->
+                next_vl =
+                  Map.put(acc_vl, dw.hash, %{
+                    tip: next_tip,
+                    ledger_state: clean_ls,
+                    praos_state: chain2.praos_state,
+                    pool_distrs: pds1
+                  })
+
+                next_ps_map = Map.put(acc_ps, dw.hash, chain2.praos_state)
+
+                {:cont,
+                 {:ok, {next_tip, clean_ls, chain2.praos_state, pds1, next_vl, next_ps_map}}}
+
+              {:error, _} = err ->
+                {:halt, err}
+            end
+          end
+        )
+
+      with {:ok, {final_tip, final_ls, final_ps, final_pds, vol_ledgers, praos_map}} <- replay_res do
+        {:ok,
+         %{
+           clock: clock,
+           era_history: era_history,
+           tip: final_tip,
+           snapshot_tip: snapshot_tip,
+           ledger_state: final_ls,
+           praos_state: final_ps,
+           pool_distrs: final_pds,
+           replayed_vol_ledgers: vol_ledgers,
+           replayed_praos: praos_map
+         }}
+      end
+    end
+  end
+
+  defp bootstrap_fresh(store, config, opts) do
+    case config.snapshot_dir do
+      nil ->
+        case config.genesis_dir do
+          nil ->
+            bootstrap_from_opts_or_origin(store, config, opts)
+
+          genesis_dir when is_binary(genesis_dir) ->
+            if Keyword.has_key?(opts, :initial_ledger_state) do
+              bootstrap_from_opts_or_origin(store, config, opts)
+            else
+              with {:ok, gen} <-
+                     DevnetGenesis.load(genesis_dir,
+                       k: config.k,
+                       network_magic: config.network_magic
+                     ) do
+                rupd_offset =
+                  if config.network == :devnet,
+                    do: TonicNode.Config.default_rupd_offset(config.network, gen.clock),
+                    else: config.rupd_offset
+
+                next_cfg = %{
+                  config
+                  | clock: gen.clock,
+                    era_history: TonicNode.Config.build_era_history(gen.clock),
+                    rupd_offset: rupd_offset
+                }
+
+                gen_opts =
+                  opts
+                  |> Keyword.put(:initial_ledger_state, gen.ledger_state)
+                  |> Keyword.put(:initial_praos_state, gen.praos_state)
+                  |> Keyword.put(:initial_pool_distrs, gen.pool_distrs)
+                  |> Keyword.put(:initial_utxos, gen.utxos)
+
+                bootstrap_from_opts_or_origin(store, next_cfg, gen_opts)
+              end
+            end
+        end
+
+      snap_dir ->
+        Log.info("chain_db", "importing_snapshot", %{snapshot_dir: snap_dir})
+
+        net_params = network_state_params(config, config.clock)
+
+        with {:ok, import_stats} <-
+               Snapshot.import_snapshot(store, snap_dir,
+                 batch_size: 16_384,
+                 wipe: true,
+                 verify_meta: Keyword.get(opts, :verify_meta, true)
+               ),
+             {:ok, extracted} <-
+               SnapshotUtil.extract_praos_and_bounds(Path.join(snap_dir, "state")),
+             {:ok, clock} <- SlotClock.with_era_bounds(config.clock, extracted.era_bounds),
+             final_params = network_state_params(config, clock),
+             {:ok, loaded} <-
+               Ledger.SnapshotLoader.load(snap_dir,
+                 network_id: config.network_id,
+                 slots_per_epoch: final_params.slots_per_epoch || net_params.slots_per_epoch,
+                 active_slot_coeff: final_params.active_slot_coeff,
+                 max_lovelace_supply: final_params.max_lovelace_supply
+               ) do
+          ledger_state =
+            %{loaded.state | utxo: %{}}
+            |> sync_network_state_params(config, clock, false)
+
+          pool_distrs = SnapshotUtil.pool_distrs_from_ledger_state(ledger_state)
+          stripped_ls = %{ledger_state | utxo: %{}, snapshots: %{}}
+
+          imm_entry = %{
+            tip: import_stats.tip,
+            ledger_state: stripped_ls,
+            snapshots: ledger_state.snapshots,
+            praos_state: extracted.praos_state,
+            pool_distrs: pool_distrs
+          }
+
+          with :ok <-
+                 persist_checkpoint(
+                   store,
+                   ledger_state,
+                   import_stats.tip,
+                   extracted.praos_state,
+                   pool_distrs,
+                   true
+                 ),
+               :ok <-
+                 StoreAccess.put_extra_batch(
+                   store,
+                   [
+                     {@extra_era_bounds, :erlang.term_to_binary(extracted.era_bounds)},
+                     {@extra_snapshot_tip, :erlang.term_to_binary(import_stats.tip)}
+                     | imm_entry_extra_puts(imm_entry)
+                   ],
+                   sync: true
+                 )
+                 |> check_storage_write(:put_extra_batch, store.path) do
+            _ = File.write(Path.join(store.path, ".import_complete"), "ok\n")
+
+            Log.info("chain_db", "snapshot_imported", %{
+              tip_slot: import_stats.tip.slot,
+              tip_block_no: import_stats.tip.block_no,
+              epoch: import_stats.epoch,
+              utxo_count: import_stats.utxo_count
+            })
+
+            {:ok,
+             %{
+               clock: clock,
+               era_history: TonicNode.Config.build_era_history(clock),
+               tip: import_stats.tip,
+               snapshot_tip: import_stats.tip,
+               ledger_state: ledger_state,
+               praos_state: extracted.praos_state,
+               pool_distrs: pool_distrs,
+               imm_tip_entry: imm_entry
+             }}
+          end
+        end
+    end
+  end
+
+  defp bootstrap_from_opts_or_origin(store, config, opts) do
+    has_initial_opt? =
+      Keyword.has_key?(opts, :initial_ledger_state) or
+        Keyword.has_key?(opts, :initial_utxos) or
+        Keyword.has_key?(opts, :initial_tip) or
+        Keyword.get(opts, :allow_empty_origin, false) == true
+
+    if config.network in [:mainnet, :preprod, :preview] and not has_initial_opt? do
+      {:error, {:snapshot_required_for_public_network, config.network}}
+    else
+      do_bootstrap_from_opts_or_origin(store, config, opts)
+    end
+  end
+
+  defp do_bootstrap_from_opts_or_origin(store, config, opts) do
+    init_tip = Keyword.get(opts, :initial_tip, :origin)
+    init_utxos = Keyword.get(opts, :initial_utxos, %{})
+
+    init_ls =
+      Keyword.get_lazy(opts, :initial_ledger_state, fn ->
+        params = network_state_params(config, config.clock)
+
+        State.new(
+          network_id: config.network_id,
+          slots_per_epoch: params.slots_per_epoch,
+          active_slot_coeff: params.active_slot_coeff,
+          max_lovelace_supply: params.max_lovelace_supply
+        )
+      end)
+
+    init_ps = Keyword.get_lazy(opts, :initial_praos_state, &default_praos_state/0)
+    pool_distrs = Keyword.get_lazy(opts, :initial_pool_distrs, fn -> %{} end)
+
+    clean_ls = %{init_ls | utxo: %{}}
+    stripped_ls = %{clean_ls | snapshots: %{}}
+
+    imm_entry = %{
+      tip: init_tip,
+      ledger_state: stripped_ls,
+      snapshots: clean_ls.snapshots,
+      praos_state: init_ps,
+      pool_distrs: pool_distrs
+    }
+
+    with :ok <-
+           (if map_size(init_utxos) > 0 do
+              entries =
+                Enum.map(init_utxos, fn {tx_in, out} ->
+                  norm_out = ensure_address_raw(out)
+                  {StoreAccess.encode_tx_in_key(tx_in), MemPackTxOut.encode(norm_out)}
+                end)
+
+              LedgerStore.bulk_put_utxos(store, entries, sync: true)
+              |> check_storage_write(:bulk_put_utxos, store.path)
+            else
+              :ok
+            end),
+         :ok <-
+           LedgerStore.set_metadata(store, %{
+             tip: if(init_tip == :origin, do: nil, else: init_tip),
+             epoch: init_ls.epoch,
+             account: %{treasury: init_ls.treasury, reserves: init_ls.reserves}
+           })
+           |> check_storage_write(:set_metadata, store.path),
+         :ok <- persist_checkpoint(store, clean_ls, init_tip, init_ps, pool_distrs, true),
+         :ok <-
+           StoreAccess.put_extra_batch(
+             store,
+             [
+               {@extra_snapshot_tip, :erlang.term_to_binary(init_tip)}
+               | imm_entry_extra_puts(imm_entry)
+             ],
+             sync: true
+           )
+           |> check_storage_write(:put_extra_batch, store.path) do
+      {:ok,
+       %{
+         clock: config.clock,
+         era_history: config.era_history,
+         tip: init_tip,
+         snapshot_tip: init_tip,
+         ledger_state: clean_ls,
+         praos_state: init_ps,
+         pool_distrs: pool_distrs,
+         imm_tip_entry: imm_entry
+       }}
+    end
+  end
+
+  defp rebuild_chain_selection(
+         clock,
+         :origin,
+         praos_state,
+         _imm,
+         _vol,
+         _snap_tip,
+         _praos_by_hash,
+         _anchor_praos_state
+       ) do
+    ChainSelection.new(clock, :origin, praos_state)
+  end
+
+  defp rebuild_chain_selection(
+         clock,
+         tip,
+         praos_state,
+         imm,
+         vol,
+         snap_tip,
+         praos_by_hash,
+         anchor_praos_state
+       ) do
+    anchor = current_anchor_hash(imm, snap_tip)
+
+    case Volatile.chain_to_tip(vol, tip.hash, anchor) do
+      {:ok, []} ->
+        ChainSelection.new(clock, tip, praos_state)
+
+      {:ok, vol_infos} ->
+        start_ps = anchor_praos_state || Map.get(praos_by_hash, anchor)
+
+        {rev_entries, _} =
+          Enum.reduce(vol_infos, {[], start_ps}, fn info, {acc, cur_ps} ->
+            hdr =
+              case Volatile.get_block(vol, info.hash) do
+                {:ok, bytes, _} ->
+                  case Consensus.decode_block_header(bytes) do
+                    {:ok, decoded_hdr, _} -> decoded_hdr
+                    _ -> nil
+                  end
+
+                _ ->
+                  nil
+              end
+
+            cached_ps = Map.get(praos_by_hash, info.hash)
+
+            entry_ps =
+              cond do
+                cached_ps != nil and praos_matches_tip?(cached_ps, info) ->
+                  cached_ps
+
+                cur_ps != nil and hdr != nil ->
+                  step_praos_state(cur_ps, hdr, clock)
+
+                true ->
+                  nil
+              end
+
+            entry_tip =
+              case hdr do
+                nil ->
+                  %{slot: info.slot, block_no: info.block_no, hash: info.hash}
+
+                decoded_hdr ->
+                  {_hot, seq_no, _c0, _sig} = decoded_hdr.body.operational_cert
+                  {vrf_out, _proof} = decoded_hdr.body.vrf_result
+
+                  %{
+                    slot: info.slot,
+                    block_no: info.block_no,
+                    hash: info.hash,
+                    issuer_vkey: decoded_hdr.body.issuer_vkey,
+                    ocert_seq_no: seq_no,
+                    vrf_output: vrf_out
+                  }
+              end
+
+            {[%{tip: entry_tip, praos_state: entry_ps} | acc], entry_ps}
+          end)
+
+        history_entries = Enum.take(rev_entries, clock.security_param)
+        anchor_ps = start_ps
+
+        anchor_entry =
+          case anchor do
+            :origin ->
+              %{tip: :origin, praos_state: anchor_ps}
+
+            h when snap_tip != :origin and snap_tip.hash == h ->
+              %{tip: snap_tip, praos_state: anchor_ps}
+
+            h ->
+              {anchor_slot, anchor_bno} = resolve_imm_anchor_coords(imm, h)
+              %{tip: %{slot: anchor_slot, block_no: anchor_bno, hash: h}, praos_state: anchor_ps}
+          end
+
+        history = history_entries ++ [anchor_entry]
+
+        hashes =
+          MapSet.new(history, fn e -> if(e.tip == :origin, do: :origin, else: e.tip.hash) end)
+
+        head_entry = hd(history)
+
+        %ChainSelection{
+          clock: clock,
+          tip: head_entry.tip,
+          praos_state: head_entry.praos_state,
+          history: history,
+          history_hashes: hashes
+        }
+
+      _ ->
+        ChainSelection.new(clock, tip, praos_state)
+    end
+  end
+
+  defp do_add_block(raw_wrapped, opts, state) do
+    validate_hdr? = Keyword.get(opts, :validate_header, state.config.validate_headers)
+
+    with {:ok, decoded_wrap} <- Point.decode_wrapped_block(raw_wrapped) do
+      hash = decoded_wrap.hash
+
+      if point_known?(state, decoded_wrap.slot, hash) do
+        {:ok, :duplicate, state}
+      else
+        with {:ok, consensus_hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
+             {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped) do
+          vol_meta = %{
+            slot: decoded_wrap.slot,
+            block_no: decoded_wrap.block_no,
+            hash: hash,
+            prev_hash: decoded_wrap.prev_hash || <<0::256>>,
+            bytes: raw_wrapped
+          }
+
+          expected_prev = if state.tip == :origin, do: nil, else: state.tip.hash
+
+          cond do
+            decoded_wrap.prev_hash == expected_prev ->
+              forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
+
+              with {:ok, :adopted, next_state} <-
+                     apply_forward_block(
+                       decoded_wrap,
+                       consensus_hdr,
+                       body_parts,
+                       bbody_decoded,
+                       forward_opts,
+                       state
+                     ),
+                   {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+                {:ok, :adopted, final_state}
+              end
+
+            true ->
+              with :ok <- check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
+                   :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
+                   {:ok, vol2, _info} <-
+                     Volatile.put_block(state.vol, vol_meta)
+                     |> check_storage_write(:volatile_put_block, state.vol.dir) do
+                state_with_vol = %{state | vol: vol2}
+
+                if in_volatile_or_history?(state_with_vol, decoded_wrap.prev_hash) do
+                  leaf_hash = best_fork_descendant(state_with_vol.vol, hash)
+
+                  case maybe_switch_fork(leaf_hash, opts, state_with_vol) do
+                    {:ok, :switched_fork, next_state} ->
+                      with {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+                        {:ok, :switched_fork, final_state}
+                      end
+
+                    other ->
+                      other
+                  end
+                else
+                  {:ok, :stored_non_extending, state_with_vol}
+                end
+              end
+          end
+        end
+      end
+    end
+  rescue
+    e ->
+      {:error, {:unexpected_block_error, Exception.message(e)}}
+  end
+
+  defp best_fork_descendant(vol, root_hash) do
+    find_best_leaf(vol, root_hash) |> elem(1)
+  end
+
+  defp find_best_leaf(vol, hash) do
+    case Volatile.successors(vol, hash) do
+      [] ->
+        case Volatile.get_info(vol, hash) do
+          {:ok, info} -> {{info.block_no, info.slot}, hash}
+          :not_found -> {{0, 0}, hash}
+        end
+
+      children ->
+        Enum.map(children, fn c -> find_best_leaf(vol, c.hash) end)
+        |> Enum.max_by(&elem(&1, 0))
+    end
+  end
+
+  defp adopt_stored_successors(state, opts) do
+    parent_hash = if state.tip == :origin, do: <<0::256>>, else: state.tip.hash
+    parent_slot = if state.tip == :origin, do: :origin, else: state.tip.slot
+
+    case collect_reachable_paths(state.vol, parent_hash, parent_slot) do
+      [] ->
+        {:ok, state}
+
+      paths ->
+        sorted_paths = sort_descendant_paths(paths, state.vol, state.clock)
+
+        Enum.reduce_while(sorted_paths, {:ok, state}, fn path, {:ok, cur_state} ->
+          leaf = List.last(path)
+
+          if cur_state.tip == state.tip do
+            case apply_path_forward(path, opts, cur_state) do
+              {:ok, _status, next_state} ->
+                {:cont, {:ok, next_state}}
+
+              {:error, {:storage_write_failed, _op, _reason} = err} ->
+                {:halt, {:error, err}}
+
+              {:error, {:storage_inconsistent, _} = err} ->
+                {:halt, {:error, err}}
+            end
+          else
+            case maybe_switch_fork(leaf.hash, opts, cur_state) do
+              {:ok, :switched_fork, switched_state} ->
+                {:cont, {:ok, switched_state}}
+
+              {:ok, _, kept_state} ->
+                {:cont, {:ok, kept_state}}
+
+              {:error, {:storage_write_failed, _op, _reason} = err} ->
+                {:halt, {:error, err}}
+
+              {:error, {:storage_inconsistent, _} = err} ->
+                {:halt, {:error, err}}
+
+              _ ->
+                {:cont, {:ok, cur_state}}
+            end
+          end
+        end)
+    end
+  end
+
+  defp collect_reachable_paths(vol, parent_hash, parent_slot) do
+    children =
+      Volatile.successors(vol, parent_hash)
+      |> Enum.filter(fn c -> parent_slot == :origin or c.slot > parent_slot end)
+
+    Enum.flat_map(children, fn c ->
+      case collect_reachable_paths(vol, c.hash, c.slot) do
+        [] -> [[c]]
+        subpaths -> Enum.map(subpaths, fn path -> [c | path] end)
+      end
+    end)
+  end
+
+  defp sort_descendant_paths([single], _vol, _clock), do: [single]
+
+  defp sort_descendant_paths(paths, vol, clock) do
+    cands =
+      Map.new(paths, fn path ->
+        leaf = List.last(path)
+        {leaf.hash, leaf_selection_candidate(vol, leaf)}
+      end)
+
+    Enum.sort(paths, fn p1, p2 ->
+      l1 = List.last(p1)
+      l2 = List.last(p2)
+      c1 = Map.fetch!(cands, l1.hash)
+      c2 = Map.fetch!(cands, l2.hash)
+
+      cond do
+        ChainSelection.prefer_candidate?(c2, c1, clock) -> true
+        ChainSelection.prefer_candidate?(c1, c2, clock) -> false
+        true -> {l1.block_no, -l1.slot, l1.hash} >= {l2.block_no, -l2.slot, l2.hash}
+      end
+    end)
+  end
+
+  defp leaf_selection_candidate(vol, info) do
+    base = %{slot: info.slot, block_no: info.block_no, hash: info.hash}
+
+    with {:ok, raw_wrapped, _} <- Volatile.get_block(vol, info.hash),
+         {:ok, hdr, _} <- Consensus.decode_block_header(raw_wrapped) do
+      {_hot_vk, seq_no, _c0, _sig} = hdr.body.operational_cert
+      {vrf_output, _proof} = hdr.body.vrf_result
+
+      Map.merge(base, %{
+        issuer_vkey: hdr.body.issuer_vkey,
+        ocert_seq_no: seq_no,
+        vrf_output: vrf_output
+      })
+    else
+      _ -> base
+    end
+  end
+
+  defp apply_path_forward(path, opts, state) do
+    path
+    |> Enum.reduce_while({:ok, :unchanged, state}, fn info, {:ok, status, cur_state} ->
+      with {:ok, raw_wrapped, _} <- Volatile.get_block(cur_state.vol, info.hash),
+           {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
+           {:ok, hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
+           {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
+           {:ok, :adopted, next_state} <-
+             apply_forward_block(dw, hdr, body_parts, bbody, opts, cur_state) do
+        {:cont, {:ok, :adopted, next_state}}
+      else
+        {:error, {:storage_write_failed, _op, _reason} = err} ->
+          {:halt, {:error, err}}
+
+        {:error, {:storage_inconsistent, _} = err} ->
+          {:halt, {:error, err}}
+
+        _ ->
+          {:halt, {:ok, status, cur_state}}
+      end
+    end)
+  end
+
+  defp apply_forward_block(decoded_wrap, consensus_hdr, body_parts, bbody_decoded, opts, state) do
+    validate_hdr? = Keyword.get(opts, :validate_header, state.config.validate_headers)
+    slot = decoded_wrap.slot
+    block_no = decoded_wrap.block_no
+    hash = decoded_wrap.hash
+
+    with :ok <- check_forward_slot_bound(validate_hdr?, state.clock, slot, opts),
+         :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
+         slot_epoch = SlotClock.slot_to_epoch(state.clock, slot),
+         {st1, pool_distrs1} =
+           advance_epochs_and_distrs(state.ledger_state, state.pool_distrs, slot_epoch),
+         st2 = maybe_compute_rupd(st1, state.clock, slot, state.config.rupd_offset),
+         {:ok, chain2} <-
+           validate_and_step_chain(
+             state.chain,
+             consensus_hdr,
+             body_parts,
+             st2.pparams,
+             pool_distrs1,
+             validate_hdr?,
+             opts
+           ),
+         {:ok, clean_ledger, utxo_deletes, utxo_inserts, tip_undo} <-
+           apply_or_reuse_bbody(bbody_decoded, st2, slot, state, opts) do
+      new_tip = %{slot: slot, block_no: block_no, hash: hash}
+      epoch_changed? = clean_ledger.epoch != state.ledger_state.epoch
+
+      checkpoint? =
+        epoch_changed? or
+          Keyword.get(opts, :checkpoint, false) or
+          state.blocks_since_ckpt + 1 >= state.checkpoint_interval
+
+      extra_puts =
+        [{@extra_praos_state, :erlang.term_to_binary(chain2.praos_state)}]
+        |> maybe_prepend_checkpoint_puts(checkpoint?, clean_ledger, new_tip, chain2.praos_state)
+        |> maybe_prepend_epoch_puts(epoch_changed?, clean_ledger.snapshots, pool_distrs1)
+
+      all_vol_ledgers =
+        Map.put(state.volatile_ledgers, hash, %{
+          tip: new_tip,
+          ledger_state: clean_ledger,
+          praos_state: chain2.praos_state,
+          pool_distrs: pool_distrs1
+        })
+
+      promote_mode = Keyword.get(opts, :promote_immutable, true)
+      imm_persist = imm_persist_opts(state)
+
+      with {:ok, vol_after_put} <- maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta)),
+           state = %{state | vol: vol_after_put},
+           :ok <-
+             LedgerStore.apply_block(
+               state.store,
+               new_tip,
+               %{
+                 utxo_deletes: utxo_deletes,
+                 utxo_inserts: utxo_inserts,
+                 extra_puts: extra_puts,
+                 epoch: clean_ls_epoch(clean_ledger)
+               },
+               sync: Keyword.get(opts, :sync, false)
+             )
+             |> check_storage_write(:apply_block, state.store.path),
+           {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep} <-
+             (if promote_mode == true do
+                maybe_promote_immutable(
+                  state.vol,
+                  state.imm,
+                  state.imm_by_slot,
+                  state.imm_by_hash,
+                  new_tip.hash,
+                  state.snapshot_tip,
+                  state.config.k,
+                  state.store,
+                  all_vol_ledgers,
+                  state.imm_tip_entry,
+                  state.clock,
+                  state.era_history,
+                  state.config,
+                  imm_persist
+                )
+              else
+                {:ok, state.vol, state.imm, state.imm_tip_entry, state.imm_blocks_since_persist,
+                 state.imm_persisted_epoch}
+              end) do
+        pruned_vol_ledgers = Map.take(all_vol_ledgers, MapSet.to_list(chain2.history_hashes))
+        pruned_pds = prune_pool_distrs(pool_distrs1, clean_ledger.epoch)
+
+        next_state = %{
+          state
+          | vol: vol3,
+            imm: imm2,
+            chain: chain2,
+            tip: new_tip,
+            imm_tip_entry: next_imm_tip_entry,
+            imm_blocks_since_persist: next_imm_since,
+            imm_persisted_epoch: next_imm_ep,
+            ledger_state: clean_ledger,
+            pool_distrs: pruned_pds,
+            volatile_ledgers: pruned_vol_ledgers,
+            tip_utxo_undo: tip_undo,
+            forge_ctx_cache: %{},
+            blocks_since_ckpt: if(checkpoint?, do: 0, else: state.blocks_since_ckpt + 1)
+        }
+
+        Metrics.inc_counter(state.metrics, :tonic_blocks_applied_total, 1)
+        Metrics.inc_counter(state.metrics, :tonic_txs_applied_total, length(bbody_decoded.txs))
+        update_tip_metrics(next_state)
+        broadcast_chain_update(next_state)
+        if Keyword.get(opts, :sync_mempool, true), do: do_sync_mempool(next_state)
+        if promote_mode == :async, do: send(self(), :promote_immutable)
+        {:ok, :adopted, next_state}
+      end
+    end
+  end
+
+  defp apply_or_reuse_bbody(bbody_decoded, st2, slot, state, opts) do
+    case Keyword.get(opts, :prevalidated) do
+      %{
+        header_hash: hdr_hash,
+        base_tip: base_tip,
+        base_epoch: base_epoch,
+        next_ledger: next_ledger,
+        initial_fetched: initial_fetched,
+        final_utxo: final_utxo
+      }
+      when hdr_hash == bbody_decoded.header_hash and base_tip == state.tip and
+             base_epoch == st2.epoch ->
+        {utxo_deletes, utxo_inserts} = compute_utxo_delta(initial_fetched, final_utxo)
+        undo = compute_utxo_undo(initial_fetched, final_utxo, hdr_hash)
+        {:ok, %{next_ledger | utxo: %{}, snapshots: st2.snapshots}, utxo_deletes, utxo_inserts, undo}
+
+      _ ->
+        fetched_utxos = fetch_needed_utxos(state.store, bbody_decoded.txs)
+
+        ctx =
+          build_block_ctx(slot, state.tip, st2.epoch, state.config.network_id, state.era_history)
+
+        with {:ok, next_ledger} <-
+               Bbody.apply_block(bbody_decoded, %{st2 | utxo: fetched_utxos}, ctx) do
+          {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
+          undo = compute_utxo_undo(fetched_utxos, next_ledger.utxo, bbody_decoded.header_hash)
+          {:ok, %{next_ledger | utxo: %{}}, utxo_deletes, utxo_inserts, undo}
+        end
+    end
+  end
+
+  defp compute_utxo_undo(initial_utxos, final_utxo, tip_hash) do
+    spent = Map.drop(initial_utxos, Map.keys(final_utxo))
+
+    created =
+      final_utxo
+      |> Map.keys()
+      |> Enum.reject(&Map.has_key?(initial_utxos, &1))
+      |> MapSet.new()
+
+    %{tip_hash: tip_hash, spent: spent, created: created}
+  end
+
+  defp maybe_put_volatile(vol, nil), do: {:ok, vol}
+
+  defp maybe_put_volatile(vol, vol_meta) do
+    case Volatile.put_block(vol, vol_meta) |> check_storage_write(:volatile_put_block, vol.dir) do
+      {:ok, vol2, _info} -> {:ok, vol2}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp clean_ls_epoch(%{epoch: ep}), do: ep
+
+  defp maybe_switch_fork(cand_tip_hash, opts, state) do
+    case build_fork_candidate(state.vol, state.chain.history_hashes, cand_tip_hash, []) do
+      {:ok, intersection_hash, branch_infos} ->
+        branch_blocks =
+          Enum.map(branch_infos, fn info ->
+            {:ok, bytes, _} = Volatile.get_block(state.vol, info.hash)
+            {:ok, hdr, _} = Consensus.decode_block_header(bytes)
+            {bytes, hdr}
+          end)
+
+        cand_headers = Enum.map(branch_blocks, &elem(&1, 1))
+
+        validate_hdr? = Keyword.get(opts, :validate_header, state.config.validate_headers)
+
+        fork_decision =
+          if validate_hdr? do
+            val_opts = [
+              clock: state.clock,
+              now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
+              ledger_view: ledger_view_from_pp(state.ledger_state.pparams),
+              max_major_pv: state.clock.max_major_pv
+            ]
+
+            case ChainSelection.switch_fork(
+                   state.chain,
+                   intersection_hash,
+                   cand_headers,
+                   state.pool_distrs,
+                   val_opts
+                 ) do
+              {:ok, :switched, _next_chain} ->
+                {:switch, branch_blocks}
+
+              {:ok, :kept, _next_chain} ->
+                :keep
+
+              {:ok, :switched_prefix, next_chain, reason} ->
+                Log.warning("chain_db", "fork_prefix_selected", %{
+                  intersection: inspect(intersection_hash),
+                  tip_hash: Base.encode16(next_chain.tip.hash, case: :lower),
+                  reason: inspect(reason)
+                })
+
+                prefix_blocks = take_blocks_through_hash(branch_blocks, next_chain.tip.hash)
+
+                if prefix_blocks == [] do
+                  :keep
+                else
+                  {:switch, prefix_blocks}
+                end
+
+              {:error, reason} ->
+                Log.warning("chain_db", "fork_switch_rejected", %{
+                  intersection: inspect(intersection_hash),
+                  reason: inspect(reason)
+                })
+
+                :keep
+            end
+          else
+            cand_last = List.last(branch_infos)
+            ours = %{slot: state.tip.slot, block_no: state.tip.block_no, hash: state.tip.hash}
+            cand = %{slot: cand_last.slot, block_no: cand_last.block_no, hash: cand_last.hash}
+
+            if ChainSelection.prefer_candidate?(ours, cand, state.clock) do
+              {:switch, branch_blocks}
+            else
+              :keep
+            end
+          end
+
+        case fork_decision do
+          {:switch, selected_blocks} ->
+            execute_fork_switch(intersection_hash, selected_blocks, opts, state)
+
+          :keep ->
+            {:ok, :kept_fork, state}
+        end
+
+      :not_found ->
+        {:ok, :stored_non_extending, state}
+    end
+  end
+
+  defp execute_fork_switch(intersection_hash, branch_blocks, opts, state) do
+    old_tip = state.tip
+    anchor = current_anchor_hash(state.imm, state.snapshot_tip)
+
+    with {:ok, old_branch} <- Volatile.chain_to_tip(state.vol, old_tip.hash, anchor),
+         {:ok, rollback_tip, replay_blocks, restored_ls, restored_ps, restored_pd} <-
+           prepare_fork_base(state, intersection_hash, branch_blocks) do
+      vl_praos = Map.new(state.volatile_ledgers, fn {k, v} -> {k, v.praos_state} end)
+
+      restored_chain =
+        rebuild_chain_selection(
+          state.clock,
+          rollback_tip,
+          restored_ps,
+          state.imm,
+          state.vol,
+          state.snapshot_tip,
+          vl_praos,
+          imm_anchor_praos(state.imm_tip_entry, state.imm, state.snapshot_tip)
+        )
+
+      rolled_state = %{
+        state
+        | tip: rollback_tip,
+          chain: restored_chain,
+          ledger_state: %{restored_ls | utxo: %{}},
+          pool_distrs: restored_pd,
+          tip_utxo_undo: nil,
+          forge_ctx_cache: %{},
+          blocks_since_ckpt: 0
+      }
+
+      last_idx = length(replay_blocks) - 1
+      branch_hashes = MapSet.new(branch_blocks, fn {_, h} -> Consensus.header_hash(h) end)
+
+      replay_res =
+        replay_blocks
+        |> Enum.with_index()
+        |> Enum.reduce_while({:ok, rolled_state}, fn {{raw_wrapped, hdr}, idx}, {:ok, acc} ->
+          step_opts =
+            opts
+            |> Keyword.put(:checkpoint, idx == last_idx)
+            |> Keyword.put(:promote_immutable, false)
+            |> Keyword.put(:sync_mempool, false)
+
+          with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
+               {:ok, _hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
+               {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
+               {:ok, :adopted, next_acc} <-
+                 apply_forward_block(dw, hdr, body_parts, bbody, step_opts, acc) do
+            {:cont, {:ok, next_acc}}
+          else
+            {:error, {:storage_write_failed, _op, _reason} = err} ->
+              {:halt, {:fatal_error, err}}
+
+            {:error, {:storage_inconsistent, _} = err} ->
+              {:halt, {:fatal_error, err}}
+
+            {:error, reason} ->
+              {:halt, {:partial_error, acc, reason}}
+          end
+        end)
+
+      final_res =
+        case replay_res do
+          {:ok, switched_state} ->
+            {:ok, switched_state}
+
+          {:fatal_error, err} ->
+            err
+
+          {:partial_error, partial_acc, reason} ->
+            if partial_acc.tip != rollback_tip and partial_acc.tip != :origin and
+                 MapSet.member?(branch_hashes, partial_acc.tip.hash) and
+                 ChainSelection.prefer_candidate?(state.chain.tip, partial_acc.chain.tip, state.clock) do
+              Log.warning("chain_db", "fork_partial_prefix_adopted", %{
+                tip_hash: Base.encode16(partial_acc.tip.hash, case: :lower),
+                reason: inspect(reason)
+              })
+
+              case persist_checkpoint(
+                     partial_acc.store,
+                     partial_acc.ledger_state,
+                     partial_acc.tip,
+                     partial_acc.chain.praos_state,
+                     partial_acc.pool_distrs,
+                     true
+                   ) do
+                :ok -> {:ok, partial_acc}
+                {:error, ckpt_err} -> {:error, ckpt_err}
+              end
+            else
+              {:error, reason}
+            end
+        end
+
+      case final_res do
+        {:ok, switched_state} ->
+          imm_persist = imm_persist_opts(switched_state)
+
+          with {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep} <-
+                 maybe_promote_immutable(
+                   switched_state.vol,
+                   switched_state.imm,
+                   switched_state.imm_by_slot,
+                   switched_state.imm_by_hash,
+                   switched_state.tip.hash,
+                   switched_state.snapshot_tip,
+                   switched_state.config.k,
+                   switched_state.store,
+                   switched_state.volatile_ledgers,
+                   switched_state.imm_tip_entry,
+                   switched_state.clock,
+                   switched_state.era_history,
+                   switched_state.config,
+                   imm_persist
+                 ) do
+            pruned_vl =
+              Map.take(
+                switched_state.volatile_ledgers,
+                MapSet.to_list(switched_state.chain.history_hashes)
+              )
+
+            final_switched = %{
+              switched_state
+              | vol: vol3,
+                imm: imm2,
+                imm_tip_entry: next_imm_tip_entry,
+                imm_blocks_since_persist: next_imm_since,
+                imm_persisted_epoch: next_imm_ep,
+                volatile_ledgers: pruned_vl
+            }
+
+            rolled_back_count = length(drop_through_hash(old_branch, intersection_hash))
+            do_sync_mempool(final_switched)
+            Metrics.inc_counter(state.metrics, :tonic_blocks_rolled_back_total, rolled_back_count)
+            {:ok, :switched_fork, final_switched}
+          end
+
+        {:error, {:storage_write_failed, _op, _reason} = err} ->
+          {:error, err}
+
+        {:error, {:storage_inconsistent, _reason} = err} ->
+          {:error, err}
+
+        {:error, reason} ->
+          Log.warning("chain_db", "fork_invalid_reverted", %{reason: inspect(reason)})
+
+          case restore_old_branch_after_failed_fork(state, rollback_tip, old_tip, rolled_state) do
+            :ok -> {:ok, :fork_invalid_reverted, state}
+            {:error, {:storage_write_failed, _op, _reason} = err} -> {:error, err}
+            {:error, err_reason} -> {:error, {:storage_inconsistent, err_reason}}
+          end
+      end
+    else
+      {:error, {:storage_write_failed, _op, _reason} = err} ->
+        {:error, err}
+
+      {:error, {:storage_inconsistent, _reason} = err} ->
+        {:error, err}
+
+      {:error, reason} ->
+        Log.warning("chain_db", "fork_rollback_unavailable", %{reason: inspect(reason)})
+        {:ok, :fork_rollback_unavailable, state}
+
+      other ->
+        Log.warning("chain_db", "fork_rollback_unavailable", %{reason: inspect(other)})
+        {:ok, :fork_rollback_unavailable, state}
+    end
+  end
+
+  defp drop_through_hash(old_branch, :origin), do: old_branch
+
+  defp drop_through_hash(old_branch, intersection_hash) do
+    case Enum.find_index(old_branch, &(&1.hash == intersection_hash)) do
+      nil -> old_branch
+      idx -> Enum.drop(old_branch, idx + 1)
+    end
+  end
+
+  defp prepare_fork_base(state, intersection_hash, branch_blocks) do
+    case Map.fetch(state.volatile_ledgers, intersection_hash) do
+      {:ok, entry} ->
+        with {:ok, rollback_tip} <- rollback_store_to(state.store, intersection_hash) do
+          {:ok, rollback_tip, branch_blocks, entry.ledger_state, entry.praos_state,
+           entry.pool_distrs}
+        end
+
+      :error ->
+        with {:ok, target_tip} <- resolve_tip_for_hash(state, intersection_hash),
+             {:ok, base_tip, replay_pairs, restored_ls, restored_ps, restored_pd} <-
+               plan_checkpoint_or_imm_base(state, target_tip, branch_blocks) do
+          case rollback_store_to(state.store, tip_hash_or_origin(base_tip)) do
+            {:ok, ^base_tip} ->
+              {:ok, base_tip, replay_pairs, restored_ls, restored_ps, restored_pd}
+
+            {:ok, unexpected_tip} ->
+              case restore_to_old_tip_fallback(state, unexpected_tip) do
+                :ok -> {:error, {:rollback_tip_mismatch, base_tip, unexpected_tip}}
+                {:error, _} = err -> err
+              end
+
+            {:error, reason} ->
+              case LedgerStore.tip(state.store) do
+                {:ok, cur_store_tip} when cur_store_tip == state.tip ->
+                  {:error, reason}
+
+                {:ok, cur_store_tip} ->
+                  case restore_to_old_tip_fallback(state, cur_store_tip) do
+                    :ok -> {:error, reason}
+                    {:error, _} = err -> err
+                  end
+
+                _ ->
+                  {:error, {:storage_inconsistent, reason}}
+              end
+          end
+        end
+    end
+  end
+
+  defp plan_checkpoint_or_imm_base(state, target_tip, branch_blocks) do
+    case try_checkpoint_prefix(state, target_tip, branch_blocks) do
+      {:ok, _, _, _, _, _} = ok -> ok
+      _ -> fallback_to_imm_entry(state, target_tip, branch_blocks)
+    end
+  end
+
+  defp try_checkpoint_prefix(state, target_tip, branch_blocks) do
+    with {:ok, restored_ls_bin} <- StoreAccess.get_extra(state.store, @extra_ledger_state) do
+      restored_ls =
+        restored_ls_bin
+        |> :erlang.binary_to_term()
+        |> attach_snapshots(state.store)
+        |> sync_network_state_params(state.config, state.clock, true)
+
+      restored_pd =
+        case StoreAccess.get_extra(state.store, @extra_pool_distrs) do
+          {:ok, bin} -> :erlang.binary_to_term(bin)
+          _ -> SnapshotUtil.pool_distrs_from_ledger_state(restored_ls)
+        end
+
+      ckpt_tip =
+        case StoreAccess.get_extra(state.store, @extra_ledger_state_tip) do
+          {:ok, bin} -> :erlang.binary_to_term(bin)
+          _ -> target_tip
+        end
+
+      ckpt_ps_decoded =
+        case StoreAccess.get_extra(state.store, @extra_ckpt_praos_state) do
+          {:ok, bin} ->
+            bin |> :erlang.binary_to_term() |> decode_ckpt_praos()
+
+          _ ->
+            case StoreAccess.get_extra(state.store, @extra_praos_state) do
+              {:ok, bin} -> bin |> :erlang.binary_to_term() |> decode_ckpt_praos()
+              _ -> nil
+            end
+        end
+
+      cond do
+        ckpt_ps_decoded == nil or not ckpt_praos_matches_tip?(ckpt_ps_decoded, ckpt_tip) ->
+          {:error, :praos_checkpoint_mismatch}
+
+        ckpt_tip == target_tip ->
+          {:ok, target_tip, branch_blocks, restored_ls, unwrap_ckpt_praos(ckpt_ps_decoded),
+           restored_pd}
+
+        true ->
+          with {:ok, prefix_raws} <-
+                 collect_blocks_between(
+                   state.imm,
+                   state.vol,
+                   state.imm_by_slot,
+                   state.imm_by_hash,
+                   state.snapshot_tip,
+                   ckpt_tip,
+                   target_tip
+                 ) do
+            prefix_pairs =
+              Enum.map(prefix_raws, fn raw ->
+                {:ok, hdr, _} = Consensus.decode_block_header(raw)
+                {raw, hdr}
+              end)
+
+            {:ok, ckpt_tip, prefix_pairs ++ branch_blocks, restored_ls,
+             unwrap_ckpt_praos(ckpt_ps_decoded), restored_pd}
+          end
+      end
+    end
+  end
+
+  defp fallback_to_imm_entry(state, target_tip, branch_blocks) do
+    with %{
+           tip: imm_tip,
+           ledger_state: imm_ls,
+           snapshots: imm_snaps,
+           praos_state: imm_ps,
+           pool_distrs: imm_pds
+         } <-
+           state.imm_tip_entry,
+         true <- imm_ps != nil and praos_matches_tip?(imm_ps, imm_tip) do
+      full_imm_ls = %{imm_ls | utxo: %{}, snapshots: imm_snaps}
+
+      if imm_tip == target_tip do
+        {:ok, target_tip, branch_blocks, full_imm_ls, imm_ps, imm_pds}
+      else
+        with {:ok, prefix_raws} <-
+               collect_blocks_between(
+                 state.imm,
+                 state.vol,
+                 state.imm_by_slot,
+                 state.imm_by_hash,
+                 state.snapshot_tip,
+                 imm_tip,
+                 target_tip
+               ) do
+          prefix_pairs =
+            Enum.map(prefix_raws, fn raw ->
+              {:ok, hdr, _} = Consensus.decode_block_header(raw)
+              {raw, hdr}
+            end)
+
+          {:ok, imm_tip, prefix_pairs ++ branch_blocks, full_imm_ls, imm_ps, imm_pds}
+        end
+      end
+    else
+      _ -> {:error, :imm_fallback_unavailable}
+    end
+  end
+
+  defp restore_to_old_tip_fallback(state, from_tip) do
+    base_res =
+      case Map.fetch(state.volatile_ledgers, tip_map_key(from_tip)) do
+        {:ok, entry} ->
+          {:ok, from_tip, [], entry.ledger_state, entry.praos_state, entry.pool_distrs}
+
+        :error ->
+          plan_checkpoint_or_imm_base(state, from_tip, [])
+      end
+
+    with {:ok, base_tip, prefix_pairs, restored_ls, restored_ps, restored_pd} <- base_res,
+         {:ok, ^base_tip} <- rollback_store_to(state.store, tip_hash_or_origin(base_tip)),
+         {:ok, tail_raws} <-
+           collect_blocks_between(
+             state.imm,
+             state.vol,
+             state.imm_by_slot,
+             state.imm_by_hash,
+             state.snapshot_tip,
+             from_tip,
+             state.tip
+           ) do
+      vl_praos = Map.new(state.volatile_ledgers, fn {k, v} -> {k, v.praos_state} end)
+
+      restored_chain =
+        rebuild_chain_selection(
+          state.clock,
+          base_tip,
+          restored_ps,
+          state.imm,
+          state.vol,
+          state.snapshot_tip,
+          vl_praos,
+          imm_anchor_praos(state.imm_tip_entry, state.imm, state.snapshot_tip)
+        )
+
+      rolled = %{
+        state
+        | tip: base_tip,
+          chain: restored_chain,
+          ledger_state: %{restored_ls | utxo: %{}},
+          pool_distrs: restored_pd,
+          forge_ctx_cache: %{},
+          blocks_since_ckpt: 0
+      }
+
+      all_raws = Enum.map(prefix_pairs, &elem(&1, 0)) ++ tail_raws
+      last_idx = length(all_raws) - 1
+
+      res =
+        all_raws
+        |> Enum.with_index()
+        |> Enum.reduce_while({:ok, rolled}, fn {raw_wrapped, idx}, {:ok, acc} ->
+          step_opts = [
+            validate_header: false,
+            checkpoint: idx == last_idx,
+            promote_immutable: false,
+            sync_mempool: false,
+            sync: idx == last_idx
+          ]
+
+          with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
+               {:ok, hdr, _} <- Consensus.decode_block_header(raw_wrapped),
+               {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
+               {:ok, :adopted, next_acc} <- apply_forward_block(dw, hdr, %{}, bbody, step_opts, acc) do
+            {:cont, {:ok, next_acc}}
+          else
+            {:error, reason} -> {:halt, {:error, reason}}
+          end
+        end)
+
+      case res do
+        {:ok, _final} -> :ok
+        {:error, reason} -> {:error, {:storage_inconsistent, reason}}
+      end
+    else
+      {:error, {:storage_write_failed, _op, _reason} = err} -> err
+      {:error, {:storage_inconsistent, _} = err} -> err
+      {:error, reason} -> {:error, {:storage_inconsistent, reason}}
+      other -> {:error, {:storage_inconsistent, other}}
+    end
+  end
+
+  defp resolve_tip_for_hash(_state, :origin), do: {:ok, :origin}
+
+  defp resolve_tip_for_hash(state, hash) when is_binary(hash) do
+    cond do
+      state.snapshot_tip != :origin and state.snapshot_tip.hash == hash ->
+        {:ok, state.snapshot_tip}
+
+      true ->
+        case Volatile.get_info(state.vol, hash) do
+          {:ok, info} ->
+            {:ok, %{slot: info.slot, block_no: info.block_no, hash: info.hash}}
+
+          :not_found ->
+            case :ets.lookup(state.imm_by_hash, hash) do
+              [{^hash, slot, bno}] -> {:ok, %{slot: slot, block_no: bno, hash: hash}}
+              _ -> {:error, :target_not_found}
+            end
+        end
+    end
+  end
+
+  defp take_blocks_through_hash(blocks, target_hash) do
+    Enum.reduce_while(blocks, [], fn {_bytes, hdr} = pair, acc ->
+      if Consensus.header_hash(hdr) == target_hash do
+        {:halt, Enum.reverse([pair | acc])}
+      else
+        {:cont, [pair | acc]}
+      end
+    end)
+  end
+
+  defp restore_old_branch_after_failed_fork(state, rollback_tip, old_tip, rolled_state) do
+    with {:ok, ^rollback_tip} <- rollback_store_to(state.store, tip_hash_or_origin(rollback_tip)),
+         {:ok, restore_raws} <-
+           (if rollback_tip == old_tip do
+              {:ok, []}
+            else
+              collect_blocks_between(
+                state.imm,
+                state.vol,
+                state.imm_by_slot,
+                state.imm_by_hash,
+                state.snapshot_tip,
+                rollback_tip,
+                old_tip
+              )
+            end) do
+      last_idx = length(restore_raws) - 1
+
+      res =
+        restore_raws
+        |> Enum.with_index()
+        |> Enum.reduce_while({:ok, rolled_state}, fn {raw_wrapped, idx}, {:ok, acc} ->
+          step_opts = [
+            validate_header: false,
+            checkpoint: idx == last_idx,
+            promote_immutable: false,
+            sync_mempool: false,
+            sync: idx == last_idx
+          ]
+
+          with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
+               {:ok, hdr, _} <- Consensus.decode_block_header(raw_wrapped),
+               {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
+               {:ok, :adopted, next_acc} <- apply_forward_block(dw, hdr, %{}, bbody, step_opts, acc) do
+            {:cont, {:ok, next_acc}}
+          else
+            {:error, reason} -> {:halt, {:error, reason}}
+          end
+        end)
+
+      case res do
+        {:ok, _final} -> :ok
+        {:error, _} = err -> err
+      end
+    else
+      {:error, {:storage_write_failed, _op, _reason} = err} -> err
+      {:error, {:storage_inconsistent, _} = err} -> err
+      {:error, reason} -> {:error, {:storage_inconsistent, reason}}
+      other -> {:error, {:storage_inconsistent, other}}
+    end
+  end
+
+  defp rollback_store_to(store, :origin) do
+    case LedgerStore.tip(store) do
+      {:ok, :origin} ->
+        {:ok, :origin}
+
+      {:ok, %{block_no: _}} ->
+        rollback_to_origin_loop(store)
+    end
+  end
+
+  defp rollback_store_to(store, target_hash) when is_binary(target_hash) do
+    LedgerStore.rollback_to_hash(store, target_hash)
+  end
+
+  defp rollback_to_origin_loop(store) do
+    case LedgerStore.rollback_one(store) do
+      {:ok, :origin} -> {:ok, :origin}
+      {:ok, _tip} -> rollback_to_origin_loop(store)
+      {:error, _} = err -> err
+    end
+  end
+
+  defp build_fork_candidate(vol, history_hashes, hash, acc) do
+    case Volatile.get_info(vol, hash) do
+      {:ok, info} ->
+        next_acc = [info | acc]
+        prev_key = if info.prev_hash == <<0::256>>, do: :origin, else: info.prev_hash
+
+        if MapSet.member?(history_hashes, prev_key) do
+          {:ok, prev_key, next_acc}
+        else
+          build_fork_candidate(vol, history_hashes, info.prev_hash, next_acc)
+        end
+
+      :not_found ->
+        :not_found
+    end
+  end
+
+  defp validate_and_step_chain(chain, hdr, _body_parts, _pp, _pds, false, _opts) do
+    {_hot, seq_no, _c0, _sig} = hdr.body.operational_cert
+    {vrf_out, _proof} = hdr.body.vrf_result
+    hash = Consensus.header_hash(hdr)
+    next_ps = step_praos_state(chain.praos_state, hdr, chain.clock)
+
+    new_tip = %{
+      slot: hdr.body.slot,
+      block_no: hdr.body.block_number,
+      hash: hash,
+      issuer_vkey: hdr.body.issuer_vkey,
+      ocert_seq_no: seq_no,
+      vrf_output: vrf_out
+    }
+
+    next_history =
+      Enum.take(
+        [%{tip: new_tip, praos_state: next_ps} | chain.history],
+        chain.clock.security_param + 1
+      )
+
+    hashes =
+      MapSet.new(next_history, fn e -> if(e.tip == :origin, do: :origin, else: e.tip.hash) end)
+
+    {:ok,
+     %{chain | tip: new_tip, praos_state: next_ps, history: next_history, history_hashes: hashes}}
+  end
+
+  defp validate_and_step_chain(chain, hdr, body_parts, pp, pool_distrs, true, opts) do
+    val_opts = [
+      clock: chain.clock,
+      now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
+      ledger_view: ledger_view_from_pp(pp),
+      max_major_pv: chain.clock.max_major_pv
+    ]
+
+    with :ok <- Consensus.validate_block_body(hdr, body_parts),
+         {:ok, next_chain, _hash} <-
+           ChainSelection.apply_header(chain, hdr, pool_distrs, val_opts) do
+      {:ok, next_chain}
+    end
+  end
+
+  defp advance_epochs_and_distrs(st, pool_distrs, slot_epoch) when slot_epoch <= st.epoch do
+    {st, pool_distrs}
+  end
+
+  defp advance_epochs_and_distrs(st, pool_distrs, slot_epoch) do
+    Enum.reduce((st.epoch + 1)..slot_epoch, {st, pool_distrs}, fn next_ep, {cur_st, cur_pds} ->
+      next_st = EpochBoundary.apply_new_epoch(cur_st, next_ep)
+      updated_pds = Map.merge(cur_pds, SnapshotUtil.pool_distrs_from_ledger_state(next_st))
+      {next_st, updated_pds}
+    end)
+  end
+
+  defp maybe_compute_rupd(%State{reward_update: nil} = st, clock, slot, rupd_offset) do
+    ep_start = SlotClock.epoch_first_slot(clock, st.epoch)
+
+    if EpochBoundary.rupd_ready?(slot, ep_start, rupd_offset) do
+      %{st | reward_update: EpochBoundary.compute_reward_update(st)}
+    else
+      st
+    end
+  end
+
+  defp maybe_compute_rupd(st, _clock, _slot, _rupd_offset), do: st
+
+  defp fetch_needed_utxos(store, txs) do
+    txs
+    |> Enum.flat_map(fn tx ->
+      TxDecoder.unwrap_set(tx.body.inputs) ++
+        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
+        TxDecoder.unwrap_set(tx.body.collateral)
+    end)
+    |> Enum.uniq()
+    |> Enum.reduce(%{}, fn tx_in, acc ->
+      case StoreAccess.get_utxo_decoded(store, tx_in) do
+        {:ok, out} -> Map.put(acc, tx_in, out)
+        :not_found -> acc
+      end
+    end)
+  end
+
+  defp compute_utxo_delta(initial_utxos, final_utxo) do
+    deletes =
+      initial_utxos
+      |> Enum.reject(fn {ref, _out} -> Map.has_key?(final_utxo, ref) end)
+      |> Enum.map(fn {ref, _out} -> StoreAccess.encode_tx_in_key(ref) end)
+
+    inserts =
+      final_utxo
+      |> Enum.reject(fn {ref, _out} -> Map.has_key?(initial_utxos, ref) end)
+      |> Enum.map(fn {ref, out} ->
+        {StoreAccess.encode_tx_in_key(ref), MemPackTxOut.encode(ensure_address_raw(out))}
+      end)
+
+    {deletes, inserts}
+  end
+
+  defp ensure_address_raw(%{address_raw: raw} = out) when is_binary(raw), do: out
+
+  defp ensure_address_raw(%{address: addr} = out) when is_binary(addr) do
+    Map.put(out, :address_raw, addr)
+  end
+
+  defp ensure_address_raw(out), do: out
+
+  defp maybe_promote_immutable(
+         vol,
+         imm,
+         imm_by_slot,
+         imm_by_hash,
+         tip_hash,
+         snap_tip,
+         k,
+         store,
+         vol_ledgers,
+         prev_imm_tip_entry,
+         clock,
+         era_history,
+         config,
+         imm_persist
+       ) do
+    anchor = current_anchor_hash(imm, snap_tip)
+
+    case Volatile.chain_to_tip(vol, tip_hash, anchor) do
+      {:ok, chain} ->
+        promote_count = max(length(chain) - k, 0)
+
+        if promote_count == 0 do
+          {:ok, vol, imm, prev_imm_tip_entry, imm_persist.blocks_since,
+           imm_persist.persisted_epoch}
+        else
+          to_promote = Enum.take(chain, promote_count)
+
+          append_res =
+            Enum.reduce_while(to_promote, {:ok, {imm, []}}, fn info, {:ok, {cur_imm, acc}} ->
+              with {:ok, raw_bytes, _} <- Volatile.get_block(vol, info.hash),
+                   {:ok, next_imm, _entry} <-
+                     Immutable.append(cur_imm, %{
+                       slot: info.slot,
+                       hash: info.hash,
+                       bytes: raw_bytes
+                     })
+                     |> check_storage_write(:immutable_append, cur_imm.dir) do
+                {:cont,
+                 {:ok,
+                  {next_imm, [%{slot: info.slot, block_no: info.block_no, hash: info.hash} | acc]}}}
+              else
+                {:error, _} = err -> {:halt, err}
+                other -> {:halt, check_storage_write(other, :immutable_append, cur_imm.dir)}
+              end
+            end)
+
+          last_promoted = List.last(to_promote)
+
+          with {:ok, {imm2, new_entries}} <- append_res,
+               ordered_entries = Enum.reverse(new_entries),
+               {:ok, vol2, _} <-
+                 Volatile.gc(vol, last_promoted.slot + 1)
+                 |> check_storage_write(:volatile_gc, vol.dir),
+               :ok <-
+                 LedgerStore.set_metadata(
+                   store,
+                   %{
+                     immutable_floor: %{
+                       slot: last_promoted.slot,
+                       block_no: last_promoted.block_no
+                     }
+                   },
+                   sync: false
+                 )
+                 |> check_storage_write(:set_metadata, store.path),
+               :ok <-
+                 persist_imm_entries(store, imm_by_slot, imm_by_hash, ordered_entries, false),
+               {:ok, next_imm_tip_entry, next_blocks_since, next_persisted_epoch} <-
+                 persist_promoted_imm_entry(
+                   last_promoted,
+                   ordered_entries,
+                   promote_count,
+                   imm2,
+                   vol_ledgers,
+                   prev_imm_tip_entry,
+                   store,
+                   clock,
+                   era_history,
+                   config,
+                   imm_persist
+                 ) do
+            {:ok, vol2, imm2, next_imm_tip_entry, next_blocks_since, next_persisted_epoch}
+          end
+        end
+
+      _ ->
+        {:ok, vol, imm, prev_imm_tip_entry, imm_persist.blocks_since, imm_persist.persisted_epoch}
+    end
+  end
+
+  defp persist_promoted_imm_entry(
+         last_promoted,
+         ordered_entries,
+         promote_count,
+         imm2,
+         vol_ledgers,
+         prev_imm_tip_entry,
+         store,
+         clock,
+         era_history,
+         config,
+         imm_persist
+       ) do
+    entry_res =
+      case Map.get(vol_ledgers, last_promoted.hash) do
+        %{tip: t, ledger_state: ls, praos_state: ps, pool_distrs: pds} ->
+          stripped = %{ls | utxo: %{}, snapshots: %{}}
+          pruned_pds = prune_pool_distrs(pds, ls.epoch)
+
+          {:ok,
+           %{
+             tip: t,
+             ledger_state: stripped,
+             snapshots: ls.snapshots,
+             praos_state: ps,
+             pool_distrs: pruned_pds
+           }}
+
+        _ ->
+          reconstruct_promoted_imm_entry(
+            imm2,
+            ordered_entries,
+            prev_imm_tip_entry,
+            store,
+            clock,
+            era_history,
+            config
+          )
+      end
+
+    case entry_res do
+      {:ok, entry} ->
+        entry_epoch = imm_entry_epoch(entry)
+        epoch_changed? = entry_epoch != imm_persist.persisted_epoch
+        next_blocks = imm_persist.blocks_since + promote_count
+
+        if epoch_changed? or next_blocks >= imm_persist.interval do
+          case StoreAccess.put_extra_batch(
+                 store,
+                 imm_entry_extra_puts(entry, epoch_changed?),
+                 sync: true
+               )
+               |> check_storage_write(:put_extra_batch, store.path) do
+            :ok -> {:ok, entry, 0, entry_epoch}
+            {:error, _} = err -> err
+          end
+        else
+          {:ok, entry, next_blocks, imm_persist.persisted_epoch}
+        end
+
+      _ ->
+        {:ok, prev_imm_tip_entry, imm_persist.blocks_since, imm_persist.persisted_epoch}
+    end
+  end
+
+  defp resolve_imm_anchor_coords(imm, hash) do
+    case Immutable.get_by_hash(imm, hash) do
+      {:ok, raw_wrapped, _entry} ->
+        case Point.decode_wrapped_block(raw_wrapped) do
+          {:ok, dw} -> {dw.slot, dw.block_no}
+          _ -> fallback_imm_anchor_coords(imm, hash)
+        end
+
+      _ ->
+        fallback_imm_anchor_coords(imm, hash)
+    end
+  end
+
+  defp fallback_imm_anchor_coords(imm, hash) do
+    case Immutable.tip(imm) do
+      %{block_or_ebb: s, header_hash: ^hash} -> {s, 0}
+      _ -> {0, 0}
+    end
+  end
+
+  defp reconstruct_promoted_imm_entry(
+         _imm,
+         _ordered_entries,
+         nil,
+         _store,
+         _clock,
+         _era_history,
+         _config
+       ),
+       do: :error
+
+  defp reconstruct_promoted_imm_entry(
+         imm,
+         ordered_entries,
+         prev_imm_tip_entry,
+         store,
+         clock,
+         era_history,
+         config
+       ) do
+    with {:ok, init_overlay} <- LedgerStore.read_undo_overlay(store, prev_imm_tip_entry.tip) do
+      init_ls = %{
+        prev_imm_tip_entry.ledger_state
+        | utxo: %{},
+          snapshots:
+            Map.get(prev_imm_tip_entry, :snapshots, prev_imm_tip_entry.ledger_state.snapshots)
+      }
+
+      init_acc =
+        {prev_imm_tip_entry.tip, init_ls, prev_imm_tip_entry.praos_state,
+         prev_imm_tip_entry.pool_distrs, init_overlay}
+
+      Enum.reduce_while(ordered_entries, {:ok, init_acc}, fn info,
+                                                             {:ok,
+                                                              {cur_tip, cur_ls, cur_ps, cur_pds,
+                                                               ov}} ->
+        with {:ok, raw_wrapped, _entry} <- Immutable.get_by_hash(imm, info.hash),
+             {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
+             {:ok, hdr, _body_parts} <- Consensus.decode_block_header(raw_wrapped),
+             {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
+             slot_epoch = SlotClock.slot_to_epoch(clock, dw.slot),
+             {st1, pds1} = advance_epochs_and_distrs(cur_ls, cur_pds, slot_epoch),
+             st2 = maybe_compute_rupd(st1, clock, dw.slot, config.rupd_offset),
+             next_ps = if(cur_ps != nil, do: step_praos_state(cur_ps, hdr, clock), else: nil),
+             fetched = fetch_needed_utxos_with_overlay(store, ov, bbody.txs),
+             ctx = build_block_ctx(dw.slot, cur_tip, st2.epoch, config.network_id, era_history),
+             {:ok, next_ls} <- Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx) do
+          next_ov = apply_utxo_delta_to_overlay(ov, fetched, next_ls.utxo)
+          next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
+          clean_next_ls = %{next_ls | utxo: %{}}
+
+          {:cont,
+           {:ok,
+            {next_tip, clean_next_ls, next_ps, prune_pool_distrs(pds1, clean_next_ls.epoch),
+             next_ov}}}
+        else
+          err -> {:halt, {:error, err}}
+        end
+      end)
+      |> case do
+        {:ok, {final_tip, final_ls, final_ps, final_pds, _ov}} ->
+          {:ok,
+           %{
+             tip: final_tip,
+             ledger_state: %{final_ls | utxo: %{}, snapshots: %{}},
+             snapshots: final_ls.snapshots,
+             praos_state: final_ps,
+             pool_distrs: final_pds
+           }}
+
+        err ->
+          err
+      end
+    end
+  end
+
+  defp fetch_needed_utxos_with_overlay(store, ov, txs) do
+    deleted = ov.deleted
+    restored = ov.restored
+
+    txs
+    |> Enum.flat_map(fn tx ->
+      TxDecoder.unwrap_set(tx.body.inputs) ++
+        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
+        TxDecoder.unwrap_set(tx.body.collateral)
+    end)
+    |> Enum.uniq()
+    |> Enum.reduce(%{}, fn tx_in, acc ->
+      raw_k = StoreAccess.encode_tx_in_key(tx_in)
+
+      cond do
+        Map.has_key?(restored, raw_k) ->
+          case MemPackTxOut.decode(Map.fetch!(restored, raw_k)) do
+            {:ok, out} -> Map.put(acc, tx_in, out)
+            _ -> acc
+          end
+
+        MapSet.member?(deleted, raw_k) ->
+          acc
+
+        true ->
+          case StoreAccess.get_utxo_decoded(store, tx_in) do
+            {:ok, out} -> Map.put(acc, tx_in, out)
+            :not_found -> acc
+          end
+      end
+    end)
+  end
+
+  defp apply_utxo_delta_to_overlay(ov, initial_fetched, final_utxo) do
+    {deletes, inserts} = compute_utxo_delta(initial_fetched, final_utxo)
+    d1 = Enum.reduce(deletes, ov.deleted, &MapSet.put(&2, &1))
+    r1 = Map.drop(ov.restored, deletes)
+    d2 = Enum.reduce(inserts, d1, fn {k, _v}, acc -> MapSet.delete(acc, k) end)
+    r2 = Enum.reduce(inserts, r1, fn {k, v}, acc -> Map.put(acc, k, v) end)
+    %{deleted: d2, restored: r2}
+  end
+
+  defp compute_next_after(state, cursor, mode) do
+    net_tip = to_net_tip(state.tip)
+    anchor = current_anchor_hash(state.imm, state.snapshot_tip)
+
+    vol_chain =
+      case state.tip do
+        :origin ->
+          []
+
+        t ->
+          case Volatile.chain_to_tip(state.vol, t.hash, anchor) do
+            {:ok, c} -> c
+            _ -> []
+          end
+      end
+
+    snap_pt =
+      if state.snapshot_tip == :origin,
+        do: :origin,
+        else: {state.snapshot_tip.slot, state.snapshot_tip.hash}
+
+    cond do
+      cursor == :origin or cursor == snap_pt ->
+        case :ets.first(state.imm_by_slot) do
+          :"$end_of_table" ->
+            case vol_chain do
+              [] -> :at_tip
+              [first | _] -> serve_vol_info(state.vol, first, mode, net_tip)
+            end
+
+          first_slot ->
+            [{^first_slot, bno, hash}] = :ets.lookup(state.imm_by_slot, first_slot)
+
+            serve_imm_entry(
+              state.imm,
+              %{slot: first_slot, block_no: bno, hash: hash},
+              mode,
+              net_tip
+            )
+        end
+
+      true ->
+        case Enum.find_index(vol_chain, fn info -> {info.slot, info.hash} == cursor end) do
+          idx when is_integer(idx) ->
+            case Enum.at(vol_chain, idx + 1) do
+              nil -> :at_tip
+              next_info -> serve_vol_info(state.vol, next_info, mode, net_tip)
+            end
+
+          nil ->
+            {c_slot, c_hash} = cursor
+
+            case :ets.lookup(state.imm_by_hash, c_hash) do
+              [{^c_hash, ^c_slot, _bno}] ->
+                case :ets.next(state.imm_by_slot, c_slot) do
+                  :"$end_of_table" ->
+                    case vol_chain do
+                      [] -> :at_tip
+                      [first | _] -> serve_vol_info(state.vol, first, mode, net_tip)
+                    end
+
+                  next_slot ->
+                    [{^next_slot, next_bno, next_h}] = :ets.lookup(state.imm_by_slot, next_slot)
+
+                    serve_imm_entry(
+                      state.imm,
+                      %{slot: next_slot, block_no: next_bno, hash: next_h},
+                      mode,
+                      net_tip
+                    )
+                end
+
+              _ ->
+                rollback_pt = find_rollback_ancestor(state, vol_chain, c_hash)
+                {:roll_backward, rollback_pt, net_tip}
+            end
+        end
+    end
+  end
+
+  defp find_rollback_ancestor(state, vol_chain, hash) do
+    vol_set = MapSet.new(vol_chain, & &1.hash)
+    walk_ancestor(state.vol, vol_set, state.imm_by_hash, state.snapshot_tip, hash, 0)
+  end
+
+  defp walk_ancestor(_vol, _vol_set, _imm_by_hash, snap_tip, _hash, depth) when depth > 4_096 do
+    if snap_tip == :origin, do: :origin, else: {snap_tip.slot, snap_tip.hash}
+  end
+
+  defp walk_ancestor(vol, vol_set, imm_by_hash, snap_tip, hash, depth) do
+    case Volatile.get_info(vol, hash) do
+      {:ok, info} ->
+        cond do
+          MapSet.member?(vol_set, info.prev_hash) ->
+            {:ok, prev} = Volatile.get_info(vol, info.prev_hash)
+            {prev.slot, prev.hash}
+
+          true ->
+            case :ets.lookup(imm_by_hash, info.prev_hash) do
+              [{_h, imm_slot, _bno}] ->
+                {imm_slot, info.prev_hash}
+
+              [] ->
+                cond do
+                  snap_tip != :origin and info.prev_hash == snap_tip.hash ->
+                    {snap_tip.slot, snap_tip.hash}
+
+                  info.prev_hash == <<0::256>> ->
+                    :origin
+
+                  true ->
+                    walk_ancestor(vol, vol_set, imm_by_hash, snap_tip, info.prev_hash, depth + 1)
+                end
+            end
+        end
+
+      :not_found ->
+        if snap_tip == :origin, do: :origin, else: {snap_tip.slot, snap_tip.hash}
+    end
+  end
+
+  defp serve_imm_entry(imm, entry, mode, net_tip) do
+    {:ok, bytes, _sec} = Immutable.get_by_hash(imm, entry.hash)
+    item = format_served_item(bytes, mode)
+    {:roll_forward, item, {entry.slot, entry.hash}, net_tip}
+  end
+
+  defp serve_vol_info(vol, info, mode, net_tip) do
+    {:ok, bytes, _meta} = Volatile.get_block(vol, info.hash)
+    item = format_served_item(bytes, mode)
+    {:roll_forward, item, {info.slot, info.hash}, net_tip}
+  end
+
+  defp format_served_item(raw_wrapped, :blocks), do: raw_wrapped
+
+  defp format_served_item(raw_wrapped, :headers) do
+    {:ok, blk} = Point.decode_wrapped_block(raw_wrapped)
+    header_era_tag = max(blk.era_tag - 1, 1)
+    %{era_tag: header_era_tag, raw: blk.raw_header}
+  end
+
+  defp compute_block_range_points(state, {from_slot, from_hash}, {to_slot, to_hash})
+       when is_integer(from_slot) and is_binary(from_hash) and is_integer(to_slot) and
+              is_binary(to_hash) do
+    if from_slot > to_slot do
+      :not_found
+    else
+      with {:ok, vol_from} <- Volatile.get_info(state.vol, from_hash),
+           {:ok, _vol_to} <- Volatile.get_info(state.vol, to_hash),
+           true <- vol_from.slot == from_slot,
+           vol_anchor =
+             if(vol_from.prev_hash == <<0::256>>, do: :origin, else: vol_from.prev_hash),
+           {:ok, vol_slice} when vol_slice != [] <-
+             Volatile.chain_to_tip(state.vol, to_hash, vol_anchor) do
+        if hd(vol_slice).hash == from_hash and length(vol_slice) <= @max_block_fetch_range do
+          {:ok, Enum.map(vol_slice, fn i -> {:vol, i.slot, i.hash} end)}
+        else
+          compute_active_range_points(state, from_slot, from_hash, to_slot, to_hash)
+        end
+      else
+        _ -> compute_active_range_points(state, from_slot, from_hash, to_slot, to_hash)
+      end
+    end
+  end
+
+  defp compute_block_range_points(_state, _from_pt, _to_pt), do: :not_found
+
+  defp compute_active_range_points(state, from_slot, from_hash, to_slot, to_hash) do
+    anchor = current_anchor_hash(state.imm, state.snapshot_tip)
+
+    vol_chain =
+      case state.tip do
+        :origin ->
+          []
+
+        t ->
+          case Volatile.chain_to_tip(state.vol, t.hash, anchor) do
+            {:ok, c} -> Enum.map(c, fn i -> {:vol, i.slot, i.hash} end)
+            _ -> []
+          end
+      end
+
+    from_in_imm? =
+      match?([{^from_hash, ^from_slot, _}], :ets.lookup(state.imm_by_hash, from_hash))
+
+    to_in_imm? = match?([{^to_hash, ^to_slot, _}], :ets.lookup(state.imm_by_hash, to_hash))
+
+    from_vol_idx =
+      Enum.find_index(vol_chain, fn {_, s, h} -> s == from_slot and h == from_hash end)
+
+    to_vol_idx = Enum.find_index(vol_chain, fn {_, s, h} -> s == to_slot and h == to_hash end)
+
+    cond do
+      is_integer(from_vol_idx) and is_integer(to_vol_idx) and from_vol_idx <= to_vol_idx ->
+        count = to_vol_idx - from_vol_idx + 1
+
+        if count <= @max_block_fetch_range do
+          {:ok, Enum.slice(vol_chain, from_vol_idx..to_vol_idx)}
+        else
+          :not_found
+        end
+
+      from_in_imm? and to_in_imm? ->
+        collect_imm_range(state.imm_by_slot, from_slot, to_slot, @max_block_fetch_range, [])
+
+      from_in_imm? and is_integer(to_vol_idx) ->
+        with {:ok, imm_part} <-
+               collect_imm_range(
+                 state.imm_by_slot,
+                 from_slot,
+                 :infinity,
+                 @max_block_fetch_range,
+                 []
+               ) do
+          vol_part = Enum.slice(vol_chain, 0..to_vol_idx)
+
+          if length(imm_part) + length(vol_part) <= @max_block_fetch_range do
+            {:ok, imm_part ++ vol_part}
+          else
+            :not_found
+          end
+        end
+
+      true ->
+        :not_found
+    end
+  end
+
+  defp collect_imm_range(_tab, _slot, _end_slot, remaining, _acc) when remaining < 0,
+    do: :not_found
+
+  defp collect_imm_range(tab, slot, end_slot, remaining, acc) do
+    case :ets.lookup(tab, slot) do
+      [{^slot, _bno, hash}] ->
+        entry = {:imm, slot, hash}
+        next_acc = [entry | acc]
+
+        if end_slot != :infinity and slot >= end_slot do
+          {:ok, Enum.reverse(next_acc)}
+        else
+          case :ets.next(tab, slot) do
+            :"$end_of_table" ->
+              if end_slot == :infinity, do: {:ok, Enum.reverse(next_acc)}, else: :not_found
+
+            next_slot ->
+              collect_imm_range(tab, next_slot, end_slot, remaining - 1, next_acc)
+          end
+        end
+
+      [] ->
+        :not_found
+    end
+  end
+
+  defp read_block_by_ref(state, {:imm, _slot, hash}) do
+    case Immutable.get_by_hash(state.imm, hash) do
+      {:ok, bytes, _sec} -> {:ok, bytes}
+      _ -> :not_found
+    end
+  end
+
+  defp read_block_by_ref(state, {:vol, _slot, hash}) do
+    case Volatile.get_block(state.vol, hash) do
+      {:ok, bytes, _meta} -> {:ok, bytes}
+      _ -> :not_found
+    end
+  end
+
+  defp read_block_by_ref(state, {_slot, hash}) do
+    case Volatile.get_block(state.vol, hash) do
+      {:ok, bytes, _meta} ->
+        {:ok, bytes}
+
+      _ ->
+        case Immutable.get_by_hash(state.imm, hash) do
+          {:ok, bytes, _sec} -> {:ok, bytes}
+          _ -> :not_found
+        end
+    end
+  end
+
+  defp read_block_by_ref(_state, _), do: :not_found
+
+  defp lookup_block_by_no(state, block_no) when is_integer(block_no) and block_no >= 0 do
+    anchor = current_anchor_hash(state.imm, state.snapshot_tip)
+
+    vol_match =
+      case state.tip do
+        :origin ->
+          nil
+
+        %{block_no: ^block_no} = t ->
+          t
+
+        t ->
+          case Volatile.chain_to_tip(state.vol, t.hash, anchor) do
+            {:ok, c} ->
+              case Enum.find(c, &(&1.block_no == block_no)) do
+                nil -> nil
+                i -> %{slot: i.slot, block_no: i.block_no, hash: i.hash}
+              end
+
+            _ ->
+              nil
+          end
+      end
+
+    cond do
+      vol_match != nil ->
+        {:ok, vol_match}
+
+      state.snapshot_tip != :origin and state.snapshot_tip.block_no == block_no ->
+        {:ok, state.snapshot_tip}
+
+      true ->
+        case :ets.match_object(state.imm_by_slot, {:_, block_no, :_}) do
+          [{slot, ^block_no, hash} | _] -> {:ok, %{slot: slot, block_no: block_no, hash: hash}}
+          [] -> :not_found
+        end
+    end
+  end
+
+  defp lookup_block_by_no(_state, _), do: :not_found
+
+  defp run_state_query(store, acq, query) do
+    case query do
+      :get_system_start ->
+        {:ok, acq.clock.system_start_ms}
+
+      :get_chain_block_no ->
+        {:ok, if(acq.tip == :origin, do: :origin, else: acq.tip.block_no)}
+
+      :get_chain_point ->
+        {:ok, if(acq.tip == :origin, do: :origin, else: {acq.tip.slot, acq.tip.hash})}
+
+      :get_interpreter ->
+        {:ok, %{eras: acq.clock.eras, stability_window: SlotClock.stability_window(acq.clock)}}
+
+      :get_current_era ->
+        {:ok, 6}
+
+      {:get_era_start, era_idx} ->
+        case Enum.find(acq.clock.eras, &(&1.index == era_idx)) do
+          nil ->
+            {:ok, nil}
+
+          era ->
+            {:ok, %{time_ms: era.start_time_ms, slot: era.start_slot, epoch: era.start_epoch}}
+        end
+
+      :debug_ledger_config ->
+        {:error, :unsupported_query}
+
+      {:shelley, inner} ->
+        run_shelley_query(store, acq, inner)
+
+      _ ->
+        {:error, :unsupported_query}
+    end
+  end
+
+  defp run_shelley_query(_store, acq, :get_ledger_tip) do
+    {:ok, if(acq.tip == :origin, do: :origin, else: {acq.tip.slot, acq.tip.hash})}
+  end
+
+  defp run_shelley_query(_store, acq, :get_epoch_no) do
+    {:ok, acq.ledger_state.epoch}
+  end
+
+  defp run_shelley_query(_store, acq, :get_current_pparams) do
+    {:ok, acq.ledger_state.pparams}
+  end
+
+  defp run_shelley_query(_store, acq, :get_stake_pools) do
+    {:ok, Map.keys(acq.ledger_state.pools)}
+  end
+
+  defp run_shelley_query(_store, acq, :get_stake_distribution) do
+    {pools_map, _tot} = build_current_stake_distribution(acq.ledger_state)
+    {:ok, pools_map}
+  end
+
+  defp run_shelley_query(_store, acq, :get_stake_distribution2) do
+    {pools_map, total_active} = build_current_stake_distribution(acq.ledger_state)
+    {:ok, %{pools: pools_map, total_stake: total_active}}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_pool_distr, pool_ids}) do
+    {pools_map, _total} =
+      build_pool_distr_info(acq.ledger_state, Map.get(acq, :pool_distrs), pool_ids)
+
+    {:ok, pools_map}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_pool_distr2, pool_ids}) do
+    {pools_map, total_active} =
+      build_pool_distr_info(acq.ledger_state, Map.get(acq, :pool_distrs), pool_ids)
+
+    {:ok, %{pools: pools_map, total_stake: total_active}}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_stake_snapshots, pool_ids}) do
+    {:ok, build_stake_snapshots(acq.ledger_state, pool_ids)}
+  end
+
+  defp run_shelley_query(_store, acq, :get_constitution) do
+    {:ok, acq.ledger_state.constitution}
+  end
+
+  defp run_shelley_query(
+         _store,
+         acq,
+         {:get_committee_members_state, cold_creds, hot_creds, statuses}
+       ) do
+    {:ok, build_committee_members_state(acq.ledger_state, cold_creds, hot_creds, statuses)}
+  end
+
+  defp run_shelley_query(_store, acq, :get_gov_state) do
+    ls = acq.ledger_state
+
+    {:ok,
+     %{
+       proposals_roots: ls.proposals_roots,
+       proposals: ls.proposals,
+       committee_present: ls.committee_present,
+       committee_members: ls.committee_members,
+       committee_quorum: ls.committee_quorum,
+       constitution: ls.constitution,
+       cur_pparams: ls.pparams,
+       prev_pparams: ls.prev_pparams,
+       drep_pulser_ratify: ls.drep_pulser_ratify,
+       dreps: ls.dreps,
+       treasury: ls.treasury
+     }}
+  end
+
+  defp run_shelley_query(_store, acq, :get_genesis_config) do
+    {:ok, acq.genesis_config}
+  end
+
+  defp run_shelley_query(store, acq, {:get_utxo_by_tx_in, tx_ins}) do
+    StoreAccess.snapshot_utxos_by_tx_in(store, acq.snap, tx_ins, Map.get(acq, :utxo_overlay))
+  end
+
+  defp run_shelley_query(store, acq, {:get_utxo_by_address, addresses}) do
+    StoreAccess.snapshot_utxos_by_address(
+      store,
+      acq.snap,
+      addresses,
+      Map.get(acq, :utxo_overlay)
+    )
+  end
+
+  defp run_shelley_query(store, acq, :get_utxo_whole) do
+    StoreAccess.snapshot_all_utxos(store, acq.snap, 10_000, Map.get(acq, :utxo_overlay))
+  end
+
+  defp run_shelley_query(_store, acq, {:get_proposals, filter_ids}) do
+    ls = acq.ledger_state
+
+    proposals =
+      case ls.drep_pulser_ratify do
+        %{snapshot: %{proposals: snap_props}} when is_list(snap_props) -> snap_props
+        _ -> ls.proposals || []
+      end
+
+    filtered =
+      case filter_ids do
+        list when is_list(list) and list != [] ->
+          wanted = MapSet.new(list)
+          Enum.filter(proposals, fn prop -> MapSet.member?(wanted, prop.id) end)
+
+        _ ->
+          proposals
+      end
+
+    {:ok, filtered}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_filtered_delegations_and_rewards, creds}) do
+    target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
+
+    {delegs, rewards} =
+      Enum.reduce(target, {%{}, %{}}, fn cred, {d_acc, r_acc} ->
+        case Map.get(acq.ledger_state.accounts, cred) do
+          nil ->
+            {d_acc, r_acc}
+
+          acct ->
+            d_acc2 = if acct.pool, do: Map.put(d_acc, cred, acct.pool), else: d_acc
+            r_acc2 = Map.put(r_acc, cred, acct.rewards)
+            {d_acc2, r_acc2}
+        end
+      end)
+
+    {:ok, {delegs, rewards}}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_stake_deleg_deposits, creds}) do
+    target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
+
+    deps =
+      Enum.reduce(target, %{}, fn cred, acc ->
+        case Map.get(acq.ledger_state.accounts, cred) do
+          nil ->
+            acc
+
+          acct ->
+            Map.put(acc, cred, Map.get(acct, :deposit, acq.ledger_state.pparams.key_deposit))
+        end
+      end)
+
+    {:ok, deps}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_filtered_vote_delegatees, creds}) do
+    target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
+
+    vote_delegs =
+      Enum.reduce(target, %{}, fn cred, acc ->
+        case Map.get(acq.ledger_state.accounts, cred) do
+          %{drep: drep} when not is_nil(drep) -> Map.put(acc, cred, drep)
+          _ -> acc
+        end
+      end)
+
+    {:ok, vote_delegs}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_drep_state, creds}) do
+    ls = acq.ledger_state
+    target = if creds == [], do: Map.keys(ls.dreps), else: creds
+    dormant = ls.drep_dormant_epochs
+
+    res =
+      Enum.reduce(target, %{}, fn cred, acc ->
+        case Map.get(ls.dreps, cred) do
+          nil ->
+            acc
+
+          drep ->
+            stored_expiry = Map.get(drep, :expiry, 0)
+            actual_expiry = stored_expiry + dormant
+
+            effective_expiry =
+              if dormant == 0 or actual_expiry < ls.epoch,
+                do: stored_expiry,
+                else: actual_expiry
+
+            delegators =
+              case Map.get(drep, :delegators) do
+                list when is_list(list) -> list
+                _ -> drep |> Map.get(:delegs, MapSet.new()) |> Enum.to_list()
+              end
+
+            info =
+              drep
+              |> Map.put(:expiry, effective_expiry)
+              |> Map.put(:delegators, delegators)
+
+            Map.put(acc, cred, info)
+        end
+      end)
+
+    {:ok, res}
+  end
+
+  defp run_shelley_query(_store, acq, :get_account_state) do
+    {:ok, %{treasury: acq.ledger_state.treasury, reserves: acq.ledger_state.reserves}}
+  end
+
+  defp run_shelley_query(_store, _acq, _unsupported) do
+    {:error, :unsupported_query}
+  end
+
+  defp build_current_stake_distribution(ls) do
+    {stakes_by_pool, total_active, delegators_seen} =
+      Enum.reduce(ls.accounts, {%{}, 0, MapSet.new()}, fn {cred, acct}, {acc, tot, seen} ->
+        case acct.pool do
+          nil ->
+            {acc, tot, seen}
+
+          pid ->
+            if Map.has_key?(ls.pools, pid) do
+              cred_stake = Map.get(ls.stake_distr, cred, 0) + Map.get(acct, :rewards, 0)
+
+              {Map.update(acc, pid, cred_stake, &(&1 + cred_stake)), tot + cred_stake,
+               MapSet.put(seen, pid)}
+            else
+              {acc, tot, seen}
+            end
+        end
+      end)
+
+    circulation = max(ls.max_lovelace_supply - ls.reserves, 1)
+
+    pools_map =
+      Enum.reduce(ls.pools, %{}, fn {pid, pool}, acc ->
+        p_stake = Map.get(stakes_by_pool, pid, 0)
+
+        if MapSet.member?(delegators_seen, pid) or p_stake > 0 do
+          Map.put(acc, pid, %{
+            stake: p_stake,
+            total_stake: circulation,
+            vrf_hash: pool.vrf
+          })
+        else
+          acc
+        end
+      end)
+
+    {pools_map, total_active}
+  end
+
+  defp build_pool_distr_info(ls, pool_distrs, filter_pool_ids) do
+    raw =
+      case Map.get(pool_distrs || %{}, ls.epoch) do
+        pd when is_map(pd) and map_size(pd) > 0 -> pd
+        _ -> SnapshotUtil.pool_distr_from_snapshot(ls.snapshots.set)
+      end
+
+    filtered =
+      case filter_pool_ids do
+        nil ->
+          raw
+
+        [] ->
+          raw
+
+        ids ->
+          allow = MapSet.new(ids)
+          Map.filter(raw, fn {pid, _info} -> MapSet.member?(allow, pid) end)
+      end
+
+    total_active = Enum.reduce(raw, 0, fn {_pid, info}, acc -> acc + info.stake end)
+    {filtered, total_active}
+  end
+
+  defp build_stake_snapshots(ls, filter_pool_ids) do
+    mark = SnapshotUtil.pool_distr_from_snapshot(ls.snapshots.mark)
+    set = SnapshotUtil.pool_distr_from_snapshot(ls.snapshots.set)
+    go = SnapshotUtil.pool_distr_from_snapshot(ls.snapshots.go)
+
+    mark_total = Enum.reduce(mark, 0, fn {_pid, info}, acc -> acc + info.stake end)
+    set_total = Enum.reduce(set, 0, fn {_pid, info}, acc -> acc + info.stake end)
+    go_total = Enum.reduce(go, 0, fn {_pid, info}, acc -> acc + info.stake end)
+
+    pool_ids =
+      case filter_pool_ids do
+        nil ->
+          [mark, set, go]
+          |> Enum.flat_map(&Map.keys/1)
+          |> Enum.uniq()
+
+        ids when is_list(ids) ->
+          Enum.uniq(ids)
+      end
+
+    pools =
+      Map.new(pool_ids, fn pid ->
+        {pid,
+         %{
+           mark: get_in(mark, [pid, :stake]) || 0,
+           set: get_in(set, [pid, :stake]) || 0,
+           go: get_in(go, [pid, :stake]) || 0
+         }}
+      end)
+
+    %{pools: pools, mark_total: mark_total, set_total: set_total, go_total: go_total}
+  end
+
+  defp build_committee_members_state(ls, cold_creds, hot_creds, statuses) do
+    com_members = if ls.committee_present, do: ls.committee_members || %{}, else: %{}
+
+    next_com_members =
+      case ls.drep_pulser_ratify do
+        %{ratify_state: %{enact_state: es}} ->
+          if Map.get(es, :committee_present, true),
+            do: Map.get(es, :committee_members, %{}),
+            else: %{}
+
+        _ ->
+          com_members
+      end
+
+    com_state = ls.committee_state || %{}
+    cold_filter = MapSet.new(cold_creds)
+    hot_filter = MapSet.new(hot_creds)
+    status_filter = MapSet.new(statuses)
+
+    base_cold =
+      if MapSet.size(status_filter) == 0 or MapSet.member?(status_filter, :unrecognized) do
+        Map.keys(com_members)
+        |> Kernel.++(Map.keys(com_state))
+        |> Kernel.++(Map.keys(next_com_members))
+        |> MapSet.new()
+      else
+        Map.keys(com_members) |> MapSet.new()
+      end
+
+    filtered_cold =
+      if MapSet.size(cold_filter) == 0,
+        do: base_cold,
+        else: MapSet.intersection(base_cold, cold_filter)
+
+    relevant =
+      if MapSet.size(hot_filter) == 0 do
+        filtered_cold
+      else
+        hot_matching =
+          Enum.reduce(com_state, MapSet.new(), fn
+            {ck, {:authorized, hk}}, acc ->
+              if MapSet.member?(hot_filter, hk), do: MapSet.put(acc, ck), else: acc
+
+            _, acc ->
+              acc
+          end)
+
+        MapSet.intersection(filtered_cold, hot_matching)
+      end
+
+    cur_epoch = ls.epoch
+
+    committee_map =
+      Enum.reduce(relevant, %{}, fn ck, acc ->
+        expiry = Map.get(com_members, ck)
+
+        status =
+          cond do
+            expiry == nil -> :unrecognized
+            cur_epoch > expiry -> :expired
+            true -> :active
+          end
+
+        if MapSet.size(status_filter) == 0 or MapSet.member?(status_filter, status) do
+          hot_status =
+            case Map.get(com_state, ck) do
+              {:authorized, hk} -> {:authorized, hk}
+              {:resigned, anchor} -> {:resigned, anchor}
+              _ -> :not_authorized
+            end
+
+          next_change = committee_next_epoch_change(ck, com_members, next_com_members, cur_epoch)
+
+          Map.put(acc, ck, %{
+            hot_status: hot_status,
+            status: status,
+            expiration: expiry,
+            next_epoch_change: next_change
+          })
+        else
+          acc
+        end
+      end)
+
+    threshold = if ls.committee_present, do: ls.committee_quorum, else: nil
+    %{committee: committee_map, threshold: threshold, epoch: cur_epoch}
+  end
+
+  defp committee_next_epoch_change(ck, cur_members, next_members, cur_epoch) do
+    cur_term = Map.get(cur_members, ck)
+    next_term = Map.get(next_members, ck)
+
+    cond do
+      cur_term == nil and next_term != nil -> :to_be_enacted
+      next_term == nil -> :to_be_removed
+      cur_term != next_term and next_term != cur_epoch -> {:term_adjusted, next_term}
+      cur_term == cur_epoch or next_term == cur_epoch -> :to_be_expired
+      true -> :no_change_expected
+    end
+  end
+
+  defp point_known?(state, slot, hash) do
+    point_on_active_chain?(state, slot, hash) or
+      match?({:ok, _}, Volatile.get_info(state.vol, hash))
+  end
+
+  defp active_volatile_point_set(%{tip: :origin}), do: MapSet.new()
+
+  defp active_volatile_point_set(state) do
+    anchor = current_anchor_hash(state.imm, state.snapshot_tip)
+
+    case Volatile.chain_to_tip(state.vol, state.tip.hash, anchor) do
+      {:ok, c} -> MapSet.new(c, fn i -> {i.slot, i.hash} end)
+      _ -> MapSet.new()
+    end
+  end
+
+  defp point_on_active_chain_fast?(state, vol_set, slot, hash) do
+    cond do
+      state.tip != :origin and state.tip.slot == slot and state.tip.hash == hash ->
+        true
+
+      state.snapshot_tip != :origin and state.snapshot_tip.slot == slot and
+          state.snapshot_tip.hash == hash ->
+        true
+
+      match?([{^hash, ^slot, _}], :ets.lookup(state.imm_by_hash, hash)) ->
+        true
+
+      true ->
+        MapSet.member?(vol_set, {slot, hash})
+    end
+  end
+
+  defp point_on_active_chain?(state, slot, hash) do
+    cond do
+      state.tip != :origin and state.tip.slot == slot and state.tip.hash == hash ->
+        true
+
+      state.snapshot_tip != :origin and state.snapshot_tip.slot == slot and
+          state.snapshot_tip.hash == hash ->
+        true
+
+      match?([{^hash, ^slot, _}], :ets.lookup(state.imm_by_hash, hash)) ->
+        true
+
+      true ->
+        anchor = current_anchor_hash(state.imm, state.snapshot_tip)
+
+        case state.tip do
+          :origin ->
+            false
+
+          t ->
+            case Volatile.chain_to_tip(state.vol, t.hash, anchor) do
+              {:ok, c} -> Enum.any?(c, fn i -> i.slot == slot and i.hash == hash end)
+              _ -> false
+            end
+        end
+    end
+  end
+
+  defp in_volatile_or_history?(state, prev_hash) do
+    key = if prev_hash == nil, do: :origin, else: prev_hash
+
+    MapSet.member?(state.chain.history_hashes, key) or
+      (is_binary(prev_hash) and match?({:ok, _}, Volatile.get_info(state.vol, prev_hash)))
+  end
+
+  defp current_anchor_hash(imm, snap_tip) do
+    case Immutable.tip(imm) do
+      %{header_hash: h} -> h
+      nil -> if(snap_tip == :origin, do: :origin, else: snap_tip.hash)
+    end
+  end
+
+  defp collect_recent_points(state, limit) do
+    anchor = current_anchor_hash(state.imm, state.snapshot_tip)
+
+    vol_pts =
+      case state.tip do
+        :origin ->
+          []
+
+        t ->
+          case Volatile.chain_to_tip(state.vol, t.hash, anchor) do
+            {:ok, c} -> c |> Enum.reverse() |> Enum.map(fn i -> {i.slot, i.hash} end)
+            _ -> [{t.slot, t.hash}]
+          end
+      end
+
+    imm_last_pt = lookup_imm_slot_point(state.imm_by_slot, :ets.last(state.imm_by_slot))
+
+    snap_pts =
+      if state.snapshot_tip == :origin do
+        []
+      else
+        [{state.snapshot_tip.slot, state.snapshot_tip.hash}]
+      end
+
+    anchor_count =
+      if(imm_last_pt, do: 1, else: 0) + length(snap_pts)
+
+    vol_budget = max(limit - anchor_count, 1)
+    sampled_vol_pts = exponential_sample_points(vol_pts, vol_budget)
+
+    imm_budget =
+      max(limit - length(sampled_vol_pts) - length(snap_pts), if(imm_last_pt, do: 1, else: 0))
+
+    imm_pts =
+      collect_recent_imm_points(state.imm_by_slot, :ets.last(state.imm_by_slot), imm_budget, [])
+
+    imm_pts =
+      if length(imm_pts) < imm_budget do
+        case lookup_imm_slot_point(state.imm_by_slot, :ets.first(state.imm_by_slot)) do
+          nil -> imm_pts
+          first_pt -> imm_pts ++ [first_pt]
+        end
+      else
+        imm_pts
+      end
+
+    (sampled_vol_pts ++ imm_pts ++ snap_pts)
+    |> Enum.uniq()
+    |> Enum.take(limit)
+  end
+
+  defp lookup_imm_slot_point(_tab, :"$end_of_table"), do: nil
+
+  defp lookup_imm_slot_point(tab, slot) do
+    case :ets.lookup(tab, slot) do
+      [{^slot, _bno, hash}] -> {slot, hash}
+      [] -> nil
+    end
+  end
+
+  defp exponential_sample_points(pts, budget) when budget <= 0 or pts == [], do: []
+  defp exponential_sample_points(pts, budget) when length(pts) <= budget, do: pts
+
+  defp exponential_sample_points(pts, budget) do
+    tup = List.to_tuple(pts)
+    n = tuple_size(tup)
+
+    dense_end = min(7, n - 1)
+    dense = Enum.to_list(0..dense_end)
+    pow2 = exp_sample_indices(8, n - 1)
+    indices = (dense ++ pow2 ++ [n - 1]) |> Enum.uniq() |> Enum.take(budget)
+    Enum.map(indices, &elem(tup, &1))
+  end
+
+  defp exp_sample_indices(step, max_idx) when step >= max_idx, do: []
+
+  defp exp_sample_indices(step, max_idx) do
+    [step | exp_sample_indices(step * 2, max_idx)]
+  end
+
+  defp collect_recent_imm_points(_tab, :"$end_of_table", _rem, acc), do: Enum.reverse(acc)
+  defp collect_recent_imm_points(_tab, _key, rem, acc) when rem <= 0, do: Enum.reverse(acc)
+
+  defp collect_recent_imm_points(tab, slot, rem, acc) do
+    case :ets.lookup(tab, slot) do
+      [{^slot, _bno, hash}] ->
+        collect_recent_imm_points(tab, :ets.prev(tab, slot), rem - 1, [{slot, hash} | acc])
+
+      [] ->
+        Enum.reverse(acc)
+    end
+  end
+
+  defp to_net_tip(:origin), do: %{point: :origin, block_no: 0}
+
+  defp to_net_tip(%{slot: slot, block_no: bno, hash: hash}) do
+    %{point: {slot, hash}, block_no: bno}
+  end
+
+  defp ledger_view_from_pp(%PParams{} = pp) do
+    %{
+      max_header_size: pp.max_block_header_size,
+      max_body_size: pp.max_block_body_size,
+      protocol_version_major: PParams.major_version(pp)
+    }
+  end
+
+  defp build_block_ctx(slot, tip, epoch, network_id, era_history) do
+    forecast_slot = if tip == :origin, do: slot, else: tip.slot
+
+    %{
+      slot: slot,
+      forecast_slot: forecast_slot,
+      epoch: epoch,
+      network_id: network_id,
+      era_history: era_history
+    }
+  end
+
+  defp extract_raw_wrapped(%{raw_wrapped: raw}) when is_binary(raw), do: raw
+  defp extract_raw_wrapped(raw) when is_binary(raw), do: raw
+
+  defp do_sync_mempool(%{mempool: nil}), do: :ok
+
+  defp do_sync_mempool(state) do
+    store = state.store
+    utxo_fn = fn tx_in -> StoreAccess.get_utxo_decoded(store, tx_in) end
+
+    light_ls = %{
+      state.ledger_state
+      | utxo: %{},
+        stake_distr: %{},
+        snapshots: %{mark: %{}, set: %{}, go: %{}}
+    }
+
+    Mempool.sync_with_tip_async(state.mempool, state.tip, light_ls, utxo_fn)
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp update_tip_metrics(%{metrics: nil}), do: :ok
+
+  defp update_tip_metrics(state) do
+    {slot, bno} =
+      case state.tip do
+        :origin -> {0, 0}
+        t -> {t.slot, t.block_no}
+      end
+
+    Metrics.set_gauge(state.metrics, :tonic_chain_tip_slot, slot)
+    Metrics.set_gauge(state.metrics, :tonic_chain_tip_block_no, bno)
+    Metrics.set_gauge(state.metrics, :tonic_chain_tip_epoch, state.ledger_state.epoch)
+  end
+
+  defp broadcast_chain_update(state) do
+    net_tip = to_net_tip(state.tip)
+
+    Enum.each(state.subscribers, fn {pid, _ref} ->
+      send(pid, {:chain_update, net_tip})
+    end)
+  end
+
+  defp attach_snapshots(ls, store) do
+    snaps =
+      case StoreAccess.get_extra(store, @extra_snapshots) do
+        {:ok, bin} -> :erlang.binary_to_term(bin)
+        _ -> ls.snapshots
+      end
+
+    %{ls | utxo: %{}, snapshots: snaps}
+  end
+
+  defp persist_checkpoint(store, ls, tip, praos_state, pool_distrs, write_snapshots?) do
+    stripped_ls = %{ls | utxo: %{}, snapshots: %{}}
+
+    base_puts = [
+      {@extra_ledger_state, :erlang.term_to_binary(stripped_ls)},
+      {@extra_ledger_state_tip, :erlang.term_to_binary(tip)},
+      {@extra_ckpt_praos_state, :erlang.term_to_binary({tip, praos_state})},
+      {@extra_praos_state, :erlang.term_to_binary(praos_state)}
+    ]
+
+    puts =
+      if write_snapshots? do
+        base_puts ++
+          [
+            {@extra_snapshots, :erlang.term_to_binary(ls.snapshots)},
+            {@extra_pool_distrs, :erlang.term_to_binary(pool_distrs)}
+          ]
+      else
+        base_puts
+      end
+
+    StoreAccess.put_extra_batch(store, puts, sync: true)
+    |> check_storage_write(:persist_checkpoint, store.path)
+  end
+
+  defp check_shadow_marker(data_dir, shadow_forge?) do
+    marker_path = Path.join(data_dir, @shadow_marker_file)
+
+    cond do
+      shadow_forge? ->
+        case File.write(marker_path, "shadow_forge\n") do
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            Log.error("chain_db", "storage_write_failed", %{
+              op: :shadow_marker,
+              path: marker_path,
+              reason: inspect(reason)
+            })
+
+            {:error, {:storage_write_failed, :shadow_marker, reason}}
+        end
+
+      File.exists?(marker_path) ->
+        Log.error("chain_db", "shadow_db_cannot_open_in_live_mode", %{
+          data_dir: data_dir,
+          marker_path: marker_path
+        })
+
+        {:error, :shadow_db_cannot_open_in_live_mode}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_storage_write(:ok, _op, _path), do: :ok
+  defp check_storage_write({:ok, _} = ok, _op, _path), do: ok
+  defp check_storage_write({:ok, _, _} = ok, _op, _path), do: ok
+
+  defp check_storage_write({:error, reason}, op, path) do
+    Log.error("chain_db", "storage_write_failed", %{
+      op: op,
+      path: path,
+      reason: inspect(reason)
+    })
+
+    {:error, {:storage_write_failed, op, reason}}
+  end
+
+  defp check_storage_write(other, op, path) do
+    Log.error("chain_db", "storage_write_failed", %{
+      op: op,
+      path: path,
+      reason: inspect(other)
+    })
+
+    {:error, {:storage_write_failed, op, other}}
+  end
+
+  defp maybe_prepend_checkpoint_puts(puts, false, _ls, _tip, _ps), do: puts
+
+  defp maybe_prepend_checkpoint_puts(puts, true, ls, tip, ps) do
+    stripped_ls = %{ls | utxo: %{}, snapshots: %{}}
+
+    [
+      {@extra_ledger_state, :erlang.term_to_binary(stripped_ls)},
+      {@extra_ledger_state_tip, :erlang.term_to_binary(tip)},
+      {@extra_ckpt_praos_state, :erlang.term_to_binary({tip, ps})}
+      | puts
+    ]
+  end
+
+  defp imm_entry_epoch(%{ledger_state: %{epoch: ep}}), do: ep
+  defp imm_entry_epoch(_), do: nil
+
+  defp imm_persist_opts(state) do
+    %{
+      interval: min(state.checkpoint_interval, @default_checkpoint_interval),
+      blocks_since: state.imm_blocks_since_persist,
+      persisted_epoch: state.imm_persisted_epoch
+    }
+  end
+
+  defp check_forward_slot_bound(false, _clock, _slot, _opts), do: :ok
+
+  defp check_forward_slot_bound(true, clock, slot, opts) do
+    now_ms = Keyword.get(opts, :now_ms, System.system_time(:millisecond))
+
+    case SlotClock.check_future_slot(clock, slot, now_ms) do
+      {:error, _} = err -> err
+      _ -> :ok
+    end
+  end
+
+  defp validate_forward_body(false, _hdr, _body_parts), do: :ok
+
+  defp validate_forward_body(true, hdr, body_parts) do
+    Consensus.validate_block_body(hdr, body_parts)
+  end
+
+  defp maybe_catch_up_imm_tip_entry(
+         imm_tip_entry,
+         _store,
+         _imm,
+         _vol,
+         _imm_by_slot,
+         _imm_by_hash,
+         _snap_tip,
+         :origin,
+         _clock,
+         _era_history,
+         _config
+       ),
+       do: imm_tip_entry
+
+  defp maybe_catch_up_imm_tip_entry(
+         imm_tip_entry,
+         store,
+         imm,
+         vol,
+         imm_by_slot,
+         imm_by_hash,
+         snapshot_tip,
+         _store_tip,
+         clock,
+         era_history,
+         config
+       ) do
+    anchor_hash = current_anchor_hash(imm, snapshot_tip)
+
+    if tip_hash_or_origin(imm_tip_entry.tip) == anchor_hash do
+      imm_tip_entry
+    else
+      case Immutable.tip(imm) do
+        %{header_hash: target_hash} ->
+          case :ets.lookup(imm_by_hash, target_hash) do
+            [{^target_hash, target_slot, target_bno}] ->
+              target_tip = %{slot: target_slot, block_no: target_bno, hash: target_hash}
+
+              with {:ok, raws} <-
+                     collect_blocks_between(
+                       imm,
+                       vol,
+                       imm_by_slot,
+                       imm_by_hash,
+                       snapshot_tip,
+                       imm_tip_entry.tip,
+                       target_tip
+                     ),
+                   true <- raws != [],
+                   entries =
+                     Enum.map(raws, fn raw ->
+                       {:ok, dw} = Point.decode_wrapped_block(raw)
+                       %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
+                     end),
+                   {:ok, caught_up} <-
+                     reconstruct_promoted_imm_entry(
+                       imm,
+                       entries,
+                       imm_tip_entry,
+                       store,
+                       clock,
+                       era_history,
+                       config
+                     ),
+                   :ok <-
+                     StoreAccess.put_extra_batch(
+                       store,
+                       imm_entry_extra_puts(caught_up, true),
+                       sync: true
+                     ) do
+                caught_up
+              else
+                _ -> imm_tip_entry
+              end
+
+            _ ->
+              imm_tip_entry
+          end
+
+        _ ->
+          imm_tip_entry
+      end
+    end
+  end
+
+  defp imm_entry_extra_puts(entry, write_snapshots? \\ true) do
+    imm_ls = %{entry.ledger_state | utxo: %{}, snapshots: %{}}
+
+    [
+      {@extra_imm_tip, :erlang.term_to_binary(entry.tip)},
+      {@extra_imm_ledger_state, :erlang.term_to_binary(imm_ls)}
+    ] ++
+      if(write_snapshots? and Map.has_key?(entry, :snapshots),
+        do: [{@extra_imm_snapshots, :erlang.term_to_binary(entry.snapshots)}],
+        else: []
+      ) ++
+      if(Map.get(entry, :praos_state) != nil,
+        do: [{@extra_imm_praos_state, :erlang.term_to_binary(entry.praos_state)}],
+        else: []
+      ) ++
+      if(write_snapshots? and Map.has_key?(entry, :pool_distrs),
+        do: [{@extra_imm_pool_distrs, :erlang.term_to_binary(entry.pool_distrs)}],
+        else: []
+      )
+  end
+
+  defp imm_anchor_praos(%{tip: imm_tip, praos_state: ps}, imm, snap_tip) when ps != nil do
+    if tip_hash_or_origin(imm_tip) == current_anchor_hash(imm, snap_tip) and
+         praos_matches_tip?(ps, imm_tip) do
+      ps
+    else
+      nil
+    end
+  end
+
+  defp imm_anchor_praos(_entry, _imm, _snap_tip), do: nil
+
+  defp decode_ckpt_praos({stored_tip, %PraosState{} = ps}), do: {stored_tip, ps}
+  defp decode_ckpt_praos(%PraosState{} = ps), do: ps
+  defp decode_ckpt_praos(_), do: nil
+
+  defp ckpt_praos_matches_tip?({stored_tip, %PraosState{} = ps}, tip) do
+    stored_tip == tip and praos_matches_tip?(ps, tip)
+  end
+
+  defp ckpt_praos_matches_tip?(%PraosState{} = ps, tip), do: praos_matches_tip?(ps, tip)
+  defp ckpt_praos_matches_tip?(_, _), do: false
+
+  defp unwrap_ckpt_praos({_tip, %PraosState{} = ps}), do: ps
+  defp unwrap_ckpt_praos(%PraosState{} = ps), do: ps
+  defp unwrap_ckpt_praos(_), do: nil
+
+  defp praos_matches_tip?(%PraosState{last_slot: :origin}, :origin), do: true
+  defp praos_matches_tip?(%PraosState{last_slot: {:at, slot}}, %{slot: slot}), do: true
+  defp praos_matches_tip?(_ps, _tip), do: false
+
+  defp step_praos_state(praos_state, hdr, clock) do
+    body = hdr.body
+    {_hot, seq_no, _c0, _sig} = body.operational_cert
+    {vrf_out, _proof} = body.vrf_result
+    pool_id = Crypto.blake2b_224(body.issuer_vkey)
+    ticked = PraosState.tick(praos_state, body.slot, clock)
+    PraosState.update(ticked, body.slot, pool_id, seq_no, vrf_out, body.prev_hash, clock)
+  end
+
+  defp maybe_prepend_epoch_puts(puts, false, _snaps, _pds), do: puts
+
+  defp maybe_prepend_epoch_puts(puts, true, snaps, pds) do
+    [
+      {@extra_snapshots, :erlang.term_to_binary(snaps)},
+      {@extra_pool_distrs, :erlang.term_to_binary(pds)}
+      | puts
+    ]
+  end
+
+  defp prune_pool_distrs(pds, current_epoch) when is_map(pds) do
+    min_ep = current_epoch - 2
+    Map.filter(pds, fn {k, _v} -> not is_integer(k) or k >= min_ep end)
+  end
+
+  defp network_state_params(config, clock) do
+    genesis = config.genesis_config || %{}
+    last_era = List.last(clock.eras)
+
+    %{
+      slots_per_epoch: Map.get(genesis, :epoch_length) || last_era.epoch_size,
+      active_slot_coeff: clock.active_slot_coeff,
+      max_lovelace_supply: Map.get(genesis, :max_lovelace_supply, 45_000_000_000_000_000)
+    }
+  end
+
+  defp sync_network_state_params(%State{} = ls, config, clock, recompute_rupd?) do
+    params = network_state_params(config, clock)
+
+    changed? =
+      ls.slots_per_epoch != params.slots_per_epoch or
+        ls.active_slot_coeff != params.active_slot_coeff or
+        ls.max_lovelace_supply != params.max_lovelace_supply
+
+    next_ls = %{
+      ls
+      | slots_per_epoch: params.slots_per_epoch,
+        active_slot_coeff: params.active_slot_coeff,
+        max_lovelace_supply: params.max_lovelace_supply
+    }
+
+    if recompute_rupd? and changed? and next_ls.reward_update != nil do
+      %{next_ls | reward_update: EpochBoundary.compute_reward_update(next_ls)}
+    else
+      next_ls
+    end
+  end
+
+  defp tip_map_key(:origin), do: :origin
+  defp tip_map_key(%{hash: h}), do: h
+
+  defp tip_hash_or_origin(:origin), do: :origin
+  defp tip_hash_or_origin(%{hash: h}), do: h
+
+  defp collect_blocks_between(imm, vol, imm_by_slot, imm_by_hash, snap_tip, from_tip, to_tip) do
+    anchor = current_anchor_hash(imm, snap_tip)
+
+    vol_chain =
+      case to_tip do
+        :origin ->
+          []
+
+        t ->
+          case Volatile.chain_to_tip(vol, t.hash, anchor) do
+            {:ok, c} -> Enum.map(c, fn i -> {:vol, i.hash} end)
+            _ -> []
+          end
+      end
+
+    from_after_imm_slot =
+      cond do
+        from_tip == :origin ->
+          {:from_imm_start, 0}
+
+        snap_tip != :origin and from_tip == snap_tip ->
+          {:from_imm_start, 0}
+
+        is_map(from_tip) ->
+          case :ets.lookup(imm_by_hash, from_tip.hash) do
+            [{_, f_slot, _}] -> {:from_imm_after_slot, f_slot}
+            [] -> :check_vol
+          end
+
+        true ->
+          :not_found
+      end
+
+    with {:ok, imm_part, vol_part} <-
+           resolve_between_parts(imm_by_slot, vol_chain, from_after_imm_slot, from_tip, to_tip) do
+      raws =
+        (imm_part ++ vol_part)
+        |> Enum.map(fn
+          {:imm, h} ->
+            {:ok, bytes, _} = Immutable.get_by_hash(imm, h)
+            bytes
+
+          {:vol, h} ->
+            {:ok, bytes, _} = Volatile.get_block(vol, h)
+            bytes
+        end)
+
+      {:ok, raws}
+    end
+  end
+
+  defp resolve_between_parts(imm_by_slot, vol_chain, {:from_imm_start, _}, _from_tip, to_tip) do
+    with {:ok, imm_all} <-
+           collect_all_imm_hashes(imm_by_slot, :ets.first(imm_by_slot), to_tip, []) do
+      resolve_vol_tail(imm_all, vol_chain, 0, to_tip)
+    end
+  end
+
+  defp resolve_between_parts(
+         imm_by_slot,
+         vol_chain,
+         {:from_imm_after_slot, f_slot},
+         _from_tip,
+         to_tip
+       ) do
+    with {:ok, imm_tail} <-
+           collect_all_imm_hashes(imm_by_slot, :ets.next(imm_by_slot, f_slot), to_tip, []) do
+      resolve_vol_tail(imm_tail, vol_chain, 0, to_tip)
+    end
+  end
+
+  defp resolve_between_parts(_imm_by_slot, vol_chain, :check_vol, %{hash: fh}, to_tip) do
+    case Enum.find_index(vol_chain, fn {:vol, h} -> h == fh end) do
+      nil -> {:error, :from_tip_not_found}
+      idx -> resolve_vol_tail([], vol_chain, idx + 1, to_tip)
+    end
+  end
+
+  defp resolve_between_parts(_imm_by_slot, _vol_chain, _, _from_tip, _to_tip),
+    do: {:error, :invalid_range}
+
+  defp collect_all_imm_hashes(_tab, :"$end_of_table", _to_tip, acc),
+    do: {:ok, Enum.reverse(acc)}
+
+  defp collect_all_imm_hashes(tab, slot, to_tip, acc) do
+    [{^slot, _bno, h}] = :ets.lookup(tab, slot)
+    next_acc = [{:imm, h} | acc]
+
+    if is_map(to_tip) and to_tip.hash == h do
+      {:ok, Enum.reverse(next_acc)}
+    else
+      collect_all_imm_hashes(tab, :ets.next(tab, slot), to_tip, next_acc)
+    end
+  end
+
+  defp resolve_vol_tail(imm_part, vol_chain, start_vol_idx, to_tip) do
+    if is_map(to_tip) and List.last(imm_part) == {:imm, to_tip.hash} do
+      {:ok, imm_part, []}
+    else
+      to_hash = tip_hash_or_origin(to_tip)
+
+      case Enum.find_index(vol_chain, fn {:vol, h} -> h == to_hash end) do
+        nil ->
+          if to_tip == :origin and imm_part == [] and start_vol_idx == 0 do
+            {:ok, [], []}
+          else
+            {:error, :to_tip_not_found}
+          end
+
+        end_idx when start_vol_idx <= end_idx + 1 ->
+          vol_part =
+            if start_vol_idx <= end_idx,
+              do: Enum.slice(vol_chain, start_vol_idx..end_idx),
+              else: []
+
+          {:ok, imm_part, vol_part}
+
+        _ ->
+          {:error, :invalid_order}
+      end
+    end
+  end
+
+  defp default_praos_state do
+    %PraosState{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: :neutral,
+      candidate_nonce: :neutral,
+      epoch_nonce: :neutral,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+  end
+end

@@ -1,0 +1,1457 @@
+defmodule TonicNode.ChainDBTest do
+  use ExUnit.Case, async: true
+
+  alias TonicNode.{ChainDB, Config, TestChainHelper}
+
+  setup do
+    tmp = Path.join(System.tmp_dir!(), "tonic-cdb-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+    %{tmp: tmp}
+  end
+
+  test "adopts blocks, commits UTxO deltas atomically, switches forks, promotes immutable, and reopens crash-safely",
+       %{tmp: tmp} do
+    seed_a = :binary.copy(<<0x11>>, 32)
+    seed_b = :binary.copy(<<0x22>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TestChainHelper.key_addr(seed_b)
+
+    in0 = {:binary.copy(<<1>>, 32), 0}
+    in1 = {:binary.copy(<<2>>, 32), 0}
+
+    init_utxos = %{
+      in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000),
+      in1 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)
+    }
+
+    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 2, validate_headers: false)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    {tx1_id, _tx1_raw, _, _} =
+      tx1 = TestChainHelper.build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [tx1])
+    assert {:ok, :adopted, tip1} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    assert tip1.block_no == 1
+    assert :not_found = ChainDB.get_utxo(db, in0)
+    assert {:ok, %{value: %{coin: 9_800_000}}} = ChainDB.get_utxo(db, {tx1_id, 0})
+
+    b2a = TestChainHelper.build_conway_block(2, 120, b1.hash, [])
+
+    assert {:ok, :adopted, _tip2a} =
+             ChainDB.add_block(db, b2a.raw_wrapped, validate_header: false)
+
+    {tx2_id, _tx2_raw, _, _} =
+      tx2 = TestChainHelper.build_signed_tx([in1], [{addr_b, 9_700_000}], 300_000, [seed_a])
+
+    b2b = TestChainHelper.build_conway_block(2, 121, b1.hash, [tx2])
+    b3b = TestChainHelper.build_conway_block(3, 140, b2b.hash, [])
+
+    assert {:ok, :kept_fork, _} = ChainDB.add_block(db, b2b.raw_wrapped, validate_header: false)
+    assert {:ok, %{value: %{coin: 10_000_000}}} = ChainDB.get_utxo(db, in1)
+
+    assert {:ok, :switched_fork, tip3b} =
+             ChainDB.add_block(db, b3b.raw_wrapped, validate_header: false)
+
+    assert tip3b.hash == b3b.hash
+    assert tip3b.block_no == 3
+    assert :not_found = ChainDB.get_utxo(db, in1)
+    assert {:ok, %{value: %{coin: 9_700_000}}} = ChainDB.get_utxo(db, {tx2_id, 0})
+
+    b4 = TestChainHelper.build_conway_block(4, 160, b3b.hash, [])
+    assert {:ok, :adopted, _tip4} = ChainDB.add_block(db, b4.raw_wrapped, validate_header: false)
+    summary = ChainDB.state_summary(db)
+    assert summary.immutable_tip != nil
+    assert summary.immutable_tip.header_hash == b2b.hash
+
+    assert {:ok, fetched_range} =
+             ChainDB.get_block_range(db, {b1.slot, b1.hash}, {b4.slot, b4.hash})
+
+    assert length(fetched_range) == 4
+
+    GenServer.stop(db)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+    {:ok, reopened_tip} = ChainDB.tip(db2)
+    assert reopened_tip.point == {b4.slot, b4.hash}
+    assert reopened_tip.block_no == 4
+    assert {:ok, %{value: %{coin: 9_700_000}}} = ChainDB.get_utxo(db2, {tx2_id, 0})
+    assert {:ok, fetched2} = ChainDB.get_block_range(db2, {b1.slot, b1.hash}, {b4.slot, b4.hash})
+    assert length(fetched2) == 4
+    GenServer.stop(db2)
+  end
+
+  test "recovers uncheckpointed tail blocks cleanly after simulated abrupt crash", %{tmp: tmp} do
+    seed_a = :binary.copy(<<0x33>>, 32)
+    seed_b = :binary.copy(<<0x44>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TestChainHelper.key_addr(seed_b)
+
+    in0 = {:binary.copy(<<10>>, 32), 0}
+    in1 = {:binary.copy(<<11>>, 32), 0}
+
+    init_utxos = %{
+      in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000),
+      in1 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)
+    }
+
+    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 10, validate_headers: false)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        checkpoint_interval: 10,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    {tx1_id, _tx1_raw, _, _} =
+      tx1 = TestChainHelper.build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [tx1])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+
+    {tx2_id, _tx2_raw, _, _} =
+      tx2 = TestChainHelper.build_signed_tx([in1], [{addr_b, 9_700_000}], 300_000, [seed_a])
+
+    b2 = TestChainHelper.build_conway_block(2, 120, b1.hash, [tx2])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+
+    :sys.replace_state(db, fn s -> %{s | blocks_since_ckpt: 0} end)
+    GenServer.stop(db)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg, checkpoint_interval: 10)
+    {:ok, recovered_tip} = ChainDB.tip(db2)
+    assert recovered_tip.point == {b2.slot, b2.hash}
+    assert recovered_tip.block_no == 2
+    assert :not_found = ChainDB.get_utxo(db2, in0)
+    assert :not_found = ChainDB.get_utxo(db2, in1)
+    assert {:ok, %{value: %{coin: 9_800_000}}} = ChainDB.get_utxo(db2, {tx1_id, 0})
+    assert {:ok, %{value: %{coin: 9_700_000}}} = ChainDB.get_utxo(db2, {tx2_id, 0})
+    assert ChainDB.ledger_state(db2).fees == 500_000
+    GenServer.stop(db2)
+  end
+
+  test "bounds volatile_ledgers, adopts stored successors, handles unsupported N2C queries and dead acquirers",
+       %{tmp: tmp} do
+    seed_a = :binary.copy(<<0x55>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    in0 = {:binary.copy(<<20>>, 32), 0}
+    init_utxos = %{in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)}
+
+    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 2, validate_headers: false)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 120, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 140, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 160, b3.hash, [])
+    b5 = TestChainHelper.build_conway_block(5, 180, b4.hash, [])
+    b6 = TestChainHelper.build_conway_block(6, 200, b5.hash, [])
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+
+    assert {:ok, :stored_non_extending, tip_before} =
+             ChainDB.add_block(db, b3.raw_wrapped, validate_header: false)
+
+    assert tip_before.block_no == 1
+
+    assert {:ok, :adopted, tip_after} =
+             ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+
+    assert tip_after.block_no == 3
+    assert tip_after.hash == b3.hash
+
+    for blk <- [b4, b5, b6] do
+      assert {:ok, :adopted, _} = ChainDB.add_block(db, blk.raw_wrapped, validate_header: false)
+    end
+
+    cdb_state = :sys.get_state(db)
+    assert map_size(cdb_state.volatile_ledgers) <= 3
+
+    assert {:ok, h_vol} = ChainDB.acquire_state(db, {:point, {b5.slot, b5.hash}})
+
+    assert {:ok, {b5.slot, b5.hash}} ==
+             ChainDB.query_state(db, h_vol, {:shelley, :get_ledger_tip})
+
+    assert {:error, :unsupported_query} == ChainDB.query_state(db, h_vol, :debug_ledger_config)
+
+    assert {:error, :unsupported_query} ==
+             ChainDB.query_state(db, h_vol, {:shelley, :unknown_query})
+
+    assert {:ok, h_imm} = ChainDB.acquire_state(db, :immutable_tip)
+
+    assert {:ok, {b4.slot, b4.hash}} ==
+             ChainDB.query_state(db, h_imm, {:shelley, :get_ledger_tip})
+
+    assert Process.alive?(db)
+    :ok = ChainDB.release_state(db, h_vol)
+    :ok = ChainDB.release_state(db, h_imm)
+
+    parent = self()
+
+    acquirer =
+      spawn(fn ->
+        {:ok, h} = ChainDB.acquire_state(db, :volatile_tip)
+        send(parent, {:acquired, h})
+        receive do: (:stop -> :ok)
+      end)
+
+    assert_receive {:acquired, dead_handle}, 1_000
+    assert map_size(:sys.get_state(db).acquired) == 1
+    Process.exit(acquirer, :kill)
+    Process.sleep(30)
+    assert map_size(:sys.get_state(db).acquired) == 0
+    assert {:error, :not_acquired} == ChainDB.query_state(db, dead_handle, :get_chain_block_no)
+
+    GenServer.stop(db)
+  end
+
+  test "recovers and switches shallow fork after restart, and reverts invalid fork on disk", %{
+    tmp: tmp
+  } do
+    seed_a = :binary.copy(<<0x66>>, 32)
+    seed_b = :binary.copy(<<0x77>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TestChainHelper.key_addr(seed_b)
+
+    in0 = {:binary.copy(<<30>>, 32), 0}
+    in1 = {:binary.copy(<<31>>, 32), 0}
+    in_missing = {:binary.copy(<<99>>, 32), 0}
+
+    init_utxos = %{
+      in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000),
+      in1 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)
+    }
+
+    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 5, validate_headers: false)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
+
+    {tx1_id, _raw, _, _} =
+      tx1 = TestChainHelper.build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    b2a = TestChainHelper.build_conway_block(2, 120, b1.hash, [tx1])
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b2a.raw_wrapped, validate_header: false)
+    GenServer.stop(db)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+
+    {tx_bad_id, _, _, _} =
+      tx_bad = TestChainHelper.build_signed_tx([in1], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    b2_fork = TestChainHelper.build_conway_block(2, 121, b1.hash, [tx_bad])
+
+    {_tx_inv_id, _, _, _} =
+      tx_inv =
+      TestChainHelper.build_signed_tx([in_missing], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    b3_bad = TestChainHelper.build_conway_block(3, 140, b2_fork.hash, [tx_inv])
+
+    assert {:ok, :kept_fork, _} =
+             ChainDB.add_block(db2, b2_fork.raw_wrapped, validate_header: false)
+
+    assert {:ok, :fork_invalid_reverted, tip_rev} =
+             ChainDB.add_block(db2, b3_bad.raw_wrapped, validate_header: false)
+
+    assert tip_rev.hash == b2a.hash
+    assert :not_found = ChainDB.get_utxo(db2, {tx_bad_id, 0})
+    assert {:ok, %{value: %{coin: 9_800_000}}} = ChainDB.get_utxo(db2, {tx1_id, 0})
+
+    b2_win = TestChainHelper.build_conway_block(2, 122, b1.hash, [])
+    b3_win = TestChainHelper.build_conway_block(3, 141, b2_win.hash, [])
+
+    assert {:ok, :kept_fork, _} =
+             ChainDB.add_block(db2, b2_win.raw_wrapped, validate_header: false)
+
+    assert {:ok, :switched_fork, win_tip} =
+             ChainDB.add_block(db2, b3_win.raw_wrapped, validate_header: false)
+
+    assert win_tip.hash == b3_win.hash
+    assert :not_found = ChainDB.get_utxo(db2, {tx1_id, 0})
+    assert {:ok, %{value: %{coin: 10_000_000}}} = ChainDB.get_utxo(db2, in0)
+    GenServer.stop(db2)
+  end
+
+  test "F1: fork switch between ckpt_tip and store_tip after restart preserves exact Praos nonces",
+       %{tmp: tmp} do
+    dir_a = Path.join(tmp, "restarted")
+    dir_b = Path.join(tmp, "uninterrupted")
+    File.mkdir_p!(dir_a)
+    File.mkdir_p!(dir_b)
+
+    {:ok, cfg_a} = Config.load(network: :preprod, data_dir: dir_a, k: 8, validate_headers: false)
+    {:ok, cfg_b} = Config.load(network: :preprod, data_dir: dir_b, k: 8, validate_headers: false)
+
+    ls = TestChainHelper.base_ledger_state()
+
+    {:ok, db} =
+      ChainDB.start_link(config: cfg_a, checkpoint_interval: 3, initial_ledger_state: ls)
+
+    {:ok, ref} =
+      ChainDB.start_link(config: cfg_b, checkpoint_interval: 3, initial_ledger_state: ls)
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    b4a = TestChainHelper.build_conway_block(4, 40, b3.hash, [])
+    b5a = TestChainHelper.build_conway_block(5, 50, b4a.hash, [])
+
+    b5b = TestChainHelper.build_conway_block(5, 51, b4a.hash, [])
+    b6b = TestChainHelper.build_conway_block(6, 61, b5b.hash, [])
+
+    for blk <- [b1, b2, b3, b4a, b5a] do
+      assert {:ok, :adopted, _} = ChainDB.add_block(db, blk.raw_wrapped, validate_header: false)
+      assert {:ok, :adopted, _} = ChainDB.add_block(ref, blk.raw_wrapped, validate_header: false)
+    end
+
+    GenServer.stop(db)
+    {:ok, db2} = ChainDB.start_link(config: cfg_a, checkpoint_interval: 3)
+
+    assert {:ok, :kept_fork, _} = ChainDB.add_block(db2, b5b.raw_wrapped, validate_header: false)
+
+    assert {:ok, :switched_fork, tip_db} =
+             ChainDB.add_block(db2, b6b.raw_wrapped, validate_header: false)
+
+    assert {:ok, :kept_fork, _} = ChainDB.add_block(ref, b5b.raw_wrapped, validate_header: false)
+
+    assert {:ok, :switched_fork, tip_ref} =
+             ChainDB.add_block(ref, b6b.raw_wrapped, validate_header: false)
+
+    assert tip_db.hash == b6b.hash
+    assert tip_ref.hash == b6b.hash
+
+    ps_db = :sys.get_state(db2).chain.praos_state
+    ps_ref = :sys.get_state(ref).chain.praos_state
+    assert ps_db == ps_ref
+
+    GenServer.stop(db2)
+    GenServer.stop(ref)
+  end
+
+  test "F9: after restart with checkpointed fork A, switches to longer valid fork B with validate_header: true",
+       %{tmp: tmp} do
+    alias Consensus.Praos.HeaderValidator
+    alias Consensus.SlotClock
+    alias TonicNode.Forge.{BlockBuilder, Credentials}
+
+    cold_seed = :binary.copy(<<41>>, 32)
+    vrf_seed = :binary.copy(<<42>>, 32)
+    kes_seed = :binary.copy(<<43>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, 0, 0))
+
+    ocert = {hot_vk, 0, 0, ocert_sig}
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: ocert,
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: 1_700_000_000_000,
+        security_param: 6,
+        active_slot_coeff: {1, 1},
+        epoch_size: 20,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    forge_seq = fn slots, base_tip, base_ps, base_creds ->
+      Enum.reduce(slots, {[], base_tip, base_ps, base_creds}, fn slot,
+                                                                 {acc, tip, ps, cur_creds} ->
+        {:ok, :leader, vrf_res} =
+          Consensus.check_leader(cur_creds.vrf_skey, slot, ps.epoch_nonce, {1, 1}, {1, 1})
+
+        {:ok, built, next_creds} =
+          BlockBuilder.build_block(%{
+            credentials: cur_creds,
+            slot: slot,
+            tip: tip,
+            vrf_result: vrf_res,
+            raw_praos_state: ps,
+            ledger_state: ls,
+            pool_distrs: pds,
+            clock: clock,
+            era_history: era_history,
+            network_id: 0,
+            utxo_lookup: fn _ -> :not_found end,
+            mempool_entries: []
+          })
+
+        {:ok, hdr, _} = Consensus.decode_block_header(built.raw_wrapped)
+
+        {:ok, next_ps, _} =
+          Consensus.validate_header(hdr, ps, pds, clock: clock, expected_prev: tip, now_ms: nil)
+
+        next_tip = %{slot: slot, block_no: built.block_no, hash: built.header_hash}
+        {acc ++ [built.raw_wrapped], next_tip, next_ps, next_creds}
+      end)
+    end
+
+    dir_db = Path.join(tmp, "f9_db")
+    dir_ref = Path.join(tmp, "f9_ref")
+    File.mkdir_p!(dir_db)
+    File.mkdir_p!(dir_ref)
+
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 6, validate_headers: true)
+    cfg_db = %{base_cfg | data_dir: dir_db, clock: clock, era_history: era_history}
+    cfg_ref = %{base_cfg | data_dir: dir_ref, clock: clock, era_history: era_history}
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg_db,
+        checkpoint_interval: 2,
+        initial_ledger_state: ls,
+        initial_pool_distrs: pds
+      )
+
+    {:ok, ref} =
+      ChainDB.start_link(
+        config: cfg_ref,
+        checkpoint_interval: 2,
+        initial_ledger_state: ls,
+        initial_pool_distrs: pds
+      )
+
+    init_ps = :sys.get_state(db).chain.praos_state
+    {[b1], t1, ps1, c1} = forge_seq.([1], :origin, init_ps, creds)
+    {[b2a, b3a], _t3a, _ps3a, _c3a} = forge_seq.([2, 3], t1, ps1, c1)
+    {branch_b, tip_b_expected, ps_b_expected, _c4b} = forge_seq.([9, 10, 11], t1, ps1, c1)
+    [b2b, b3b, b4b] = branch_b
+
+    now_ms = SlotClock.slot_to_unix_ms(clock, 15)
+
+    for raw <- [b1, b2a, b3a] do
+      assert {:ok, :adopted, _} =
+               ChainDB.add_block(db, raw, validate_header: true, now_ms: now_ms)
+    end
+
+    GenServer.stop(db)
+    {:ok, db2} = ChainDB.start_link(config: cfg_db, checkpoint_interval: 2)
+
+    assert {:ok, :kept_fork, _} =
+             ChainDB.add_block(db2, b2b, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, :kept_fork, _} =
+             ChainDB.add_block(db2, b3b, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, :switched_fork, switched_tip} =
+             ChainDB.add_block(db2, b4b, validate_header: true, now_ms: now_ms)
+
+    assert switched_tip == tip_b_expected
+
+    for raw <- [b1, b2b, b3b, b4b] do
+      assert {:ok, :adopted, _} =
+               ChainDB.add_block(ref, raw, validate_header: true, now_ms: now_ms)
+    end
+
+    assert :sys.get_state(db2).chain.praos_state == ps_b_expected
+    assert :sys.get_state(db2).chain.praos_state == :sys.get_state(ref).chain.praos_state
+
+    GenServer.stop(db2)
+    GenServer.stop(ref)
+  end
+
+  defmodule FailingWriteEngine do
+    @behaviour Storage.Engine
+
+    @impl Storage.Engine
+    def open(path, opts \\ []) do
+      fail_ref = Keyword.fetch!(opts, :fail_ref)
+
+      case Storage.Engine.RocksDB.open(path, Keyword.delete(opts, :fail_ref)) do
+        {:ok, handle} -> {:ok, %{handle: handle, fail_ref: fail_ref}}
+        other -> other
+      end
+    end
+
+    @impl Storage.Engine
+    def close(%{handle: h}), do: Storage.Engine.RocksDB.close(h)
+
+    @impl Storage.Engine
+    def get(%{handle: h}, k), do: Storage.Engine.RocksDB.get(h, k)
+
+    @impl Storage.Engine
+    def put(%{handle: h, fail_ref: ref}, k, v, opts \\ []) do
+      if :atomics.get(ref, 1) == 1 do
+        {:error, :enospc}
+      else
+        Storage.Engine.RocksDB.put(h, k, v, opts)
+      end
+    end
+
+    @impl Storage.Engine
+    def delete(%{handle: h}, k, opts \\ []), do: Storage.Engine.RocksDB.delete(h, k, opts)
+
+    @impl Storage.Engine
+    def atomic_batch(%{handle: h, fail_ref: ref}, ops, opts \\ []) do
+      if :atomics.get(ref, 1) == 1 do
+        {:error, :enospc}
+      else
+        Storage.Engine.RocksDB.atomic_batch(h, ops, opts)
+      end
+    end
+
+    @impl Storage.Engine
+    def range_iter(%{handle: h}, s, opts \\ []),
+      do: Storage.Engine.RocksDB.range_iter(h, s, opts)
+
+    @impl Storage.Engine
+    def range_fold(%{handle: h}, s, acc, fun, opts \\ []),
+      do: Storage.Engine.RocksDB.range_fold(h, s, acc, fun, opts)
+
+    @impl Storage.Engine
+    def snapshot(%{handle: h}), do: Storage.Engine.RocksDB.snapshot(h)
+
+    @impl Storage.Engine
+    def snapshot_get(%{handle: h}, snap, k),
+      do: Storage.Engine.RocksDB.snapshot_get(h, snap, k)
+
+    @impl Storage.Engine
+    def snapshot_range_iter(%{handle: h}, snap, s, opts \\ []),
+      do: Storage.Engine.RocksDB.snapshot_range_iter(h, snap, s, opts)
+
+    @impl Storage.Engine
+    def snapshot_range_fold(%{handle: h}, snap, s, acc, fun, opts \\ []),
+      do: Storage.Engine.RocksDB.snapshot_range_fold(h, snap, s, acc, fun, opts)
+
+    @impl Storage.Engine
+    def release_snapshot(snap), do: Storage.Engine.RocksDB.release_snapshot(snap)
+    @impl Storage.Engine
+    def checkpoint(%{handle: h}, dest), do: Storage.Engine.RocksDB.checkpoint(h, dest)
+  end
+
+  test "shadow_forge creates marker file and live mode refuses to open shadow DB", %{tmp: tmp} do
+    dir = Path.join(tmp, "shadow_marker_db")
+    ls = Ledger.State.new(epoch: 0, network_id: 0)
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 4, validate_headers: false)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: %{base_cfg | data_dir: dir, shadow_forge: true},
+        initial_ledger_state: ls
+      )
+
+    assert File.exists?(Path.join(dir, "shadow_forge.marker"))
+    GenServer.stop(db)
+
+    Process.flag(:trap_exit, true)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, :shadow_db_cannot_open_in_live_mode} =
+                 ChainDB.start_link(config: %{base_cfg | data_dir: dir, shadow_forge: false})
+      end)
+
+    assert log =~ "shadow_db_cannot_open_in_live_mode"
+  end
+
+  test "aborts cleanly with storage_write_failed on LedgerStore write errors", %{tmp: tmp} do
+    dir = Path.join(tmp, "failing_write_db")
+    fail_ref = :atomics.new(1, [])
+    ls = Ledger.State.new(epoch: 0, network_id: 0)
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 4, validate_headers: false)
+    cfg = %{base_cfg | data_dir: dir}
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: ls,
+        ledger_store_opts: [engine: FailingWriteEngine, engine_opts: [fail_ref: fail_ref]]
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 0, nil, [])
+    Process.flag(:trap_exit, true)
+    :atomics.put(fail_ref, 1, 1)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, {:storage_write_failed, :apply_block, :enospc}} =
+                 ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+      end)
+
+    assert log =~ "storage_write_failed"
+
+    assert_receive {:EXIT, ^db, {:shutdown, {:storage_write_failed, :apply_block, :enospc}}},
+                   2_000
+  end
+
+  test "N5: aborts cleanly with storage_inconsistent when failed fork rollback cannot restore store",
+       %{tmp: tmp} do
+    seed_a = :binary.copy(<<0x51>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TestChainHelper.key_addr(:binary.copy(<<0x52>>, 32))
+    in_good = {:binary.copy(<<11>>, 32), 0}
+    in_bad = {:binary.copy(<<99>>, 32), 0}
+    init_utxos = %{in_good => TestChainHelper.make_utxo_out(addr_a, 10_000_000)}
+    ls = TestChainHelper.base_ledger_state()
+
+    {:ok, cfg} =
+      Config.load(
+        network: :preprod,
+        data_dir: Path.join(tmp, "n5_db"),
+        k: 6,
+        validate_headers: false
+      )
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        checkpoint_interval: 2,
+        initial_ledger_state: ls,
+        initial_utxos: init_utxos
+      )
+
+    tx1 = TestChainHelper.build_signed_tx([in_good], [{addr_b, 9_800_000}], 200_000, [seed_a])
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [tx1])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+
+    assert {:ok, :adopted, _} =
+             ChainDB.add_block(db, b1.raw_wrapped, validate_header: false, checkpoint: true)
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b3.raw_wrapped, validate_header: false)
+    GenServer.stop(db)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg, checkpoint_interval: 10)
+    st2 = :sys.get_state(db2)
+    :ok = st2.store.engine.delete(st2.store.db, "undo:" <> <<2::64-big>>)
+
+    tx_bad = TestChainHelper.build_signed_tx([in_bad], [{addr_b, 5_000_000}], 200_000, [seed_a])
+    f2 = TestChainHelper.build_conway_block(2, 21, b1.hash, [tx_bad])
+    f3 = TestChainHelper.build_conway_block(3, 31, f2.hash, [])
+    f4 = TestChainHelper.build_conway_block(4, 41, f3.hash, [])
+
+    assert {:ok, :kept_fork, _} = ChainDB.add_block(db2, f2.raw_wrapped, validate_header: false)
+    assert {:ok, :kept_fork, _} = ChainDB.add_block(db2, f3.raw_wrapped, validate_header: false)
+    :sys.replace_state(db2, fn s -> %{s | volatile_ledgers: %{}} end)
+
+    Process.flag(:trap_exit, true)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        assert {:error, {:storage_inconsistent, _reason}} =
+                 ChainDB.add_block(db2, f4.raw_wrapped, validate_header: false)
+      end)
+
+    assert log =~ "storage_inconsistent_abort"
+    assert_receive {:EXIT, ^db2, {:shutdown, {:storage_inconsistent, _}}}, 2_000
+  end
+
+  test "N6/N7/N13a: avoids tip Praos fallback in history, migrates legacy checkpoints, and checks checkpoint hash",
+       %{tmp: tmp} do
+    cold_seed = :binary.copy(<<0x61>>, 32)
+    vrf_seed = :binary.copy(<<0x62>>, 32)
+    kes_seed = :binary.copy(<<0x63>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(
+        cold_seed,
+        Consensus.Praos.HeaderValidator.ocert_signable(hot_vk, 0, 0)
+      )
+
+    {:ok, creds} =
+      TonicNode.Forge.Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: {hot_vk, 0, 0, ocert_sig},
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    now_ms = System.system_time(:millisecond)
+
+    clock =
+      Consensus.SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: now_ms - 60_000,
+        security_param: 4,
+        active_slot_coeff: {1, 1},
+        epoch_size: 100,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    forge_seq = fn slots, init_tip, init_ps, init_creds ->
+      Enum.reduce(slots, {[], init_tip, init_ps, init_creds}, fn slot,
+                                                                 {acc, tip, ps, cur_creds} ->
+        {:ok, :leader, vrf_res} =
+          Consensus.check_leader(cur_creds.vrf_skey, slot, ps.epoch_nonce, {1, 1}, {1, 1})
+
+        {:ok, built, next_creds} =
+          TonicNode.Forge.BlockBuilder.build_block(%{
+            credentials: cur_creds,
+            slot: slot,
+            tip: tip,
+            vrf_result: vrf_res,
+            raw_praos_state: ps,
+            ledger_state: ls,
+            pool_distrs: pds,
+            clock: clock,
+            era_history: era_history,
+            network_id: 0,
+            utxo_lookup: fn _ -> :not_found end,
+            mempool_entries: []
+          })
+
+        {:ok, hdr, _} = Consensus.decode_block_header(built.raw_wrapped)
+
+        {:ok, next_ps, _} =
+          Consensus.validate_header(hdr, ps, pds, clock: clock, expected_prev: tip, now_ms: nil)
+
+        next_tip = %{slot: slot, block_no: built.block_no, hash: built.header_hash}
+        {acc ++ [built.raw_wrapped], next_tip, next_ps, next_creds}
+      end)
+    end
+
+    dir_leg = Path.join(tmp, "n7_db")
+    dir_ref = Path.join(tmp, "n7_ref")
+    File.mkdir_p!(dir_leg)
+    File.mkdir_p!(dir_ref)
+
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 2, validate_headers: true)
+    cfg_leg = %{base_cfg | data_dir: dir_leg, clock: clock, era_history: era_history}
+    cfg_ref = %{base_cfg | data_dir: dir_ref, clock: clock, era_history: era_history}
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg_leg,
+        checkpoint_interval: 2,
+        initial_ledger_state: ls,
+        initial_pool_distrs: pds
+      )
+
+    {:ok, ref} =
+      ChainDB.start_link(
+        config: cfg_ref,
+        checkpoint_interval: 2,
+        initial_ledger_state: ls,
+        initial_pool_distrs: pds
+      )
+
+    init_ps = :sys.get_state(db).chain.praos_state
+    {blocks, tip5, expected_ps5, creds5} = forge_seq.([1, 2, 3, 4, 5], :origin, init_ps, creds)
+    now_eval_ms = Consensus.SlotClock.slot_to_unix_ms(clock, 10)
+
+    for raw <- blocks do
+      assert {:ok, :adopted, _} =
+               ChainDB.add_block(db, raw, validate_header: true, now_ms: now_eval_ms)
+
+      assert {:ok, :adopted, _} =
+               ChainDB.add_block(ref, raw, validate_header: true, now_ms: now_eval_ms)
+    end
+
+    GenServer.stop(db)
+
+    {:ok, store} = Storage.LedgerStore.open(Path.join(dir_leg, "ledger"), k: 2)
+    :ok = store.engine.delete(store.db, "node:ckpt_praos_state")
+    :ok = store.engine.delete(store.db, "node:imm_praos_state")
+    Storage.LedgerStore.close(store)
+
+    log_mig =
+      ExUnit.CaptureLog.capture_log(fn ->
+        {:ok, db2} = ChainDB.start_link(config: cfg_leg, checkpoint_interval: 2)
+        st2 = :sys.get_state(db2)
+        assert st2.chain.praos_state == expected_ps5
+        assert Enum.any?(st2.chain.history, fn e -> e.praos_state == nil end)
+
+        refute Enum.any?(st2.chain.history, fn e ->
+                 e.tip != :origin and e.tip.hash != st2.tip.hash and
+                   e.praos_state == st2.chain.praos_state
+               end)
+
+        GenServer.stop(db2)
+      end)
+
+    assert log_mig =~ "migrated_legacy_praos_checkpoint"
+
+    {blocks_tail, _tip6, _ps6, _} = forge_seq.([6], tip5, expected_ps5, creds5)
+    [raw_b6] = blocks_tail
+
+    {:ok, db3} = ChainDB.start_link(config: cfg_leg, checkpoint_interval: 2)
+
+    assert {:ok, :adopted, _} =
+             ChainDB.add_block(db3, raw_b6, validate_header: true, now_ms: now_eval_ms)
+
+    GenServer.stop(db3)
+
+    {:ok, store2} = Storage.LedgerStore.open(Path.join(dir_leg, "ledger"), k: 2)
+    {:ok, tip_ckpt_bin} = TonicNode.StoreAccess.get_extra(store2, "node:ledger_state_tip")
+    cur_ckpt_tip = :erlang.binary_to_term(tip_ckpt_bin)
+    {:ok, ps_bin5} = TonicNode.StoreAccess.get_extra(store2, "node:ckpt_praos_state")
+    {_, ps5_ckpt} = :erlang.binary_to_term(ps_bin5)
+    tampered_tip = %{cur_ckpt_tip | hash: :binary.copy(<<0xAA>>, 32)}
+
+    :ok =
+      TonicNode.StoreAccess.put_extra(
+        store2,
+        "node:ckpt_praos_state",
+        :erlang.term_to_binary({tampered_tip, ps5_ckpt})
+      )
+
+    :ok = store2.engine.delete(store2.db, "node:imm_praos_state")
+    Storage.LedgerStore.close(store2)
+
+    Process.flag(:trap_exit, true)
+
+    assert {:error, {:praos_checkpoint_mismatch, ^cur_ckpt_tip, _}} =
+             ChainDB.start_link(config: cfg_leg, checkpoint_interval: 2)
+
+    GenServer.stop(ref)
+  end
+
+  test "N11: TonicNode.Supervisor stops cleanly once on ChainDB storage write failure shutdown",
+       %{
+         tmp: tmp
+       } do
+    defmodule RoEngine do
+      def open(path, opts \\ []), do: Storage.Engine.RocksDB.open(path, opts)
+      def close(db), do: Storage.Engine.RocksDB.close(db)
+      def get(db, k), do: Storage.Engine.RocksDB.get(db, k)
+      def delete(db, k, opts \\ []), do: Storage.Engine.RocksDB.delete(db, k, opts)
+      def atomic_batch(_db, _ops, _opts \\ []), do: {:error, :eacces}
+      def put(_db, _k, _v, _opts \\ []), do: {:error, :eacces}
+      def range_iter(db, s, opts \\ []), do: Storage.Engine.RocksDB.range_iter(db, s, opts)
+      def snapshot(db), do: Storage.Engine.RocksDB.snapshot(db)
+      def release_snapshot(db, snap), do: Storage.Engine.RocksDB.release_snapshot(db, snap)
+
+      def get_from_snapshot(db, snap, k),
+        do: Storage.Engine.RocksDB.get_from_snapshot(db, snap, k)
+
+      def prefix_scan(db, prefix), do: Storage.Engine.RocksDB.prefix_scan(db, prefix)
+    end
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
+    data_dir = Path.join(tmp, "n11_sup")
+    File.mkdir_p!(data_dir)
+    {:ok, cfg} = Config.load(network: :preprod, data_dir: data_dir, k: 2, validate_headers: false)
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, sup} =
+      TonicNode.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state()
+      )
+
+    pids = TonicNode.pids(sup)
+    sup_ref = Process.monitor(sup)
+    db_ref = Process.monitor(pids.chain_db)
+
+    :sys.replace_state(pids.chain_db, fn st ->
+      %{st | store: %{st.store | engine: RoEngine}}
+    end)
+
+    assert {:error, {:storage_write_failed, :apply_block, :eacces}} =
+             ChainDB.add_block(pids.chain_db, b1.raw_wrapped, validate_header: false)
+
+    assert_receive {:DOWN, ^db_ref, :process, _,
+                    {:shutdown, {:storage_write_failed, :apply_block, :eacces}}},
+                   2_000
+
+    assert_receive {:DOWN, ^sup_ref, :process, _, :shutdown}, 2_000
+  end
+
+  test "Finding #1: defaults initial ledger params from network clock and recomputes stale reward_update on reopen" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-f1-reopen-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, prev_cfg} = Config.load(network: :preview, validate_headers: false, peers: [])
+    cfg = %{prev_cfg | data_dir: tmp}
+
+    p1 = :binary.copy(<<1>>, 28)
+    c1 = {0, :binary.copy(<<2>>, 28)}
+
+    pool = %{
+      owners: [elem(c1, 1)],
+      pledge: 10_000_000_000,
+      cost: 340_000_000,
+      margin: {0, 1},
+      reward_cred: c1,
+      deposit: 500_000_000
+    }
+
+    stale_ls =
+      Ledger.State.new(
+        epoch: 1508,
+        network_id: 0,
+        reserves: 10_000_000_000_000_000,
+        blocks_prev: %{p1 => 3_149},
+        accounts: %{c1 => %{rewards: 0, deposit: 2_000_000, pool: p1, drep: nil}},
+        pools: %{p1 => pool},
+        snapshots: %{
+          mark: %{stake: %{c1 => 10_000_000_000}, delegations: %{c1 => p1}, pools: %{p1 => pool}},
+          set: %{stake: %{c1 => 10_000_000_000}, delegations: %{c1 => p1}, pools: %{p1 => pool}},
+          go: %{stake: %{c1 => 10_000_000_000}, delegations: %{c1 => p1}, pools: %{p1 => pool}},
+          fee: 0
+        },
+        slots_per_epoch: 432_000,
+        active_slot_coeff: {1, 20}
+      )
+
+    stale_ru = Ledger.EpochBoundary.compute_reward_update(stale_ls)
+    stale_ls = %{stale_ls | reward_update: stale_ru}
+
+    init_ps = %Consensus.Praos.State{
+      last_slot: {:at, 130_350_000},
+      ocert_counters: %{},
+      evolving_nonce: :neutral,
+      candidate_nonce: :neutral,
+      epoch_nonce: :neutral,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    {:ok, db1} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: stale_ls,
+        initial_tip: %{slot: 130_350_000, block_no: 1, hash: <<9::256>>},
+        initial_praos_state: init_ps
+      )
+
+    GenServer.stop(db1)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+    reopened = ChainDB.ledger_state(db2)
+    assert reopened.slots_per_epoch == 86_400
+    assert reopened.active_slot_coeff == {1, 20}
+    expected_ru = Ledger.EpochBoundary.compute_reward_update(%{reopened | reward_update: nil})
+    assert reopened.reward_update == expected_ru
+    assert reopened.reward_update.delta_r1 != stale_ru.delta_r1
+    GenServer.stop(db2)
+  end
+
+  test "Finding #4: rejects empty origin on public network and imports snapshot over empty origin" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-f4-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, cfg_pub} =
+      Config.load(network: :preview, data_dir: tmp, validate_headers: false, peers: [])
+
+    assert {:error, {:snapshot_required_for_public_network, :preview}} =
+             ChainDB.start_link(config: cfg_pub)
+
+    {:ok, db_empty} = ChainDB.start_link(config: cfg_pub, allow_empty_origin: true)
+    assert {:ok, %{point: :origin, block_no: 0}} = ChainDB.tip(db_empty)
+    GenServer.stop(db_empty)
+
+    missing_snap = Path.join(tmp, "missing_snapshot")
+    cfg_with_snap = %{cfg_pub | snapshot_dir: missing_snap}
+    assert {:error, _reason} = ChainDB.start_link(config: cfg_with_snap)
+  end
+
+  test "Finding #10: acquired historical point queries reflect UTxOs at that point without mutating store" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-f10-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    seed_a = :binary.copy(<<0xD1>>, 32)
+    seed_b = :binary.copy(<<0xD2>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TestChainHelper.key_addr(seed_b)
+
+    in0 = {:binary.copy(<<0xE1>>, 32), 0}
+    init_utxos = %{in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)}
+
+    {tx1_id, _raw1, _, _} =
+      tx1 = TestChainHelper.build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    out1 = {tx1_id, 0}
+
+    {tx2_id, _raw2, _, _} =
+      tx2 = TestChainHelper.build_signed_tx([out1], [{addr_a, 9_600_000}], 200_000, [seed_b])
+
+    out2 = {tx2_id, 0}
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [tx1])
+    b2 = TestChainHelper.build_conway_block(2, 120, b1.hash, [tx2])
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _tip2} = ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+
+    {:ok, acq1} = ChainDB.acquire_state(db, {:point, {b1.slot, b1.hash}})
+
+    assert {:ok, by_in} =
+             ChainDB.query_state(db, acq1, {:shelley, {:get_utxo_by_tx_in, [in0, out1, out2]}})
+
+    assert Map.has_key?(by_in, out1)
+    refute Map.has_key?(by_in, in0)
+    refute Map.has_key?(by_in, out2)
+
+    assert {:ok, by_addr_b} =
+             ChainDB.query_state(db, acq1, {:shelley, {:get_utxo_by_address, [addr_b]}})
+
+    assert Map.keys(by_addr_b) == [out1]
+
+    assert {:ok, whole1} = ChainDB.query_state(db, acq1, {:shelley, :get_utxo_whole})
+    assert Map.keys(whole1) == [out1]
+    :ok = ChainDB.release_state(db, acq1)
+
+    assert {:ok, tip2_res} = ChainDB.tip(db)
+    assert tip2_res == %{point: {b2.slot, b2.hash}, block_no: 2}
+    assert :not_found = ChainDB.get_utxo(db, out1)
+    assert {:ok, _} = ChainDB.get_utxo(db, out2)
+    GenServer.stop(db)
+  end
+
+  test "Finding #6 and #8: advances imm_tip_entry and preserves non-zero anchor block_no across restarts" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-f6-f8-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    seed_a = :binary.copy(<<0xF1>>, 32)
+    seed_b = :binary.copy(<<0xF2>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TestChainHelper.key_addr(seed_b)
+    in0 = {:binary.copy(<<0xF3>>, 32), 0}
+    init_utxos = %{in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)}
+
+    {tx1_id, _, _, _} =
+      tx1 = TestChainHelper.build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    {tx2_id, _, _, _} =
+      tx2 =
+      TestChainHelper.build_signed_tx([{tx1_id, 0}], [{addr_a, 9_600_000}], 200_000, [seed_b])
+
+    {tx3_id, _, _, _} =
+      tx3 =
+      TestChainHelper.build_signed_tx([{tx2_id, 0}], [{addr_b, 9_400_000}], 200_000, [seed_a])
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [tx1])
+    b2 = TestChainHelper.build_conway_block(2, 120, b1.hash, [tx2])
+    b3 = TestChainHelper.build_conway_block(3, 140, b2.hash, [tx3])
+    b4 = TestChainHelper.build_conway_block(4, 160, b3.hash, [])
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db1} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db1, b1.raw_wrapped, validate_header: false)
+    GenServer.stop(db1)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db2, b2.raw_wrapped, validate_header: false)
+    GenServer.stop(db2)
+
+    {:ok, db3} = ChainDB.start_link(config: cfg)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db3, b3.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db3, b4.raw_wrapped, validate_header: false)
+    GenServer.stop(db3)
+
+    {:ok, db4} = ChainDB.start_link(config: cfg)
+    {:ok, imm_acq} = ChainDB.acquire_state(db4, :immutable_tip)
+    {:ok, imm_point} = ChainDB.query_state(db4, imm_acq, :get_chain_point)
+    assert imm_point == {b2.slot, b2.hash}
+    :ok = ChainDB.release_state(db4, imm_acq)
+
+    st = :sys.get_state(db4)
+    assert List.last(st.chain.history).tip.block_no == 2
+    assert {:ok, %{value: %{coin: 9_400_000}}} = ChainDB.get_utxo(db4, {tx3_id, 0})
+    GenServer.stop(db4)
+  end
+
+  test "Finding #7: adopt_stored_successors chooses deeper descendant branch over earlier sibling child" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-f7-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
+    b2a = TestChainHelper.build_conway_block(2, 120, b1.hash, [])
+    b2b = TestChainHelper.build_conway_block(2, 121, b1.hash, [])
+    b3b = TestChainHelper.build_conway_block(3, 140, b2b.hash, [])
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state()
+      )
+
+    assert {:ok, :stored_non_extending, _} =
+             ChainDB.add_block(db, b2a.raw_wrapped, validate_header: false)
+
+    assert {:ok, :stored_non_extending, _} =
+             ChainDB.add_block(db, b2b.raw_wrapped, validate_header: false)
+
+    assert {:ok, :stored_non_extending, _} =
+             ChainDB.add_block(db, b3b.raw_wrapped, validate_header: false)
+
+    assert {:ok, :adopted, final_tip} =
+             ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+
+    assert final_tip == %{slot: b3b.slot, block_no: 3, hash: b3b.hash}
+    GenServer.stop(db)
+  end
+
+  test "Finding #11: run_shelley_query returns and filters GetProposals from drep_pulser_ratify snapshot" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-f11-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    id1 = {:binary.copy(<<0x11>>, 32), 0}
+    id2 = {:binary.copy(<<0x22>>, 32), 1}
+
+    p1 = %{
+      id: id1,
+      deposit: 10,
+      return_account: <<0xE0, 1::224>>,
+      action: :info_action,
+      anchor: nil,
+      proposed_in: 5,
+      expires_after: 10
+    }
+
+    p2 = %{
+      id: id2,
+      deposit: 20,
+      return_account: <<0xE0, 2::224>>,
+      action: :info_action,
+      anchor: nil,
+      proposed_in: 6,
+      expires_after: 11
+    }
+
+    ls = %{
+      TestChainHelper.base_ledger_state()
+      | drep_pulser_ratify: %{
+          snapshot: %{proposals: [p1, p2], drep_distr: %{}, drep_state: %{}, pool_distr: %{}},
+          ratify_state: nil
+        }
+    }
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
+    {:ok, db} = ChainDB.start_link(config: cfg, initial_ledger_state: ls)
+    {:ok, acq} = ChainDB.acquire_state(db, :volatile_tip)
+    assert {:ok, [^p1, ^p2]} = ChainDB.query_state(db, acq, {:shelley, {:get_proposals, []}})
+    assert {:ok, [^p2]} = ChainDB.query_state(db, acq, {:shelley, {:get_proposals, [id2]}})
+    :ok = ChainDB.release_state(db, acq)
+    GenServer.stop(db)
+  end
+
+  test "v1 review #1: leadership_check_context omits heavy state and forge_ctx_cache keeps multi-epoch entries",
+       %{tmp: tmp} do
+    pool_id = :binary.copy(<<0x21>>, 28)
+    vrf_hash = :binary.copy(<<0x22>>, 32)
+
+    base_ls = %{
+      TestChainHelper.base_ledger_state()
+      | pools: %{pool_id => %{vrf_key_hash: vrf_hash, stake: 1_000_000}},
+        stake_distr: %{}
+    }
+
+    pds = %{
+      0 => %{pool_id => %{stake: 1_000_000, total_stake: 2_000_000, vrf_hash: vrf_hash}},
+      1 => %{pool_id => %{stake: 1_000_000, total_stake: 2_000_000, vrf_hash: vrf_hash}}
+    }
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: base_ls,
+        initial_pool_distrs: pds
+      )
+
+    {:ok, ctx0} = ChainDB.forging_context(db, 1)
+    assert {:ok, light0} = ChainDB.leadership_check_context(db, 1, pool_id)
+    assert light0.epoch_nonce == ctx0.praos_state.epoch_nonce
+    assert light0.pool_entry == %{stake: 1_000_000, total_stake: 2_000_000, vrf_hash: vrf_hash}
+    refute Map.has_key?(light0, :ledger_state)
+    refute Map.has_key?(light0, :pool_distrs)
+
+    next_ep_first = Consensus.SlotClock.epoch_first_slot(cfg.clock, 1)
+    assert {:ok, _light1} = ChainDB.leadership_check_context(db, next_ep_first, pool_id)
+    st = :sys.get_state(db)
+    assert map_size(st.forge_ctx_cache) == 2
+
+    GenServer.stop(db)
+  end
+
+  test "v1 review #5: throttles imm_tip_entry writes across promotions and catches up gap on reopen",
+       %{tmp: tmp} do
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 40, b3.hash, [])
+    b5 = TestChainHelper.build_conway_block(5, 50, b4.hash, [])
+    b6 = TestChainHelper.build_conway_block(6, 60, b5.hash, [])
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        checkpoint_interval: 4,
+        initial_ledger_state: TestChainHelper.base_ledger_state()
+      )
+
+    for b <- [b1, b2, b3, b4] do
+      assert {:ok, :adopted, _} = ChainDB.add_block(db, b.raw_wrapped, validate_header: false)
+    end
+
+    st4 = :sys.get_state(db)
+    assert st4.imm_tip_entry.tip.hash == b2.hash
+    assert st4.imm_blocks_since_persist == 2
+    assert {:ok, imm_tip_bin} = TonicNode.StoreAccess.get_extra(st4.store, "node:imm_tip")
+    assert :erlang.binary_to_term(imm_tip_bin) == :origin
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b5.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b6.raw_wrapped, validate_header: false)
+
+    st6 = :sys.get_state(db)
+    assert st6.imm_tip_entry.tip.hash == b4.hash
+    assert st6.imm_blocks_since_persist == 0
+    assert {:ok, imm_tip_bin6} = TonicNode.StoreAccess.get_extra(st6.store, "node:imm_tip")
+    assert :erlang.binary_to_term(imm_tip_bin6).hash == b4.hash
+
+    GenServer.stop(db)
+
+    {:ok, raw_store} = Storage.LedgerStore.open(Path.join(tmp, "ledger"), k: cfg.k)
+    init_ls = %{TestChainHelper.base_ledger_state() | utxo: %{}, snapshots: %{}}
+
+    init_ps = %Consensus.Praos.State{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: :neutral,
+      candidate_nonce: :neutral,
+      epoch_nonce: :neutral,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    :ok =
+      TonicNode.StoreAccess.put_extra_batch(
+        raw_store,
+        [
+          {"node:imm_tip", :erlang.term_to_binary(:origin)},
+          {"node:imm_ledger_state", :erlang.term_to_binary(init_ls)},
+          {"node:imm_praos_state", :erlang.term_to_binary(init_ps)}
+        ],
+        sync: true
+      )
+
+    :ok = Storage.LedgerStore.close(raw_store)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+    {:ok, imm_acq} = ChainDB.acquire_state(db2, :immutable_tip)
+    {:ok, imm_point} = ChainDB.query_state(db2, imm_acq, :get_chain_point)
+    assert imm_point == {b4.slot, b4.hash}
+    assert :sys.get_state(db2).imm_tip_entry.tip.hash == b4.hash
+    :ok = ChainDB.release_state(db2, imm_acq)
+    GenServer.stop(db2)
+  end
+
+  test "v1 review #7: rejects far-future slot before advancing epochs", %{tmp: tmp} do
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: true, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state()
+      )
+
+    far_slot = 5_000_000
+    far_blk = TestChainHelper.build_conway_block(1, far_slot, nil, [])
+
+    assert {:error, {:slot_from_far_future, _early_by}} =
+             ChainDB.add_block(db, far_blk.raw_wrapped,
+               validate_header: true,
+               now_ms: cfg.clock.system_start_ms
+             )
+
+    assert {:ok, %{point: :origin, block_no: 0}} = ChainDB.tip(db)
+    GenServer.stop(db)
+  end
+
+  test "v1 review #17: recent_points spaces volatile history exponentially and preserves immutable anchor",
+       %{tmp: tmp} do
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 38, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state()
+      )
+
+    blocks =
+      Enum.reduce(1..40, [], fn bno, acc ->
+        prev_hash =
+          case acc do
+            [] -> nil
+            [prev | _] -> prev.hash
+          end
+
+        blk = TestChainHelper.build_conway_block(bno, bno * 10, prev_hash, [])
+        assert {:ok, :adopted, _} = ChainDB.add_block(db, blk.raw_wrapped, validate_header: false)
+        [blk | acc]
+      end)
+      |> Enum.reverse()
+
+    b2 = Enum.at(blocks, 1)
+    b10 = Enum.at(blocks, 9)
+    b40 = List.last(blocks)
+
+    pts = ChainDB.recent_points(db, 16)
+    assert length(pts) <= 16
+    assert hd(pts) == {b40.slot, b40.hash}
+    assert {b2.slot, b2.hash} in pts
+    assert Enum.any?(pts, fn {slot, _h} -> slot <= b10.slot and slot > b2.slot end)
+
+    GenServer.stop(db)
+  end
+
+  test "ChainDB acquires exclusive data_dir flock and rejects bad-body blocks before writing Volatile",
+       %{tmp: tmp} do
+    Process.flag(:trap_exit, true)
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state()
+      )
+
+    assert {:error, {:data_dir_locked, ^tmp}} =
+             ChainDB.start_link(
+               config: cfg,
+               initial_ledger_state: TestChainHelper.base_ledger_state()
+             )
+
+    good = TestChainHelper.build_conway_block(1, 10, nil, [])
+
+    bad_raw =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 7},
+           {:array,
+            [
+              {:raw, elem(Network.Point.decode_wrapped_block(good.raw_wrapped), 1).raw_header},
+              {:array, [{:uint, 1}]},
+              {:array, []},
+              {:map, []},
+              {:array, []}
+            ]}
+         ]}
+      )
+
+    {:ok, bad_dw} = Network.Point.decode_wrapped_block(bad_raw)
+    assert {:error, _} = ChainDB.add_block(db, bad_raw, validate_header: false)
+    assert ChainDB.state_summary(db).volatile_count == 0
+    assert {:error, _} = Storage.FileLock.acquire(Path.join(tmp, "lock"))
+
+    GenServer.stop(db)
+    {:ok, lock_port} = Storage.FileLock.acquire(Path.join(tmp, "lock"))
+    Storage.FileLock.release(lock_port)
+    _ = bad_dw
+  end
+end

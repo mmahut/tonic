@@ -1,0 +1,920 @@
+defmodule TonicNode.SyncManagerTest do
+  use ExUnit.Case, async: true
+
+  import ExUnit.CaptureLog
+
+  alias Consensus.Praos.HeaderValidator
+  alias Consensus.SlotClock
+  alias TonicNode.{ChainDB, Config, Metrics, SyncManager}
+  alias TonicNode.Forge.{BlockBuilder, Credentials}
+
+  setup do
+    tmp = Path.join(System.tmp_dir!(), "tonic-sm-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+    %{tmp: tmp}
+  end
+
+  test "delays near-future headers instead of rejecting them and adopts once slot arrives", %{
+    tmp: tmp
+  } do
+    cold_seed = :binary.copy(<<51>>, 32)
+    vrf_seed = :binary.copy(<<52>>, 32)
+    kes_seed = :binary.copy(<<53>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, 0, 0))
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: {hot_vk, 0, 0, ocert_sig},
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    now_ms = System.system_time(:millisecond)
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: now_ms - 850,
+        security_param: 4,
+        active_slot_coeff: {1, 1},
+        epoch_size: 20,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 4, validate_headers: true)
+    cfg = %{base_cfg | data_dir: tmp, clock: clock, era_history: era_history, peers: []}
+
+    {:ok, db} =
+      ChainDB.start_link(config: cfg, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+    init_ps = :sys.get_state(db).chain.praos_state
+
+    {:ok, :leader, vrf_res} =
+      Consensus.check_leader(creds.vrf_skey, 1, init_ps.epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, built, _} =
+      BlockBuilder.build_block(%{
+        credentials: creds,
+        slot: 1,
+        tip: :origin,
+        vrf_result: vrf_res,
+        raw_praos_state: init_ps,
+        ledger_state: ls,
+        pool_distrs: pds,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: fn _ -> :not_found end,
+        mempool_entries: []
+      })
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(config: cfg, chain_db: db, metrics: metrics, validate_header: true)
+
+    peer_info = %{host: "127.0.0.1", port: 39_999}
+    fake_peer = spawn(fn -> Process.sleep(5_000) end)
+
+    :sys.replace_state(mgr, fn s ->
+      %{s | peers: %{fake_peer => peer_info}, fetch_inflight: MapSet.new([fake_peer])}
+    end)
+
+    log =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {1, built.header_hash}, {:ok, [built.raw_wrapped]}}
+        )
+
+        Process.sleep(450)
+      end)
+
+    refute log =~ "block_rejected"
+    assert {:ok, %{block_no: 0, point: {1, hash}}} = ChainDB.tip(db)
+    assert hash == built.header_hash
+    assert :sys.get_state(mgr).fetch_inflight == MapSet.new()
+
+    Process.exit(fake_peer, :kill)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "F3: backs off exponentially per peer, caches invalid block hashes, resets on adoption, and skips cache for far-future",
+       %{tmp: tmp} do
+    alias TonicNode.TestChainHelper
+
+    cold_seed = :binary.copy(<<61>>, 32)
+    vrf_seed = :binary.copy(<<62>>, 32)
+    kes_seed = :binary.copy(<<63>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, 0, 0))
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: {hot_vk, 0, 0, ocert_sig},
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    now_ms = System.system_time(:millisecond)
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: now_ms - 5_000,
+        security_param: 4,
+        active_slot_coeff: {1, 1},
+        epoch_size: 100,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 4, validate_headers: true)
+    cfg = %{base_cfg | data_dir: tmp, clock: clock, era_history: era_history, peers: []}
+
+    {:ok, db} =
+      ChainDB.start_link(config: cfg, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+    init_ps = :sys.get_state(db).chain.praos_state
+
+    {:ok, :leader, vrf_res1} =
+      Consensus.check_leader(creds.vrf_skey, 1, init_ps.epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, valid_b1, _} =
+      BlockBuilder.build_block(%{
+        credentials: creds,
+        slot: 1,
+        tip: :origin,
+        vrf_result: vrf_res1,
+        raw_praos_state: init_ps,
+        ledger_state: ls,
+        pool_distrs: pds,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: fn _ -> :not_found end,
+        mempool_entries: []
+      })
+
+    {:ok, :leader, vrf_far} =
+      Consensus.check_leader(creds.vrf_skey, 50, init_ps.epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, far_blk, _} =
+      BlockBuilder.build_block(%{
+        credentials: creds,
+        slot: 50,
+        tip: :origin,
+        vrf_result: vrf_far,
+        raw_praos_state: init_ps,
+        ledger_state: ls,
+        pool_distrs: pds,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: fn _ -> :not_found end,
+        mempool_entries: []
+      })
+
+    bad_blk = TestChainHelper.build_conway_block(0, 1, nil, [])
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: true,
+        initial_backoff_ms: 50,
+        max_backoff_ms: 200
+      )
+
+    peer_info = %{host: "127.0.0.1", port: 39_998}
+    fake_peer = spawn(fn -> Process.sleep(5_000) end)
+
+    :sys.replace_state(mgr, fn s ->
+      %{s | peers: %{fake_peer => peer_info}}
+    end)
+
+    log1 =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {1, bad_blk.hash}, {:ok, [bad_blk.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    assert log1 =~ "block_rejected"
+    st1 = :sys.get_state(mgr)
+    assert Map.get(st1.peer_backoff_ms, peer_info) == 50
+    assert MapSet.member?(st1.invalid_hashes, bad_blk.hash)
+    assert MapSet.member?(st1.peer_paused, fake_peer)
+
+    Process.sleep(60)
+    st1b = :sys.get_state(mgr)
+    refute MapSet.member?(st1b.peer_paused, fake_peer)
+
+    log2 =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:network_peer, fake_peer,
+           {:roll_forward, %{slot: bad_blk.slot, hash: bad_blk.hash, block_no: 0}, %{block_no: 1}}}
+        )
+
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {1, bad_blk.hash}, {:ok, [bad_blk.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    refute log2 =~ "block_rejected"
+    st2 = :sys.get_state(mgr)
+    assert Map.get(st2.peer_backoff_ms, peer_info) == 200
+    assert Map.get(st2.pending_by_peer, fake_peer) == nil
+
+    Process.sleep(230)
+
+    log3 =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {50, far_blk.header_hash},
+           {:ok, [far_blk.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    assert log3 =~ "slot_from_far_future"
+    refute log3 =~ "block_rejected"
+    st3 = :sys.get_state(mgr)
+    refute MapSet.member?(st3.invalid_hashes, far_blk.header_hash)
+
+    send(
+      mgr,
+      {:batch_fetched, fake_peer, :origin, {1, valid_b1.header_hash},
+       {:ok, [valid_b1.raw_wrapped]}}
+    )
+
+    Process.sleep(20)
+    st4 = :sys.get_state(mgr)
+    assert Map.get(st4.peer_backoff_ms, peer_info) == nil
+    assert {:ok, %{block_no: 0, point: {1, h}}} = ChainDB.tip(db)
+    assert h == valid_b1.header_hash
+
+    Process.exit(fake_peer, :kill)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "forces initiator_only: true and peer_sharing: 0 on outbound handshakes in shadow_forge mode",
+       %{
+         tmp: tmp
+       } do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, port} = :inet.port(listen)
+
+    ls = Ledger.State.new(epoch: 0, network_id: 0)
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 4, validate_headers: false)
+
+    cfg = %{
+      base_cfg
+      | data_dir: tmp,
+        shadow_forge: true,
+        peers: [%{host: "127.0.0.1", port: port}]
+    }
+
+    {:ok, db} = ChainDB.start_link(config: cfg, initial_ledger_state: ls)
+    {:ok, metrics} = Metrics.start_link([])
+
+    task =
+      Task.async(fn ->
+        {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+        {:ok, pkt} = :gen_tcp.recv(sock, 0, 5_000)
+        :gen_tcp.close(sock)
+        pkt
+      end)
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        shadow_forge: true,
+        initiator_only: false
+      )
+
+    assert :sys.get_state(mgr).initiator_only == true
+
+    pkt = Task.await(task, 5_000)
+
+    <<_ts::32-big, _dir_proto::16-big, payload_len::16-big, payload::binary-size(payload_len),
+      _rest::binary>> = pkt
+
+    {:ok, ann, ""} = Cbor.decode_prefix(payload)
+    assert {:ok, {:propose_versions, versions}} = Network.Protocol.Handshake.decode_message(ann)
+    assert map_size(versions) > 0
+
+    Enum.each(versions, fn {_v, vd} ->
+      assert vd.initiator_only == true
+      assert vd.peer_sharing == 0
+    end)
+
+    :gen_tcp.close(listen)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "N2/N9: switches multi-batch forks without resync loop, skips caching transient errors, and backs off far-future peers",
+       %{tmp: tmp} do
+    cold_seed = :binary.copy(<<81>>, 32)
+    vrf_seed = :binary.copy(<<82>>, 32)
+    kes_seed = :binary.copy(<<83>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, 0, 0))
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: {hot_vk, 0, 0, ocert_sig},
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    now_ms = System.system_time(:millisecond)
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: now_ms - 40_000,
+        security_param: 8,
+        active_slot_coeff: {1, 1},
+        epoch_size: 100,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    forge_seq = fn slots, init_tip, init_ps, init_creds ->
+      Enum.reduce(slots, {[], init_tip, init_ps, init_creds}, fn slot,
+                                                                 {acc, tip, ps, cur_creds} ->
+        {:ok, :leader, vrf_res} =
+          Consensus.check_leader(cur_creds.vrf_skey, slot, ps.epoch_nonce, {1, 1}, {1, 1})
+
+        {:ok, built, next_creds} =
+          BlockBuilder.build_block(%{
+            credentials: cur_creds,
+            slot: slot,
+            tip: tip,
+            vrf_result: vrf_res,
+            raw_praos_state: ps,
+            ledger_state: ls,
+            pool_distrs: pds,
+            clock: clock,
+            era_history: era_history,
+            network_id: 0,
+            utxo_lookup: fn _ -> :not_found end,
+            mempool_entries: []
+          })
+
+        {:ok, hdr, _} = Consensus.decode_block_header(built.raw_wrapped)
+
+        {:ok, next_ps, _} =
+          Consensus.validate_header(hdr, ps, pds, clock: clock, expected_prev: tip, now_ms: nil)
+
+        next_tip = %{slot: slot, block_no: built.block_no, hash: built.header_hash}
+        {acc ++ [built], next_tip, next_ps, next_creds}
+      end)
+    end
+
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 8, validate_headers: true)
+    cfg = %{base_cfg | data_dir: tmp, clock: clock, era_history: era_history, peers: []}
+
+    {:ok, db} =
+      ChainDB.start_link(config: cfg, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+    init_ps = :sys.get_state(db).chain.praos_state
+
+    {[a1, a2, a3], _ta3, _psa3, _} = forge_seq.([1, 2, 3], :origin, init_ps, creds)
+
+    {:ok, hdr1, _} = Consensus.decode_block_header(a1.raw_wrapped)
+
+    {:ok, ps1, _} =
+      Consensus.validate_header(hdr1, init_ps, pds,
+        clock: clock,
+        expected_prev: :origin,
+        now_ms: nil
+      )
+
+    t1 = %{slot: 1, block_no: 0, hash: a1.header_hash}
+
+    {:ok, [b1, b2, b3, b4], _tb4, _psb4, _} =
+      forge_seq.([5, 6, 7, 8], t1, ps1, creds)
+      |> then(fn res -> {:ok, elem(res, 0), elem(res, 1), elem(res, 2), elem(res, 3)} end)
+
+    now_eval_ms = SlotClock.slot_to_unix_ms(clock, 12)
+
+    assert {:ok, :adopted, _} =
+             ChainDB.add_block(db, a1.raw_wrapped, validate_header: true, now_ms: now_eval_ms)
+
+    assert {:ok, :adopted, _} =
+             ChainDB.add_block(db, a2.raw_wrapped, validate_header: true, now_ms: now_eval_ms)
+
+    assert {:ok, :adopted, _} =
+             ChainDB.add_block(db, a3.raw_wrapped, validate_header: true, now_ms: now_eval_ms)
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: true,
+        batch_size: 2,
+        initial_backoff_ms: 40,
+        max_backoff_ms: 200,
+        max_orphan_batches: 2
+      )
+
+    peer_info = %{host: "127.0.0.1", port: 39_997}
+    fake_peer = spawn(fn -> Process.sleep(5_000) end)
+
+    :sys.replace_state(mgr, fn s ->
+      %{s | peers: %{fake_peer => peer_info}}
+    end)
+
+    send(
+      mgr,
+      {:batch_fetched, fake_peer, {1, a1.header_hash}, {6, b2.header_hash},
+       {:ok, [b1.raw_wrapped, b2.raw_wrapped]}}
+    )
+
+    st1 = :sys.get_state(mgr)
+    refute MapSet.member?(st1.peer_paused, fake_peer)
+    assert Map.get(st1.peer_backoff_ms, peer_info) == nil
+    assert Map.get(st1.non_extending_batches, fake_peer) == nil
+
+    send(
+      mgr,
+      {:batch_fetched, fake_peer, {7, b3.header_hash}, {8, b4.header_hash},
+       {:ok, [b3.raw_wrapped, b4.raw_wrapped]}}
+    )
+
+    st2 = :sys.get_state(mgr)
+    refute MapSet.member?(st2.peer_paused, fake_peer)
+    assert {:ok, %{point: {8, tip_hash}}} = ChainDB.tip(db)
+    assert tip_hash == b4.header_hash
+
+    {[orphan_blk1], _, _, _} =
+      forge_seq.([25], %{slot: 20, block_no: 19, hash: :binary.copy(<<0x77>>, 32)}, ps1, creds)
+
+    {[orphan_blk2], _, _, _} =
+      forge_seq.([26], %{slot: 21, block_no: 20, hash: :binary.copy(<<0x78>>, 32)}, ps1, creds)
+
+    log_dup =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, {8, b4.header_hash}, {8, b4.header_hash},
+           {:ok, [b4.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    refute log_dup =~ "needs_resync"
+    st_dup = :sys.get_state(mgr)
+    refute MapSet.member?(st_dup.peer_paused, fake_peer)
+    assert Map.get(st_dup.non_extending_batches, fake_peer) == nil
+
+    log_orphan1 =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {25, orphan_blk1.header_hash},
+           {:ok, [orphan_blk1.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    refute log_orphan1 =~ "needs_resync"
+    st3a = :sys.get_state(mgr)
+    refute MapSet.member?(st3a.peer_paused, fake_peer)
+    assert Map.get(st3a.non_extending_batches, fake_peer) == 1
+
+    log_orphan2 =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {26, orphan_blk2.header_hash},
+           {:ok, [orphan_blk2.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    assert log_orphan2 =~ "needs_resync"
+    st3 = :sys.get_state(mgr)
+    assert MapSet.member?(st3.peer_paused, fake_peer)
+    assert Map.get(st3.peer_backoff_ms, peer_info) == 40
+    assert Map.get(st3.non_extending_batches, fake_peer) == nil
+
+    :sys.replace_state(mgr, fn s ->
+      %{s | peer_paused: MapSet.delete(s.peer_paused, fake_peer)}
+    end)
+
+    bad_ps = %{ps1 | epoch_nonce: {:nonce, Crypto.blake2b_256(<<"wrong_epoch_nonce">>)}}
+    tip_b4 = %{slot: 8, block_no: 4, hash: b4.header_hash}
+    {[bad_vrf_blk], _, _, _} = forge_seq.([9], tip_b4, bad_ps, creds)
+
+    log_vrf =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {9, bad_vrf_blk.header_hash},
+           {:ok, [bad_vrf_blk.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    assert log_vrf =~ "block_rejected"
+    st_vrf = :sys.get_state(mgr)
+    refute MapSet.member?(st_vrf.invalid_hashes, bad_vrf_blk.header_hash)
+
+    :sys.replace_state(mgr, fn s ->
+      %{s | peer_paused: MapSet.delete(s.peer_paused, fake_peer)}
+    end)
+
+    in_bad = {:binary.copy(<<0x88>>, 32), 0}
+    bad_seed = :binary.copy(<<0x87>>, 32)
+    {_, _, addr_bad} = TonicNode.TestChainHelper.key_addr(bad_seed)
+    {_, _, addr_b} = TonicNode.TestChainHelper.key_addr(:binary.copy(<<0x89>>, 32))
+
+    {_, tx_bad_raw, _, _} =
+      TonicNode.TestChainHelper.build_signed_tx([in_bad], [{addr_b, 5_000_000}], 200_000, [
+        bad_seed
+      ])
+
+    tip_b2 = %{slot: 6, block_no: 2, hash: b2.header_hash}
+    {_, _, ps_b2, _} = forge_seq.([5, 6], t1, ps1, creds)
+    {[c3, c4], tc4, ps_c4, creds_c4} = forge_seq.([12, 13], tip_b2, ps_b2, creds)
+
+    {:ok, :leader, vrf_bad_tx} =
+      Consensus.check_leader(creds_c4.vrf_skey, 14, ps_c4.epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, c5_bad, _} =
+      BlockBuilder.build_block(%{
+        credentials: creds_c4,
+        slot: 14,
+        tip: tc4,
+        vrf_result: vrf_bad_tx,
+        raw_praos_state: ps_c4,
+        ledger_state: ls,
+        pool_distrs: pds,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: fn
+          ^in_bad -> {:ok, TonicNode.TestChainHelper.make_utxo_out(addr_bad, 5_200_000)}
+          _ -> :not_found
+        end,
+        mempool_entries: [%{raw_tx: tx_bad_raw}]
+      })
+
+    log_inv_fork =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, {6, b2.header_hash}, {13, c4.header_hash},
+           {:ok, [c3.raw_wrapped, c4.raw_wrapped]}}
+        )
+
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, {13, c4.header_hash}, {14, c5_bad.header_hash},
+           {:ok, [c5_bad.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    assert log_inv_fork =~ "fork_invalid_reverted"
+    assert log_inv_fork =~ "block_rejected"
+    st_inv = :sys.get_state(mgr)
+    assert MapSet.member?(st_inv.invalid_hashes, c5_bad.header_hash)
+
+    :sys.replace_state(mgr, fn s ->
+      %{s | peer_paused: MapSet.delete(s.peer_paused, fake_peer)}
+    end)
+
+    {[far_blk], _, _, _} =
+      forge_seq.([90], %{slot: 8, block_no: 4, hash: b4.header_hash}, init_ps, creds)
+
+    log_far =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {90, far_blk.header_hash},
+           {:ok, [far_blk.raw_wrapped]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    assert log_far =~ "slot_from_far_future"
+    st4 = :sys.get_state(mgr)
+    assert MapSet.member?(st4.peer_paused, fake_peer)
+    assert Map.get(st4.peer_backoff_ms, peer_info) >= 80
+    refute MapSet.member?(st4.invalid_hashes, far_blk.header_hash)
+
+    Process.exit(fake_peer, :kill)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "Finding #13: syncs mempool after partially-advancing batch halts on later error", %{
+    tmp: tmp
+  } do
+    seed_a = :binary.copy(<<0xA7>>, 32)
+    seed_b = :binary.copy(<<0xB8>>, 32)
+    {_, _, addr_a} = TonicNode.TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TonicNode.TestChainHelper.key_addr(seed_b)
+
+    in1 = {:binary.copy(<<0xC9>>, 32), 0}
+    init_utxos = %{in1 => TonicNode.TestChainHelper.make_utxo_out(addr_a, 10_000_000)}
+    ls = TonicNode.TestChainHelper.base_ledger_state()
+
+    {:ok, cfg} =
+      Config.load(
+        network: :devnet,
+        data_dir: tmp,
+        k: 4,
+        validate_headers: false,
+        peers: []
+      )
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: ls,
+        initial_utxos: init_utxos
+      )
+
+    {:ok, mempool} =
+      Mempool.Server.start_link(
+        clock: cfg.clock,
+        network_id: cfg.network_id,
+        era_history: cfg.era_history,
+        utxo_lookup: fn tx_in -> ChainDB.get_utxo(db, tx_in) end
+      )
+
+    :ok = ChainDB.set_mempool(db, mempool)
+
+    {tx1_id, tx1_raw, _, _} =
+      tx1 =
+      TonicNode.TestChainHelper.build_signed_tx([in1], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    assert {:ok, %Mempool.Entry{tx_id: ^tx1_id}} =
+             Mempool.Server.add_tx(mempool, tx1_raw, source: :local)
+
+    assert %{entries: [%{tx_id: ^tx1_id}]} = Mempool.snapshot(mempool)
+
+    b1 = TonicNode.TestChainHelper.build_conway_block(1, 10, nil, [tx1])
+    bad_b2 = <<0, 1, 2, 3, 4>>
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        mempool: mempool,
+        validate_header: false
+      )
+
+    fake_peer = spawn(fn -> Process.sleep(:infinity) end)
+
+    _ =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {10, b1.hash}, {:ok, [b1.raw_wrapped, bad_b2]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    assert {:ok, %{point: {10, hash1}, block_no: 1}} = ChainDB.tip(db)
+    assert hash1 == b1.hash
+    assert %{entries: []} = Mempool.snapshot(mempool)
+    Process.exit(fake_peer, :kill)
+    GenServer.stop(mgr)
+    GenServer.stop(mempool)
+    GenServer.stop(db)
+  end
+
+  test "advertises peer_sharing: 0 on non-shadow outbound handshakes and extracts %{hash: h} on invalid block maps",
+       %{tmp: tmp} do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])
+
+    {:ok, port} = :inet.port(listen)
+
+    ls = Ledger.State.new(epoch: 0, network_id: 0)
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 4, validate_headers: false)
+
+    cfg = %{
+      base_cfg
+      | data_dir: tmp,
+        shadow_forge: false,
+        peers: [%{host: "127.0.0.1", port: port}]
+    }
+
+    {:ok, db} = ChainDB.start_link(config: cfg, initial_ledger_state: ls)
+    {:ok, metrics} = Metrics.start_link([])
+
+    task =
+      Task.async(fn ->
+        {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+        {:ok, pkt} = :gen_tcp.recv(sock, 0, 5_000)
+        :gen_tcp.close(sock)
+        pkt
+      end)
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        shadow_forge: false,
+        initiator_only: false
+      )
+
+    pkt = Task.await(task, 5_000)
+
+    <<_ts::32-big, _dir_proto::16-big, payload_len::16-big, payload::binary-size(payload_len),
+      _rest::binary>> = pkt
+
+    {:ok, ann, ""} = Cbor.decode_prefix(payload)
+    assert {:ok, {:propose_versions, versions}} = Network.Protocol.Handshake.decode_message(ann)
+
+    Enum.each(versions, fn {_v, vd} ->
+      assert vd.peer_sharing == 0
+    end)
+
+    bad_hash = :binary.copy(<<0xAB>>, 32)
+    fake_peer = spawn(fn -> Process.sleep(:infinity) end)
+
+    err_log =
+      capture_log(fn ->
+        send(
+          mgr,
+          {:batch_fetched, fake_peer, :origin, {5, bad_hash},
+           {:ok, [%{hash: bad_hash, raw_wrapped: <<0, 1, 2, 3>>}]}}
+        )
+
+        _ = :sys.get_state(mgr)
+      end)
+
+    assert err_log =~ "block_rejected"
+    assert err_log =~ Base.encode16(bad_hash, case: :lower)
+    assert MapSet.member?(:sys.get_state(mgr).invalid_hashes, bad_hash)
+
+    Process.exit(fake_peer, :kill)
+    :gen_tcp.close(listen)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "does not poison invalid_hashes on transient body hash mismatch errors", %{tmp: tmp} do
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TonicNode.TestChainHelper.base_ledger_state()
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        initial_backoff_ms: 50,
+        max_backoff_ms: 100
+      )
+
+    fake_peer = spawn(fn -> Process.sleep(5_000) end)
+    :sys.replace_state(mgr, fn s -> %{s | peers: %{fake_peer => %{host: "127.0.0.1", port: 39_999}}} end)
+
+    good = TonicNode.TestChainHelper.build_conway_block(1, 10, nil, [])
+    {:ok, dw} = Network.Point.decode_wrapped_block(good.raw_wrapped)
+
+    tampered =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 7},
+           {:array,
+            [{:raw, dw.raw_header}, {:array, [{:uint, 1}]}, {:array, []}, {:map, []}, {:array, []}]}
+         ]}
+      )
+
+    send(mgr, {:batch_fetched, fake_peer, :origin, {1, good.hash}, {:ok, [tampered]}})
+    st = :sys.get_state(mgr)
+    refute MapSet.member?(st.invalid_hashes, good.hash)
+
+    Process.exit(fake_peer, :kill)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+end

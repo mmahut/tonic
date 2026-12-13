@@ -1,0 +1,783 @@
+defmodule TonicNode.SyncManager do
+  use GenServer
+
+  alias Network.{Peer, Point}
+  alias TonicNode.{ChainDB, Log, Metrics}
+
+  @default_batch_size 32
+  @flush_interval_ms 50
+  @default_watchdog_interval_ms 60_000
+  @default_stall_threshold_ms 300_000
+  @initial_backoff_ms 1_000
+  @max_backoff_ms 300_000
+  @max_invalid_hashes 1_024
+  @default_max_orphan_batches 8
+  @max_pending_per_peer 512
+
+  def start_link(opts) do
+    {gen_opts, mgr_opts} = Keyword.split(opts, [:name])
+    GenServer.start_link(__MODULE__, mgr_opts, gen_opts)
+  end
+
+  def peer_pids(manager), do: GenServer.call(manager, :peer_pids)
+
+  @impl true
+  def init(opts) do
+    Process.flag(:trap_exit, true)
+    config = Keyword.fetch!(opts, :config)
+    chain_db = Keyword.fetch!(opts, :chain_db)
+    mempool = Keyword.get(opts, :mempool)
+    metrics = Keyword.get(opts, :metrics)
+    batch_size = Keyword.get(opts, :batch_size, @default_batch_size)
+    shadow_forge = Keyword.get(opts, :shadow_forge, false) == true
+    initiator_only = shadow_forge or Keyword.get(opts, :initiator_only, false)
+    watchdog_interval_ms = Keyword.get(opts, :watchdog_interval_ms, @default_watchdog_interval_ms)
+    stall_threshold_ms = Keyword.get(opts, :stall_threshold_ms, @default_stall_threshold_ms)
+
+    snap_origin? =
+      try do
+        ChainDB.initial_cursor(chain_db) == :origin
+      catch
+        :exit, _ -> true
+      end
+
+    points_fn = fn ->
+      try do
+        case ChainDB.recent_points(chain_db, 32) do
+          [] -> if(snap_origin?, do: [:origin], else: [])
+          pts -> if(snap_origin?, do: pts ++ [:origin], else: pts)
+        end
+      catch
+        :exit, _ -> if(snap_origin?, do: [:origin], else: [])
+      end
+    end
+
+    init_tip =
+      case safe_chain_tip(chain_db) do
+        {:ok, t} -> t
+        {:error, _} -> %{point: :origin, block_no: 0}
+      end
+
+    base_state = %{
+      config: config,
+      chain_db: chain_db,
+      mempool: mempool,
+      metrics: metrics,
+      batch_size: batch_size,
+      initiator_only: initiator_only,
+      shadow_forge: shadow_forge,
+      on_headers_served: Keyword.get(opts, :on_headers_served),
+      on_blocks_served: Keyword.get(opts, :on_blocks_served),
+      points_fn: points_fn,
+      peers: %{},
+      pending_by_peer: %{},
+      pending_counts: %{},
+      fetch_inflight: MapSet.new(),
+      timer_refs: %{},
+      peer_backoff_ms: %{},
+      peer_paused: MapSet.new(),
+      non_extending_batches: %{},
+      max_orphan_batches: Keyword.get(opts, :max_orphan_batches, @default_max_orphan_batches),
+      invalid_hashes: MapSet.new(),
+      invalid_queue: :queue.new(),
+      initial_backoff_ms: Keyword.get(opts, :initial_backoff_ms, @initial_backoff_ms),
+      max_backoff_ms: Keyword.get(opts, :max_backoff_ms, @max_backoff_ms),
+      validate_opts: Keyword.take(opts, [:validate_header, :sync]),
+      watchdog_interval_ms: watchdog_interval_ms,
+      stall_threshold_ms: stall_threshold_ms,
+      last_observed_tip: init_tip,
+      last_tip_advance_ms: System.monotonic_time(:millisecond)
+    }
+
+    peers =
+      config.peers
+      |> Enum.reduce(%{}, fn p, acc ->
+        case start_linked_peer(p, base_state) do
+          {:ok, pid} -> Map.put(acc, pid, p)
+          {:error, _} -> acc
+        end
+      end)
+
+    Metrics.set_gauge(metrics, :tonic_peers_outbound, map_size(peers))
+    schedule_watchdog(watchdog_interval_ms)
+
+    {:ok, %{base_state | peers: peers}}
+  end
+
+  @impl true
+  def terminate(_reason, state) do
+    Enum.each(state.peers, fn {pid, _info} ->
+      if Process.alive?(pid) do
+        try do
+          GenServer.stop(pid, :shutdown, 2_000)
+        catch
+          :exit, _ -> :ok
+        end
+      end
+    end)
+
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  @impl true
+  def handle_call(:peer_pids, _from, state) do
+    {:reply, Map.keys(state.peers), state}
+  end
+
+  @impl true
+  def handle_info({:network_peer, peer_pid, {:roll_forward, header, server_tip}}, state) do
+    cond do
+      MapSet.member?(state.peer_paused, peer_pid) ->
+        {:noreply, state}
+
+      is_binary(header.hash) and MapSet.member?(state.invalid_hashes, header.hash) ->
+        {:noreply, schedule_delayed_resync(state, peer_pid)}
+
+      is_integer(header.slot) and is_binary(header.hash) ->
+        count = Map.get(state.pending_counts, peer_pid, 0)
+
+        if count >= @max_pending_per_peer do
+          {:noreply, schedule_delayed_resync(state, peer_pid)}
+        else
+          pt = {header.slot, header.hash}
+          existing_rev = Map.get(state.pending_by_peer, peer_pid, [])
+          updated_rev = [{pt, server_tip.block_no, header.block_no} | existing_rev]
+
+          next = %{
+            state
+            | pending_by_peer: Map.put(state.pending_by_peer, peer_pid, updated_rev),
+              pending_counts: Map.put(state.pending_counts, peer_pid, count + 1)
+          }
+
+          {:noreply, maybe_dispatch_fetches(next, peer_pid)}
+        end
+
+      true ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:network_peer, peer_pid, {:roll_backward, point, _tip}}, state) do
+    Log.info("sync_manager", "peer_rollback", %{point: inspect(point)})
+
+    updated_rev =
+      case point do
+        :origin ->
+          []
+
+        {rb_slot, _rb_hash} when is_integer(rb_slot) ->
+          state.pending_by_peer
+          |> Map.get(peer_pid, [])
+          |> Enum.filter(fn {{s, _h}, _, _} -> s <= rb_slot end)
+      end
+
+    next =
+      if updated_rev == [] do
+        %{
+          state
+          | pending_by_peer: Map.delete(state.pending_by_peer, peer_pid),
+            pending_counts: Map.delete(state.pending_counts, peer_pid)
+        }
+      else
+        %{
+          state
+          | pending_by_peer: Map.put(state.pending_by_peer, peer_pid, updated_rev),
+            pending_counts: Map.put(state.pending_counts, peer_pid, length(updated_rev))
+        }
+      end
+
+    {:noreply, next}
+  end
+
+  def handle_info({:network_peer, _peer_pid, {:connected, info}}, state) do
+    Log.info("sync_manager", "peer_connected", %{
+      version: info.version,
+      tip_block_no: info.tip.block_no
+    })
+
+    {:noreply, state}
+  end
+
+  def handle_info({:network_peer, _peer_pid, {:disconnected, reason}}, state) do
+    Metrics.inc_counter(state.metrics, :tonic_peer_disconnects_total, 1)
+
+    Metrics.inc_labeled_counter(state.metrics, :tonic_peer_disconnects_by_reason_total, %{
+      direction: "outbound",
+      reason: reason |> inspect() |> String.slice(0, 64)
+    })
+
+    Log.warning("sync_manager", "peer_disconnected", %{reason: inspect(reason)})
+    {:noreply, state}
+  end
+
+  def handle_info({:network_peer, peer_pid, {:at_tip, _tip}}, state) do
+    {:noreply, flush_pending_peer(state, peer_pid)}
+  end
+
+  def handle_info({:network_peer, _peer_pid, _other}, state) do
+    {:noreply, state}
+  end
+
+  def handle_info({:flush_fetch, peer_pid}, state) do
+    timers = Map.delete(state.timer_refs, peer_pid)
+    {:noreply, flush_pending_peer(%{state | timer_refs: timers}, peer_pid)}
+  end
+
+  def handle_info({:batch_fetched, peer_pid, _from_pt, _to_pt, result}, state) do
+    next = handle_batch_result(result, peer_pid, state)
+    {:noreply, maybe_dispatch_fetches(next, peer_pid)}
+  end
+
+  def handle_info({:retry_near_future, peer_pid, blocks}, state) do
+    if Map.has_key?(state.peers, peer_pid) do
+      res = apply_fetched_blocks(blocks, state.chain_db, state.validate_opts, state.metrics)
+      next = handle_applied_result(res, peer_pid, state)
+      {:noreply, maybe_dispatch_fetches(next, peer_pid)}
+    else
+      {:noreply, %{state | fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid)}}
+    end
+  end
+
+  def handle_info({:delayed_resync, peer_pid}, state) do
+    next = %{state | peer_paused: MapSet.delete(state.peer_paused, peer_pid)}
+
+    if Map.has_key?(next.peers, peer_pid) do
+      {:noreply, resync_peer(next, peer_pid)}
+    else
+      {:noreply, next}
+    end
+  end
+
+  def handle_info({:restart_peer, peer_info}, state) do
+    if peer_info in state.config.peers and
+         not Enum.any?(state.peers, fn {_pid, info} -> info == peer_info end) do
+      case start_linked_peer(peer_info, state) do
+        {:ok, pid} ->
+          next_peers = Map.put(state.peers, pid, peer_info)
+          Metrics.set_gauge(state.metrics, :tonic_peers_outbound, map_size(next_peers))
+          {:noreply, %{state | peers: next_peers}}
+
+        {:error, _reason} ->
+          {wait_ms, next} = bump_backoff_for_info(state, peer_info)
+          Process.send_after(self(), {:restart_peer, peer_info}, wait_ms)
+          {:noreply, next}
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
+  def handle_info(:tip_watchdog, state) do
+    schedule_watchdog(state.watchdog_interval_ms)
+    now_ms = System.monotonic_time(:millisecond)
+
+    state =
+      case safe_chain_tip(state.chain_db) do
+        {:ok, tip} when tip != state.last_observed_tip ->
+          %{state | last_observed_tip: tip, last_tip_advance_ms: now_ms}
+
+        {:ok, _tip} ->
+          if map_size(state.peers) > 0 and
+               now_ms - state.last_tip_advance_ms >= state.stall_threshold_ms do
+            Log.warning("sync_manager", "tip_stalled_resetting_peers", %{
+              stalled_ms: now_ms - state.last_tip_advance_ms
+            })
+
+            Enum.each(state.peers, fn {pid, _info} ->
+              if Process.alive?(pid), do: Peer.reset_sync(pid)
+            end)
+
+            %{state | pending_by_peer: %{}, pending_counts: %{}, last_tip_advance_ms: now_ms}
+          else
+            state
+          end
+
+        _ ->
+          state
+      end
+
+    {:noreply, state}
+  end
+
+  def handle_info({:EXIT, pid, reason}, state) do
+    handle_peer_down(pid, reason, state)
+  end
+
+  def handle_info({:DOWN, _ref, :process, pid, reason}, state) do
+    handle_peer_down(pid, reason, state)
+  end
+
+  defp handle_peer_down(pid, reason, state) do
+    case Map.pop(state.peers, pid) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {peer_info, rest_peers} ->
+        Log.warning("sync_manager", "peer_down", %{reason: inspect(reason)})
+        if ref = Map.get(state.timer_refs, pid), do: Process.cancel_timer(ref)
+
+        next = %{
+          state
+          | peers: rest_peers,
+            pending_by_peer: Map.delete(state.pending_by_peer, pid),
+            pending_counts: Map.delete(state.pending_counts, pid),
+            fetch_inflight: MapSet.delete(state.fetch_inflight, pid),
+            timer_refs: Map.delete(state.timer_refs, pid),
+            peer_paused: MapSet.delete(state.peer_paused, pid),
+            non_extending_batches: Map.delete(state.non_extending_batches, pid)
+        }
+
+        Metrics.set_gauge(state.metrics, :tonic_peers_outbound, map_size(rest_peers))
+
+        wait_ms =
+          max(
+            Map.get(next.peer_backoff_ms, peer_info, next.initial_backoff_ms),
+            next.initial_backoff_ms
+          )
+
+        Process.send_after(self(), {:restart_peer, peer_info}, wait_ms)
+        {:noreply, next}
+    end
+  end
+
+  defp start_linked_peer(p, state) do
+    start_points =
+      case state.points_fn.() do
+        [] -> [:origin]
+        pts -> pts
+      end
+
+    peer_opts = [
+      host: p.host,
+      port: p.port,
+      network_magic: state.config.network_magic,
+      trusted: Map.get(p, :trusted, false),
+      start_from: :points,
+      start_points: start_points,
+      points_fn: state.points_fn,
+      fetch_blocks: false,
+      initiator_only: state.initiator_only,
+      shadow_forge: state.shadow_forge,
+      peer_sharing: 0,
+      chain_provider: {ChainDB, state.chain_db},
+      on_headers_served: state.on_headers_served,
+      on_blocks_served: state.on_blocks_served,
+      mempool_provider: if(state.mempool, do: {Mempool, state.mempool}, else: nil),
+      subscriber: self()
+    ]
+
+    case Peer.start_link(peer_opts) do
+      {:ok, pid} ->
+        Process.monitor(pid)
+        {:ok, pid}
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp resync_peer(state, peer_pid) do
+    if Map.has_key?(state.peers, peer_pid) and Process.alive?(peer_pid) do
+      Peer.reset_sync(peer_pid)
+    end
+
+    if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
+
+    %{
+      state
+      | pending_by_peer: Map.delete(state.pending_by_peer, peer_pid),
+        pending_counts: Map.delete(state.pending_counts, peer_pid),
+        timer_refs: Map.delete(state.timer_refs, peer_pid),
+        non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)
+    }
+  end
+
+  defp schedule_watchdog(interval_ms) when is_integer(interval_ms) and interval_ms > 0 do
+    Process.send_after(self(), :tip_watchdog, interval_ms)
+  end
+
+  defp maybe_dispatch_fetches(state, peer_pid) do
+    if MapSet.member?(state.fetch_inflight, peer_pid) or
+         MapSet.member?(state.peer_paused, peer_pid) or
+         not Map.has_key?(state.peers, peer_pid) do
+      state
+    else
+      pending_rev = Map.get(state.pending_by_peer, peer_pid, [])
+      pending_count = Map.get(state.pending_counts, peer_pid, 0)
+
+      cond do
+        pending_count >= state.batch_size ->
+          dispatch_batch(state, peer_pid, pending_rev)
+
+        pending_rev != [] ->
+          {_, tip_bno, hdr_bno} = hd(pending_rev)
+
+          if is_integer(hdr_bno) and is_integer(tip_bno) and hdr_bno >= tip_bno do
+            dispatch_batch(state, peer_pid, pending_rev)
+          else
+            ensure_flush_timer(state, peer_pid)
+          end
+
+        true ->
+          state
+      end
+    end
+  end
+
+  defp flush_pending_peer(state, peer_pid) do
+    if MapSet.member?(state.fetch_inflight, peer_pid) or not Map.has_key?(state.peers, peer_pid) do
+      state
+    else
+      case Map.get(state.pending_by_peer, peer_pid, []) do
+        [] -> state
+        pending_rev -> dispatch_batch(state, peer_pid, pending_rev)
+      end
+    end
+  end
+
+  defp dispatch_batch(state, peer_pid, pending_rev) do
+    pending = Enum.reverse(pending_rev)
+    {batch, rest} = Enum.split(pending, state.batch_size)
+    {from_pt, _, _} = hd(batch)
+    {to_pt, _, _} = List.last(batch)
+
+    if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
+
+    mgr = self()
+
+    spawn(fn ->
+      res =
+        try do
+          Peer.fetch_range(peer_pid, from_pt, to_pt, 120_000)
+        catch
+          :exit, reason -> {:error, {:exit, reason}}
+        end
+
+      send(mgr, {:batch_fetched, peer_pid, from_pt, to_pt, res})
+    end)
+
+    %{
+      state
+      | pending_by_peer: Map.put(state.pending_by_peer, peer_pid, Enum.reverse(rest)),
+        pending_counts: Map.put(state.pending_counts, peer_pid, length(rest)),
+        fetch_inflight: MapSet.put(state.fetch_inflight, peer_pid),
+        timer_refs: Map.delete(state.timer_refs, peer_pid)
+    }
+  end
+
+  defp ensure_flush_timer(state, peer_pid) do
+    if Map.has_key?(state.timer_refs, peer_pid) do
+      state
+    else
+      ref = Process.send_after(self(), {:flush_fetch, peer_pid}, @flush_interval_ms)
+      %{state | timer_refs: Map.put(state.timer_refs, peer_pid, ref)}
+    end
+  end
+
+  defp handle_batch_result({:ok, blocks}, peer_pid, state) when is_list(blocks) do
+    res = apply_fetched_blocks(blocks, state.chain_db, state.validate_opts, state.metrics)
+    handle_applied_result(res, peer_pid, state)
+  end
+
+  defp handle_batch_result({:ok, :no_blocks}, peer_pid, state) do
+    Log.warning("sync_manager", "no_blocks", %{})
+    next = %{state | fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid)}
+    resync_peer(next, peer_pid)
+  end
+
+  defp handle_batch_result({:error, reason}, peer_pid, state) do
+    Log.warning("sync_manager", "fetch_range_failed", %{reason: inspect(reason)})
+    next = %{state | fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid)}
+    resync_peer(next, peer_pid)
+  end
+
+  defp handle_applied_result(
+         {:delay_near_future, advanced?, delay_ms, remaining},
+         peer_pid,
+         state
+       ) do
+    state =
+      if advanced? do
+        %{state | last_tip_advance_ms: System.monotonic_time(:millisecond)}
+      else
+        state
+      end
+
+    wait_ms = min(max(delay_ms, 1) + 25, 2_500)
+    Process.send_after(self(), {:retry_near_future, peer_pid, remaining}, wait_ms)
+    state
+  end
+
+  defp handle_applied_result(res, peer_pid, state) do
+    next = %{state | fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid)}
+
+    case res do
+      {:ok, true, _connected?, switched?} ->
+        next =
+          if switched? do
+            %{next | invalid_hashes: MapSet.new(), invalid_queue: :queue.new()}
+          else
+            next
+          end
+
+        next
+        |> reset_peer_backoff(peer_pid)
+        |> clear_non_extending(peer_pid)
+        |> Map.put(:last_tip_advance_ms, System.monotonic_time(:millisecond))
+
+      {:ok, false, true, _switched?} ->
+        clear_non_extending(next, peer_pid)
+
+      {:ok, false, false, _switched?} ->
+        count = Map.get(next.non_extending_batches, peer_pid, 0) + 1
+
+        if count < next.max_orphan_batches do
+          %{next | non_extending_batches: Map.put(next.non_extending_batches, peer_pid, count)}
+        else
+          Log.warning("sync_manager", "needs_resync", %{
+            reason: :stored_non_extending,
+            consecutive_batches: count
+          })
+
+          next
+          |> clear_non_extending(peer_pid)
+          |> schedule_delayed_resync(peer_pid)
+        end
+
+      {:needs_resync, reason} ->
+        Log.warning("sync_manager", "needs_resync", %{reason: inspect(reason)})
+        resync_peer(next, peer_pid)
+
+      {:far_future, advanced?, early_by} ->
+        Log.warning("sync_manager", "slot_from_far_future", %{early_by_ms: early_by})
+
+        next =
+          if advanced?,
+            do: %{next | last_tip_advance_ms: System.monotonic_time(:millisecond)},
+            else: next
+
+        schedule_delayed_resync(next, peer_pid)
+
+      {:error, bad_hash, reason} ->
+        next = clear_non_extending(next, peer_pid)
+
+        {new_invalid?, next} =
+          if cacheable_invalid_reason?(reason) do
+            record_invalid_hash(next, bad_hash)
+          else
+            {true, next}
+          end
+
+        if new_invalid? do
+          Metrics.inc_counter(next.metrics, :tonic_blocks_rejected_total, 1)
+
+          Log.error("sync_manager", "block_rejected", %{
+            hash:
+              if(is_binary(bad_hash), do: Base.encode16(bad_hash, case: :lower), else: "unknown"),
+            reason: inspect(reason)
+          })
+        end
+
+        schedule_delayed_resync(next, peer_pid)
+    end
+  end
+
+  defp clear_non_extending(state, peer_pid) do
+    %{state | non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)}
+  end
+
+  defp cacheable_invalid_reason?(:fork_invalid_reverted), do: true
+  defp cacheable_invalid_reason?(:invalid_wrapped_block), do: true
+  defp cacheable_invalid_reason?(:invalid_shelley_header), do: true
+  defp cacheable_invalid_reason?(:invalid_header_prev_hash), do: true
+  defp cacheable_invalid_reason?(:invalid_conway_block), do: true
+  defp cacheable_invalid_reason?(:invalid_kes_signature), do: true
+  defp cacheable_invalid_reason?({:invalid_kes_signature, _}), do: true
+  defp cacheable_invalid_reason?(:invalid_ocert_signature), do: true
+  defp cacheable_invalid_reason?({:ocert_counter_too_small, _, _}), do: true
+  defp cacheable_invalid_reason?({:invalid_ocert_counter, _, _}), do: true
+  defp cacheable_invalid_reason?({:kes_period_out_of_range, _, _}), do: true
+  defp cacheable_invalid_reason?({:kes_period_expired, _, _}), do: true
+  defp cacheable_invalid_reason?({:kes_period_before_start, _, _}), do: true
+  defp cacheable_invalid_reason?({:body_too_large, _, _}), do: true
+  defp cacheable_invalid_reason?({:header_too_large, _, _}), do: true
+  defp cacheable_invalid_reason?({:slot_too_far_in_future, _, _}), do: true
+  defp cacheable_invalid_reason?(:unknown_pool), do: true
+  defp cacheable_invalid_reason?({:unknown_pool, _}), do: true
+  defp cacheable_invalid_reason?({:header_mismatch, _}), do: true
+  defp cacheable_invalid_reason?({:invalid_header, _}), do: true
+  defp cacheable_invalid_reason?({:invalid_block, _}), do: true
+  defp cacheable_invalid_reason?({:prev_hash_mismatch, _, _}), do: true
+  defp cacheable_invalid_reason?({:block_number_mismatch, _, _}), do: true
+  defp cacheable_invalid_reason?({:slot_not_strictly_increasing, _, _}), do: true
+  defp cacheable_invalid_reason?(reason) when is_binary(reason), do: true
+  defp cacheable_invalid_reason?(_reason), do: false
+
+  defp schedule_delayed_resync(state, peer_pid) do
+    if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
+    {wait_ms, next} = bump_peer_backoff(state, peer_pid)
+    Process.send_after(self(), {:delayed_resync, peer_pid}, wait_ms)
+
+    %{
+      next
+      | pending_by_peer: Map.delete(next.pending_by_peer, peer_pid),
+        pending_counts: Map.delete(next.pending_counts, peer_pid),
+        timer_refs: Map.delete(next.timer_refs, peer_pid),
+        peer_paused: MapSet.put(next.peer_paused, peer_pid)
+    }
+  end
+
+  defp bump_peer_backoff(state, peer_pid) do
+    case Map.get(state.peers, peer_pid) do
+      nil -> {state.initial_backoff_ms, state}
+      peer_info -> bump_backoff_for_info(state, peer_info)
+    end
+  end
+
+  defp bump_backoff_for_info(state, peer_info) do
+    cur = Map.get(state.peer_backoff_ms, peer_info, 0)
+
+    next_ms =
+      if cur <= 0 do
+        state.initial_backoff_ms
+      else
+        min(cur * 2, state.max_backoff_ms)
+      end
+
+    {next_ms, %{state | peer_backoff_ms: Map.put(state.peer_backoff_ms, peer_info, next_ms)}}
+  end
+
+  defp reset_peer_backoff(state, peer_pid) do
+    next = %{state | peer_paused: MapSet.delete(state.peer_paused, peer_pid)}
+
+    case Map.get(next.peers, peer_pid) do
+      nil -> next
+      peer_info -> %{next | peer_backoff_ms: Map.delete(next.peer_backoff_ms, peer_info)}
+    end
+  end
+
+  defp record_invalid_hash(state, nil), do: {true, state}
+
+  defp record_invalid_hash(state, hash) when is_binary(hash) do
+    if MapSet.member?(state.invalid_hashes, hash) do
+      {false, state}
+    else
+      {hashes1, q1} =
+        if MapSet.size(state.invalid_hashes) >= @max_invalid_hashes do
+          case :queue.out(state.invalid_queue) do
+            {{:value, oldest}, rest_q} -> {MapSet.delete(state.invalid_hashes, oldest), rest_q}
+            {:empty, rest_q} -> {state.invalid_hashes, rest_q}
+          end
+        else
+          {state.invalid_hashes, state.invalid_queue}
+        end
+
+      hashes2 = MapSet.put(hashes1, hash)
+      q2 = :queue.in(hash, q1)
+      {true, %{state | invalid_hashes: hashes2, invalid_queue: q2}}
+    end
+  end
+
+  defp apply_fetched_blocks(blocks, chain_db, validate_opts, _metrics) do
+    blk_opts = Keyword.put(validate_opts, :sync_mempool, false)
+
+    result =
+      blocks
+      |> Enum.with_index()
+      |> Enum.reduce_while({:ok, false, false, false}, fn {blk, idx},
+                                                          {:ok, advanced?, connected?, switched?} ->
+        case safe_add_block(chain_db, blk, blk_opts) do
+          {:ok, :switched_fork, _tip} ->
+            {:cont, {:ok, true, true, true}}
+
+          {:ok, :adopted, _tip} ->
+            {:cont, {:ok, true, true, switched?}}
+
+          {:ok, :kept_fork, _tip} ->
+            {:cont, {:ok, advanced?, true, switched?}}
+
+          {:ok, :duplicate, _tip} ->
+            {:cont, {:ok, advanced?, true, switched?}}
+
+          {:ok, :stored_non_extending, _tip} ->
+            {:cont, {:ok, advanced?, connected?, switched?}}
+
+          {:ok, :fork_invalid_reverted, _tip} ->
+            bad_hash = extract_block_hash(blk)
+            {:halt, {:error, bad_hash, :fork_invalid_reverted, advanced?}}
+
+          {:ok, :fork_rollback_unavailable, _tip} ->
+            bad_hash = extract_block_hash(blk)
+            {:halt, {:error, bad_hash, :fork_rollback_unavailable, advanced?}}
+
+          {:ok, _status, _tip} ->
+            {:cont, {:ok, advanced?, connected?, switched?}}
+
+          {:error, {:slot_from_near_future, delay_ms}} ->
+            {:halt, {:delay_near_future, advanced?, delay_ms, Enum.drop(blocks, idx)}}
+
+          {:error, {:slot_from_far_future, early_by}} ->
+            {:halt, {:far_future, advanced?, early_by}}
+
+          {:error, reason} ->
+            bad_hash = extract_block_hash(blk)
+            {:halt, {:error, bad_hash, reason, advanced?}}
+        end
+      end)
+
+    case result do
+      {:ok, true, _, _} = ok ->
+        safe_sync_mempool(chain_db)
+        ok
+
+      {:delay_near_future, true, _, _} = res ->
+        safe_sync_mempool(chain_db)
+        res
+
+      {:far_future, true, _} = res ->
+        safe_sync_mempool(chain_db)
+        res
+
+      {:error, bad_hash, reason, true} ->
+        safe_sync_mempool(chain_db)
+        {:error, bad_hash, reason}
+
+      {:error, bad_hash, reason, false} ->
+        {:error, bad_hash, reason}
+
+      other ->
+        other
+    end
+  end
+
+  defp safe_chain_tip(chain_db) do
+    ChainDB.tip(chain_db)
+  catch
+    :exit, reason -> {:error, {:chain_db_unavailable, reason}}
+  end
+
+  defp safe_add_block(chain_db, blk, blk_opts) do
+    ChainDB.add_block(chain_db, blk, blk_opts)
+  catch
+    :exit, reason -> {:error, {:chain_db_unavailable, reason}}
+  end
+
+  defp safe_sync_mempool(chain_db) do
+    ChainDB.sync_mempool(chain_db)
+  catch
+    :exit, _ -> :ok
+  end
+
+  defp extract_block_hash(blk) when is_binary(blk) do
+    case Point.decode_wrapped_block(blk) do
+      {:ok, %{hash: hash}} -> hash
+      _ -> nil
+    end
+  end
+
+  defp extract_block_hash(%{hash: h}) when is_binary(h), do: h
+  defp extract_block_hash(%{header_hash: h}) when is_binary(h), do: h
+  defp extract_block_hash(_), do: nil
+end

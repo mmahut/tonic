@@ -1,0 +1,244 @@
+defmodule TonicNode.ConfigTest do
+  use ExUnit.Case, async: true
+
+  alias TonicNode.Config
+
+  test "loads preprod config.json, shelley-genesis.json, and topology.json" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-cfg-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    shelley_path = Path.join(tmp, "shelley-genesis.json")
+    config_path = Path.join(tmp, "config.json")
+    topo_path = Path.join(tmp, "topology.json")
+
+    File.write!(
+      shelley_path,
+      JSON.encode!(%{
+        "networkMagic" => 1,
+        "networkId" => "Testnet",
+        "systemStart" => "2022-06-01T00:00:00Z",
+        "securityParam" => 2160,
+        "epochLength" => 432_000,
+        "slotsPerKESPeriod" => 129_600,
+        "maxKESEvolutions" => 62,
+        "updateQuorum" => 5,
+        "maxLovelaceSupply" => 45_000_000_000_000_000
+      })
+    )
+
+    File.write!(
+      config_path,
+      JSON.encode!(%{
+        "Protocol" => "Cardano",
+        "ShelleyGenesisFile" => "shelley-genesis.json"
+      })
+    )
+
+    File.write!(
+      topo_path,
+      JSON.encode!(%{
+        "localRoots" => [
+          %{"accessPoints" => [%{"address" => "127.0.0.1", "port" => 3001}], "trustable" => true}
+        ]
+      })
+    )
+
+    assert {:ok, cfg} =
+             Config.load(
+               config_path: config_path,
+               topology_path: topo_path,
+               data_dir: Path.join(tmp, "db"),
+               socket_path: Path.join(tmp, "node.socket"),
+               listen_port: 3002
+             )
+
+    assert cfg.network == :preprod
+    assert cfg.network_magic == 1
+    assert cfg.network_id == 0
+    assert cfg.clock.network_magic == 1
+    assert cfg.clock.security_param == 2160
+    assert cfg.rupd_offset == 172_800
+    assert length(cfg.peers) == 1
+    assert hd(cfg.peers).host == "127.0.0.1"
+    assert hd(cfg.peers).port == 3001
+    assert hd(cfg.peers).trusted == true
+    assert cfg.listen_port == 3002
+  end
+
+  test "shadow_forge defaults to loopback, rejects non-loopback hosts, allows preview forging, and forbids mainnet" do
+    assert {:ok, cfg} =
+             Config.load(
+               network: :preview,
+               shadow_forge: true,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert",
+               listen_port: 3013
+             )
+
+    assert cfg.shadow_forge == true
+    assert cfg.listen_host == {127, 0, 0, 1}
+    assert :ok = Config.validate_config_forging(cfg)
+
+    assert {:ok, str_cfg} =
+             Config.load(
+               network: :preview,
+               shadow_forge: true,
+               listen_host: "127.0.0.1",
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+
+    assert str_cfg.listen_host == "127.0.0.1"
+
+    assert {:error, :shadow_forge_requires_loopback_host} =
+             Config.load(
+               network: :preview,
+               shadow_forge: true,
+               listen_host: {0, 0, 0, 0}
+             )
+
+    assert {:error, :shadow_forge_requires_loopback_host} =
+             Config.load(
+               network: :preview,
+               shadow_forge: true,
+               listen_host: "0.0.0.0"
+             )
+
+    assert {:error, :mainnet_forging_forbidden} =
+             Config.load(
+               network: :mainnet,
+               shadow_forge: true,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+  end
+
+  test "mainnet forging requires explicit allow_mainnet_forging opt-in and matching network magic/id" do
+    assert {:error, :mainnet_forging_forbidden} =
+             Config.load(
+               network: :mainnet,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+
+    assert {:error, :mainnet_forging_forbidden} =
+             Config.load(
+               network: :mainnet,
+               allow_preview_forging: true,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+
+    assert {:error, :mainnet_forging_forbidden} =
+             Config.validate_forge_allowed(:mainnet, 1, 1, true, allow_mainnet_forging: true)
+
+    assert {:ok, cfg} =
+             Config.load(
+               network: :mainnet,
+               allow_mainnet_forging: true,
+               producer_id: 66,
+               cip0203_payload: true,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+
+    assert cfg.network == :mainnet
+    assert cfg.network_magic == 764_824_073
+    assert cfg.network_id == 1
+    assert cfg.listen_host == {127, 0, 0, 1}
+    assert cfg.allow_mainnet_forging == true
+    assert cfg.header_minor_version == 264_514
+    assert :ok = Config.validate_config_forging(cfg)
+  end
+
+  test "F11: devnet rupd_offset uses full 4k/f randomness stabilisation window" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-cfg-devnet-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    File.write!(
+      Path.join(tmp, "shelley-genesis.json"),
+      JSON.encode!(%{
+        "networkMagic" => 42,
+        "networkId" => "Testnet",
+        "systemStart" => "2026-01-01T00:00:00Z",
+        "activeSlotsCoeff" => 0.5,
+        "securityParam" => 2,
+        "epochLength" => 40,
+        "slotLength" => 0.1
+      })
+    )
+
+    assert {:ok, cfg} = Config.load(network: :devnet, genesis_dir: tmp)
+    assert cfg.rupd_offset == 16
+    assert cfg.rupd_offset == Consensus.SlotClock.randomness_stabilisation_window(cfg.clock, 0)
+
+    assert {:ok, cfg_k} = Config.load(network: :devnet, genesis_dir: tmp, k: 3)
+    assert cfg_k.rupd_offset == 24
+
+    assert cfg_k.rupd_offset ==
+             Consensus.SlotClock.randomness_stabilisation_window(cfg_k.clock, 0)
+  end
+
+  test "Config rejects invalid listen_host and unsafe no-validate-headers configurations" do
+    assert {:error, {:invalid_listen_host, "999.999.999.999"}} =
+             Config.load(network: :devnet, listen_host: "999.999.999.999")
+
+    assert {:error, {:invalid_listen_host, 123}} =
+             Config.load(network: :devnet, listen_host: 123)
+
+    assert {:error, :header_validation_required_on_mainnet} =
+             Config.load(network: :mainnet, validate_headers: false)
+
+    assert {:error, :header_validation_required_for_public_forging} =
+             Config.load(
+               network: :preview,
+               allow_preview_forging: true,
+               validate_headers: false,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+
+    assert {:ok, mainnet_cfg} = Config.load(network: :mainnet)
+    assert :ok = Config.validate_config_forging(mainnet_cfg)
+
+    assert {:error, :header_validation_required_on_mainnet} =
+             Config.validate_config_forging(%{mainnet_cfg | validate_headers: false})
+
+    assert_raise Mix.Error, ~r/--no-validate-headers/, fn ->
+      Mix.Tasks.Node.Run.run(["--network", "mainnet", "--no-validate-headers"])
+    end
+  end
+
+  test "TonicNode.CLI handles version, help, and error callbacks without halting when embedded" do
+    assert is_binary(TonicNode.CLI.version()) and TonicNode.CLI.version() != ""
+
+    out =
+      ExUnit.CaptureIO.capture_io(fn ->
+        assert :ok = TonicNode.CLI.main(["version"])
+        assert :ok = TonicNode.CLI.main(["help"])
+        assert :ok = TonicNode.CLI.main(["run", "--help"])
+        assert :ok = TonicNode.CLI.main(["leader-schedule", "--help"])
+      end)
+
+    assert out =~ "tonic "
+    assert out =~ "tonic run [options]"
+    assert out =~ "tonic leader-schedule [options]"
+
+    err_pid = self()
+
+    TonicNode.CLI.run_node(["--network", "mainnet", "--no-validate-headers"],
+      on_error: fn msg -> send(err_pid, {:cli_err, msg}) end
+    )
+
+    assert_receive {:cli_err, "--no-validate-headers is only allowed on devnet"}
+  end
+end
