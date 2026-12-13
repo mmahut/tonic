@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag or version (defaults to ref name)
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-amd64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Install portable build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            libssl-dev \
+            git \
+            curl \
+            ca-certificates
+
+      - name: Setup Erlang and Elixir
+        uses: erlef/setup-beam@0f75c29430f34bb5af4cce5e3b7f6a8860fca236
+        with:
+          otp-version: "28"
+          elixir-version: "1.18"
+
+      - name: Install Hex and Rebar
+        run: |
+          mix local.hex --force --if-missing
+          mix local.rebar --force --if-missing
+
+      - name: Resolve release version
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          RAW="${RELEASE_TAG:-${INPUT_TAG:-${REF_NAME}}}"
+          echo "raw=${RAW}" >> "$GITHUB_OUTPUT"
+          echo "clean=${RAW#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        env:
+          IN_NIX_SHELL: "1"
+          ERLANG_ROCKSDB_OPTS: "-DWITH_BUNDLE_LZ4=ON -DWITH_BUNDLE_SNAPPY=ON -DWITH_BUNDLE_ZSTD=ON -DCMAKE_DISABLE_FIND_PACKAGE_Zstd=TRUE"
+        run: |
+          mix deps.get
+          mix compile --warnings-as-errors
+          mix test
+
+      - name: Build portable release archive
+        env:
+          IN_NIX_SHELL: "1"
+          MIX_ENV: prod
+          VERSION: ${{ steps.version.outputs.clean }}
+          TARGET_PLATFORM: ${{ matrix.target }}
+          ERLANG_ROCKSDB_OPTS: "-DWITH_BUNDLE_LZ4=ON -DWITH_BUNDLE_SNAPPY=ON -DWITH_BUNDLE_ZSTD=ON -DCMAKE_DISABLE_FIND_PACKAGE_Zstd=TRUE"
+        run: make release
+
+      - name: Verify release archive and NIF portability
+        env:
+          VERSION: ${{ steps.version.outputs.clean }}
+          TARGET_PLATFORM: ${{ matrix.target }}
+        run: |
+          TARBALL="dist/tonic-${VERSION}-${TARGET_PLATFORM}.tar.gz"
+          test -f "$TARBALL"
+          test -f "${TARBALL}.sha256"
+          (cd dist && sha256sum -c "tonic-${VERSION}-${TARGET_PLATFORM}.tar.gz.sha256")
+          VERIFY_DIR="$(mktemp -d)"
+          tar -xzf "$TARBALL" -C "$VERIFY_DIR"
+          EXTRACTED="$VERIFY_DIR/tonic-${VERSION}-${TARGET_PLATFORM}"
+          EROCKSDB_SO="$(find "$EXTRACTED/lib" -name liberocksdb.so -type f | head -n 1)"
+          test -n "$EROCKSDB_SO"
+          ldd "$EROCKSDB_SO"
+          if ldd "$EROCKSDB_SO" | grep -E 'librocksdb|libsnappy|liblz4|libzstd'; then
+            echo "Unexpected dynamic dependency in liberocksdb.so" >&2
+            exit 1
+          fi
+          "$EXTRACTED/bin/tonic" version | grep -Fq "tonic ${VERSION}"
+          "$EXTRACTED/bin/tonic" help | grep -Fq "leader-schedule"
+          if "$EXTRACTED/bin/tonic" run --network mainnet --no-validate-headers >/dev/null 2>&1; then
+            echo "Expected mainnet --no-validate-headers check to fail" >&2
+            exit 1
+          fi
+          rm -rf "$VERIFY_DIR"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/tonic-*.tar.gz
+            dist/tonic-*.tar.gz.sha256
+
+  publish:
+    name: Publish release assets
+    needs: build
+    if: github.event_name == 'release'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS
+        run: |
+          cd dist
+          sha256sum tonic-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            dist/tonic-*.tar.gz \
+            dist/tonic-*.tar.gz.sha256 \
+            dist/SHA256SUMS \
+            --clobber

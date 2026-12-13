@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+      - name: Cache pinned reference sources
+        uses: actions/cache@v4
+        with:
+          path: vendor/reference
+          key: vendor-reference-${{ hashFiles('sources.lock') }}
+      - name: Cache Mix deps and RocksDB native build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .mix
+            deps
+          key: mix-${{ runner.os }}-${{ hashFiles('mix.lock', 'flake.nix', 'flake.lock') }}
+      - name: Fetch and verify pinned sources
+        run: make sources
+      - name: Check formatting
+        run: make check-format
+      - name: Build and test
+        run: make all
+      - name: Generate and validate conformance reports
+        run: make conformance validate-reports
+      - name: Run M1 conformance gate
+        run: make gate-only MILESTONE=m1
+      - name: Run M3 storage gate
+        run: make gate-only MILESTONE=m3
+      - name: Run M4 consensus gate
+        run: make gate-only MILESTONE=m4
+      - name: Run M5 ledger gate
+        run: make gate-only MILESTONE=m5
+      - name: Run M6 Plutus gate
+        run: make gate-only MILESTONE=m6
+      - name: Upload conformance reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-reports
+          path: reports/
