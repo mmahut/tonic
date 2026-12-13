@@ -1,0 +1,411 @@
+defmodule TonicNode.Forge.BlockBuilder do
+  alias Cbor.Annotated
+  alias Codec.Conway.Block
+  alias Consensus.SlotClock
+  alias Ledger.Rules.Bbody
+  alias Ledger.Rules.Ledger, as: LedgerRule
+  alias Ledger.Rules.Utxo
+  alias Ledger.TxDecoder
+  alias TonicNode.Forge.{Cip0203, Credentials}
+
+  @empty_invalid_raw <<0x80>>
+
+  @spec build_block(map()) :: {:ok, map(), Credentials.t()} | {:error, term()}
+  def build_block(params) when is_map(params) do
+    creds = Map.fetch!(params, :credentials)
+    slot = Map.fetch!(params, :slot)
+    tip = Map.fetch!(params, :tip)
+    vrf_result = Map.fetch!(params, :vrf_result)
+    raw_praos_state = Map.fetch!(params, :raw_praos_state)
+    ledger_state = Map.fetch!(params, :ledger_state)
+    pool_distrs = Map.fetch!(params, :pool_distrs)
+    clock = Map.fetch!(params, :clock)
+    era_history = Map.fetch!(params, :era_history)
+    network_id = Map.fetch!(params, :network_id)
+    utxo_lookup = Map.fetch!(params, :utxo_lookup)
+    entries = Map.get(params, :mempool_entries, [])
+    producer_id = Map.get(params, :producer_id, 0)
+    cip0203_payload = Map.get(params, :cip0203_payload, false)
+    verify_bbody? = Map.get(params, :verify_bbody, true)
+    deadline_ms = Map.get(params, :deadline_ms)
+
+    {block_no, prev_hash} =
+      case tip do
+        :origin -> {0, nil}
+        %{block_no: bno, hash: hash} -> {bno + 1, hash}
+      end
+
+    forecast_slot = if tip == :origin, do: slot, else: tip.slot
+
+    ctx = %{
+      slot: slot,
+      forecast_slot: forecast_slot,
+      epoch: ledger_state.epoch,
+      network_id: network_id,
+      era_history: era_history
+    }
+
+    pp = ledger_state.pparams
+    max_body_size = min(pp.max_block_body_size, clock.max_body_size)
+
+    selection =
+      select_txs(entries, %{
+        working_state: %{ledger_state | utxo: %{}},
+        initial_fetched: %{},
+        spent_utxos: MapSet.new(),
+        utxo_lookup: utxo_lookup,
+        ctx: ctx,
+        max_body_size: max_body_size,
+        max_ex_units: pp.max_block_ex_units,
+        max_ref_scripts_size: pp.max_ref_scripts_size_per_block,
+        deadline_ms: deadline_ms,
+        ex_units: %{mem: 0, steps: 0},
+        ref_scripts_size: 0,
+        bodies_bytes: 0,
+        wits_bytes: 0,
+        aux_bytes: 0,
+        aux_count: 0,
+        selected_count: 0,
+        selected: [],
+        dropped_tx_ids: []
+      })
+
+    selected = Enum.reverse(selection.selected)
+    dropped_tx_ids = Enum.reverse(selection.dropped_tx_ids)
+
+    {bodies_raw, wits_raw, aux_raw, invalid_raw} = encode_body_parts(selected)
+
+    body_size =
+      byte_size(bodies_raw) + byte_size(wits_raw) + byte_size(aux_raw) + byte_size(invalid_raw)
+
+    body_hash =
+      Crypto.blake2b_256(
+        Crypto.blake2b_256(bodies_raw) <>
+          Crypto.blake2b_256(wits_raw) <>
+          Crypto.blake2b_256(aux_raw) <>
+          Crypto.blake2b_256(invalid_raw)
+      )
+
+    {pv_major, _pv_minor} = pp.protocol_version
+
+    with {:ok, pv_minor} <-
+           Cip0203.resolve_header_minor(
+             producer_id: producer_id,
+             cip0203_payload: cip0203_payload
+           ),
+         header_body = %{
+           block_number: block_no,
+           slot: slot,
+           prev_hash: prev_hash,
+           issuer_vkey: creds.cold_vkey,
+           vrf_vkey: creds.vrf_vkey,
+           vrf_result: vrf_result,
+           block_body_size: body_size,
+           block_body_hash: body_hash,
+           operational_cert: Credentials.operational_cert(creds),
+           protocol_version: {pv_major, pv_minor}
+         },
+         header_body_raw = header_body |> Block.encode_header_body() |> Cbor.encode(),
+         :ok <- check_build_deadline(deadline_ms),
+         abs_kes_period = SlotClock.slot_to_kes_period(clock, slot),
+         {:ok, kes_sig, updated_creds} <-
+           Credentials.sign_header_body(creds, header_body_raw, abs_kes_period),
+         header_raw = Cbor.encode({:array, [{:raw, header_body_raw}, {:bytes, kes_sig}]}),
+         raw_wrapped =
+           Cbor.encode(
+             {:array,
+              [
+                {:uint, 7},
+                {:array,
+                 [
+                   {:raw, header_raw},
+                   {:raw, bodies_raw},
+                   {:raw, wits_raw},
+                   {:raw, aux_raw},
+                   {:raw, invalid_raw}
+                 ]}
+              ]}
+           ),
+         :ok <-
+           self_verify(
+             raw_wrapped,
+             raw_praos_state,
+             pool_distrs,
+             clock,
+             tip,
+             pp,
+             ledger_state,
+             selection.initial_fetched,
+             ctx,
+             verify_bbody?
+           ),
+         header_hash = Crypto.blake2b_256(header_raw) do
+      blocks_cur = Map.update(selection.working_state.blocks_cur, creds.pool_id, 1, &(&1 + 1))
+
+      prevalidated = %{
+        header_hash: header_hash,
+        base_tip: tip,
+        base_epoch: ledger_state.epoch,
+        next_ledger: %{selection.working_state | blocks_cur: blocks_cur, utxo: %{}},
+        initial_fetched: selection.initial_fetched,
+        final_utxo: selection.working_state.utxo
+      }
+
+      {:ok,
+       %{
+         raw_wrapped: raw_wrapped,
+         header_hash: header_hash,
+         slot: slot,
+         block_no: block_no,
+         tx_count: length(selected),
+         tx_ids: Enum.map(selected, & &1.tx_id),
+         dropped_tx_ids: dropped_tx_ids,
+         body_size: body_size,
+         prevalidated: prevalidated
+       }, updated_creds}
+    end
+  end
+
+  defp select_txs([], acc), do: acc
+
+  defp select_txs([entry | rest], acc) do
+    if acc.deadline_ms != nil and System.monotonic_time(:millisecond) >= acc.deadline_ms do
+      acc
+    else
+      do_select_tx(entry, rest, acc)
+    end
+  end
+
+  defp do_select_tx(entry, rest, acc) do
+    with {:ok, tx, body_raw, wits_raw, aux_raw} <- extract_tx_parts(entry),
+         true <- fits_ex_units?(tx, acc),
+         {fetched_for_tx, merged_utxo} <- resolve_tx_utxos(tx, acc),
+         true <- fits_ref_scripts?(tx, merged_utxo, acc),
+         true <- fits_body_size?(body_raw, wits_raw, aux_raw, acc) do
+      case safe_apply_tx(tx, %{acc.working_state | utxo: merged_utxo}, acc.ctx) do
+        {:ok, next_state} ->
+          tx_eu = tx_ex_units(tx)
+          tx_ref_sz = tx_ref_scripts_size(tx, merged_utxo)
+          spent = tx_spent_inputs(tx)
+          aux_delta = aux_entry_bytes(aux_raw, acc.selected_count)
+
+          next_acc = %{
+            acc
+            | working_state: next_state,
+              initial_fetched: Map.merge(acc.initial_fetched, fetched_for_tx),
+              spent_utxos: Enum.reduce(spent, acc.spent_utxos, &MapSet.put(&2, &1)),
+              ex_units: %{
+                mem: acc.ex_units.mem + tx_eu.mem,
+                steps: acc.ex_units.steps + tx_eu.steps
+              },
+              ref_scripts_size: acc.ref_scripts_size + tx_ref_sz,
+              bodies_bytes: acc.bodies_bytes + byte_size(body_raw),
+              wits_bytes: acc.wits_bytes + byte_size(wits_raw),
+              aux_bytes: acc.aux_bytes + aux_delta,
+              aux_count: acc.aux_count + if(aux_raw == nil, do: 0, else: 1),
+              selected_count: acc.selected_count + 1,
+              selected: [
+                %{tx_id: tx.tx_id, body_raw: body_raw, wits_raw: wits_raw, aux_raw: aux_raw}
+                | acc.selected
+              ]
+          }
+
+          select_txs(rest, next_acc)
+
+        {:error, _reason} ->
+          select_txs(rest, %{acc | dropped_tx_ids: [tx.tx_id | acc.dropped_tx_ids]})
+      end
+    else
+      {:drop, tx_id} ->
+        select_txs(rest, %{acc | dropped_tx_ids: [tx_id | acc.dropped_tx_ids]})
+
+      false ->
+        select_txs(rest, acc)
+    end
+  end
+
+  defp extract_tx_parts(entry) do
+    raw_tx = Map.fetch!(entry, :raw_tx)
+
+    decoded_tx =
+      case Map.get(entry, :decoded_tx) do
+        %{} = tx ->
+          tx
+
+        nil ->
+          case TxDecoder.decode_tx(raw_tx) do
+            {:ok, tx} -> tx
+            {:error, _} -> nil
+          end
+      end
+
+    with %{} = tx <- decoded_tx,
+         {:ok, %Annotated{term: {kind, [body_a, wits_a, valid_a, aux_a]}}}
+         when kind in [:array, :array_indef] <-
+           Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()) do
+      if valid_a.term == {:simple, 21} do
+        aux_raw = if aux_a.term == {:simple, 22}, do: nil, else: aux_a.raw
+        {:ok, tx, body_a.raw, wits_a.raw, aux_raw}
+      else
+        {:drop, tx.tx_id}
+      end
+    else
+      _ -> false
+    end
+  end
+
+  defp check_build_deadline(nil), do: :ok
+
+  defp check_build_deadline(deadline_ms) do
+    if System.monotonic_time(:millisecond) <= deadline_ms + 500 do
+      :ok
+    else
+      {:error, :build_deadline_exceeded}
+    end
+  end
+
+  defp safe_apply_tx(tx, ledger_state, ctx) do
+    LedgerRule.apply_tx(tx, ledger_state, ctx)
+  rescue
+    e -> {:error, {:apply_tx_exception, Exception.message(e)}}
+  end
+
+  defp resolve_tx_utxos(tx, acc) do
+    needed =
+      (TxDecoder.unwrap_set(tx.body.inputs) ++
+         TxDecoder.unwrap_set(tx.body.reference_inputs) ++
+         TxDecoder.unwrap_set(tx.body.collateral))
+      |> Enum.uniq()
+
+    Enum.reduce(needed, {%{}, acc.working_state.utxo}, fn tx_in, {fetched, utxo} ->
+      cond do
+        Map.has_key?(utxo, tx_in) ->
+          {fetched, utxo}
+
+        MapSet.member?(acc.spent_utxos, tx_in) ->
+          {fetched, utxo}
+
+        true ->
+          case acc.utxo_lookup.(tx_in) do
+            {:ok, out} ->
+              {Map.put(fetched, tx_in, out), Map.put(utxo, tx_in, out)}
+
+            :not_found ->
+              {fetched, utxo}
+          end
+      end
+    end)
+  end
+
+  defp tx_spent_inputs(tx) do
+    TxDecoder.unwrap_set(tx.body.inputs) ++ TxDecoder.unwrap_set(tx.body.collateral)
+  end
+
+  defp tx_ex_units(tx) do
+    tx.witness_set.redeemers |> TxDecoder.normalize_redeemers() |> Utxo.total_ex_units()
+  end
+
+  defp tx_ref_scripts_size(tx, utxo) do
+    inputs = TxDecoder.unwrap_set(tx.body.inputs)
+    ref_inputs = TxDecoder.unwrap_set(tx.body.reference_inputs)
+    Utxo.compute_ref_scripts_size(inputs, ref_inputs, utxo)
+  end
+
+  defp fits_ex_units?(tx, acc) do
+    tx_eu = tx_ex_units(tx)
+
+    acc.ex_units.mem + tx_eu.mem <= acc.max_ex_units.mem and
+      acc.ex_units.steps + tx_eu.steps <= acc.max_ex_units.steps
+  end
+
+  defp fits_ref_scripts?(tx, merged_utxo, acc) do
+    tx_ref = tx_ref_scripts_size(tx, merged_utxo)
+    acc.ref_scripts_size + tx_ref <= acc.max_ref_scripts_size
+  end
+
+  defp fits_body_size?(body_raw, wits_raw, aux_raw, acc) do
+    next_count = acc.selected_count + 1
+    next_aux_count = acc.aux_count + if(aux_raw == nil, do: 0, else: 1)
+    next_bodies = cbor_container_hdr_bytes(next_count) + acc.bodies_bytes + byte_size(body_raw)
+    next_wits = cbor_container_hdr_bytes(next_count) + acc.wits_bytes + byte_size(wits_raw)
+
+    next_aux =
+      cbor_container_hdr_bytes(next_aux_count) + acc.aux_bytes +
+        aux_entry_bytes(aux_raw, acc.selected_count)
+
+    next_bodies + next_wits + next_aux + byte_size(@empty_invalid_raw) <= acc.max_body_size
+  end
+
+  defp aux_entry_bytes(nil, _idx), do: 0
+
+  defp aux_entry_bytes(aux_raw, idx) do
+    cbor_container_hdr_bytes(idx) + byte_size(aux_raw)
+  end
+
+  defp cbor_container_hdr_bytes(n) when n < 24, do: 1
+  defp cbor_container_hdr_bytes(n) when n < 256, do: 2
+  defp cbor_container_hdr_bytes(n) when n < 65_536, do: 3
+  defp cbor_container_hdr_bytes(_n), do: 5
+
+  defp encode_body_parts(selected) do
+    bodies_raw = Cbor.encode({:array, Enum.map(selected, &{:raw, &1.body_raw})})
+    wits_raw = Cbor.encode({:array, Enum.map(selected, &{:raw, &1.wits_raw})})
+
+    aux_pairs =
+      selected
+      |> Enum.with_index()
+      |> Enum.flat_map(fn
+        {%{aux_raw: nil}, _idx} -> []
+        {%{aux_raw: raw}, idx} -> [{{:uint, idx}, {:raw, raw}}]
+      end)
+
+    aux_raw = Cbor.encode({:map, aux_pairs})
+    {bodies_raw, wits_raw, aux_raw, @empty_invalid_raw}
+  end
+
+  defp self_verify(
+         raw_wrapped,
+         raw_praos_state,
+         pool_distrs,
+         clock,
+         tip,
+         pp,
+         ledger_state,
+         initial_fetched,
+         ctx,
+         verify_bbody?
+       ) do
+    {pv_major, _} = pp.protocol_version
+
+    ledger_view = %{
+      max_header_size: pp.max_block_header_size,
+      max_body_size: pp.max_block_body_size,
+      protocol_version_major: pv_major
+    }
+
+    with {:ok, hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
+         :ok <- Consensus.validate_block_body(hdr, body_parts),
+         {:ok, _next_ps, _hdr_hash} <-
+           Consensus.validate_header(hdr, raw_praos_state, pool_distrs,
+             clock: clock,
+             expected_prev: tip,
+             ledger_view: ledger_view,
+             max_major_pv: clock.max_major_pv
+           ),
+         :ok <- maybe_verify_bbody(verify_bbody?, raw_wrapped, ledger_state, initial_fetched, ctx) do
+      :ok
+    else
+      {:error, reason} -> {:error, {:self_verification_failed, reason}}
+    end
+  end
+
+  defp maybe_verify_bbody(false, _raw_wrapped, _ledger_state, _initial_fetched, _ctx), do: :ok
+
+  defp maybe_verify_bbody(true, raw_wrapped, ledger_state, initial_fetched, ctx) do
+    with {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
+         {:ok, _next_ls} <-
+           Bbody.apply_block(bbody_decoded, %{ledger_state | utxo: initial_fetched}, ctx) do
+      :ok
+    end
+  end
+end

@@ -1,0 +1,131 @@
+defmodule TonicNode.Forge.DoubleSignGuardTest do
+  use ExUnit.Case, async: true
+
+  alias TonicNode.Forge.DoubleSignGuard
+
+  test "enforces strict slot and OCert monotonicity across restarts" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_dsg_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    pool_a = :binary.copy(<<1>>, 28)
+    pool_b = :binary.copy(<<2>>, 28)
+
+    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp)
+    assert :none == DoubleSignGuard.last_forged(pid, pool_a)
+
+    assert :ok == DoubleSignGuard.reserve_slot(pid, pool_a, 10, 0, 0)
+    assert :ok == DoubleSignGuard.reserve_slot(pid, pool_a, 15, 1, 1)
+
+    assert {:error, {:double_sign_prevented, :slot_not_strictly_increasing, 15, 15}} =
+             DoubleSignGuard.reserve_slot(pid, pool_a, 15, 2, 1)
+
+    assert {:error, {:double_sign_prevented, :slot_not_strictly_increasing, 12, 15}} =
+             DoubleSignGuard.reserve_slot(pid, pool_a, 12, 2, 1)
+
+    assert {:error, {:double_sign_prevented, :ocert_seq_regressed, 0, 1}} =
+             DoubleSignGuard.reserve_slot(pid, pool_a, 16, 2, 0)
+
+    assert :ok == DoubleSignGuard.reserve_slot(pid, pool_b, 12, 0, 0)
+    GenServer.stop(pid)
+
+    assert File.exists?(Path.join(tmp, "forged_slots.dat"))
+
+    {:ok, pid2} = DoubleSignGuard.start_link(data_dir: tmp)
+
+    assert {:ok, %{last_slot: 15, last_block_no: 1, last_ocert_seq_no: 1}} =
+             DoubleSignGuard.last_forged(pid2, pool_a)
+
+    assert {:error, {:double_sign_prevented, :slot_not_strictly_increasing, 15, 15}} =
+             DoubleSignGuard.reserve_slot(pid2, pool_a, 15, 2, 1)
+
+    assert :ok == DoubleSignGuard.reserve_slot(pid2, pool_a, 20, 2, 1)
+
+    Process.flag(:trap_exit, true)
+    assert {:error, {:double_sign_guard_locked, _}} = DoubleSignGuard.start_link(data_dir: tmp)
+
+    assert {:error, {:public_network_forging_forbidden, 1}} =
+             DoubleSignGuard.start_link(data_dir: tmp <> "_pub", network_magic: 1)
+
+    GenServer.stop(pid2)
+
+    File.write!(Path.join(tmp, "forged_slots.lock"), "999999999")
+    {:ok, pid3} = DoubleSignGuard.start_link(data_dir: tmp)
+    assert {:ok, %{last_slot: 20}} = DoubleSignGuard.last_forged(pid3, pool_a)
+    GenServer.stop(pid3)
+  end
+
+  test "shuts down cleanly under Supervisor termination without FunctionClauseError" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_dsg_sup_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    children = [
+      %{
+        id: DoubleSignGuard,
+        start: {DoubleSignGuard, :start_link, [[data_dir: tmp]]}
+      }
+    ]
+
+    {:ok, sup} = Supervisor.start_link(children, strategy: :one_for_one)
+    lock_path = Path.join(tmp, "forged_slots.lock")
+    assert File.exists?(lock_path)
+    assert {:error, {:locked, ^lock_path}} = Storage.FileLock.acquire(lock_path)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        :ok = Supervisor.stop(sup, :normal)
+      end)
+
+    refute log =~ "FunctionClauseError"
+    {:ok, reacquired} = Storage.FileLock.acquire(lock_path)
+    Storage.FileLock.release(reacquired)
+  end
+
+  test "N13: normal EXIT from a linked process does not terminate DoubleSignGuard" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_dsg_exit_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp)
+    ref = Process.monitor(pid)
+
+    send(pid, {:EXIT, spawn(fn -> :ok end), :normal})
+    refute_receive {:DOWN, ^ref, :process, ^pid, _}, 100
+    assert Process.alive?(pid)
+
+    assert :ok == DoubleSignGuard.reserve_slot(pid, :binary.copy(<<9>>, 28), 1, 0, 0)
+    GenServer.stop(pid, :normal)
+    lock_path = Path.join(tmp, "forged_slots.lock")
+    {:ok, reacquired} = Storage.FileLock.acquire(lock_path)
+    Storage.FileLock.release(reacquired)
+  end
+
+  test "Finding #2: halts guard when directory sync is missing or exits non-zero" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_dsg_fsync_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    pool = :binary.copy(<<7>>, 28)
+    {:ok, pid_no_sync} = DoubleSignGuard.start_link(data_dir: tmp, sync_bin: nil)
+
+    assert {:error, {:forged_slots_write_error, :sync_binary_not_found}} =
+             DoubleSignGuard.reserve_slot(pid_no_sync, pool, 10, 0, 0)
+
+    assert {:error, {:double_sign_guard_halted, {:ambiguous_write, :sync_binary_not_found}}} =
+             DoubleSignGuard.reserve_slot(pid_no_sync, pool, 11, 1, 0)
+
+    GenServer.stop(pid_no_sync, :normal)
+
+    fail_sync = Path.join(tmp, "fail_sync.sh")
+    File.write!(fail_sync, "#!/bin/sh\necho sync_err >&2\nexit 1\n")
+    File.chmod!(fail_sync, 0o755)
+    dir2 = Path.join(tmp, "d2")
+
+    {:ok, pid_fail} = DoubleSignGuard.start_link(data_dir: dir2, sync_bin: fail_sync)
+
+    assert {:error, {:forged_slots_write_error, {:dir_sync_failed, 1, "sync_err"}}} =
+             DoubleSignGuard.reserve_slot(pid_fail, pool, 20, 0, 0)
+
+    assert {:error, {:double_sign_guard_halted, {:ambiguous_write, {:dir_sync_failed, 1, "sync_err"}}}} =
+             DoubleSignGuard.reserve_slot(pid_fail, pool, 20, 0, 0)
+
+    GenServer.stop(pid_fail, :normal)
+  end
+end
