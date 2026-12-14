@@ -235,6 +235,95 @@ defmodule Consensus.HeaderValidatorTest do
     assert {:error, :invalid_ledger_state} = SnapshotExtractor.extract_binary(bad_telescope)
   end
 
+  test "SnapshotExtractor accepts reduced Tag 30 PoolDistr fractions and rejects mismatched ratios" do
+    pool_id = :binary.copy(<<0xAA>>, 28)
+    vrf_hash = :binary.copy(<<0xBB>>, 32)
+    tip_hash = :binary.copy(<<0xCC>>, 32)
+
+    build_ext = fn frac_num, frac_den, coin, total ->
+      bound = {:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}]}
+      past_entry = {:array, [bound, bound]}
+      past_entries = List.duplicate(past_entry, 6)
+
+      cur_pp =
+        {:array,
+         [
+           {:uint, 44},
+           {:uint, 155_381},
+           {:uint, 90_112},
+           {:uint, 16_384},
+           {:uint, 1_100},
+           {:uint, 2_000_000},
+           {:uint, 500_000_000},
+           {:uint, 18},
+           {:uint, 100},
+           {:uint, 0},
+           {:uint, 0},
+           {:uint, 0},
+           {:array, [{:uint, 10}, {:uint, 0}]}
+         ]}
+
+      gov_state = {:array, [{:array, []}, {:map, []}, cur_pp, cur_pp]}
+      utxo_state = {:array, [{:map, []}, {:uint, 0}, {:uint, 0}, gov_state]}
+      lstate = {:array, [{:array, []}, utxo_state]}
+
+      mark_entry =
+        {:array,
+         [
+           {:uint, 800},
+           {:tag, 30, {:array, [{:uint, 1}, {:uint, 1}]}},
+           {:uint, 0},
+           {:uint, 0},
+           {:bytes, vrf_hash}
+         ]}
+
+      mark = {:array, [{:map, []}, {:map, [{{:bytes, pool_id}, mark_entry}]}, {:map, []}]}
+      snapshots = {:array, [mark, {:array, []}, {:array, []}, {:uint, 0}]}
+      es = {:array, [{:array, []}, lstate, snapshots]}
+
+      pd_entry =
+        {:array,
+         [
+           {:tag, 30, {:array, [{:uint, frac_num}, {:uint, frac_den}]}},
+           {:uint, coin},
+           {:bytes, vrf_hash}
+         ]}
+
+      pool_distr = {:array, [{:map, [{{:bytes, pool_id}, pd_entry}]}, {:uint, total}]}
+      nes = {:array, [{:uint, 5}, {:uint, 0}, {:uint, 0}, es, {:uint, 0}, pool_distr]}
+      tip = {:array, [{:array, [{:uint, 10}, {:uint, 1}, {:bytes, tip_hash}]}]}
+      era_wrap = {:array, [{:uint, 6}, {:array, [tip, nes]}]}
+      ls = {:array, past_entries ++ [{:array, [bound, era_wrap]}]}
+
+      ps_fields = [
+        {:array, [{:uint, 1}, {:uint, 10}]},
+        {:map, []},
+        {:array, [{:uint, 0}]},
+        {:array, [{:uint, 0}]},
+        {:array, [{:uint, 0}]},
+        {:array, [{:uint, 0}]},
+        {:array, [{:uint, 0}]},
+        {:array, [{:uint, 0}]}
+      ]
+
+      cds_tele = List.duplicate({:array, []}, 6) ++ [{:array, [bound, {:array, ps_fields}]}]
+      hs = {:array, [{:array, []}, {:array, cds_tele}]}
+      Cbor.encode({:array, [{:uint, 2}, {:array, [ls, hs]}]})
+    end
+
+    assert {:ok, extracted} = SnapshotExtractor.extract_binary(build_ext.(1, 5, 200, 1_000))
+    assert extracted.total_active_stake == 1_000
+
+    assert extracted.pool_distr[pool_id] == %{
+             stake: 200,
+             total_stake: 1_000,
+             vrf_hash: vrf_hash
+           }
+
+    assert {:error, {:inconsistent_pool_distr_entry, ^pool_id}} =
+             SnapshotExtractor.extract_binary(build_ext.(1, 4, 200, 1_000))
+  end
+
   test "segregated-witness block body hash and size validation" do
     bodies = Cbor.encode({:array, []})
     wits = Cbor.encode({:array, []})

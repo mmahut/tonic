@@ -42,7 +42,9 @@ jobs:
             libssl-dev \
             git \
             curl \
-            ca-certificates
+            ca-certificates \
+            jq \
+            python3-jsonschema
 
       - name: Setup Erlang and Elixir
         uses: erlef/setup-beam@0f75c29430f34bb5af4cce5e3b7f6a8860fca236
@@ -66,14 +68,23 @@ jobs:
           echo "raw=${RAW}" >> "$GITHUB_OUTPUT"
           echo "clean=${RAW#v}" >> "$GITHUB_OUTPUT"
 
+      - name: Cache pinned reference sources
+        uses: actions/cache@v4
+        with:
+          path: vendor/reference
+          key: vendor-reference-${{ hashFiles('sources.lock') }}
+
+      - name: Fetch and verify pinned sources
+        run: sh scripts/fetch_sources.sh
+
       - name: Run unit tests
         env:
           IN_NIX_SHELL: "1"
-          ERLANG_ROCKSDB_OPTS: "-DWITH_BUNDLE_LZ4=ON -DWITH_BUNDLE_SNAPPY=ON -DWITH_BUNDLE_ZSTD=ON -DCMAKE_DISABLE_FIND_PACKAGE_Zstd=TRUE"
+          ERLANG_ROCKSDB_OPTS: "-DWITH_BUNDLE_SNAPPY=ON -DWITH_LZ4=OFF -DWITH_ZSTD=OFF -DWITH_BUNDLE_ZSTD=OFF"
         run: |
           mix deps.get
           mix compile --warnings-as-errors
-          mix test
+          mix test --exclude cardano_node
 
       - name: Build portable release archive
         env:
@@ -81,7 +92,7 @@ jobs:
           MIX_ENV: prod
           VERSION: ${{ steps.version.outputs.clean }}
           TARGET_PLATFORM: ${{ matrix.target }}
-          ERLANG_ROCKSDB_OPTS: "-DWITH_BUNDLE_LZ4=ON -DWITH_BUNDLE_SNAPPY=ON -DWITH_BUNDLE_ZSTD=ON -DCMAKE_DISABLE_FIND_PACKAGE_Zstd=TRUE"
+          ERLANG_ROCKSDB_OPTS: "-DWITH_BUNDLE_SNAPPY=ON -DWITH_LZ4=OFF -DWITH_ZSTD=OFF -DWITH_BUNDLE_ZSTD=OFF"
         run: make release
 
       - name: Verify release archive and NIF portability

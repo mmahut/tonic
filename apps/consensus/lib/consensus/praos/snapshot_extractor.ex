@@ -256,10 +256,10 @@ defmodule Consensus.Praos.SnapshotExtractor do
             with {:uint, coin} <- unwrap(coin_a),
                  {:bytes, <<vrf_hash::binary-size(32)>>} <- unwrap(vrf_a),
                  {:ok, {stake_num, stake_den}} <- parse_strict_fraction(frac_a) do
-              if stake_num == coin and (coin == 0 or stake_den == total_stake) do
+              if stake_num * total_stake == coin * stake_den do
                 entry = %{
-                  stake: stake_num,
-                  total_stake: stake_den,
+                  stake: coin,
+                  total_stake: total_stake,
                   vrf_hash: vrf_hash
                 }
 

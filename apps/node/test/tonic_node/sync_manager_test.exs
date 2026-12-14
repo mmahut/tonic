@@ -115,7 +115,10 @@ defmodule TonicNode.SyncManagerTest do
           {:batch_fetched, fake_peer, :origin, {1, built.header_hash}, {:ok, [built.raw_wrapped]}}
         )
 
-        Process.sleep(450)
+        wait_until(2_500, fn ->
+          match?({:ok, %{block_no: 0, point: {1, _}}}, ChainDB.tip(db)) and
+            :sys.get_state(mgr).fetch_inflight == MapSet.new()
+        end)
       end)
 
     refute log =~ "block_rejected"
@@ -266,7 +269,10 @@ defmodule TonicNode.SyncManagerTest do
     assert MapSet.member?(st1.invalid_hashes, bad_blk.hash)
     assert MapSet.member?(st1.peer_paused, fake_peer)
 
-    Process.sleep(60)
+    wait_until(1_000, fn ->
+      not MapSet.member?(:sys.get_state(mgr).peer_paused, fake_peer)
+    end)
+
     st1b = :sys.get_state(mgr)
     refute MapSet.member?(st1b.peer_paused, fake_peer)
 
@@ -291,7 +297,9 @@ defmodule TonicNode.SyncManagerTest do
     assert Map.get(st2.peer_backoff_ms, peer_info) == 200
     assert Map.get(st2.pending_by_peer, fake_peer) == nil
 
-    Process.sleep(230)
+    wait_until(2_000, fn ->
+      not MapSet.member?(:sys.get_state(mgr).peer_paused, fake_peer)
+    end)
 
     log3 =
       capture_log(fn ->
@@ -315,7 +323,10 @@ defmodule TonicNode.SyncManagerTest do
        {:ok, [valid_b1.raw_wrapped]}}
     )
 
-    Process.sleep(20)
+    wait_until(1_000, fn ->
+      Map.get(:sys.get_state(mgr).peer_backoff_ms, peer_info) == nil
+    end)
+
     st4 = :sys.get_state(mgr)
     assert Map.get(st4.peer_backoff_ms, peer_info) == nil
     assert {:ok, %{block_no: 0, point: {1, h}}} = ChainDB.tip(db)
@@ -916,5 +927,23 @@ defmodule TonicNode.SyncManagerTest do
     Process.exit(fake_peer, :kill)
     GenServer.stop(mgr)
     GenServer.stop(db)
+  end
+
+  defp wait_until(timeout_ms, fun) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_until(deadline, fun)
+  end
+
+  defp do_wait_until(deadline, fun) do
+    if fun.() do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        flunk("condition timed out")
+      else
+        Process.sleep(10)
+        do_wait_until(deadline, fun)
+      end
+    end
   end
 end

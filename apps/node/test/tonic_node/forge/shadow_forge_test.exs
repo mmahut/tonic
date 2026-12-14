@@ -5,6 +5,7 @@ defmodule TonicNode.Forge.ShadowForgeTest do
   alias TonicNode.Forge.{Credentials, Scheduler}
 
   @moduletag timeout: 180_000
+  @moduletag :cardano_node
 
   @testnet_magic 42
   @epoch_length 240

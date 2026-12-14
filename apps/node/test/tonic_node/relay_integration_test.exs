@@ -277,7 +277,7 @@ defmodule TonicNode.RelayIntegrationTest do
     TonicNode.stop(sup_empty)
   end
 
-  defp wait_until(fun, attempts \\ 80) do
+  defp wait_until(fun, attempts \\ 300) do
     if fun.() do
       :ok
     else

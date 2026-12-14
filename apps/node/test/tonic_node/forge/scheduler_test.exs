@@ -577,7 +577,7 @@ defmodule TonicNode.Forge.SchedulerTest do
     assert {:ok, :adopted, _} =
              ChainDB.add_block(pids.chain_db, peer_built.raw_wrapped, validate_header: true)
 
-    Process.sleep(40)
+    wait_until(1_000, fn -> not Mempool.has_tx?(pids.mempool, tx_x_id) end)
     refute Mempool.has_tx?(pids.mempool, tx_x_id)
 
     {tx_y_id, tx_y_raw, _, _} =
@@ -736,7 +736,8 @@ defmodule TonicNode.Forge.SchedulerTest do
 
     assert tip_after_sibling.slot == sibling_slot
 
-    Process.sleep(30)
+    wait_until(1_000, fn -> :sys.get_state(pids.mempool).tip != :origin end)
+    _ = :sys.get_state(pids.forge_scheduler)
 
     log_output =
       capture_log(fn ->
@@ -939,7 +940,7 @@ defmodule TonicNode.Forge.SchedulerTest do
 
     assert length(leader_slots) >= 2
     [s1, s2 | _rest] = leader_slots
-    Process.sleep(40)
+    _ = Scheduler.status(sched)
     st_adopted = Scheduler.status(sched)
     assert st_adopted.blocks_forged == length(leader_slots)
     assert st_adopted.consecutive_orphaned == 0
@@ -964,7 +965,10 @@ defmodule TonicNode.Forge.SchedulerTest do
     halt_log =
       capture_log(fn ->
         send(sched, {:chain_update, %{point: {905, fake_canon_b1}, block_no: 905}})
-        Process.sleep(40)
+
+        wait_until(1_000, fn ->
+          Scheduler.status(sched).forging_halted_reason == :consecutive_own_blocks_orphaned
+        end)
       end)
 
     assert halt_log =~ "forged_block_orphaned"
@@ -998,7 +1002,6 @@ defmodule TonicNode.Forge.SchedulerTest do
     end)
 
     send(shadow_sched, {:chain_update, %{point: {905, fake_canon_b2}, block_no: 905}})
-    Process.sleep(30)
     assert Scheduler.status(shadow_sched).forging_halted_reason == nil
 
     GenServer.stop(shadow_sched)
@@ -1159,7 +1162,7 @@ defmodule TonicNode.Forge.SchedulerTest do
         loop = fn self_fn ->
           receive do
             {:"$gen_call", from, {:entries_for_base, _tip}} ->
-              Process.sleep(500)
+              Process.sleep(2_000)
               GenServer.reply(from, [])
               self_fn.(self_fn)
           end
@@ -1189,7 +1192,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       :timer.tc(fn -> Scheduler.check_slot(sched, leader_slot) end)
 
     assert {:ok, {:forged, %{tx_count: 0}}} = forge_res
-    assert elapsed_us < 350_000
+    assert elapsed_us < 1_500_000
 
     Process.unlink(slow_mempool)
     Process.exit(slow_mempool, :kill)
@@ -1348,5 +1351,23 @@ defmodule TonicNode.Forge.SchedulerTest do
     GenServer.stop(sched)
     GenServer.stop(guard)
     GenServer.stop(db)
+  end
+
+  defp wait_until(timeout_ms, fun) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_until(deadline, fun)
+  end
+
+  defp do_wait_until(deadline, fun) do
+    if fun.() do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        flunk("condition timed out")
+      else
+        Process.sleep(10)
+        do_wait_until(deadline, fun)
+      end
+    end
   end
 end

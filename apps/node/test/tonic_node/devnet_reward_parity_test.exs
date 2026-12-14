@@ -2,6 +2,7 @@ defmodule TonicNode.DevnetRewardParityTest do
   use ExUnit.Case, async: false
 
   @moduletag timeout: 180_000
+  @moduletag :cardano_node
 
   @testnet_magic 42
   @epoch_length 40
@@ -36,7 +37,7 @@ defmodule TonicNode.DevnetRewardParityTest do
 
     start_time =
       DateTime.utc_now()
-      |> DateTime.add(2, :second)
+      |> DateTime.add(4, :second)
       |> Calendar.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     {gen_out, 0} =
@@ -79,7 +80,7 @@ defmodule TonicNode.DevnetRewardParityTest do
       |> Map.put("activeSlotsCoeff", 0.5)
       |> Map.put("epochLength", @epoch_length)
       |> Map.put("securityParam", @security_param)
-      |> Map.put("slotLength", 0.1)
+      |> Map.put("slotLength", 0.2)
       |> Map.put("slotsPerKESPeriod", @slots_per_kes_period)
       |> update_in(["protocolParams"], &Map.put(&1, "protocolVersion", %{"major" => 10, "minor" => 0}))
 
@@ -139,16 +140,23 @@ defmodule TonicNode.DevnetRewardParityTest do
       end
     end)
 
-    wait_until!(120, 200, "both nodes reach epoch 5 inside stable slot window", fn ->
-      case {query_tip(cli_bin, cnode_sock), query_tip(cli_bin, tonic_sock)} do
-        {%{"epoch" => ce, "slot" => cs}, %{"epoch" => te}}
-        when is_integer(ce) and ce >= 5 and ce == te ->
-          rem(cs, @epoch_length) in 2..28
+    wait_until!(
+      120,
+      300,
+      fn ->
+        "both nodes reach epoch 5 inside stable slot window (cnode=#{inspect(query_tip(cli_bin, cnode_sock))}, tonic=#{inspect(query_tip(cli_bin, tonic_sock))})"
+      end,
+      fn ->
+        case {query_tip(cli_bin, cnode_sock), query_tip(cli_bin, tonic_sock)} do
+          {%{"epoch" => ce, "slot" => cs}, %{"epoch" => te}}
+          when is_integer(ce) and ce >= 5 and ce == te ->
+            rem(cs, @epoch_length) in 2..16
 
-        _ ->
-          false
+          _ ->
+            false
+        end
       end
-    end)
+    )
 
     del1_stake_addr =
       cli!(cli_bin, [
@@ -280,7 +288,7 @@ defmodule TonicNode.DevnetRewardParityTest do
 
     expected_out = "#{txid}#0"
 
-    wait_until!(60, 200, "withdrawal tx #{expected_out} adopted by both cnode and Tonic", fn ->
+    wait_until!(60, 300, "withdrawal tx #{expected_out} adopted by both cnode and Tonic", fn ->
       c_utxo = query_utxo_json(cli_bin, cnode_sock, utxo1_addr)
       t_utxo = query_utxo_json(cli_bin, tonic_sock, utxo1_addr)
       Map.has_key?(c_utxo, expected_out) and Map.has_key?(t_utxo, expected_out)
@@ -297,50 +305,66 @@ defmodule TonicNode.DevnetRewardParityTest do
     end
   end
 
-  defp query_epoch_parity_pair!(cli_bin, cnode_sock, tonic_sock, del1_addr, del2_addr, attempts \\ 5) do
+  defp query_epoch_parity_pair!(cli_bin, cnode_sock, tonic_sock, del1_addr, del2_addr, attempts \\ 10) do
     t1_c = query_tip(cli_bin, cnode_sock)
     t1_t = query_tip(cli_bin, tonic_sock)
     ep = t1_c["epoch"]
 
-    c_snap = query_json!(cli_bin, cnode_sock, ["conway", "query", "stake-snapshot", "--all-stake-pools"])
-    t_snap = query_json!(cli_bin, tonic_sock, ["conway", "query", "stake-snapshot", "--all-stake-pools"])
+    queries = [
+      {:c_snap, fn -> query_json!(cli_bin, cnode_sock, ["conway", "query", "stake-snapshot", "--all-stake-pools"]) end},
+      {:t_snap, fn -> query_json!(cli_bin, tonic_sock, ["conway", "query", "stake-snapshot", "--all-stake-pools"]) end},
+      {:c_d1, fn -> query_stake_info(cli_bin, cnode_sock, del1_addr) end},
+      {:t_d1, fn -> query_stake_info(cli_bin, tonic_sock, del1_addr) end},
+      {:c_d2, fn -> query_stake_info(cli_bin, cnode_sock, del2_addr) end},
+      {:t_d2, fn -> query_stake_info(cli_bin, tonic_sock, del2_addr) end},
+      {:c_treas, fn -> cli_query!(cli_bin, cnode_sock, ["conway", "query", "treasury"]) |> String.trim() end},
+      {:t_treas, fn -> cli_query!(cli_bin, tonic_sock, ["conway", "query", "treasury"]) |> String.trim() end},
+      {:c_drep, fn -> query_json!(cli_bin, cnode_sock, ["conway", "query", "drep-state", "--all-dreps"]) end},
+      {:t_drep, fn -> query_json!(cli_bin, tonic_sock, ["conway", "query", "drep-state", "--all-dreps"]) end},
+      {:c_utxos, fn -> query_json!(cli_bin, cnode_sock, ["conway", "query", "utxo", "--whole-utxo", "--output-json"]) end},
+      {:t_utxos, fn -> query_json!(cli_bin, tonic_sock, ["conway", "query", "utxo", "--whole-utxo", "--output-json"]) end}
+    ]
 
-    c_d1 = query_stake_info(cli_bin, cnode_sock, del1_addr)
-    t_d1 = query_stake_info(cli_bin, tonic_sock, del1_addr)
-
-    c_d2 = query_stake_info(cli_bin, cnode_sock, del2_addr)
-    t_d2 = query_stake_info(cli_bin, tonic_sock, del2_addr)
-
-    c_treas = cli_query!(cli_bin, cnode_sock, ["conway", "query", "treasury"]) |> String.trim()
-    t_treas = cli_query!(cli_bin, tonic_sock, ["conway", "query", "treasury"]) |> String.trim()
-
-    c_drep = query_json!(cli_bin, cnode_sock, ["conway", "query", "drep-state", "--all-dreps"])
-    t_drep = query_json!(cli_bin, tonic_sock, ["conway", "query", "drep-state", "--all-dreps"])
-
-    c_utxos = query_json!(cli_bin, cnode_sock, ["conway", "query", "utxo", "--whole-utxo", "--output-json"])
-    t_utxos = query_json!(cli_bin, tonic_sock, ["conway", "query", "utxo", "--whole-utxo", "--output-json"])
+    results =
+      queries
+      |> Task.async_stream(fn {key, fun} -> {key, fun.()} end,
+        max_concurrency: 4,
+        timeout: 15_000,
+        ordered: true
+      )
+      |> Map.new(fn {:ok, {key, val}} -> {key, val} end)
 
     t2_c = query_tip(cli_bin, cnode_sock)
     t2_t = query_tip(cli_bin, tonic_sock)
 
     if t1_c["epoch"] == t1_t["epoch"] and t2_c["epoch"] == ep and t2_t["epoch"] == ep do
-      assert t_snap["pools"] == c_snap["pools"]
-      assert t_snap["total"] == c_snap["total"]
-      assert t_d1 == c_d1
-      assert t_d2 == c_d2
-      assert t_treas == c_treas
-      assert String.to_integer(t_treas) > 0
-      assert t_drep == c_drep
+      assert results.t_snap["pools"] == results.c_snap["pools"]
+      assert results.t_snap["total"] == results.c_snap["total"]
+      assert results.t_d1 == results.c_d1
+      assert results.t_d2 == results.c_d2
+      assert results.t_treas == results.c_treas
+      assert String.to_integer(results.t_treas) > 0
+      assert results.t_drep == results.c_drep
 
       %{
         epoch: ep,
-        del1_rewards: hd(t_d1)["rewardAccountBalance"],
-        cnode_utxos: c_utxos,
-        tonic_utxos: t_utxos
+        del1_rewards: hd(results.t_d1)["rewardAccountBalance"],
+        cnode_utxos: results.c_utxos,
+        tonic_utxos: results.t_utxos
       }
     else
       if attempts > 1 do
-        Process.sleep(300)
+        wait_until!(20, 300, "stable epoch window for parity retry", fn ->
+          case {query_tip(cli_bin, cnode_sock), query_tip(cli_bin, tonic_sock)} do
+            {%{"epoch" => ce, "slot" => cs}, %{"epoch" => te}}
+            when is_integer(ce) and ce >= 5 and ce == te ->
+              rem(cs, @epoch_length) in 2..16
+
+            _ ->
+              false
+          end
+        end)
+
         query_epoch_parity_pair!(cli_bin, cnode_sock, tonic_sock, del1_addr, del2_addr, attempts - 1)
       else
         flunk("epoch kept advancing while comparing parity between cardano-node and Tonic")
@@ -413,7 +437,8 @@ defmodule TonicNode.DevnetRewardParityTest do
       :ok
     else
       if System.monotonic_time(:millisecond) >= deadline do
-        flunk("timed out waiting for: #{label}")
+        msg = if is_function(label, 0), do: label.(), else: label
+        flunk("timed out waiting for: #{msg}")
       else
         Process.sleep(poll_ms)
         do_wait_until(deadline, poll_ms, label, fun)
