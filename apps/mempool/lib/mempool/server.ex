@@ -7,6 +7,7 @@ defmodule Mempool.Server do
   alias Mempool.{Entry, Measure}
 
   @conway_era_idx 6
+  @tx_id_registry :mempool_tx_id_tables
 
   def start_link(opts) do
     {gen_opts, server_opts} = Keyword.split(opts, [:name])
@@ -38,7 +39,7 @@ defmodule Mempool.Server do
 
   def txs_after(server, last_ticket_no, limit \\ :infinity)
       when is_integer(last_ticket_no) and last_ticket_no >= 0 do
-    GenServer.call(server, {:txs_after, last_ticket_no, limit})
+    GenServer.call(server, {:txs_after, last_ticket_no, limit}, 30_000)
   end
 
   def lookup_tx(server, ticket_no) when is_integer(ticket_no) do
@@ -46,17 +47,33 @@ defmodule Mempool.Server do
   end
 
   def lookup_tx_by_id(server, tx_id) when is_binary(tx_id) do
-    GenServer.call(server, {:lookup_tx_by_id, tx_id})
+    GenServer.call(server, {:lookup_tx_by_id, tx_id}, 30_000)
   end
 
   def has_tx?(server, tx_id) when is_binary(tx_id) do
-    GenServer.call(server, {:has_tx?, tx_id})
+    with pid when is_pid(pid) <- GenServer.whereis(server),
+         true <- :ets.whereis(@tx_id_registry) != :undefined,
+         [{^pid, tab}] <- :ets.lookup(@tx_id_registry, pid) do
+      :ets.member(tab, tx_id)
+    else
+      _ -> GenServer.call(server, {:has_tx?, tx_id}, 30_000)
+    end
+  rescue
+    ArgumentError -> GenServer.call(server, {:has_tx?, tx_id}, 30_000)
   end
 
   def sizes(server), do: GenServer.call(server, :sizes)
   def measures(server), do: GenServer.call(server, :measures)
-  def subscribe(server, pid \\ self()), do: GenServer.call(server, {:subscribe, pid})
-  def unsubscribe(server, pid \\ self()), do: GenServer.call(server, {:unsubscribe, pid})
+
+  def subscribe(server, pid \\ self()) do
+    GenServer.cast(server, {:subscribe, pid})
+    :ok
+  end
+
+  def unsubscribe(server, pid \\ self()) do
+    GenServer.cast(server, {:unsubscribe, pid})
+    :ok
+  end
 
   @impl true
   def init(opts) do
@@ -72,6 +89,9 @@ defmodule Mempool.Server do
     clean_base = %{base_state | utxo: %{}}
     mempool_slot = slot_for_tip(tip)
     capacity = Measure.mempool_capacity(clean_base.pparams, capacity_override)
+    ensure_tx_id_registry()
+    tx_id_table = :ets.new(:mempool_tx_ids, [:set, :protected, read_concurrency: true])
+    :ets.insert(@tx_id_registry, {self(), tx_id_table})
 
     state = %{
       clock: clock,
@@ -91,6 +111,7 @@ defmodule Mempool.Server do
       used: Measure.zero(),
       entries: [],
       by_tx_id: %{},
+      tx_id_table: tx_id_table,
       by_ticket: %{},
       last_ticket_no: 0,
       subscribers: %{},
@@ -114,6 +135,12 @@ defmodule Mempool.Server do
   def terminate(_reason, state) do
     if state.drain_timer_ref != nil do
       Process.cancel_timer(state.drain_timer_ref)
+    end
+
+    try do
+      :ets.delete(@tx_id_registry, self())
+    rescue
+      _ -> :ok
     end
 
     :ok
@@ -184,6 +211,8 @@ defmodule Mempool.Server do
       drained = drain_waiters(state)
       {:reply, :ok, drained}
     else
+      :ets.delete_all_objects(state.tx_id_table)
+
       fresh = %{
         state
         | working_state: state.base_state,
@@ -284,6 +313,26 @@ defmodule Mempool.Server do
   end
 
   @impl true
+  def handle_cast({:subscribe, pid}, state) do
+    if Map.has_key?(state.subscribers, pid) do
+      {:noreply, state}
+    else
+      ref = Process.monitor(pid)
+      {:noreply, %{state | subscribers: Map.put(state.subscribers, pid, ref)}}
+    end
+  end
+
+  def handle_cast({:unsubscribe, pid}, state) do
+    case Map.pop(state.subscribers, pid) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {ref, rest} ->
+        Process.demonitor(ref, [:flush])
+        {:noreply, %{state | subscribers: rest}}
+    end
+  end
+
   def handle_cast({:sync_with_tip, new_tip, new_base_state, new_lookup}, state) do
     {latest_tip, latest_base, latest_lookup} =
       drain_latest_sync_cast(new_tip, new_base_state, new_lookup)
@@ -721,6 +770,8 @@ defmodule Mempool.Server do
   end
 
   defp apply_entry_state_rev(state, entry, next_ledger, next_spent, next_created, measure) do
+    :ets.insert(state.tx_id_table, {entry.tx_id, true})
+
     %{
       state
       | working_state: %{next_ledger | utxo: %{}},
@@ -734,6 +785,8 @@ defmodule Mempool.Server do
   end
 
   defp apply_entry_state(state, entry, next_ledger, next_spent, next_created, measure) do
+    :ets.insert(state.tx_id_table, {entry.tx_id, true})
+
     %{
       state
       | working_state: %{next_ledger | utxo: %{}},
@@ -946,6 +999,8 @@ defmodule Mempool.Server do
         state.recent_entries_by_tip
       end
 
+    :ets.delete_all_objects(state.tx_id_table)
+
     fresh = %{
       state
       | tip: new_tip,
@@ -988,6 +1043,20 @@ defmodule Mempool.Server do
     Enum.each(state.subscribers, fn {pid, _ref} ->
       send(pid, {:mempool_updated, summary})
     end)
+  end
+
+  defp ensure_tx_id_registry do
+    case :ets.whereis(@tx_id_registry) do
+      :undefined ->
+        try do
+          :ets.new(@tx_id_registry, [:named_table, :set, :public, read_concurrency: true])
+        rescue
+          ArgumentError -> :ok
+        end
+
+      _ ->
+        :ok
+    end
   end
 
   defp ledger_tx_size(decoded) do

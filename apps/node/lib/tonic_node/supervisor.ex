@@ -133,6 +133,18 @@ defmodule TonicNode.Supervisor do
            fn ->
              ChainDB.set_mempool(chain_db_name, GenServer.whereis(mempool_name))
              ls = ChainDB.ledger_state(chain_db_name)
+
+             light_ls = %{
+               ls
+               | utxo: %{},
+                 stake_distr: %{},
+                 snapshots: %{mark: %{}, set: %{}, go: %{}},
+                 reward_update: nil,
+                 drep_pulser_ratify: nil,
+                 blocks_prev: %{},
+                 blocks_cur: %{}
+             }
+
              {:ok, net_tip} = ChainDB.tip(chain_db_name)
 
              tip_arg =
@@ -147,7 +159,7 @@ defmodule TonicNode.Supervisor do
              Mempool.sync_with_tip(
                mempool_name,
                tip_arg,
-               ls,
+               light_ls,
                fn tx_in -> ChainDB.get_utxo(chain_db_name, tx_in) end
              )
 

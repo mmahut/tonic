@@ -1762,7 +1762,8 @@ defmodule TonicNode.ChainDB do
               end
 
             true ->
-              with :ok <- check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
+              with :ok <-
+                     check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
                    :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
                    {:ok, vol2, _info} <-
                      Volatile.put_block(state.vol, vol_meta)
@@ -2066,7 +2067,9 @@ defmodule TonicNode.ChainDB do
              base_epoch == st2.epoch ->
         {utxo_deletes, utxo_inserts} = compute_utxo_delta(initial_fetched, final_utxo)
         undo = compute_utxo_undo(initial_fetched, final_utxo, hdr_hash)
-        {:ok, %{next_ledger | utxo: %{}, snapshots: st2.snapshots}, utxo_deletes, utxo_inserts, undo}
+
+        {:ok, %{next_ledger | utxo: %{}, snapshots: st2.snapshots}, utxo_deletes, utxo_inserts,
+         undo}
 
       _ ->
         fetched_utxos = fetch_needed_utxos(state.store, bbody_decoded.txs)
@@ -2264,7 +2267,11 @@ defmodule TonicNode.ChainDB do
           {:partial_error, partial_acc, reason} ->
             if partial_acc.tip != rollback_tip and partial_acc.tip != :origin and
                  MapSet.member?(branch_hashes, partial_acc.tip.hash) and
-                 ChainSelection.prefer_candidate?(state.chain.tip, partial_acc.chain.tip, state.clock) do
+                 ChainSelection.prefer_candidate?(
+                   state.chain.tip,
+                   partial_acc.chain.tip,
+                   state.clock
+                 ) do
               Log.warning("chain_db", "fork_partial_prefix_adopted", %{
                 tip_hash: Base.encode16(partial_acc.tip.hash, case: :lower),
                 reason: inspect(reason)
@@ -2585,7 +2592,8 @@ defmodule TonicNode.ChainDB do
           with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
                {:ok, hdr, _} <- Consensus.decode_block_header(raw_wrapped),
                {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
-               {:ok, :adopted, next_acc} <- apply_forward_block(dw, hdr, %{}, bbody, step_opts, acc) do
+               {:ok, :adopted, next_acc} <-
+                 apply_forward_block(dw, hdr, %{}, bbody, step_opts, acc) do
             {:cont, {:ok, next_acc}}
           else
             {:error, reason} -> {:halt, {:error, reason}}
@@ -2668,7 +2676,8 @@ defmodule TonicNode.ChainDB do
           with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
                {:ok, hdr, _} <- Consensus.decode_block_header(raw_wrapped),
                {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
-               {:ok, :adopted, next_acc} <- apply_forward_block(dw, hdr, %{}, bbody, step_opts, acc) do
+               {:ok, :adopted, next_acc} <-
+                 apply_forward_block(dw, hdr, %{}, bbody, step_opts, acc) do
             {:cont, {:ok, next_acc}}
           else
             {:error, reason} -> {:halt, {:error, reason}}
@@ -4106,7 +4115,11 @@ defmodule TonicNode.ChainDB do
       state.ledger_state
       | utxo: %{},
         stake_distr: %{},
-        snapshots: %{mark: %{}, set: %{}, go: %{}}
+        snapshots: %{mark: %{}, set: %{}, go: %{}},
+        reward_update: nil,
+        drep_pulser_ratify: nil,
+        blocks_prev: %{},
+        blocks_cur: %{}
     }
 
     Mempool.sync_with_tip_async(state.mempool, state.tip, light_ls, utxo_fn)

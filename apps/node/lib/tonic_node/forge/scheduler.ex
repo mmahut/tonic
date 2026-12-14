@@ -107,7 +107,8 @@ defmodule TonicNode.Forge.Scheduler do
         timer_ref: nil,
         pre_timer_ref: nil,
         precomputed: nil,
-        pre_reserved: nil
+        pre_reserved: nil,
+        cached_leadership: nil
       }
 
       if not shadow_forge? do
@@ -256,12 +257,18 @@ defmodule TonicNode.Forge.Scheduler do
     {:noreply, maybe_start_schedule_worker(next_state)}
   end
 
-  def handle_info({:chain_update, %{point: {tip_slot, _tip_hash}, block_no: tip_bno}}, state) do
-    next_state = verify_pending_adoptions(state, tip_slot, tip_bno)
+  def handle_info({:chain_update, %{point: {tip_slot, tip_hash}, block_no: tip_bno}}, state) do
+    next_state =
+      state
+      |> verify_pending_adoptions(tip_slot, tip_bno)
+      |> update_cached_leadership_tip(tip_slot, tip_bno, tip_hash)
+
     {:noreply, next_state}
   end
 
-  def handle_info({:chain_update, _}, state), do: {:noreply, state}
+  def handle_info({:chain_update, _}, state) do
+    {:noreply, %{state | cached_leadership: nil}}
+  end
 
   @impl true
   def terminate(_reason, state) do
@@ -299,14 +306,7 @@ defmodule TonicNode.Forge.Scheduler do
     Metrics.set_gauge(state.metrics, :tonic_forge_kes_remaining_periods, max(remaining_kes, 0))
     state = %{state | last_checked_slot: slot}
 
-    {ctx_us, light_res} =
-      :timer.tc(fn ->
-        try do
-          ChainDB.leadership_check_context(state.chain_db, slot, creds.pool_id)
-        catch
-          :exit, reason -> {:error, {:chain_db_unavailable, reason}}
-        end
-      end)
+    {ctx_us, light_res, state} = fetch_leadership_context(slot, state)
 
     case light_res do
       {:ok, light_ctx} ->
@@ -567,7 +567,10 @@ defmodule TonicNode.Forge.Scheduler do
     build_deadline_ms =
       if state.enforce_slot_deadline do
         slot_start_ms = SlotClock.slot_to_unix_ms(state.clock, slot)
-        remaining_ms = slot_start_ms + state.max_forge_slot_age_ms - System.system_time(:millisecond)
+
+        remaining_ms =
+          slot_start_ms + state.max_forge_slot_age_ms - System.system_time(:millisecond)
+
         System.monotonic_time(:millisecond) + max(remaining_ms - 500, 100)
       else
         nil
@@ -798,10 +801,10 @@ defmodule TonicNode.Forge.Scheduler do
     end
 
     creds = state.creds
+    {_ctx_us, light_res, state} = fetch_leadership_context(next_slot, state)
 
     next_pre =
-      with {:ok, light_ctx} <-
-             safe_leadership_check_context(state.chain_db, next_slot, creds.pool_id),
+      with {:ok, light_ctx} <- light_res,
            {:ok, pool} <- fetch_pool_entry(light_ctx.pool_entry, creds.vrf_vkey_hash),
            {:ok, :leader, vrf_result} <-
              Consensus.check_leader(
@@ -844,6 +847,71 @@ defmodule TonicNode.Forge.Scheduler do
     end
   catch
     :exit, _ -> 0
+  end
+
+  defp fetch_leadership_context(
+         slot,
+         %{auto_tick: true, shadow_forge: false, cached_leadership: cached} = state
+       )
+       when is_map(cached) do
+    slot_epoch = SlotClock.slot_to_epoch(state.clock, slot)
+
+    if cached.slot_epoch == slot_epoch and
+         cached.pool_entry != nil and
+         cached.tip != :origin and
+         slot > cached.tip.slot and
+         not syncing_behind_tip?(state, slot, cached.tip) do
+      {0, {:ok, cached}, state}
+    else
+      fetch_leadership_context_from_chain_db(slot, state)
+    end
+  end
+
+  defp fetch_leadership_context(slot, state) do
+    fetch_leadership_context_from_chain_db(slot, state)
+  end
+
+  defp fetch_leadership_context_from_chain_db(slot, state) do
+    creds = state.creds
+
+    {ctx_us, light_res} =
+      :timer.tc(fn ->
+        try do
+          ChainDB.leadership_check_context(state.chain_db, slot, creds.pool_id)
+        catch
+          :exit, reason -> {:error, {:chain_db_unavailable, reason}}
+        end
+      end)
+
+    next_state =
+      case light_res do
+        {:ok, light_ctx}
+        when state.auto_tick == true and state.shadow_forge == false and
+               light_ctx.pool_entry != nil and light_ctx.tip != :origin ->
+          %{state | cached_leadership: light_ctx}
+
+        _ ->
+          state
+      end
+
+    {ctx_us, light_res, next_state}
+  end
+
+  defp update_cached_leadership_tip(%{cached_leadership: nil} = state, _slot, _bno, _hash),
+    do: state
+
+  defp update_cached_leadership_tip(
+         %{cached_leadership: cached} = state,
+         tip_slot,
+         tip_bno,
+         tip_hash
+       ) do
+    if SlotClock.slot_to_epoch(state.clock, tip_slot) == cached.slot_epoch do
+      updated = %{cached | tip: %{slot: tip_slot, block_no: tip_bno, hash: tip_hash}}
+      %{state | cached_leadership: updated}
+    else
+      %{state | cached_leadership: nil}
+    end
   end
 
   defp safe_leadership_check_context(chain_db, slot, pool_id) do
@@ -953,10 +1021,10 @@ defmodule TonicNode.Forge.Scheduler do
       state
     else
       case (try do
-            ChainDB.forging_context(state.chain_db, query_slot)
-          catch
-            :exit, _ -> {:error, :chain_db_unavailable}
-          end) do
+              ChainDB.forging_context(state.chain_db, query_slot)
+            catch
+              :exit, _ -> {:error, :chain_db_unavailable}
+            end) do
         {:ok, ctx} ->
           maybe_enqueue_schedule(state, kind, epoch, input_key, ctx)
 
