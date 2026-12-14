@@ -396,11 +396,20 @@ defmodule TonicNode.CLI do
         :ok
 
       _pid ->
-        :gen_event.swap_handler(
-          :erl_signal_server,
-          {:erl_signal_handler, []},
-          {__MODULE__.SignalHandler, self()}
-        )
+        case :gen_event.swap_handler(
+               :erl_signal_server,
+               {:erl_signal_handler, []},
+               {__MODULE__.SignalHandler, self()}
+             ) do
+          :ok ->
+            :ok
+
+          {:error, :not_found} ->
+            :gen_event.add_handler(:erl_signal_server, __MODULE__.SignalHandler, self())
+
+          _ ->
+            :ok
+        end
     end
   catch
     _, _ -> :ok
@@ -436,10 +445,11 @@ defmodule TonicNode.CLI do
     @behaviour :gen_event
 
     @impl true
-    def init(target_pid), do: {:ok, target_pid}
+    def init({target_pid, _old_term}) when is_pid(target_pid), do: {:ok, target_pid}
+    def init(target_pid) when is_pid(target_pid), do: {:ok, target_pid}
 
     @impl true
-    def handle_event(sig, target_pid) when sig in [:sigterm, :sigint] do
+    def handle_event(sig, target_pid) when sig in [:sigterm, :sigint] and is_pid(target_pid) do
       send(target_pid, {:os_signal, sig})
       {:ok, target_pid}
     end
