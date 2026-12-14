@@ -186,6 +186,7 @@ defmodule TonicNode.ChainDB do
                 imm_by_slot: imm_by_slot,
                 imm_by_hash: imm_by_hash,
                 imm_tip_entry: boot.imm_tip_entry,
+                imm_overlay: nil,
                 ledger_state: %{boot.ledger_state | utxo: %{}},
                 pool_distrs: prune_pool_distrs(boot.pool_distrs, boot.ledger_state.epoch),
                 volatile_ledgers: vol_ledgers,
@@ -776,15 +777,18 @@ defmodule TonicNode.ChainDB do
                state.clock,
                state.era_history,
                state.config,
-               imm_persist
+               imm_persist,
+               state.tip,
+               state.imm_overlay
              ) do
-          {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep} ->
+          {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} ->
             {:noreply,
              %{
                state
                | vol: vol3,
                  imm: imm2,
                  imm_tip_entry: next_imm_tip_entry,
+                 imm_overlay: next_imm_overlay,
                  imm_blocks_since_persist: next_imm_since,
                  imm_persisted_epoch: next_imm_ep
              }}
@@ -1985,6 +1989,9 @@ defmodule TonicNode.ChainDB do
       promote_mode = Keyword.get(opts, :promote_immutable, true)
       imm_persist = imm_persist_opts(state)
 
+      imm_overlay_after_tip =
+        advance_imm_overlay_for_tip(state.imm_overlay, state.tip, new_tip, tip_undo)
+
       with {:ok, vol_after_put} <- maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta)),
            state = %{state | vol: vol_after_put},
            :ok <-
@@ -2000,7 +2007,7 @@ defmodule TonicNode.ChainDB do
                sync: Keyword.get(opts, :sync, false)
              )
              |> check_storage_write(:apply_block, state.store.path),
-           {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep} <-
+           {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} <-
              (if promote_mode == true do
                 maybe_promote_immutable(
                   state.vol,
@@ -2016,11 +2023,13 @@ defmodule TonicNode.ChainDB do
                   state.clock,
                   state.era_history,
                   state.config,
-                  imm_persist
+                  imm_persist,
+                  new_tip,
+                  imm_overlay_after_tip
                 )
               else
                 {:ok, state.vol, state.imm, state.imm_tip_entry, state.imm_blocks_since_persist,
-                 state.imm_persisted_epoch}
+                 state.imm_persisted_epoch, imm_overlay_after_tip}
               end) do
         pruned_vol_ledgers = Map.take(all_vol_ledgers, MapSet.to_list(chain2.history_hashes))
         pruned_pds = prune_pool_distrs(pool_distrs1, clean_ledger.epoch)
@@ -2032,6 +2041,7 @@ defmodule TonicNode.ChainDB do
             chain: chain2,
             tip: new_tip,
             imm_tip_entry: next_imm_tip_entry,
+            imm_overlay: next_imm_overlay,
             imm_blocks_since_persist: next_imm_since,
             imm_persisted_epoch: next_imm_ep,
             ledger_state: clean_ledger,
@@ -2221,6 +2231,7 @@ defmodule TonicNode.ChainDB do
           ledger_state: %{restored_ls | utxo: %{}},
           pool_distrs: restored_pd,
           tip_utxo_undo: nil,
+          imm_overlay: nil,
           forge_ctx_cache: %{},
           blocks_since_ckpt: 0
       }
@@ -2297,7 +2308,8 @@ defmodule TonicNode.ChainDB do
         {:ok, switched_state} ->
           imm_persist = imm_persist_opts(switched_state)
 
-          with {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep} <-
+          with {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep,
+                next_imm_overlay} <-
                  maybe_promote_immutable(
                    switched_state.vol,
                    switched_state.imm,
@@ -2312,7 +2324,9 @@ defmodule TonicNode.ChainDB do
                    switched_state.clock,
                    switched_state.era_history,
                    switched_state.config,
-                   imm_persist
+                   imm_persist,
+                   switched_state.tip,
+                   switched_state.imm_overlay
                  ) do
             pruned_vl =
               Map.take(
@@ -2325,6 +2339,7 @@ defmodule TonicNode.ChainDB do
               | vol: vol3,
                 imm: imm2,
                 imm_tip_entry: next_imm_tip_entry,
+                imm_overlay: next_imm_overlay,
                 imm_blocks_since_persist: next_imm_since,
                 imm_persisted_epoch: next_imm_ep,
                 volatile_ledgers: pruned_vl
@@ -2856,7 +2871,9 @@ defmodule TonicNode.ChainDB do
          clock,
          era_history,
          config,
-         imm_persist
+         imm_persist,
+         store_tip,
+         imm_overlay
        ) do
     anchor = current_anchor_hash(imm, snap_tip)
 
@@ -2866,7 +2883,7 @@ defmodule TonicNode.ChainDB do
 
         if promote_count == 0 do
           {:ok, vol, imm, prev_imm_tip_entry, imm_persist.blocks_since,
-           imm_persist.persisted_epoch}
+           imm_persist.persisted_epoch, imm_overlay}
         else
           to_promote = Enum.take(chain, promote_count)
 
@@ -2910,7 +2927,8 @@ defmodule TonicNode.ChainDB do
                  |> check_storage_write(:set_metadata, store.path),
                :ok <-
                  persist_imm_entries(store, imm_by_slot, imm_by_hash, ordered_entries, false),
-               {:ok, next_imm_tip_entry, next_blocks_since, next_persisted_epoch} <-
+               {:ok, next_imm_tip_entry, next_blocks_since, next_persisted_epoch,
+                next_imm_overlay} <-
                  persist_promoted_imm_entry(
                    last_promoted,
                    ordered_entries,
@@ -2922,14 +2940,18 @@ defmodule TonicNode.ChainDB do
                    clock,
                    era_history,
                    config,
-                   imm_persist
+                   imm_persist,
+                   store_tip,
+                   imm_overlay
                  ) do
-            {:ok, vol2, imm2, next_imm_tip_entry, next_blocks_since, next_persisted_epoch}
+            {:ok, vol2, imm2, next_imm_tip_entry, next_blocks_since, next_persisted_epoch,
+             next_imm_overlay}
           end
         end
 
       _ ->
-        {:ok, vol, imm, prev_imm_tip_entry, imm_persist.blocks_since, imm_persist.persisted_epoch}
+        {:ok, vol, imm, prev_imm_tip_entry, imm_persist.blocks_since, imm_persist.persisted_epoch,
+         imm_overlay}
     end
   end
 
@@ -2944,7 +2966,9 @@ defmodule TonicNode.ChainDB do
          clock,
          era_history,
          config,
-         imm_persist
+         imm_persist,
+         store_tip,
+         imm_overlay
        ) do
     entry_res =
       case Map.get(vol_ledgers, last_promoted.hash) do
@@ -2959,7 +2983,7 @@ defmodule TonicNode.ChainDB do
              snapshots: ls.snapshots,
              praos_state: ps,
              pool_distrs: pruned_pds
-           }}
+           }, nil}
 
         _ ->
           reconstruct_promoted_imm_entry(
@@ -2969,12 +2993,14 @@ defmodule TonicNode.ChainDB do
             store,
             clock,
             era_history,
-            config
+            config,
+            store_tip,
+            imm_overlay
           )
       end
 
     case entry_res do
-      {:ok, entry} ->
+      {:ok, entry, next_imm_overlay} ->
         entry_epoch = imm_entry_epoch(entry)
         epoch_changed? = entry_epoch != imm_persist.persisted_epoch
         next_blocks = imm_persist.blocks_since + promote_count
@@ -2986,15 +3012,15 @@ defmodule TonicNode.ChainDB do
                  sync: true
                )
                |> check_storage_write(:put_extra_batch, store.path) do
-            :ok -> {:ok, entry, 0, entry_epoch}
+            :ok -> {:ok, entry, 0, entry_epoch, next_imm_overlay}
             {:error, _} = err -> err
           end
         else
-          {:ok, entry, next_blocks, imm_persist.persisted_epoch}
+          {:ok, entry, next_blocks, imm_persist.persisted_epoch, next_imm_overlay}
         end
 
       _ ->
-        {:ok, prev_imm_tip_entry, imm_persist.blocks_since, imm_persist.persisted_epoch}
+        {:ok, prev_imm_tip_entry, imm_persist.blocks_since, imm_persist.persisted_epoch, nil}
     end
   end
 
@@ -3019,13 +3045,27 @@ defmodule TonicNode.ChainDB do
   end
 
   defp reconstruct_promoted_imm_entry(
+         imm,
+         ordered_entries,
+         prev_imm_tip_entry,
+         store,
+         clock,
+         era_history,
+         config,
+         store_tip \\ nil,
+         cached_imm_overlay \\ nil
+       )
+
+  defp reconstruct_promoted_imm_entry(
          _imm,
          _ordered_entries,
          nil,
          _store,
          _clock,
          _era_history,
-         _config
+         _config,
+         _store_tip,
+         _cached_imm_overlay
        ),
        do: :error
 
@@ -3036,9 +3076,21 @@ defmodule TonicNode.ChainDB do
          store,
          clock,
          era_history,
-         config
+         config,
+         store_tip,
+         cached_imm_overlay
        ) do
-    with {:ok, init_overlay} <- LedgerStore.read_undo_overlay(store, prev_imm_tip_entry.tip) do
+    init_overlay_res =
+      case cached_imm_overlay do
+        %{store_tip: ^store_tip, imm_tip: cached_imm_tip, overlay: ov}
+        when store_tip != nil and cached_imm_tip == prev_imm_tip_entry.tip ->
+          {:ok, ov}
+
+        _ ->
+          LedgerStore.read_undo_overlay(store, prev_imm_tip_entry.tip)
+      end
+
+    with {:ok, init_overlay} <- init_overlay_res do
       init_ls = %{
         prev_imm_tip_entry.ledger_state
         | utxo: %{},
@@ -3078,7 +3130,14 @@ defmodule TonicNode.ChainDB do
         end
       end)
       |> case do
-        {:ok, {final_tip, final_ls, final_ps, final_pds, _ov}} ->
+        {:ok, {final_tip, final_ls, final_ps, final_pds, final_ov}} ->
+          next_cached_overlay =
+            if store_tip != nil do
+              %{store_tip: store_tip, imm_tip: final_tip, overlay: final_ov}
+            else
+              nil
+            end
+
           {:ok,
            %{
              tip: final_tip,
@@ -3086,13 +3145,48 @@ defmodule TonicNode.ChainDB do
              snapshots: final_ls.snapshots,
              praos_state: final_ps,
              pool_distrs: final_pds
-           }}
+           }, next_cached_overlay}
 
         err ->
           err
       end
     end
   end
+
+  defp advance_imm_overlay_for_tip(nil, _prev_tip, _new_tip, _tip_undo), do: nil
+
+  defp advance_imm_overlay_for_tip(
+         %{store_tip: prev_tip, imm_tip: imm_tip, overlay: ov},
+         prev_tip,
+         new_tip,
+         %{spent: spent, created: created}
+       ) do
+    deleted1 =
+      Enum.reduce(created, ov.deleted, fn tx_in, d_acc ->
+        raw_k = StoreAccess.encode_tx_in_key(tx_in)
+
+        if Map.has_key?(ov.restored, raw_k) or MapSet.member?(d_acc, raw_k) do
+          d_acc
+        else
+          MapSet.put(d_acc, raw_k)
+        end
+      end)
+
+    restored1 =
+      Enum.reduce(spent, ov.restored, fn {tx_in, out}, r_acc ->
+        raw_k = StoreAccess.encode_tx_in_key(tx_in)
+
+        if Map.has_key?(r_acc, raw_k) or MapSet.member?(deleted1, raw_k) do
+          r_acc
+        else
+          Map.put(r_acc, raw_k, MemPackTxOut.encode(ensure_address_raw(out)))
+        end
+      end)
+
+    %{store_tip: new_tip, imm_tip: imm_tip, overlay: %{deleted: deleted1, restored: restored1}}
+  end
+
+  defp advance_imm_overlay_for_tip(_cached, _prev_tip, _new_tip, _tip_undo), do: nil
 
   defp fetch_needed_utxos_with_overlay(store, ov, txs) do
     deleted = ov.deleted
@@ -4337,7 +4431,7 @@ defmodule TonicNode.ChainDB do
                        {:ok, dw} = Point.decode_wrapped_block(raw)
                        %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
                      end),
-                   {:ok, caught_up} <-
+                   {:ok, caught_up, _ov} <-
                      reconstruct_promoted_imm_entry(
                        imm,
                        entries,

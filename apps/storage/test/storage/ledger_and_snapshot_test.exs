@@ -351,4 +351,103 @@ defmodule Storage.LedgerAndSnapshotTest do
 
     assert {:error, :incomplete_snapshot_import} = LedgerStore.open(db_dir)
   end
+
+  test "splits extra undo from utxo undo and decodes legacy and split undo overlays accurately",
+       %{dir: dir} do
+    {:ok, store} = LedgerStore.open(Path.join(dir, "split_undo_db"), k: 5)
+
+    tx0 = <<20::256, 0::16-big>>
+    tx1 = <<21::256, 0::16-big>>
+    tx2 = <<22::256, 0::16-big>>
+
+    h1 = Crypto.blake2b_256("su-1")
+    h2 = Crypto.blake2b_256("su-2")
+    h3 = Crypto.blake2b_256("su-3")
+    t1 = %{slot: 10, block_no: 1, hash: h1}
+    t2 = %{slot: 20, block_no: 2, hash: h2}
+    t3 = %{slot: 30, block_no: 3, hash: h3}
+
+    :ok =
+      LedgerStore.apply_block(store, t1, %{
+        utxo_inserts: [{tx0, "u0"}],
+        extra_puts: [{"node:ckpt", "ckpt-1"}],
+        epoch: 1
+      })
+
+    :ok =
+      LedgerStore.apply_block(store, t2, %{
+        utxo_deletes: [tx0],
+        utxo_inserts: [{tx1, "u1"}],
+        extra_puts: [{"node:ckpt", "ckpt-2"}],
+        epoch: 1
+      })
+
+    assert {:ok, undo2_bin} = store.engine.get(store.db, <<"undo:", 2::64-big>>)
+    assert {:ok, undox2_bin} = store.engine.get(store.db, <<"undox:", 2::64-big>>)
+    refute String.contains?(undo2_bin, "ckpt-1")
+    assert String.contains?(undox2_bin, "ckpt-1")
+
+    :ok =
+      LedgerStore.apply_block(store, t3, %{
+        utxo_deletes: [tx1],
+        utxo_inserts: [{tx2, "u2"}],
+        epoch: 1
+      })
+
+    assert :not_found = store.engine.get(store.db, <<"undox:", 3::64-big>>)
+
+    {:ok, ov1} = LedgerStore.read_undo_overlay(store, t1)
+    assert MapSet.member?(ov1.deleted, tx1)
+    assert MapSet.member?(ov1.deleted, tx2)
+    assert Map.get(ov1.restored, tx0) == "u0"
+
+    assert {:ok, ^t1} = LedgerStore.rollback_to_hash(store, h1)
+    assert {:ok, "ckpt-1"} = store.engine.get(store.db, "node:ckpt")
+    assert {:ok, "u0"} = LedgerStore.get_utxo(store, tx0)
+    assert :not_found = LedgerStore.get_utxo(store, tx1)
+    assert :not_found = LedgerStore.get_utxo(store, tx2)
+    assert :not_found = store.engine.get(store.db, <<"undo:", 2::64-big>>)
+    assert :not_found = store.engine.get(store.db, <<"undox:", 2::64-big>>)
+
+    large_blob = :binary.copy(<<"Z">>, 131_072)
+    :ok = store.engine.put(store.db, "node:ckpt", "ckpt-legacy", [])
+
+    legacy_ins = ["utxo:" <> tx1, "node:ckpt_new"]
+    legacy_res = [{"node:ckpt", large_blob}, {"utxo:" <> tx0, "u0"}]
+
+    legacy_undo_bin =
+      IO.iodata_to_binary([
+        <<1::8, 10::64-big, 1::64-big, h1::binary, 20::64-big, 2::64-big, h2::binary, 1::64-big,
+          length(legacy_ins)::32-big>>,
+        Enum.map(legacy_ins, fn k -> <<byte_size(k)::32-big, k::binary>> end),
+        <<length(legacy_res)::32-big>>,
+        Enum.map(legacy_res, fn {k, v} ->
+          <<byte_size(k)::32-big, k::binary, byte_size(v)::32-big, v::binary>>
+        end)
+      ])
+
+    :ok =
+      store.engine.atomic_batch(
+        store.db,
+        [
+          {:delete, "utxo:" <> tx0},
+          {:put, "utxo:" <> tx1, "u1"},
+          {:put, "node:ckpt_new", "v2"},
+          {:put, "meta:tip", <<20::64-big, 2::64-big, h2::binary>>},
+          {:put, "meta:undo_seq", <<2::64-big>>},
+          {:put, <<"undo:", 2::64-big>>, legacy_undo_bin}
+        ],
+        []
+      )
+
+    {:ok, ov_legacy} = LedgerStore.read_undo_overlay(store, t1)
+    assert MapSet.equal?(ov_legacy.deleted, MapSet.new([tx1]))
+    assert ov_legacy.restored == %{tx0 => "u0"}
+
+    assert {:ok, ^t1} = LedgerStore.rollback_one(store)
+    assert {:ok, ^large_blob} = store.engine.get(store.db, "node:ckpt")
+    assert :not_found = store.engine.get(store.db, "node:ckpt_new")
+    assert {:ok, "u0"} = LedgerStore.get_utxo(store, tx0)
+    :ok = LedgerStore.close(store)
+  end
 end

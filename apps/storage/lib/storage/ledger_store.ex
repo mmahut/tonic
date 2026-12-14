@@ -6,6 +6,7 @@ defmodule Storage.LedgerStore do
   @drep_prefix "drep:"
   @acct_prefix "acct:"
   @undo_prefix "undo:"
+  @undo_extra_prefix "undox:"
   @meta_tip "meta:tip"
   @meta_hwm "meta:hwm"
   @meta_floor "meta:immutable_floor"
@@ -268,9 +269,21 @@ defmodule Storage.LedgerStore do
             prev_tip,
             %{slot: slot, block_no: block_no, hash: hash},
             prev_epoch,
-            inserted_utxo_keys ++ inserted_extra_keys,
-            deleted_utxos ++ overwritten_utxos ++ deleted_extras ++ overwritten_extras
+            inserted_utxo_keys,
+            deleted_utxos ++ overwritten_utxos
           )
+
+        extra_restored = deleted_extras ++ overwritten_extras
+
+        undo_extra_ops =
+          if inserted_extra_keys != [] or extra_restored != [] do
+            [
+              {:put, undo_extra_key(next_seq),
+               encode_undo_extras(inserted_extra_keys, extra_restored)}
+            ]
+          else
+            []
+          end
 
         del_ops =
           Enum.map(net_deletes, fn tx_in -> {:delete, @utxo_prefix <> tx_in} end) ++
@@ -282,6 +295,14 @@ defmodule Storage.LedgerStore do
 
         undo_keep = max(k * 2, k + 256)
 
+        prune_ops =
+          if next_seq > undo_keep do
+            prune_seq = next_seq - undo_keep
+            [{:delete, undo_key(prune_seq)}, {:delete, undo_extra_key(prune_seq)}]
+          else
+            []
+          end
+
         meta_ops =
           [
             {:put, @meta_tip, encode_tip(slot, block_no, hash)},
@@ -289,12 +310,9 @@ defmodule Storage.LedgerStore do
             {:put, @meta_undo_seq, <<next_seq::64-big>>},
             {:put, undo_key(next_seq), undo_bin}
           ] ++
+            undo_extra_ops ++
             if(is_integer(new_epoch), do: [{:put, @meta_epoch, <<new_epoch::64-big>>}], else: []) ++
-            if next_seq > undo_keep do
-              [{:delete, undo_key(next_seq - undo_keep)}]
-            else
-              []
-            end
+            prune_ops
 
         engine.atomic_batch(db, del_ops ++ put_ops ++ meta_ops, sync: sync)
       end
@@ -307,8 +325,7 @@ defmodule Storage.LedgerStore do
 
     with {:ok, current_tip} <- tip(store),
          {:ok, seq} when seq > 0 <- read_u64(engine, db, @meta_undo_seq, 0),
-         {:ok, undo_bin} <- engine.get(db, undo_key(seq)),
-         {:ok, undo} <- decode_undo(undo_bin),
+         {:ok, undo} <- load_full_undo(engine, db, seq),
          :ok <- verify_undo_tip_matches(current_tip, undo.cur_tip),
          {:ok, {_hwm_slot, hwm_bno}} <- read_hwm(engine, db),
          {:ok, {_floor_slot, floor_bno}} <- read_floor(engine, db),
@@ -449,6 +466,7 @@ defmodule Storage.LedgerStore do
           {:halt, {:error, :invalid_extra_key}}
 
         String.starts_with?(key, "meta:") or String.starts_with?(key, @undo_prefix) or
+          String.starts_with?(key, @undo_extra_prefix) or
             String.starts_with?(key, @utxo_prefix) ->
           {:halt, {:error, {:reserved_key_prefix, key}}}
 
@@ -515,8 +533,7 @@ defmodule Storage.LedgerStore do
   end
 
   defp plan_rollback_steps(engine, db, seq, cur_tip, steps, hwm_bno, floor_bno, k, acc) do
-    with {:ok, undo_bin} <- engine.get(db, undo_key(seq)),
-         {:ok, undo} <- decode_undo(undo_bin),
+    with {:ok, undo} <- load_full_undo(engine, db, seq),
          :ok <- verify_undo_tip_matches(cur_tip, undo.cur_tip),
          :ok <- check_rollback_bounds(undo.prev_tip, hwm_bno, floor_bno, k) do
       plan_rollback_steps(
@@ -541,8 +558,7 @@ defmodule Storage.LedgerStore do
   end
 
   defp plan_rollback_to_hash(engine, db, seq, cur_tip, target_hash, hwm_bno, floor_bno, k, acc) do
-    with {:ok, undo_bin} <- engine.get(db, undo_key(seq)),
-         {:ok, undo} <- decode_undo(undo_bin),
+    with {:ok, undo} <- load_full_undo(engine, db, seq),
          :ok <- verify_undo_tip_matches(cur_tip, undo.cur_tip),
          :ok <- check_rollback_bounds(undo.prev_tip, hwm_bno, floor_bno, k) do
       next_acc = [{seq, undo} | acc]
@@ -608,26 +624,21 @@ defmodule Storage.LedgerStore do
 
   defp walk_undo_overlay(engine, db, seq, cur_tip, target_tip, deleted, restored) do
     with {:ok, undo_bin} <- engine.get(db, undo_key(seq)),
-         {:ok, undo} <- decode_undo(undo_bin),
+         {:ok, undo} <- decode_undo_utxo_only(undo_bin),
          :ok <- verify_undo_tip_matches(cur_tip, undo.cur_tip) do
-      utxo_restored =
-        Enum.filter(undo.restored, fn {k, _v} -> String.starts_with?(k, @utxo_prefix) end)
-
-      utxo_restore_keys = MapSet.new(utxo_restored, &elem(&1, 0))
+      utxo_restore_keys = MapSet.new(undo.restored_utxos, &elem(&1, 0))
 
       {deleted2, restored2} =
-        Enum.reduce(undo.inserted_keys, {deleted, restored}, fn k, {d_acc, r_acc} ->
-          if String.starts_with?(k, @utxo_prefix) and not MapSet.member?(utxo_restore_keys, k) do
-            <<@utxo_prefix, raw_k::binary>> = k
-            {MapSet.put(d_acc, raw_k), Map.delete(r_acc, raw_k)}
-          else
+        Enum.reduce(undo.inserted_utxo_keys, {deleted, restored}, fn raw_k, {d_acc, r_acc} ->
+          if MapSet.member?(utxo_restore_keys, raw_k) do
             {d_acc, r_acc}
+          else
+            {MapSet.put(d_acc, raw_k), Map.delete(r_acc, raw_k)}
           end
         end)
 
       {deleted3, restored3} =
-        Enum.reduce(utxo_restored, {deleted2, restored2}, fn {<<@utxo_prefix, raw_k::binary>>, v},
-                                                             {d_acc, r_acc} ->
+        Enum.reduce(undo.restored_utxos, {deleted2, restored2}, fn {raw_k, v}, {d_acc, r_acc} ->
           {MapSet.delete(d_acc, raw_k), Map.put(r_acc, raw_k, v)}
         end)
 
@@ -676,7 +687,11 @@ defmodule Storage.LedgerStore do
         {key, {:put, val}} -> {:put, key, val}
       end)
 
-    undo_deletes = Enum.map(plan, fn {seq, _undo} -> {:delete, undo_key(seq)} end)
+    undo_deletes =
+      Enum.flat_map(plan, fn {seq, _undo} ->
+        [{:delete, undo_key(seq)}, {:delete, undo_extra_key(seq)}]
+      end)
+
     {last_seq, last_undo} = List.last(plan)
 
     tip_op =
@@ -716,7 +731,8 @@ defmodule Storage.LedgerStore do
       tip_op,
       {:put, @meta_epoch, <<undo.prev_epoch::64-big>>},
       {:put, @meta_undo_seq, <<seq - 1::64-big>>},
-      {:delete, undo_key(seq)}
+      {:delete, undo_key(seq)},
+      {:delete, undo_extra_key(seq)}
     ]
 
     with :ok <- engine.atomic_batch(db, delete_ops ++ restore_ops ++ meta_ops, sync: sync) do
@@ -765,6 +781,121 @@ defmodule Storage.LedgerStore do
   end
 
   defp undo_key(seq), do: <<@undo_prefix, seq::64-big>>
+  defp undo_extra_key(seq), do: <<@undo_extra_prefix, seq::64-big>>
+
+  defp load_full_undo(engine, db, seq) do
+    with {:ok, undo_bin} <- engine.get(db, undo_key(seq)),
+         {:ok, undo} <- decode_undo(undo_bin) do
+      case engine.get(db, undo_extra_key(seq)) do
+        :not_found ->
+          {:ok, undo}
+
+        {:ok, extra_bin} ->
+          with {:ok, ex_ins, ex_res} <- decode_undo_extras(extra_bin) do
+            {:ok,
+             %{
+               undo
+               | inserted_keys: undo.inserted_keys ++ ex_ins,
+                 restored: undo.restored ++ ex_res
+             }}
+          end
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    end
+  end
+
+  defp encode_undo_extras(inserted_keys, restored) do
+    ins_bin = Enum.map(inserted_keys, fn k -> <<byte_size(k)::32-big, k::binary>> end)
+
+    res_bin =
+      Enum.map(restored, fn {k, v} ->
+        <<byte_size(k)::32-big, k::binary, byte_size(v)::32-big, v::binary>>
+      end)
+
+    IO.iodata_to_binary([
+      <<length(inserted_keys)::32-big>>,
+      ins_bin,
+      <<length(restored)::32-big>>,
+      res_bin
+    ])
+  end
+
+  defp decode_undo_extras(<<ins_count::32-big, rest::binary>>) do
+    with {:ok, inserted_keys, rest2} <- decode_keys(rest, ins_count, []),
+         <<res_count::32-big, rest3::binary>> <- rest2,
+         {:ok, restored, <<>>} <- decode_kvs(rest3, res_count, []) do
+      {:ok, inserted_keys, restored}
+    else
+      _ -> {:error, :corrupt_undo_extra_entry}
+    end
+  end
+
+  defp decode_undo_extras(_), do: {:error, :corrupt_undo_extra_entry}
+
+  defp decode_undo_utxo_only(
+         <<prev_tag::8, ps::64-big, pb::64-big, ph::binary-size(32), cs::64-big, cb::64-big,
+           ch::binary-size(32), _prev_epoch::64-big, ins_count::32-big, rest::binary>>
+       ) do
+    prev_tip =
+      if prev_tag == 0 do
+        :origin
+      else
+        %{slot: ps, block_no: pb, hash: ph}
+      end
+
+    with {:ok, inserted_utxo_keys, rest2} <- decode_utxo_keys(rest, ins_count, []),
+         <<res_count::32-big, rest3::binary>> <- rest2,
+         {:ok, restored_utxos, <<>>} <- decode_utxo_kvs(rest3, res_count, []) do
+      {:ok,
+       %{
+         prev_tip: prev_tip,
+         cur_tip: %{slot: cs, block_no: cb, hash: ch},
+         inserted_utxo_keys: inserted_utxo_keys,
+         restored_utxos: restored_utxos
+       }}
+    else
+      _ -> {:error, :corrupt_undo_entry}
+    end
+  end
+
+  defp decode_undo_utxo_only(_), do: {:error, :corrupt_undo_entry}
+
+  defp decode_utxo_keys(rest, 0, acc), do: {:ok, Enum.reverse(acc), rest}
+
+  defp decode_utxo_keys(<<len::32-big, k::binary-size(len), rest::binary>>, n, acc) do
+    next_acc =
+      case k do
+        <<@utxo_prefix, raw_k::binary>> -> [:binary.copy(raw_k) | acc]
+        _ -> acc
+      end
+
+    decode_utxo_keys(rest, n - 1, next_acc)
+  end
+
+  defp decode_utxo_keys(_, _, _), do: {:error, :truncated_keys}
+
+  defp decode_utxo_kvs(rest, 0, acc), do: {:ok, Enum.reverse(acc), rest}
+
+  defp decode_utxo_kvs(
+         <<klen::32-big, k::binary-size(klen), vlen::32-big, rest_v::binary>>,
+         n,
+         acc
+       )
+       when byte_size(rest_v) >= vlen do
+    case k do
+      <<@utxo_prefix, raw_k::binary>> ->
+        <<v::binary-size(vlen), next::binary>> = rest_v
+        decode_utxo_kvs(next, n - 1, [{:binary.copy(raw_k), :binary.copy(v)} | acc])
+
+      _ ->
+        <<_skip::binary-size(vlen), next::binary>> = rest_v
+        decode_utxo_kvs(next, n - 1, acc)
+    end
+  end
+
+  defp decode_utxo_kvs(_, _, _), do: {:error, :truncated_kvs}
 
   defp encode_tip(slot, block_no, hash) do
     <<slot::64-big, block_no::64-big, hash::binary-size(32)>>

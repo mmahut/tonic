@@ -1454,4 +1454,148 @@ defmodule TonicNode.ChainDBTest do
     Storage.FileLock.release(lock_port)
     _ = bad_dw
   end
+
+  test "caches and advances imm_overlay across post-restart promotions then clears it on catch-up",
+       %{tmp: tmp} do
+    seed_a = :binary.copy(<<0xE1>>, 32)
+    seed_b = :binary.copy(<<0xE2>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TestChainHelper.key_addr(seed_b)
+
+    in0 = {:binary.copy(<<0xE3>>, 32), 0}
+    in1 = {:binary.copy(<<0xE4>>, 32), 0}
+
+    init_utxos = %{
+      in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000),
+      in1 => TestChainHelper.make_utxo_out(addr_b, 20_000_000)
+    }
+
+    {tx1_id, _, _, _} =
+      tx1 = TestChainHelper.build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    {tx2_id, _, _, _} =
+      tx2 =
+      TestChainHelper.build_signed_tx([{tx1_id, 0}], [{addr_a, 9_600_000}], 200_000, [seed_b])
+
+    {tx3_id, _, _, _} =
+      tx3 =
+      TestChainHelper.build_signed_tx([{tx2_id, 0}], [{addr_b, 9_400_000}], 200_000, [seed_a])
+
+    {tx4_id, _, _, _} =
+      tx4 =
+      TestChainHelper.build_signed_tx([{tx3_id, 0}], [{addr_a, 9_200_000}], 200_000, [seed_b])
+
+    {tx5_id, _, _, _} =
+      tx5 =
+      TestChainHelper.build_signed_tx(
+        [{tx4_id, 0}, in1],
+        [{addr_b, 9_000_000}, {addr_a, 19_800_000}],
+        400_000,
+        [seed_a, seed_b]
+      )
+
+    {tx6_id, _, _, _} =
+      tx6 =
+      TestChainHelper.build_signed_tx([{tx5_id, 0}], [{addr_a, 8_800_000}], 200_000, [seed_b])
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [tx1])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [tx2])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [tx3])
+    b4 = TestChainHelper.build_conway_block(4, 40, b3.hash, [tx4])
+    b5 = TestChainHelper.build_conway_block(5, 50, b4.hash, [tx5])
+    b6 = TestChainHelper.build_conway_block(6, 60, b5.hash, [tx6])
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 3, validate_headers: false, peers: [])
+
+    {:ok, db1} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    for b <- [b1, b2, b3] do
+      assert {:ok, :adopted, _} = ChainDB.add_block(db1, b.raw_wrapped, validate_header: false)
+    end
+
+    GenServer.stop(db1)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+
+    probe_keys = [
+      in0,
+      in1,
+      {tx1_id, 0},
+      {tx2_id, 0},
+      {tx3_id, 0},
+      {tx4_id, 0},
+      {tx5_id, 0},
+      {tx5_id, 1},
+      {tx6_id, 0}
+    ]
+
+    lookup_with_overlay = fn store, snap, ov, tx_in ->
+      raw_k = TonicNode.StoreAccess.encode_tx_in_key(tx_in)
+
+      cond do
+        Map.has_key?(ov.restored, raw_k) ->
+          Ledger.MemPackTxOut.decode(Map.fetch!(ov.restored, raw_k))
+
+        MapSet.member?(ov.deleted, raw_k) ->
+          :not_found
+
+        true ->
+          TonicNode.StoreAccess.snapshot_get_utxo(store, snap, tx_in)
+      end
+    end
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db2, b4.raw_wrapped, validate_header: false)
+    st4 = :sys.get_state(db2)
+    assert st4.imm_tip_entry.tip.hash == b1.hash
+    assert st4.imm_overlay != nil
+    assert st4.imm_overlay.store_tip == st4.tip
+    assert st4.imm_overlay.imm_tip == st4.imm_tip_entry.tip
+
+    {:ok, read_ov4} = Storage.LedgerStore.read_undo_overlay(st4.store, st4.imm_tip_entry.tip)
+    {:ok, snap4} = TonicNode.StoreAccess.acquire_snapshot(st4.store)
+
+    for k <- probe_keys do
+      assert lookup_with_overlay.(st4.store, snap4, st4.imm_overlay.overlay, k) ==
+               lookup_with_overlay.(st4.store, snap4, read_ov4, k)
+    end
+
+    :ok = TonicNode.StoreAccess.release_snapshot(st4.store, snap4)
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db2, b5.raw_wrapped, validate_header: false)
+    st5 = :sys.get_state(db2)
+    assert st5.imm_tip_entry.tip.hash == b2.hash
+    assert st5.imm_overlay != nil
+    assert st5.imm_overlay.store_tip == st5.tip
+    assert st5.imm_overlay.imm_tip == st5.imm_tip_entry.tip
+
+    {:ok, read_ov5} = Storage.LedgerStore.read_undo_overlay(st5.store, st5.imm_tip_entry.tip)
+    {:ok, snap5} = TonicNode.StoreAccess.acquire_snapshot(st5.store)
+
+    for k <- probe_keys do
+      assert lookup_with_overlay.(st5.store, snap5, st5.imm_overlay.overlay, k) ==
+               lookup_with_overlay.(st5.store, snap5, read_ov5, k)
+    end
+
+    :ok = TonicNode.StoreAccess.release_snapshot(st5.store, snap5)
+
+    {:ok, imm_acq} = ChainDB.acquire_state(db2, :immutable_tip)
+    assert {:ok, {b2.slot, b2.hash}} == ChainDB.query_state(db2, imm_acq, :get_chain_point)
+    :ok = ChainDB.release_state(db2, imm_acq)
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db2, b6.raw_wrapped, validate_header: false)
+    st6 = :sys.get_state(db2)
+    assert st6.imm_tip_entry.tip.hash == b3.hash
+    assert st6.imm_overlay == nil
+
+    {:ok, imm_acq6} = ChainDB.acquire_state(db2, :immutable_tip)
+    assert {:ok, {b3.slot, b3.hash}} == ChainDB.query_state(db2, imm_acq6, :get_chain_point)
+    :ok = ChainDB.release_state(db2, imm_acq6)
+    GenServer.stop(db2)
+  end
 end
