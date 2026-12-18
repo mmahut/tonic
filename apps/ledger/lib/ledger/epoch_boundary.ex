@@ -178,7 +178,15 @@ defmodule Ledger.EpochBoundary do
   end
 
   defp apply_pre_conway_new_epoch(%State{} = state, new_epoch, opts) do
-    st0 = state |> apply_inst_rewards() |> apply_reward_update_filtered()
+    st0_raw = state |> apply_inst_rewards() |> apply_reward_update_filtered()
+
+    st0 =
+      if PParams.major_version(Ppup.adopt_epoch_ppup(st0_raw).pparams) >= 9 do
+        drop_pointers(st0_raw)
+      else
+        st0_raw
+      end
+
     st1 = take_snapshot(st0, Map.get(opts, :stake_distr))
     st2 = pool_reap(st1, new_epoch)
     st3 = Ppup.adopt_epoch_ppup(st2)
@@ -289,7 +297,9 @@ defmodule Ledger.EpochBoundary do
       base_state = %{state | pparams: upgraded_pp, era: State.era_for_pv_major(new_maj)}
 
       if old_maj < 9 and new_maj >= 9 do
-        init_conway_governance_from_genesis(base_state, state.conway_genesis)
+        base_state
+        |> drop_pointers()
+        |> init_conway_governance_from_genesis(state.conway_genesis)
       else
         apply_hardfork(base_state)
       end
@@ -1381,11 +1391,39 @@ defmodule Ledger.EpochBoundary do
     raise ArgumentError, "pool missing reward credential: #{inspect(pool)}"
   end
 
-  defp effective_stake_distr(%State{stake_distr: sd, utxo: utxo}) do
-    if map_size(sd) > 0 or map_size(utxo) == 0 do
-      sd
+  defp drop_pointers(%State{} = state) do
+    state
+    |> Map.put(:ptrs, %{})
+    |> Map.put(:cred_ptrs, %{})
+    |> Map.put(:ptr_stake_distr, %{})
+  end
+
+  defp effective_stake_distr(%State{stake_distr: sd, utxo: utxo, pparams: pp} = state) do
+    base_sd =
+      if map_size(sd) > 0 or map_size(utxo) == 0 do
+        sd
+      else
+        compute_utxo_stake_distr(utxo)
+      end
+
+    if PParams.major_version(pp) < 9 do
+      ptr_sd =
+        if map_size(sd) > 0 or map_size(utxo) == 0 do
+          Map.get(state, :ptr_stake_distr, %{})
+        else
+          compute_utxo_ptr_stake_distr(utxo)
+        end
+
+      ptrs = Map.get(state, :ptrs, %{})
+
+      Enum.reduce(ptr_sd, base_sd, fn {ptr, coin}, acc ->
+        case Map.get(ptrs, ptr) do
+          nil -> acc
+          cred -> Map.update(acc, cred, coin, &(&1 + coin))
+        end
+      end)
     else
-      compute_utxo_stake_distr(utxo)
+      base_sd
     end
   end
 
@@ -1395,6 +1433,16 @@ defmodule Ledger.EpochBoundary do
         nil -> acc
         cred -> Map.update(acc, cred, out.value.coin, &(&1 + out.value.coin))
       end
+    end)
+  end
+
+  defp compute_utxo_ptr_stake_distr(utxo) do
+    Enum.reduce(utxo, %{}, fn
+      {_ref, %{address_info: %{type: :pointer, pointer: ptr}, value: %{coin: coin}}}, acc ->
+        Map.update(acc, ptr, coin, &(&1 + coin))
+
+      _entry, acc ->
+        acc
     end)
   end
 

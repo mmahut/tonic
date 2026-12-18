@@ -6,6 +6,9 @@ defmodule Ledger.State do
             network_id: 0,
             utxo: %{},
             stake_distr: %{},
+            ptrs: %{},
+            cred_ptrs: %{},
+            ptr_stake_distr: %{},
             accounts: %{},
             pools: %{},
             future_pools: %{},
@@ -135,8 +138,19 @@ defmodule Ledger.State do
         end
       end)
 
+    ptr_stake_distr =
+      Enum.reduce(utxo, %{}, fn
+        {_tx_in, %{address_info: %{type: :pointer, pointer: ptr}, value: %{coin: coin}}}, acc ->
+          Map.update(acc, ptr, coin, &(&1 + coin))
+
+        _entry, acc ->
+          acc
+      end)
+
     base_pp = PParams.from_shelley_genesis(shelley_genesis)
-    initial_era = Keyword.get(opts, :initial_era, era_for_pv_major(PParams.major_version(base_pp)))
+
+    initial_era =
+      Keyword.get(opts, :initial_era, era_for_pv_major(PParams.major_version(base_pp)))
 
     pp =
       case initial_era do
@@ -174,6 +188,7 @@ defmodule Ledger.State do
       network_id: net_id,
       utxo: utxo,
       stake_distr: stake_distr,
+      ptr_stake_distr: ptr_stake_distr,
       gen_delegs: gen_delegs,
       update_quorum: update_quorum,
       alonzo_genesis: alonzo_genesis,

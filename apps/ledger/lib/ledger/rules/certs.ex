@@ -1,10 +1,13 @@
 defmodule Ledger.Rules.Certs do
   alias Ledger.{State, TxDecoder}
 
-  @spec apply_certs(State.t(), [tuple()], map()) :: {:ok, State.t(), [tuple()]} | {:error, String.t()}
+  @spec apply_certs(State.t(), [tuple()], map()) ::
+          {:ok, State.t(), [tuple()]} | {:error, String.t()}
   def apply_certs(%State{} = state, certs, ctx \\ %{}) when is_list(certs) and is_map(ctx) do
-    Enum.reduce_while(certs, {:ok, state, []}, fn cert, {:ok, st, unreg_dreps} ->
-      case apply_cert(st, cert, ctx) do
+    certs
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, state, []}, fn {cert, cert_idx}, {:ok, st, unreg_dreps} ->
+      case apply_cert(st, cert, Map.put(ctx, :cert_idx, cert_idx)) do
         {:ok, next_st, unreg} ->
           next_unreg = if unreg, do: [unreg | unreg_dreps], else: unreg_dreps
           {:cont, {:ok, next_st, next_unreg}}
@@ -206,19 +209,54 @@ defmodule Ledger.Rules.Certs do
     end
   end
 
-  defp apply_cert(st, cert, _ctx), do: apply_cert(st, cert)
-
-  defp sum_map(map) do
-    Enum.reduce(map, 0, fn {_k, v}, acc -> acc + v end)
-  end
-
-  defp apply_cert(st, {:reg_cert, cred}) do
+  defp apply_cert(st, {:reg_cert, cred}, ctx) do
     if Map.has_key?(st.accounts, cred) do
       {:error, "StakeKeyRegistered"}
     else
       acct = %{deposit: st.pparams.key_deposit, rewards: 0, pool: nil, drep: nil}
-      {:ok, %{st | accounts: Map.put(st.accounts, cred, acct)}, nil}
+      st1 = %{st | accounts: Map.put(st.accounts, cred, acct)}
+      {:ok, maybe_put_cred_ptr(st1, cred, ctx), nil}
     end
+  end
+
+  defp apply_cert(st, cert, _ctx), do: apply_cert(st, cert)
+
+  defp maybe_put_cred_ptr(st, cred, ctx) do
+    pv_major = elem(st.pparams.protocol_version, 0)
+
+    with true <- pv_major < 9,
+         %{slot: slot, tx_idx: tx_idx, cert_idx: cert_idx}
+         when is_integer(slot) and is_integer(tx_idx) and is_integer(cert_idx) <- ctx do
+      ptr = {slot, tx_idx, cert_idx}
+      ptrs = Map.get(st, :ptrs, %{}) |> Map.put(ptr, cred)
+      cred_ptrs = Map.get(st, :cred_ptrs, %{}) |> Map.put(cred, ptr)
+
+      st
+      |> Map.put(:ptrs, ptrs)
+      |> Map.put(:cred_ptrs, cred_ptrs)
+    else
+      _ -> st
+    end
+  end
+
+  defp delete_cred_ptr(st, cred) do
+    cred_ptrs = Map.get(st, :cred_ptrs, %{})
+
+    case Map.get(cred_ptrs, cred) do
+      nil ->
+        st
+
+      ptr ->
+        ptrs = Map.get(st, :ptrs, %{}) |> Map.delete(ptr)
+
+        st
+        |> Map.put(:ptrs, ptrs)
+        |> Map.put(:cred_ptrs, Map.delete(cred_ptrs, cred))
+    end
+  end
+
+  defp sum_map(map) do
+    Enum.reduce(map, 0, fn {_k, v}, acc -> acc + v end)
   end
 
   defp apply_cert(st, {:reg_deposit, cred, coin}) do
@@ -245,7 +283,14 @@ defmodule Ledger.Rules.Certs do
 
       acct ->
         next_dreps = remove_drep_deleg(st.dreps, cred, acct.drep)
-        {:ok, %{st | accounts: Map.delete(st.accounts, cred), dreps: next_dreps}, nil}
+
+        next_st =
+          delete_cred_ptr(
+            %{st | accounts: Map.delete(st.accounts, cred), dreps: next_dreps},
+            cred
+          )
+
+        {:ok, next_st, nil}
     end
   end
 
@@ -262,7 +307,14 @@ defmodule Ledger.Rules.Certs do
 
       acct ->
         next_dreps = remove_drep_deleg(st.dreps, cred, acct.drep)
-        {:ok, %{st | accounts: Map.delete(st.accounts, cred), dreps: next_dreps}, nil}
+
+        next_st =
+          delete_cred_ptr(
+            %{st | accounts: Map.delete(st.accounts, cred), dreps: next_dreps},
+            cred
+          )
+
+        {:ok, next_st, nil}
     end
   end
 
@@ -278,8 +330,7 @@ defmodule Ledger.Rules.Certs do
          :ok <- check_drep_delegatee(st, drep) do
       next_dreps = update_drep_delegs_on_deleg(st, cred, acct, drep)
 
-      {:ok,
-       %{st | accounts: Map.put(st.accounts, cred, %{acct | drep: drep}), dreps: next_dreps},
+      {:ok, %{st | accounts: Map.put(st.accounts, cred, %{acct | drep: drep}), dreps: next_dreps},
        nil}
     end
   end
@@ -353,7 +404,10 @@ defmodule Ledger.Rules.Certs do
     end
   end
 
-  defp apply_cert(st, {:pool_reg, pool_id, vrf, pledge, cost, margin, reward_acct, owners, relays, meta}) do
+  defp apply_cert(
+         st,
+         {:pool_reg, pool_id, vrf, pledge, cost, margin, reward_acct, owners, relays, meta}
+       ) do
     {reward_net, reward_cred} = TxDecoder.parse_reward_account(reward_acct)
     pv_major = elem(st.pparams.protocol_version, 0)
 

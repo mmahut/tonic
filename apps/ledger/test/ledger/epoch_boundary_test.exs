@@ -2,6 +2,7 @@ defmodule Ledger.EpochBoundaryTest do
   use ExUnit.Case, async: true
 
   alias Ledger.{EpochBoundary, PParams, State}
+  alias Ledger.Rules.{Certs, Utxow}
 
   test "max_pool_reward and reward update preserve lovelace conservation" do
     p1 = :binary.copy(<<1>>, 28)
@@ -37,9 +38,21 @@ defmodule Ledger.EpochBoundaryTest do
       pparams: pp,
       prev_pparams: pp,
       snapshots: %{
-        mark: %{stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000}, delegations: %{c1 => p1, c2 => p1}, pools: %{p1 => pool}},
-        set: %{stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000}, delegations: %{c1 => p1, c2 => p1}, pools: %{p1 => pool}},
-        go: %{stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000}, delegations: %{c1 => p1, c2 => p1}, pools: %{p1 => pool}},
+        mark: %{
+          stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000},
+          delegations: %{c1 => p1, c2 => p1},
+          pools: %{p1 => pool}
+        },
+        set: %{
+          stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000},
+          delegations: %{c1 => p1, c2 => p1},
+          pools: %{p1 => pool}
+        },
+        go: %{
+          stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000},
+          delegations: %{c1 => p1, c2 => p1},
+          pools: %{p1 => pool}
+        },
         fee: 50_000_000
       }
     }
@@ -51,7 +64,11 @@ defmodule Ledger.EpochBoundaryTest do
     assert ru.paid_rewards > 0
 
     st_with_ru = %{st | reward_update: ru}
-    next = EpochBoundary.apply_new_epoch(st_with_ru, 11, %{stake_distr: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000}})
+
+    next =
+      EpochBoundary.apply_new_epoch(st_with_ru, 11, %{
+        stake_distr: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000}
+      })
 
     assert next.epoch == 11
     assert next.donation == 0
@@ -232,7 +249,12 @@ defmodule Ledger.EpochBoundaryTest do
     st_pv6 = base_state.({6, 0})
     ru_pv6 = EpochBoundary.compute_reward_update(st_pv6)
     assert Map.keys(ru_pv6.rs) == [reg_member_cred]
-    next_pv6 = EpochBoundary.apply_new_epoch(%{st_pv6 | reward_update: ru_pv6}, 4, %{stake_distr: stake_map})
+
+    next_pv6 =
+      EpochBoundary.apply_new_epoch(%{st_pv6 | reward_update: ru_pv6}, 4, %{
+        stake_distr: stake_map
+      })
+
     assert next_pv6.treasury == st_pv6.treasury + ru_pv6.delta_t
     assert next_pv6.reserves > st_pv6.reserves + ru_pv6.delta_r - 1
 
@@ -241,9 +263,17 @@ defmodule Ledger.EpochBoundaryTest do
     assert Map.has_key?(ru_pv7.rs, unreg_owner_cred)
     assert Map.has_key?(ru_pv7.rs, unreg_member_cred)
     assert Map.has_key?(ru_pv7.rs, reg_member_cred)
-    next_pv7 = EpochBoundary.apply_new_epoch(%{st_pv7 | reward_update: ru_pv7}, 4, %{stake_distr: stake_map})
+
+    next_pv7 =
+      EpochBoundary.apply_new_epoch(%{st_pv7 | reward_update: ru_pv7}, 4, %{
+        stake_distr: stake_map
+      })
+
     assert next_pv7.treasury > st_pv7.treasury + ru_pv7.delta_t
-    assert next_pv7.accounts[reg_member_cred].rewards == next_pv6.accounts[reg_member_cred].rewards
+
+    assert next_pv7.accounts[reg_member_cred].rewards ==
+             next_pv6.accounts[reg_member_cred].rewards
+
     assert next_pv6.reserves - next_pv7.reserves == next_pv7.treasury - next_pv6.treasury
   end
 
@@ -253,10 +283,33 @@ defmodule Ledger.EpochBoundaryTest do
     c1 = {0, :binary.copy(<<5>>, 28)}
     c2 = {0, :binary.copy(<<6>>, 28)}
 
-    pool1 = %{owners: [elem(c1, 1)], pledge: 0, cost: 340_000_000, margin: {0, 1}, reward_cred: c1, deposit: 500_000_000}
-    pool2 = %{owners: [], pledge: 0, cost: 340_000_000, margin: {0, 1}, reward_cred: c1, deposit: 500_000_000}
+    pool1 = %{
+      owners: [elem(c1, 1)],
+      pledge: 0,
+      cost: 340_000_000,
+      margin: {0, 1},
+      reward_cred: c1,
+      deposit: 500_000_000
+    }
 
-    pp_d8 = %PParams{protocol_version: {2, 0}, d: {4, 5}, rho: {3, 1_000}, tau: {2, 10}, a0: {3, 10}, n_opt: 500}
+    pool2 = %{
+      owners: [],
+      pledge: 0,
+      cost: 340_000_000,
+      margin: {0, 1},
+      reward_cred: c1,
+      deposit: 500_000_000
+    }
+
+    pp_d8 = %PParams{
+      protocol_version: {2, 0},
+      d: {4, 5},
+      rho: {3, 1_000},
+      tau: {2, 10},
+      a0: {3, 10},
+      n_opt: 500
+    }
+
     pp_d0 = %{pp_d8 | d: {0, 1}}
 
     snap_pools = %{p1 => pool1, p2 => pool2}
@@ -294,11 +347,202 @@ defmodule Ledger.EpochBoundaryTest do
     assert ru_d8.paid_rewards == p1_r + c2_r
     refute ru_d0.rs[c1] == ru_d8.rs[c1]
 
-    next_pv2 = EpochBoundary.apply_new_epoch(%{st_d8 | reward_update: ru_d8}, 2, %{stake_distr: stake_map})
+    next_pv2 =
+      EpochBoundary.apply_new_epoch(%{st_d8 | reward_update: ru_d8}, 2, %{stake_distr: stake_map})
+
     assert next_pv2.accounts[c1].rewards == p1_r
     assert next_pv2.accounts[c2].rewards == c2_r
+
     assert st_d8.reserves + st_d8.treasury + st_d8.fees ==
              next_pv2.reserves + next_pv2.treasury + next_pv2.fees +
                next_pv2.accounts[c1].rewards + next_pv2.accounts[c2].rewards
+  end
+
+  test "pre-Conway pointer addresses track ptrs/ptr_stake_distr and resolve in snapshots" do
+    p1 = :binary.copy(<<1>>, 28)
+    cred = {0, :binary.copy(<<9>>, 28)}
+    ptr = {2_940_289, 1, 0}
+    seed = :binary.copy(<<0x22>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    in_ref = {:binary.copy(<<7>>, 32), 0}
+
+    ent_raw = <<6::4, 0::4, pkh::binary-size(28)>>
+
+    ent_addr = %{
+      type: :enterprise,
+      network_id: 0,
+      payment_cred: {0, pkh},
+      stake_cred: nil,
+      raw: ent_raw,
+      byron_attrs_size: 0
+    }
+
+    ptr_raw = <<4::4, 0::4, pkh::binary-size(28), 0x81, 0xB3, 0xBB, 0x01, 0x01, 0x00>>
+
+    ptr_addr = %{
+      type: :pointer,
+      network_id: 0,
+      payment_cred: {0, pkh},
+      stake_cred: nil,
+      pointer: ptr,
+      raw: ptr_raw,
+      byron_attrs_size: 0
+    }
+
+    mk_out = fn addr_info, coin ->
+      %{
+        address_info: addr_info,
+        address: addr_info.raw,
+        value: %{coin: coin, multiasset: %{}},
+        value_raw: Cbor.encode({:uint, coin}),
+        datum: nil,
+        script_ref: nil,
+        raw:
+          Cbor.encode(
+            {:map, [{{:uint, 0}, {:bytes, addr_info.raw}}, {{:uint, 1}, {:uint, coin}}]}
+          )
+      }
+    end
+
+    in_out = mk_out.(ent_addr, 35_000_200_000)
+    ptr_out = mk_out.(ptr_addr, 35_000_000_000)
+
+    pool1 = %{
+      owners: [],
+      pledge: 0,
+      cost: 340_000_000,
+      margin: {0, 1},
+      reward_cred: cred,
+      deposit: 500_000_000
+    }
+
+    st0 = %State{
+      epoch: 109,
+      era: :babbage,
+      pparams: %PParams{protocol_version: {8, 0}, min_fee_a: 0, min_fee_b: 0},
+      prev_pparams: %PParams{protocol_version: {8, 0}},
+      pools: %{p1 => pool1},
+      utxo: %{in_ref => in_out}
+    }
+
+    {:ok, st1, _} =
+      Certs.apply_certs(
+        st0,
+        [{:reg_cert, cred}, {:deleg_pool, cred, p1}],
+        %{slot: 2_940_289, tx_idx: 1}
+      )
+
+    assert st1.ptrs == %{ptr => cred}
+    assert st1.cred_ptrs == %{cred => ptr}
+
+    body_bin = Cbor.encode({:map, []})
+    tx_id = Crypto.blake2b_256(body_bin)
+    {:ok, sig} = Crypto.ed25519_sign(seed, tx_id)
+
+    tx = %{
+      tx_id: tx_id,
+      body_raw: body_bin,
+      witness_raw: <<0xA0>>,
+      witness_datums_raw: %{},
+      is_valid: true,
+      auxiliary_data: nil,
+      aux_raw: nil,
+      raw_size: 200,
+      body: %{
+        raw: body_bin,
+        inputs: [in_ref],
+        outputs_norm: [ptr_out],
+        fee: 200_000,
+        ttl: nil,
+        certs: nil,
+        withdrawals: nil,
+        aux_data_hash: nil,
+        validity_start: nil,
+        mint: nil,
+        script_data_hash: nil,
+        collateral: nil,
+        required_signers: nil,
+        network_id: nil,
+        collateral_return_norm: nil,
+        total_collateral: nil,
+        reference_inputs: nil,
+        voting_procedures: nil,
+        proposal_procedures: nil,
+        current_treasury: nil,
+        donation: nil
+      },
+      witness_set: %{
+        raw: <<0xA0>>,
+        vkeys: [{pub, sig}],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1: [],
+        plutus_data: [],
+        datums_raw: nil,
+        redeemers: nil,
+        redeemers_raw: nil,
+        plutus_v2: [],
+        plutus_v3: []
+      }
+    }
+
+    {:ok, st2} = Utxow.validate_and_apply(tx, st1, %{slot: 9_000_000}, %{initial_state: st1})
+    assert st2.ptr_stake_distr == %{ptr => 35_000_000_000}
+
+    st3 = EpochBoundary.take_snapshot(st2)
+    assert st3.snapshots.mark.stake[cred] == 35_000_000_000
+
+    {:ok, st_unreg_pre, _} =
+      Certs.apply_certs(
+        %{st2 | accounts: Map.put(st2.accounts, cred, %{st2.accounts[cred] | rewards: 0})},
+        [{:unreg_cert, cred}]
+      )
+
+    assert st_unreg_pre.ptrs == %{}
+    assert st_unreg_pre.cred_ptrs == %{}
+  end
+
+  test "Babbage to Conway hardfork drops pointers before snapshot" do
+    p1 = :binary.copy(<<1>>, 28)
+    cred = {0, :binary.copy(<<9>>, 28)}
+    ptr = {2_940_289, 1, 0}
+    gkey = :binary.copy(<<0xAA>>, 28)
+
+    pool1 = %{
+      owners: [],
+      pledge: 0,
+      cost: 340_000_000,
+      margin: {0, 1},
+      reward_cred: cred,
+      deposit: 500_000_000
+    }
+
+    st_babbage = %State{
+      epoch: 163,
+      era: :babbage,
+      update_quorum: 1,
+      pparams: %PParams{
+        protocol_version: {8, 0},
+        max_tx_size: 16_384,
+        max_block_header_size: 1_100,
+        max_block_body_size: 90_112
+      },
+      prev_pparams: %PParams{protocol_version: {8, 0}},
+      ppup: %{proposals: %{gkey => %{14 => {9, 0}}}, future_proposals: %{}},
+      pools: %{p1 => pool1},
+      accounts: %{cred => %{deposit: 2_000_000, rewards: 1_000_000, pool: p1, drep: nil}},
+      stake_distr: %{},
+      ptrs: %{ptr => cred},
+      cred_ptrs: %{cred => ptr},
+      ptr_stake_distr: %{ptr => 35_000_000_000}
+    }
+
+    st_conway = EpochBoundary.apply_new_epoch(st_babbage, 164)
+    assert st_conway.era == :conway
+    assert st_conway.ptrs == %{}
+    assert st_conway.cred_ptrs == %{}
+    assert st_conway.ptr_stake_distr == %{}
+    assert st_conway.snapshots.mark.stake[cred] == 1_000_000
   end
 end

@@ -15,7 +15,8 @@ defmodule Ledger.Rules.Utxow do
          :ok <- check_witness_signatures(tx),
          {:ok, witness_scripts} <- collect_witness_scripts(tx, pv_major),
          :ok <- check_output_reference_scripts(tx, pv_major),
-         {:ok, ref_scripts} <- collect_input_reference_scripts(inputs_list, ref_inputs_list, state),
+         {:ok, ref_scripts} <-
+           collect_input_reference_scripts(inputs_list, ref_inputs_list, state),
          scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
          {script_purposes, needed_vkeys, needed_byron} <-
            collect_needed_witnesses(tx, state, inputs_list),
@@ -332,7 +333,9 @@ defmodule Ledger.Rules.Utxow do
     provided_byron =
       tx.witness_set.bootstrap_witnesses
       |> TxDecoder.unwrap_set()
-      |> MapSet.new(fn {vk, _sig, cc, attrs} -> TxDecoder.bootstrap_address_root(vk, cc, attrs) end)
+      |> MapSet.new(fn {vk, _sig, cc, attrs} ->
+        TxDecoder.bootstrap_address_root(vk, cc, attrs)
+      end)
 
     mir_ok? =
       if pv_major >= 9 do
@@ -557,57 +560,90 @@ defmodule Ledger.Rules.Utxow do
 
   defp apply_valid_utxo(tx, %State{} = state) do
     inputs = TxDecoder.unwrap_set(tx.body.inputs)
+    track_ptr? = elem(state.pparams.protocol_version, 0) < 9
 
-    sd_after_del =
-      Enum.reduce(inputs, state.stake_distr, fn ref, sd ->
-        adjust_stake_distr(sd, Map.fetch!(state.utxo, ref), -1)
+    {sd_after_del, psd_after_del} =
+      Enum.reduce(inputs, {state.stake_distr, Map.get(state, :ptr_stake_distr, %{})}, fn ref,
+                                                                                         {sd, psd} ->
+        out = Map.fetch!(state.utxo, ref)
+
+        next_psd =
+          if track_ptr?, do: adjust_ptr_stake_distr(psd, out, -1), else: psd
+
+        {adjust_stake_distr(sd, out, -1), next_psd}
       end)
 
     utxo_after_del = Map.drop(state.utxo, inputs)
 
-    {utxo_after_ins, sd_after_ins} =
+    {utxo_after_ins, sd_after_ins, psd_after_ins} =
       tx.body.outputs_norm
       |> Enum.with_index()
-      |> Enum.reduce({utxo_after_del, sd_after_del}, fn {out, ix}, {u_acc, sd_acc} ->
-        {Map.put(u_acc, {tx.tx_id, ix}, out), adjust_stake_distr(sd_acc, out, 1)}
+      |> Enum.reduce({utxo_after_del, sd_after_del, psd_after_del}, fn {out, ix},
+                                                                       {u_acc, sd_acc, psd_acc} ->
+        next_psd =
+          if track_ptr?, do: adjust_ptr_stake_distr(psd_acc, out, 1), else: psd_acc
+
+        {Map.put(u_acc, {tx.tx_id, ix}, out), adjust_stake_distr(sd_acc, out, 1), next_psd}
       end)
 
     donation = tx.body.donation || 0
 
-    %{
+    next_state = %{
       state
       | utxo: utxo_after_ins,
         stake_distr: sd_after_ins,
         fees: state.fees + tx.body.fee,
         donation: state.donation + donation
     }
+
+    if track_ptr?, do: Map.put(next_state, :ptr_stake_distr, psd_after_ins), else: next_state
   end
 
   defp apply_invalid_utxo(tx, %State{} = state) do
     coll_inputs = TxDecoder.unwrap_set(tx.body.collateral)
+    track_ptr? = elem(state.pparams.protocol_version, 0) < 9
 
-    {coll_in_coin, sd_after_del} =
-      Enum.reduce(coll_inputs, {0, state.stake_distr}, fn ref, {coin_acc, sd_acc} ->
-        out = Map.fetch!(state.utxo, ref)
-        {coin_acc + out.value.coin, adjust_stake_distr(sd_acc, out, -1)}
-      end)
+    {coll_in_coin, sd_after_del, psd_after_del} =
+      Enum.reduce(
+        coll_inputs,
+        {0, state.stake_distr, Map.get(state, :ptr_stake_distr, %{})},
+        fn ref, {coin_acc, sd_acc, psd_acc} ->
+          out = Map.fetch!(state.utxo, ref)
+
+          next_psd =
+            if track_ptr?, do: adjust_ptr_stake_distr(psd_acc, out, -1), else: psd_acc
+
+          {coin_acc + out.value.coin, adjust_stake_distr(sd_acc, out, -1), next_psd}
+        end
+      )
 
     utxo_after_del = Map.drop(state.utxo, coll_inputs)
 
-    {utxo_final, sd_final, coll_out_coin} =
+    {utxo_final, sd_final, psd_final, coll_out_coin} =
       case tx.body.collateral_return_norm do
         nil ->
-          {utxo_after_del, sd_after_del, 0}
+          {utxo_after_del, sd_after_del, psd_after_del, 0}
 
         cr ->
           ix = length(tx.body.outputs_norm)
 
+          next_psd =
+            if track_ptr?, do: adjust_ptr_stake_distr(psd_after_del, cr, 1), else: psd_after_del
+
           {Map.put(utxo_after_del, {tx.tx_id, ix}, cr), adjust_stake_distr(sd_after_del, cr, 1),
-           cr.value.coin}
+           next_psd, cr.value.coin}
       end
 
     collected = coll_in_coin - coll_out_coin
-    %{state | utxo: utxo_final, stake_distr: sd_final, fees: state.fees + collected}
+
+    next_state = %{
+      state
+      | utxo: utxo_final,
+        stake_distr: sd_final,
+        fees: state.fees + collected
+    }
+
+    if track_ptr?, do: Map.put(next_state, :ptr_stake_distr, psd_final), else: next_state
   end
 
   defp adjust_stake_distr(sd, %{address_info: %{stake_cred: nil}}, _sign), do: sd
@@ -622,6 +658,22 @@ defmodule Ledger.Rules.Utxow do
     end
   end
 
+  defp adjust_ptr_stake_distr(
+         psd,
+         %{address_info: %{type: :pointer, pointer: ptr}, value: %{coin: coin}},
+         sign
+       ) do
+    next = Map.get(psd, ptr, 0) + sign * coin
+
+    if next <= 0 do
+      Map.delete(psd, ptr)
+    else
+      Map.put(psd, ptr, next)
+    end
+  end
+
+  defp adjust_ptr_stake_distr(psd, _out, _sign), do: psd
+
   defp cert_witness_requirement({:reg_cert, _cred}), do: :none
   defp cert_witness_requirement({:reg_deposit, cred, _dep}), do: {:cred, cred}
   defp cert_witness_requirement({:unreg_cert, cred}), do: {:cred, cred}
@@ -631,7 +683,9 @@ defmodule Ledger.Rules.Utxow do
   defp cert_witness_requirement({:deleg_pool_drep, cred, _pool, _drep}), do: {:cred, cred}
   defp cert_witness_requirement({:reg_deleg_pool, cred, _pool, _dep}), do: {:cred, cred}
   defp cert_witness_requirement({:reg_deleg_drep, cred, _drep, _dep}), do: {:cred, cred}
-  defp cert_witness_requirement({:reg_deleg_pool_drep, cred, _pool, _drep, _dep}), do: {:cred, cred}
+
+  defp cert_witness_requirement({:reg_deleg_pool_drep, cred, _pool, _drep, _dep}),
+    do: {:cred, cred}
 
   defp cert_witness_requirement({:pool_reg, op, _vrf, _p, _c, _m, _r, owners, _rel, _meta}) do
     {:vkeys, [op | TxDecoder.unwrap_set(owners)]}
