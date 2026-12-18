@@ -1,0 +1,273 @@
+defmodule Consensus.Byron.Pbft do
+  alias Codec.Byron.{Address, Block}
+  alias Consensus.Byron.State
+
+  def verify_delegation_cert(pm_raw, cert) when is_binary(pm_raw) and is_map(cert) do
+    payload = "00" <> cert.delegate_pk <> cert.omega_raw
+    msg = <<0x0A>> <> pm_raw <> Cbor.encode({:bytes, payload})
+
+    if Crypto.ed25519_verify_byron(cert.issuer_pk, msg, cert.signature) do
+      :ok
+    else
+      {:error, :invalid_byron_delegation_cert}
+    end
+  end
+
+  def verify_block_signature(pm_raw, header) when is_binary(pm_raw) and is_map(header) do
+    case header.block_signature do
+      {:light, _} ->
+        {:error, :light_delegation_unsupported}
+
+      {:heavy, cert, sig} ->
+        with :ok <- verify_delegation_cert(pm_raw, cert),
+             true <- header.pubkey == cert.issuer_pk,
+             to_sign = Block.to_sign_bytes(header),
+             msg = "01" <> cert.issuer_pk <> <<0x09>> <> pm_raw <> to_sign,
+             true <- Crypto.ed25519_verify_byron(cert.delegate_pk, msg, sig) do
+          {:ok,
+           %{
+             issuer_hash: Address.key_hash(cert.issuer_pk),
+             delegate_hash: Address.key_hash(cert.delegate_pk),
+             omega: cert.omega
+           }}
+        else
+          false -> {:error, :invalid_byron_block_signature}
+          {:error, _} = err -> err
+        end
+
+      {:direct, _sig} ->
+        {:error, :direct_block_signature_unsupported}
+    end
+  end
+
+  def validate_block(block, state, opts \\ [])
+
+  def validate_block(%{is_ebb: true} = block, %State{} = state, _opts) do
+    hdr = block.header
+
+    with :ok <- check_protocol_magic(hdr.protocol_magic, state.protocol_magic),
+         :ok <- check_prev_hash(hdr.prev_hash, state.last_hash),
+         :ok <- check_ebb_slot(hdr.slot, state),
+         :ok <- check_block_no(hdr.block_no, true, state),
+         :ok <- check_ebb_body_proof(block) do
+      {:ok,
+       %State{
+         state
+         | last_slot: {:ebb, hdr.slot},
+           last_hash: block.header_hash,
+           chain_difficulty: hdr.block_no
+       }}
+    end
+  end
+
+  def validate_block(%{is_ebb: false} = block, %State{} = state, _opts) do
+    hdr = block.header
+
+    with :ok <- check_protocol_magic(hdr.protocol_magic, state.protocol_magic),
+         :ok <- check_prev_hash(hdr.prev_hash, state.last_hash),
+         :ok <- check_main_slot(hdr.slot, state),
+         :ok <- check_block_no(hdr.block_no, false, state),
+         :ok <- check_sizes(block, state),
+         :ok <- check_body_proofs(block),
+         state1 = activate_scheduled_delegations(state, hdr.slot),
+         {:ok, %{issuer_hash: issuer_hash, delegate_hash: delegate_hash}} <-
+           verify_block_signature(state1.protocol_magic_raw, hdr),
+         :ok <- check_active_delegation(state1, issuer_hash, delegate_hash),
+         {:ok, state2} <- check_and_record_pbft_window(state1, issuer_hash),
+         {:ok, state3} <- schedule_delegations(state2, block.body.delegations, hdr.slot) do
+      {:ok,
+       %State{
+         state3
+         | last_slot: {:slot, hdr.slot},
+           last_hash: block.header_hash,
+           chain_difficulty: hdr.block_no
+       }}
+    end
+  end
+
+  defp check_protocol_magic(pm, pm), do: :ok
+  defp check_protocol_magic(got, expected), do: {:error, {:protocol_magic_mismatch, got, expected}}
+
+  defp check_prev_hash(prev, prev), do: :ok
+  defp check_prev_hash(got, expected), do: {:error, {:prev_hash_mismatch, got, expected}}
+
+  defp check_ebb_slot(slot, %State{epoch_slots: epoch_slots, last_slot: last_slot}) do
+    cond do
+      rem(slot, epoch_slots) != 0 ->
+        {:error, {:unexpected_ebb_slot, slot}}
+
+      last_slot == :origin ->
+        :ok
+
+      true ->
+        min_slot =
+          case last_slot do
+            {:ebb, s} -> s + 1
+            {:slot, s} -> s + 1
+          end
+
+        if slot >= min_slot, do: :ok, else: {:error, {:non_monotonic_ebb_slot, slot, min_slot}}
+    end
+  end
+
+  defp check_main_slot(_slot, %State{last_slot: :origin}), do: :ok
+
+  defp check_main_slot(slot, %State{last_slot: {:ebb, prev_slot}}) do
+    if slot >= prev_slot, do: :ok, else: {:error, {:non_monotonic_slot, slot, prev_slot}}
+  end
+
+  defp check_main_slot(slot, %State{last_slot: {:slot, prev_slot}}) do
+    if slot > prev_slot, do: :ok, else: {:error, {:non_monotonic_slot, slot, prev_slot + 1}}
+  end
+
+  defp check_block_no(bno, _is_ebb, %State{last_slot: :origin}) do
+    if bno == 0, do: :ok, else: {:error, {:unexpected_first_block_no, bno}}
+  end
+
+  defp check_block_no(bno, true, %State{last_slot: {:slot, _}, chain_difficulty: prev_bno}) do
+    if bno == prev_bno, do: :ok, else: {:error, {:unexpected_block_no, bno, prev_bno}}
+  end
+
+  defp check_block_no(bno, _is_ebb, %State{chain_difficulty: prev_bno}) do
+    if bno == prev_bno + 1, do: :ok, else: {:error, {:unexpected_block_no, bno, prev_bno + 1}}
+  end
+
+  defp check_ebb_body_proof(block) do
+    actual = Crypto.blake2b_256(block.body_raw)
+
+    if actual == block.header.body_proof do
+      :ok
+    else
+      {:error, :invalid_ebb_body_proof}
+    end
+  end
+
+  defp check_sizes(block, state) do
+    hdr_size = byte_size(block.header.raw)
+    blk_size = byte_size(block.raw_block)
+
+    cond do
+      hdr_size > state.max_header_size ->
+        {:error, {:byron_header_too_large, hdr_size, state.max_header_size}}
+
+      blk_size > state.max_block_size ->
+        {:error, {:byron_block_too_large, blk_size, state.max_block_size}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_body_proofs(block) do
+    bp = block.header.body_proof
+    txp = block.body.tx_payload
+    tx_raws = Enum.map(txp.txs, & &1.tx_raw)
+
+    cond do
+      bp.tx_count != length(txp.txs) ->
+        {:error, {:byron_tx_count_mismatch, length(txp.txs), bp.tx_count}}
+
+      bp.tx_merkle_root != Block.tx_merkle_root(tx_raws) ->
+        {:error, :invalid_byron_tx_merkle_root}
+
+      bp.witness_hash != txp.witness_hash ->
+        {:error, :invalid_byron_witness_hash}
+
+      bp.dlg_proof != Crypto.blake2b_256(block.body.dlg_raw) ->
+        {:error, :invalid_byron_dlg_proof}
+
+      bp.upd_proof != Crypto.blake2b_256(block.body.upd_raw) ->
+        {:error, :invalid_byron_upd_proof}
+
+      block.header.extra_proof != Crypto.blake2b_256(block.extra_raw) ->
+        {:error, :invalid_byron_extra_proof}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp activate_scheduled_delegations(%State{scheduled_delegations: []} = state, _slot), do: state
+
+  defp activate_scheduled_delegations(%State{} = state, slot) do
+    {due, later} =
+      Enum.split_with(state.scheduled_delegations, fn {act_slot, _, _} -> act_slot <= slot end)
+
+    {delegations, del_to_gen} =
+      Enum.reduce(due, {state.delegations, state.delegate_to_genesis}, fn {_act, gen_h, del_h},
+                                                                          {d_acc, rev_acc} ->
+        old_del = Map.get(d_acc, gen_h)
+        rev1 = if old_del, do: Map.delete(rev_acc, old_del), else: rev_acc
+        {Map.put(d_acc, gen_h, del_h), Map.put(rev1, del_h, gen_h)}
+      end)
+
+    %State{
+      state
+      | delegations: delegations,
+        delegate_to_genesis: del_to_gen,
+        scheduled_delegations: later
+    }
+  end
+
+  defp check_active_delegation(%State{} = state, issuer_hash, delegate_hash) do
+    if MapSet.member?(state.boot_stakeholders, issuer_hash) and
+         Map.get(state.delegations, issuer_hash) == delegate_hash do
+      :ok
+    else
+      {:error, {:unauthorized_byron_signer, issuer_hash, delegate_hash}}
+    end
+  end
+
+  defp check_and_record_pbft_window(%State{} = state, issuer_hash) do
+    {q1, len1, counts1} =
+      if state.recent_signers_len >= state.k do
+        {{:value, oldest}, q_rest} = :queue.out(state.recent_signers)
+        c_next = Map.update!(state.signer_counts, oldest, &(&1 - 1))
+        {q_rest, state.recent_signers_len - 1, c_next}
+      else
+        {state.recent_signers, state.recent_signers_len, state.signer_counts}
+      end
+
+    {num, den} = state.pbft_threshold
+    max_per_window = div(state.k * num, den)
+    cur_count = Map.get(counts1, issuer_hash, 0)
+
+    if cur_count + 1 > max_per_window do
+      {:error, {:pbft_threshold_exceeded, issuer_hash, cur_count + 1, max_per_window}}
+    else
+      q2 = :queue.in(issuer_hash, q1)
+      counts2 = Map.put(counts1, issuer_hash, cur_count + 1)
+
+      {:ok,
+       %State{
+         state
+         | recent_signers: q2,
+           recent_signers_len: len1 + 1,
+           signer_counts: counts2
+       }}
+    end
+  end
+
+  defp schedule_delegations(%State{} = state, [], _slot), do: {:ok, state}
+
+  defp schedule_delegations(%State{} = state, certs, slot) do
+    act_slot = slot + 2 * state.k
+
+    Enum.reduce_while(certs, {:ok, state.scheduled_delegations}, fn cert, {:ok, acc} ->
+      issuer_hash = Address.key_hash(cert.issuer_pk)
+
+      with true <- MapSet.member?(state.boot_stakeholders, issuer_hash),
+           :ok <- verify_delegation_cert(state.protocol_magic_raw, cert) do
+        delegate_hash = Address.key_hash(cert.delegate_pk)
+        {:cont, {:ok, acc ++ [{act_slot, issuer_hash, delegate_hash}]}}
+      else
+        false -> {:halt, {:error, {:non_boot_delegation_cert, issuer_hash}}}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, scheduled} -> {:ok, %State{state | scheduled_delegations: scheduled}}
+      {:error, _} = err -> err
+    end
+  end
+end
