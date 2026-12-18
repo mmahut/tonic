@@ -655,15 +655,15 @@ defmodule TonicNode.SyncManagerTest do
 
     tip_b2 = %{slot: 6, block_no: 2, hash: b2.header_hash}
     {_, _, ps_b2, _} = forge_seq.([5, 6], t1, ps1, creds)
-    {[c3, c4], tc4, ps_c4, creds_c4} = forge_seq.([12, 13], tip_b2, ps_b2, creds)
+    {[c3, c4], tc4, ps_c4, creds_c4} = forge_seq.([13, 14], tip_b2, ps_b2, creds)
 
     {:ok, :leader, vrf_bad_tx} =
-      Consensus.check_leader(creds_c4.vrf_skey, 14, ps_c4.epoch_nonce, {1, 1}, {1, 1})
+      Consensus.check_leader(creds_c4.vrf_skey, 15, ps_c4.epoch_nonce, {1, 1}, {1, 1})
 
     {:ok, c5_bad, _} =
       BlockBuilder.build_block(%{
         credentials: creds_c4,
-        slot: 14,
+        slot: 15,
         tip: tc4,
         vrf_result: vrf_bad_tx,
         raw_praos_state: ps_c4,
@@ -683,13 +683,13 @@ defmodule TonicNode.SyncManagerTest do
       capture_log(fn ->
         send(
           mgr,
-          {:batch_fetched, fake_peer, {6, b2.header_hash}, {13, c4.header_hash},
+          {:batch_fetched, fake_peer, {6, b2.header_hash}, {14, c4.header_hash},
            {:ok, [c3.raw_wrapped, c4.raw_wrapped]}}
         )
 
         send(
           mgr,
-          {:batch_fetched, fake_peer, {13, c4.header_hash}, {14, c5_bad.header_hash},
+          {:batch_fetched, fake_peer, {14, c4.header_hash}, {15, c5_bad.header_hash},
            {:ok, [c5_bad.raw_wrapped]}}
         )
 
@@ -925,6 +925,166 @@ defmodule TonicNode.SyncManagerTest do
     refute MapSet.member?(st.invalid_hashes, good.hash)
 
     Process.exit(fake_peer, :kill)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "trims same-slot mismatched hash on roll_backward, retains invalid_hashes across fork switch, evicts misbehaving peers, and resets stalled peers individually",
+       %{tmp: tmp} do
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TonicNode.TestChainHelper.base_ledger_state()
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        initial_backoff_ms: 40,
+        max_backoff_ms: 200,
+        max_peer_strikes: 2,
+        watchdog_interval_ms: 60_000,
+        stall_threshold_ms: 1_000,
+        peer_stall_threshold_ms: 40
+      )
+
+    peer_info_bad = %{host: "127.0.0.1", port: 39_991}
+    peer_info_good = %{host: "127.0.0.1", port: 39_992}
+    bad_peer = spawn(fn -> Process.sleep(5_000) end)
+    bad_ref = Process.monitor(bad_peer)
+    test_pid = self()
+
+    good_peer =
+      spawn(fn ->
+        loop = fn f ->
+          receive do
+            msg ->
+              send(test_pid, {:good_peer_msg, msg})
+              f.(f)
+          end
+        end
+
+        loop.(loop)
+      end)
+
+    now_ms = System.system_time(:millisecond)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{bad_peer => peer_info_bad, good_peer => peer_info_good},
+          peer_last_progress_ms: %{bad_peer => now_ms, good_peer => now_ms}
+      }
+    end)
+
+    h1 = :binary.copy(<<1>>, 32)
+    h2_keep = :binary.copy(<<2>>, 32)
+    h2_drop = :binary.copy(<<3>>, 32)
+    h3 = :binary.copy(<<4>>, 32)
+
+    :sys.replace_state(mgr, fn s ->
+      rev = [
+        {{30, h3}, 3, 3},
+        {{20, h2_drop}, 2, 2},
+        {{20, h2_keep}, 2, 2},
+        {{10, h1}, 1, 1}
+      ]
+
+      %{
+        s
+        | pending_by_peer: %{good_peer => rev},
+          pending_counts: %{good_peer => 4},
+          peer_last_progress_ms: Map.put(s.peer_last_progress_ms, good_peer, System.monotonic_time(:millisecond))
+      }
+    end)
+
+    send(mgr, {:network_peer, good_peer, {:roll_backward, {20, h2_keep}, %{block_no: 2}}})
+    st_rb = :sys.get_state(mgr)
+    assert Enum.map(st_rb.pending_by_peer[good_peer], &elem(&1, 0)) == [{20, h2_keep}, {10, h1}]
+    assert st_rb.pending_counts[good_peer] == 2
+
+    tx_err_hash = :binary.copy(<<0xE1>>, 32)
+    ctr_err_hash = :binary.copy(<<0xE2>>, 32)
+
+    capture_log(fn ->
+      send(mgr, {:batch_applied, good_peer, {:error, tx_err_hash, {:tx_failed, 0, "BadInputsUTxO"}}})
+      _ = :sys.get_state(mgr)
+      :sys.replace_state(mgr, fn s -> %{s | peer_paused: MapSet.delete(s.peer_paused, good_peer)} end)
+      send(mgr, {:batch_applied, good_peer, {:error, ctr_err_hash, {:counter_too_small, 0, 1}}})
+      _ = :sys.get_state(mgr)
+      send(mgr, {:batch_applied, good_peer, {:ok, true, true, true}})
+      _ = :sys.get_state(mgr)
+    end)
+
+    st_inv = :sys.get_state(mgr)
+    assert MapSet.member?(st_inv.invalid_hashes, tx_err_hash)
+    assert MapSet.member?(st_inv.invalid_hashes, ctr_err_hash)
+    assert st_inv.peer_strikes[good_peer] == nil
+
+    stalled_peer =
+      spawn(fn ->
+        loop = fn f ->
+          receive do
+            msg ->
+              send(test_pid, {:stalled_peer_msg, msg})
+              f.(f)
+          end
+        end
+
+        loop.(loop)
+      end)
+
+    mono_now = System.monotonic_time(:millisecond)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: Map.put(s.peers, stalled_peer, %{host: "127.0.0.1", port: 39_993}),
+          fetch_inflight: MapSet.new([stalled_peer]),
+          pending_by_peer: Map.delete(s.pending_by_peer, good_peer),
+          pending_counts: Map.delete(s.pending_counts, good_peer),
+          last_tip_advance_ms: mono_now,
+          peer_last_progress_ms: %{
+            stalled_peer => mono_now - 200,
+            good_peer => mono_now,
+            bad_peer => mono_now
+          }
+      }
+    end)
+
+    capture_log(fn ->
+      send(mgr, :tip_watchdog)
+      _ = :sys.get_state(mgr)
+    end)
+
+    assert_receive {:stalled_peer_msg, {:"$gen_cast", :reset_sync}}, 500
+    refute_receive {:good_peer_msg, {:"$gen_cast", :reset_sync}}, 50
+    refute MapSet.member?(:sys.get_state(mgr).fetch_inflight, stalled_peer)
+
+    :sys.replace_state(mgr, fn s -> %{s | peer_paused: MapSet.delete(s.peer_paused, bad_peer)} end)
+
+    capture_log(fn ->
+      send(mgr, {:batch_applied, bad_peer, {:error, :binary.copy(<<0xF1>>, 32), {:tx_failed, 0, "e1"}}})
+      _ = :sys.get_state(mgr)
+      :sys.replace_state(mgr, fn s -> %{s | peer_paused: MapSet.delete(s.peer_paused, bad_peer)} end)
+      send(mgr, {:batch_applied, bad_peer, {:error, :binary.copy(<<0xF2>>, 32), {:tx_failed, 0, "e2"}}})
+      _ = :sys.get_state(mgr)
+    end)
+
+    assert_receive {:DOWN, ^bad_ref, :process, ^bad_peer, :shutdown}, 1_000
+    st_evicted = :sys.get_state(mgr)
+    assert Map.get(st_evicted.peer_backoff_ms, peer_info_bad) >= 40
+
+    Process.exit(good_peer, :kill)
+    Process.exit(stalled_peer, :kill)
     GenServer.stop(mgr)
     GenServer.stop(db)
   end
