@@ -40,8 +40,17 @@ defmodule Ledger.Rules.Ppup do
 
     next_pp =
       case adopted_update do
-        nil -> old_pp
-        upd -> PParams.apply_legacy_update(old_pp, upd)
+        nil ->
+          old_pp
+
+        upd ->
+          cand = PParams.apply_legacy_update(old_pp, upd)
+
+          if cand.max_tx_size + cand.max_block_header_size < cand.max_block_body_size do
+            cand
+          else
+            old_pp
+          end
       end
 
     %{
@@ -64,14 +73,13 @@ defmodule Ledger.Rules.Ppup do
   defp check_target_epoch(target_epoch, state, slot, ctx) do
     next_ep_first = Map.get(ctx, :next_epoch_first_slot)
     stability_window = Map.get(ctx, :stability_window, 0)
+    too_late = if is_integer(next_ep_first), do: max(0, next_ep_first - 2 * stability_window), else: nil
 
     cond do
-      target_epoch == state.epoch and
-          (is_nil(next_ep_first) or slot + stability_window < next_ep_first) ->
+      target_epoch == state.epoch and (is_nil(too_late) or slot < too_late) ->
         {:ok, :proposals}
 
-      target_epoch == state.epoch + 1 and
-          not is_nil(next_ep_first) and slot + stability_window >= next_ep_first ->
+      target_epoch == state.epoch + 1 and not is_nil(too_late) and slot >= too_late ->
         {:ok, :future_proposals}
 
       true ->

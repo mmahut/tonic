@@ -122,6 +122,48 @@ defmodule Ledger.MultiEraPreprodTest do
     assert Map.has_key?(rolled.ppup.proposals, gk1)
   end
 
+  test "Ppup enforces 2*stability_window cutoff and votedFuturePParams block size guard" do
+    gk1 = <<1::224>>
+    gk2 = <<2::224>>
+
+    state =
+      State.new(
+        epoch: 20,
+        update_quorum: 2,
+        pparams: %PParams{
+          protocol_version: {7, 0},
+          max_tx_size: 16_384,
+          max_block_header_size: 1_100,
+          max_block_body_size: 90_112
+        },
+        prev_pparams: %PParams{protocol_version: {7, 0}},
+        gen_delegs: %{
+          gk1 => %{delegate: <<11::224>>, vrf: <<21::256>>},
+          gk2 => %{delegate: <<12::224>>, vrf: <<22::256>>}
+        }
+      )
+
+    ctx = %{next_epoch_first_slot: 1_814_400, stability_window: 25_920}
+    upd = %{14 => {8, 0}}
+
+    assert {:ok, s_cur} = Ppup.apply_update(state, {%{gk1 => upd}, 20}, 1_762_559, ctx)
+    assert Map.has_key?(s_cur.ppup.proposals, gk1)
+    assert {:error, "PPUpdateWrongEpoch"} = Ppup.apply_update(state, {%{gk1 => upd}, 21}, 1_762_559, ctx)
+
+    assert {:error, "PPUpdateWrongEpoch"} = Ppup.apply_update(state, {%{gk1 => upd}, 20}, 1_762_560, ctx)
+    assert {:ok, s_edge} = Ppup.apply_update(state, {%{gk1 => upd}, 21}, 1_762_560, ctx)
+    assert Map.has_key?(s_edge.ppup.future_proposals, gk1)
+
+    assert {:ok, s_preview} = Ppup.apply_update(state, {%{gk1 => upd}, 21}, 1_775_612, ctx)
+    assert Map.has_key?(s_preview.ppup.future_proposals, gk1)
+
+    bad_upd = %{1 => 90_000}
+    assert {:ok, b1} = Ppup.apply_update(state, {%{gk1 => bad_upd}, 20}, 1_700_000, ctx)
+    assert {:ok, b2} = Ppup.apply_update(b1, {%{gk2 => bad_upd}, 20}, 1_700_010, ctx)
+    not_adopted = Ppup.adopt_epoch_ppup(b2)
+    assert not_adopted.pparams.max_tx_size == 16_384
+  end
+
   test "Certs and EpochBoundary handle gen_deleg and MIR in pre-Conway and reject MIR in Conway" do
     gk1 = <<1::224>>
     cred = {0, <<9::224>>}
@@ -252,7 +294,7 @@ defmodule Ledger.MultiEraPreprodTest do
       }
 
       clock = SlotClock.preprod()
-      stability_window = div(2 * clock.security_param * elem(clock.active_slot_coeff, 1), elem(clock.active_slot_coeff, 0))
+      stability_window = SlotClock.stability_window(clock)
       post_byron_blocks = Enum.flat_map(4..70, &read_chunk_blocks(@preprod_imm_dir, &1))
       assert length(post_byron_blocks) == 72_414
 

@@ -5027,12 +5027,11 @@ defmodule TonicNode.ChainDB do
 
     if pv_major < 9 do
       ep_first = SlotClock.epoch_first_slot(clock, st.epoch)
-      {f_num, f_den} = clock.active_slot_coeff
 
       Map.merge(base, %{
         is_overlay: Overlay.is_overlay_slot?(ep_first, st.pparams.d, slot),
         next_epoch_first_slot: SlotClock.epoch_first_slot(clock, st.epoch + 1),
-        stability_window: div(2 * clock.security_param * f_den, f_num)
+        stability_window: SlotClock.stability_window(clock)
       })
     else
       base
