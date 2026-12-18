@@ -15,7 +15,7 @@ defmodule Plutus.ScriptContext do
          {:ok, tx_id} <- fetch_tx_id(tx),
          {:ok, valid_range} <- encode_valid_range(Map.get(tx, :valid_range, %{})) do
       case pv do
-        :v1 -> build_tx_info_v1(tx, tx_id, valid_range)
+        :v1 -> build_tx_info_v1(tx, tx_id, valid_range, proto)
         :v2 -> build_tx_info_v2(tx, tx_id, valid_range)
         :v3 -> build_tx_info_v3(tx, tx_id, valid_range, proto)
       end
@@ -74,11 +74,11 @@ defmodule Plutus.ScriptContext do
     end
   end
 
-  defp build_tx_info_v1(tx, tx_id, valid_range) do
+  defp build_tx_info_v1(tx, tx_id, valid_range, proto) do
     with :ok <- guard_conway_pre_v3(tx),
-         {:ok, inputs} <- encode_tx_in_infos_v1(sort_inputs(Map.get(tx, :inputs, []))),
-         :ok <- validate_ref_inputs_v1(Map.get(tx, :reference_inputs, [])),
-         {:ok, outputs} <- encode_tx_outs_v1(Map.get(tx, :outputs, [])),
+         {:ok, inputs} <- encode_tx_in_infos_v1(sort_inputs(Map.get(tx, :inputs, [])), proto),
+         :ok <- validate_ref_inputs_v1(Map.get(tx, :reference_inputs, []), proto),
+         {:ok, outputs} <- encode_tx_outs_v1(Map.get(tx, :outputs, []), proto),
          {:ok, certs} <- encode_certs_v1_v2(Map.get(tx, :certificates, [])) do
       {:ok,
        {:constr, 0,
@@ -205,31 +205,46 @@ defmodule Plutus.ScriptContext do
 
   defp guard_disjoint_refs(_tx, _proto), do: :ok
 
-  defp encode_tx_in_infos_v1(inputs) do
-    map_ok(inputs, fn %{ref: ref, output: out} ->
-      with {:ok, encoded_out} <- encode_tx_out_v1(out) do
-        {:ok, {:constr, 0, [encode_tx_out_ref_v1_v2(ref), encoded_out]}}
+  defp encode_tx_in_infos_v1(inputs, proto) do
+    encode_v1_filtered(inputs, fn %{ref: ref, output: out} ->
+      case encode_tx_out_v1(out, proto) do
+        {:ok, :skip} -> {:ok, :skip}
+        {:ok, encoded_out} -> {:ok, {:constr, 0, [encode_tx_out_ref_v1_v2(ref), encoded_out]}}
+        {:error, _} = err -> err
       end
     end)
   end
 
-  defp validate_ref_inputs_v1(ref_inputs) do
-    case map_ok(ref_inputs, fn %{output: out} -> encode_tx_out_v1(out) end) do
+  defp validate_ref_inputs_v1(ref_inputs, proto) when proto in 7..8 and ref_inputs != [] do
+    {:error, :reference_inputs_not_supported}
+  end
+
+  defp validate_ref_inputs_v1(ref_inputs, proto) do
+    case encode_v1_filtered(ref_inputs, fn %{output: out} -> encode_tx_out_v1(out, proto) end) do
       {:ok, _} -> :ok
       {:error, _} = err -> err
     end
   end
 
-  defp encode_tx_outs_v1(outputs), do: map_ok(outputs, &encode_tx_out_v1/1)
+  defp encode_tx_outs_v1(outputs, proto) do
+    encode_v1_filtered(outputs, &encode_tx_out_v1(&1, proto))
+  end
 
-  defp encode_tx_out_v1(%{address: addr, value: val} = out) do
+  defp encode_tx_out_v1(%{address: addr, value: val} = out, proto) do
     datum = Map.get(out, :datum, :none)
+    ref_script = Map.get(out, :reference_script)
 
-    case datum do
-      {:inline, _} ->
+    cond do
+      proto in 7..8 and not is_nil(ref_script) ->
+        {:error, :reference_scripts_not_supported}
+
+      match?({:inline, _}, datum) ->
         {:error, :inline_datums_not_supported}
 
-      _ ->
+      proto < 7 and match?({:byron, _}, addr) ->
+        {:ok, :skip}
+
+      true ->
         with {:ok, encoded_addr} <- encode_address(addr) do
           encoded_datum =
             case datum do
@@ -239,6 +254,18 @@ defmodule Plutus.ScriptContext do
 
           {:ok, {:constr, 0, [encoded_addr, encode_value(val, true), encoded_datum]}}
         end
+    end
+  end
+
+  defp encode_v1_filtered(list, fun), do: encode_v1_filtered_acc(list, fun, [])
+
+  defp encode_v1_filtered_acc([], _fun, acc), do: {:ok, Enum.reverse(acc)}
+
+  defp encode_v1_filtered_acc([h | t], fun, acc) do
+    case fun.(h) do
+      {:ok, :skip} -> encode_v1_filtered_acc(t, fun, acc)
+      {:ok, val} -> encode_v1_filtered_acc(t, fun, [val | acc])
+      {:error, _} = err -> err
     end
   end
 

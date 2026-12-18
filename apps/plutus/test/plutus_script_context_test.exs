@@ -246,4 +246,57 @@ defmodule Plutus.ScriptContextTest do
               {:constr, 0, [_, _, {:constr, 4, [_, _, _, {:constr, 0, [{:i, 1}, {:i, 2}]}]}]}
             ]} = Enum.at(v3_fields, 13)
   end
+
+  test "V1 TxInfo filters Byron outputs in Alonzo (<7) and enforces Babbage (7..8) reference restrictions" do
+    tx = base_tx()
+    purpose = {:spending, {tx.id, 0}}
+
+    byron_in = %{
+      ref: {tx.id, 9},
+      output: %{address: {:byron, <<1, 2, 3>>}, value: 1_000_000, datum: :none}
+    }
+
+    byron_out = %{address: {:byron, <<1, 2, 3>>}, value: 1_000_000, datum: :none}
+    shelley_out = hd(tx.outputs)
+
+    tx_alonzo_byron = %{
+      tx
+      | protocol_version: 6,
+        inputs: [byron_in | tx.inputs],
+        outputs: [byron_out, shelley_out],
+        reference_inputs: []
+    }
+
+    assert {:ok, {:constr, 0, [{:constr, 0, v1_fields}, _]}} =
+             Plutus.build_script_context(:v1, tx_alonzo_byron, purpose)
+
+    {:list, inputs_encoded} = Enum.at(v1_fields, 0)
+    {:list, outputs_encoded} = Enum.at(v1_fields, 1)
+    assert length(inputs_encoded) == length(tx.inputs)
+    assert length(outputs_encoded) == 1
+
+    tx_babbage_ref_in = %{tx | protocol_version: 7}
+
+    assert {:error, :reference_inputs_not_supported} =
+             Plutus.build_script_context(:v1, tx_babbage_ref_in, purpose)
+
+    ref_script_out = %{shelley_out | reference_script: :binary.copy(<<0x77>>, 28)}
+
+    tx_babbage_ref_script = %{
+      tx
+      | protocol_version: 7,
+        reference_inputs: [],
+        outputs: [ref_script_out]
+    }
+
+    assert {:error, :reference_scripts_not_supported} =
+             Plutus.build_script_context(:v1, tx_babbage_ref_script, purpose)
+
+    assert {:ok, _} =
+             Plutus.build_script_context(
+               :v1,
+               %{tx_babbage_ref_script | protocol_version: 10},
+               purpose
+             )
+  end
 end

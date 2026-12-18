@@ -139,7 +139,7 @@ defmodule Ledger.PlutusEval do
 
       invocations ->
         with :ok <- check_cost_models_present(invocations, state.pparams),
-             {:ok, valid_range} <- translate_validity_interval(tx.body, ctx),
+             {:ok, valid_range} <- translate_validity_interval(tx.body, ctx, pv_major),
              {:ok, base_tx_info} <-
                build_base_tx_info(
                  tx,
@@ -211,12 +211,14 @@ defmodule Ledger.PlutusEval do
     end
   end
 
-  defp translate_validity_interval(body, ctx) do
+  defp translate_validity_interval(body, ctx, pv_major) do
     era_history = Map.get(ctx, :era_history)
     forecast_slot = Map.get(ctx, :forecast_slot, Map.get(ctx, :slot, 0))
+    upper_inclusive = pv_major < 9 and is_nil(body.validity_start)
 
     with {:ok, lower} <- translate_bound(body.validity_start, true, forecast_slot, era_history),
-         {:ok, upper} <- translate_bound(body.ttl, false, forecast_slot, era_history) do
+         {:ok, upper} <-
+           translate_bound(body.ttl, upper_inclusive, forecast_slot, era_history) do
       {:ok, %{lower: lower, upper: upper}}
     end
   end
@@ -448,6 +450,8 @@ defmodule Ledger.PlutusEval do
   defp map_sc_error({:error, :inline_datums_not_supported}), do: {:error, "InlineDatumsNotSupported"}
   defp map_sc_error({:error, :byron_address_in_context}), do: {:error, "ByronTxOutInContext"}
   defp map_sc_error({:error, :reference_inputs_not_disjoint_from_inputs}), do: {:error, "ReferenceInputsNotDisjointFromInputs"}
+  defp map_sc_error({:error, :reference_inputs_not_supported}), do: {:error, "ReferenceInputsNotSupported"}
+  defp map_sc_error({:error, :reference_scripts_not_supported}), do: {:error, "ReferenceScriptsNotSupported"}
   defp map_sc_error({:error, :certificate_not_supported}), do: {:error, "CertificateNotSupported"}
   defp map_sc_error({:error, :voting_purpose_not_supported}), do: {:error, "VotingPurposeNotSupported"}
   defp map_sc_error({:error, :proposing_purpose_not_supported}), do: {:error, "ProposingPurposeNotSupported"}

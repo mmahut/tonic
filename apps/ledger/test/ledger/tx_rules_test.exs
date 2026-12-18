@@ -612,4 +612,70 @@ defmodule Ledger.TxRulesTest do
     assert :ets.info(:ledger_plutus_program_cache, :owner) == cache_owner_before
     assert :ok == PlutusEval.check_well_formed(:v3, cbor_script, 10)
   end
+
+  test "PlutusEval translates open-left ttl validity range inclusively before PV9 and exclusively otherwise" do
+    ctx_field =
+      {:apply,
+       {:force, {:builtin, :head_list}},
+       {:apply,
+        {:force, {:force, {:builtin, :snd_pair}}},
+        {:apply, {:builtin, :un_constr_data}, {:var, 1}}}}
+
+    tx_info_fields =
+      {:apply,
+       {:force, {:force, {:builtin, :snd_pair}}},
+       {:apply, {:builtin, :un_constr_data}, ctx_field}}
+
+    drop_n = fn term, n ->
+      Enum.reduce(1..n, term, fn _, acc -> {:apply, {:force, {:builtin, :tail_list}}, acc} end)
+    end
+
+    valid_range = {:apply, {:force, {:builtin, :head_list}}, drop_n.(tx_info_fields, 7)}
+    range_fields = {:apply, {:force, {:force, {:builtin, :snd_pair}}}, {:apply, {:builtin, :un_constr_data}, valid_range}}
+    upper_bound = {:apply, {:force, {:builtin, :head_list}}, {:apply, {:force, {:builtin, :tail_list}}, range_fields}}
+    upper_fields = {:apply, {:force, {:force, {:builtin, :snd_pair}}}, {:apply, {:builtin, :un_constr_data}, upper_bound}}
+    upper_closure = {:apply, {:force, {:builtin, :head_list}}, {:apply, {:force, {:builtin, :tail_list}}, upper_fields}}
+    closure_tag = {:apply, {:force, {:force, {:builtin, :fst_pair}}}, {:apply, {:builtin, :un_constr_data}, upper_closure}}
+    expected_inclusive = {:con, :integer, 1}
+
+    check_term =
+      {:lam,
+       {:lam,
+        {:lam,
+         {:force,
+          {:apply,
+           {:apply,
+            {:apply, {:force, {:builtin, :if_then_else}},
+             {:apply, {:apply, {:builtin, :equals_integer}, closure_tag}, expected_inclusive}},
+            {:delay, {:con, :unit, :unit}}},
+           {:delay, :error}}}}}}
+
+    {:ok, flat} = Flat.encode({:program, {1, 0, 0}, check_term})
+    cbor_script = Cbor.encode({:bytes, flat})
+    sh = Crypto.blake2b_224(<<2>> <> cbor_script)
+    in_ref = {:binary.copy(<<1>>, 32), 0}
+    script_addr = %{type: :enterprise, network: 0, payment_cred: {1, sh}, stake_cred: nil, raw: <<7::4, 0::4, sh::binary>>, byron_attrs_size: 0}
+    purposes = [{{0, 0}, sh, {:spending, in_ref, {:i, 0}}}]
+    scripts = %{sh => {:plutus_v2, cbor_script}}
+    redeemers = %{{0, 0} => {%{value: {:int, 0}}, {10_000_000, 100_000_000}}}
+
+    base_state = fn pv ->
+      %State{
+        utxo: %{in_ref => mk_out(script_addr, 5_000_000, %{datum: {:inline, %{value: {:int, 0}}}})},
+        pparams: base_pparams(%{protocol_version: pv, cost_models: %{v2: List.duplicate(1, 175)}})
+      }
+    end
+
+    tx_ttl_only = mk_signed_tx(%{inputs: [in_ref], validity_start: nil, ttl: 100})
+    tx_both_bounds = mk_signed_tx(%{inputs: [in_ref], validity_start: 10, ttl: 100})
+
+    assert {:ok, true} =
+             PlutusEval.evaluate_scripts(tx_ttl_only, base_state.({7, 0}), %{slot: 0}, purposes, scripts, %{}, redeemers)
+
+    assert {:ok, false} =
+             PlutusEval.evaluate_scripts(tx_both_bounds, base_state.({7, 0}), %{slot: 0}, purposes, scripts, %{}, redeemers)
+
+    assert {:ok, false} =
+             PlutusEval.evaluate_scripts(tx_ttl_only, base_state.({9, 0}), %{slot: 0}, purposes, scripts, %{}, redeemers)
+  end
 end
