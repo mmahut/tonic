@@ -1,6 +1,7 @@
 defmodule TonicNode.Forge.BlockBuilder do
   alias Cbor.Annotated
   alias Codec.Conway.Block
+  alias Codec.Dijkstra.Block, as: DijkstraBlock
   alias Consensus.SlotClock
   alias Ledger.Rules.Bbody
   alias Ledger.Rules.Ledger, as: LedgerRule
@@ -28,6 +29,9 @@ defmodule TonicNode.Forge.BlockBuilder do
     cip0203_payload = Map.get(params, :cip0203_payload, false)
     verify_bbody? = Map.get(params, :verify_bbody, true)
     deadline_ms = Map.get(params, :deadline_ms)
+    leios_cert = Map.get(params, :leios_cert)
+    eb_announcement = Map.get(params, :eb_announcement)
+    dijkstra? = Map.get(ledger_state, :era) == :dijkstra
 
     {block_no, prev_hash} =
       case tip do
@@ -49,30 +53,134 @@ defmodule TonicNode.Forge.BlockBuilder do
     max_body_size = min(pp.max_block_body_size, clock.max_body_size)
 
     selection =
-      select_txs(entries, %{
-        working_state: %{ledger_state | utxo: %{}},
-        initial_fetched: %{},
-        spent_utxos: MapSet.new(),
-        utxo_lookup: utxo_lookup,
-        ctx: ctx,
-        max_body_size: max_body_size,
-        max_ex_units: pp.max_block_ex_units,
-        max_ref_scripts_size: pp.max_ref_scripts_size_per_block,
-        deadline_ms: deadline_ms,
-        ex_units: %{mem: 0, steps: 0},
-        ref_scripts_size: 0,
-        bodies_bytes: 0,
-        wits_bytes: 0,
-        aux_bytes: 0,
-        aux_count: 0,
-        selected_count: 0,
-        selected: [],
-        dropped_tx_ids: []
-      })
+      if dijkstra? and leios_cert != nil do
+        %{
+          working_state: %{ledger_state | utxo: %{}},
+          initial_fetched: %{},
+          selected: [],
+          dropped_tx_ids: []
+        }
+      else
+        select_txs(entries, %{
+          working_state: %{ledger_state | utxo: %{}},
+          initial_fetched: %{},
+          spent_utxos: MapSet.new(),
+          utxo_lookup: utxo_lookup,
+          ctx: ctx,
+          dijkstra?: dijkstra?,
+          max_body_size: max_body_size,
+          max_ex_units: pp.max_block_ex_units,
+          max_ref_scripts_size: pp.max_ref_scripts_size_per_block,
+          deadline_ms: deadline_ms,
+          ex_units: %{mem: 0, steps: 0},
+          ref_scripts_size: 0,
+          bodies_bytes: 0,
+          wits_bytes: 0,
+          aux_bytes: 0,
+          aux_count: 0,
+          dijkstra_txs_bytes: 0,
+          dijkstra_overhead_bytes: 2 + if(leios_cert == nil, do: 1, else: 56),
+          selected_count: 0,
+          selected: [],
+          dropped_tx_ids: []
+        })
+      end
 
     selected = Enum.reverse(selection.selected)
     dropped_tx_ids = Enum.reverse(selection.dropped_tx_ids)
+    {pv_major, _pv_minor} = pp.protocol_version
 
+    with {:ok, pv_minor} <-
+           Cip0203.resolve_header_minor(
+             producer_id: producer_id,
+             cip0203_payload: cip0203_payload
+           ) do
+      abs_kes_period = SlotClock.slot_to_kes_period(clock, slot)
+
+      base_header_fields = %{
+        block_number: block_no,
+        slot: slot,
+        prev_hash: prev_hash,
+        issuer_vkey: creds.cold_vkey,
+        vrf_vkey: creds.vrf_vkey,
+        vrf_result: vrf_result,
+        operational_cert: Credentials.operational_cert(creds),
+        protocol_version: {pv_major, pv_minor}
+      }
+
+      build_res =
+        if dijkstra? do
+          build_dijkstra_wrapped(
+            selected,
+            leios_cert,
+            eb_announcement,
+            base_header_fields,
+            creds,
+            abs_kes_period,
+            deadline_ms
+          )
+        else
+          build_conway_wrapped(
+            selected,
+            base_header_fields,
+            creds,
+            abs_kes_period,
+            deadline_ms
+          )
+        end
+
+      effective_verify_bbody? = verify_bbody? and not (dijkstra? and leios_cert != nil)
+
+      with {:ok, built_wire, updated_creds} <- build_res,
+           :ok <-
+             self_verify(
+               built_wire.raw_wrapped,
+               raw_praos_state,
+               pool_distrs,
+               clock,
+               tip,
+               pp,
+               ledger_state,
+               selection.initial_fetched,
+               ctx,
+               effective_verify_bbody?
+             ) do
+        blocks_cur = Map.update(selection.working_state.blocks_cur, creds.pool_id, 1, &(&1 + 1))
+
+        prevalidated =
+          if dijkstra? and leios_cert != nil do
+            nil
+          else
+            %{
+              header_hash: built_wire.header_hash,
+              base_tip: tip,
+              base_epoch: ledger_state.epoch,
+              next_ledger: %{selection.working_state | blocks_cur: blocks_cur, utxo: %{}},
+              initial_fetched: selection.initial_fetched,
+              final_utxo: selection.working_state.utxo
+            }
+          end
+
+        {:ok,
+         %{
+           raw_wrapped: built_wire.raw_wrapped,
+           raw_header: built_wire.raw_header,
+           era_tag: built_wire.era_tag,
+           has_leios_cert: dijkstra? and leios_cert != nil,
+           header_hash: built_wire.header_hash,
+           slot: slot,
+           block_no: block_no,
+           tx_count: length(selected),
+           tx_ids: Enum.map(selected, & &1.tx_id),
+           dropped_tx_ids: dropped_tx_ids,
+           body_size: built_wire.body_size,
+           prevalidated: prevalidated
+         }, updated_creds}
+      end
+    end
+  end
+
+  defp build_conway_wrapped(selected, base_header_fields, creds, abs_kes_period, deadline_ms) do
     {bodies_raw, wits_raw, aux_raw, invalid_raw} = encode_body_parts(selected)
 
     body_size =
@@ -86,82 +194,97 @@ defmodule TonicNode.Forge.BlockBuilder do
           Crypto.blake2b_256(invalid_raw)
       )
 
-    {pv_major, _pv_minor} = pp.protocol_version
+    header_body =
+      Map.merge(base_header_fields, %{
+        block_body_size: body_size,
+        block_body_hash: body_hash
+      })
 
-    with {:ok, pv_minor} <-
-           Cip0203.resolve_header_minor(
-             producer_id: producer_id,
-             cip0203_payload: cip0203_payload
-           ),
-         header_body = %{
-           block_number: block_no,
-           slot: slot,
-           prev_hash: prev_hash,
-           issuer_vkey: creds.cold_vkey,
-           vrf_vkey: creds.vrf_vkey,
-           vrf_result: vrf_result,
-           block_body_size: body_size,
-           block_body_hash: body_hash,
-           operational_cert: Credentials.operational_cert(creds),
-           protocol_version: {pv_major, pv_minor}
-         },
-         header_body_raw = header_body |> Block.encode_header_body() |> Cbor.encode(),
-         :ok <- check_build_deadline(deadline_ms),
-         abs_kes_period = SlotClock.slot_to_kes_period(clock, slot),
+    header_body_raw = header_body |> Block.encode_header_body() |> Cbor.encode()
+
+    with :ok <- check_build_deadline(deadline_ms),
          {:ok, kes_sig, updated_creds} <-
-           Credentials.sign_header_body(creds, header_body_raw, abs_kes_period),
-         header_raw = Cbor.encode({:array, [{:raw, header_body_raw}, {:bytes, kes_sig}]}),
-         raw_wrapped =
-           Cbor.encode(
+           Credentials.sign_header_body(creds, header_body_raw, abs_kes_period) do
+      header_raw = Cbor.encode({:array, [{:raw, header_body_raw}, {:bytes, kes_sig}]})
+
+      raw_wrapped =
+        Cbor.encode(
+          {:array,
+           [
+             {:uint, 7},
              {:array,
               [
-                {:uint, 7},
-                {:array,
-                 [
-                   {:raw, header_raw},
-                   {:raw, bodies_raw},
-                   {:raw, wits_raw},
-                   {:raw, aux_raw},
-                   {:raw, invalid_raw}
-                 ]}
+                {:raw, header_raw},
+                {:raw, bodies_raw},
+                {:raw, wits_raw},
+                {:raw, aux_raw},
+                {:raw, invalid_raw}
               ]}
-           ),
-         :ok <-
-           self_verify(
-             raw_wrapped,
-             raw_praos_state,
-             pool_distrs,
-             clock,
-             tip,
-             pp,
-             ledger_state,
-             selection.initial_fetched,
-             ctx,
-             verify_bbody?
-           ),
-         header_hash = Crypto.blake2b_256(header_raw) do
-      blocks_cur = Map.update(selection.working_state.blocks_cur, creds.pool_id, 1, &(&1 + 1))
-
-      prevalidated = %{
-        header_hash: header_hash,
-        base_tip: tip,
-        base_epoch: ledger_state.epoch,
-        next_ledger: %{selection.working_state | blocks_cur: blocks_cur, utxo: %{}},
-        initial_fetched: selection.initial_fetched,
-        final_utxo: selection.working_state.utxo
-      }
+           ]}
+        )
 
       {:ok,
        %{
          raw_wrapped: raw_wrapped,
-         header_hash: header_hash,
-         slot: slot,
-         block_no: block_no,
-         tx_count: length(selected),
-         tx_ids: Enum.map(selected, & &1.tx_id),
-         dropped_tx_ids: dropped_tx_ids,
+         raw_header: header_raw,
+         era_tag: 7,
          body_size: body_size,
-         prevalidated: prevalidated
+         header_hash: Crypto.blake2b_256(header_raw)
+       }, updated_creds}
+    end
+  end
+
+  defp build_dijkstra_wrapped(
+         selected,
+         leios_cert,
+         eb_announcement,
+         base_header_fields,
+         creds,
+         abs_kes_period,
+         deadline_ms
+       ) do
+    encoded_txs =
+      Enum.map(selected, fn tx ->
+        aux_term = if tx.aux_raw == nil, do: {:simple, 22}, else: {:raw, tx.aux_raw}
+        {:array, [{:raw, tx.body_raw}, {:raw, tx.wits_raw}, aux_term, {:simple, 21}]}
+      end)
+
+    body_raw =
+      Cbor.encode(
+        {:array,
+         [
+           {:array, encoded_txs},
+           DijkstraBlock.encode_leios_cert(leios_cert),
+           {:simple, 22}
+         ]}
+      )
+
+    body_size = byte_size(body_raw)
+    body_hash = Crypto.blake2b_256(body_raw)
+
+    header_body =
+      Map.merge(base_header_fields, %{
+        block_body_size: body_size,
+        block_body_hash: body_hash,
+        has_leios_cert: leios_cert != nil,
+        eb_announcement: eb_announcement
+      })
+
+    header_body_raw = header_body |> DijkstraBlock.encode_header_body() |> Cbor.encode()
+
+    with :ok <- check_build_deadline(deadline_ms),
+         {:ok, kes_sig, updated_creds} <-
+           Credentials.sign_header_body(creds, header_body_raw, abs_kes_period) do
+      header_raw = Cbor.encode({:array, [{:raw, header_body_raw}, {:bytes, kes_sig}]})
+      raw_wrapped = Cbor.encode({:array, [{:uint, 8}, {:array, [{:raw, header_raw}, {:raw, body_raw}]}]})
+
+      {:ok,
+       %{
+         raw_wrapped: raw_wrapped,
+         raw_header: header_raw,
+         era_tag: 8,
+         body_size: body_size,
+         header_hash: Crypto.blake2b_256(header_body_raw <> kes_sig)
        }, updated_creds}
     end
   end
@@ -188,6 +311,7 @@ defmodule TonicNode.Forge.BlockBuilder do
           tx_ref_sz = tx_ref_scripts_size(tx, merged_utxo)
           spent = tx_spent_inputs(tx)
           aux_delta = aux_entry_bytes(aux_raw, acc.selected_count)
+          dijkstra_tx_bytes = 2 + byte_size(body_raw) + byte_size(wits_raw) + if(aux_raw == nil, do: 1, else: byte_size(aux_raw))
 
           next_acc = %{
             acc
@@ -203,6 +327,7 @@ defmodule TonicNode.Forge.BlockBuilder do
               wits_bytes: acc.wits_bytes + byte_size(wits_raw),
               aux_bytes: acc.aux_bytes + aux_delta,
               aux_count: acc.aux_count + if(aux_raw == nil, do: 0, else: 1),
+              dijkstra_txs_bytes: acc.dijkstra_txs_bytes + dijkstra_tx_bytes,
               selected_count: acc.selected_count + 1,
               selected: [
                 %{tx_id: tx.tx_id, body_raw: body_raw, wits_raw: wits_raw, aux_raw: aux_raw}
@@ -240,9 +365,10 @@ defmodule TonicNode.Forge.BlockBuilder do
       end
 
     with %{} = tx <- decoded_tx,
-         {:ok, %Annotated{term: {kind, [body_a, wits_a, valid_a, aux_a]}}}
+         {:ok, %Annotated{term: {kind, [body_a, wits_a, third_a, fourth_a]}}}
          when kind in [:array, :array_indef] <-
-           Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()) do
+           Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()),
+         {valid_a, aux_a} when valid_a != nil <- split_valid_and_aux(third_a, fourth_a) do
       if valid_a.term == {:simple, 21} do
         aux_raw = if aux_a.term == {:simple, 22}, do: nil, else: aux_a.raw
         {:ok, tx, body_a.raw, wits_a.raw, aux_raw}
@@ -253,6 +379,14 @@ defmodule TonicNode.Forge.BlockBuilder do
       _ -> false
     end
   end
+
+  defp split_valid_and_aux(%Annotated{term: {:simple, v}} = valid_a, aux_a) when v in [20, 21],
+    do: {valid_a, aux_a}
+
+  defp split_valid_and_aux(aux_a, %Annotated{term: {:simple, v}} = valid_a) when v in [20, 21],
+    do: {valid_a, aux_a}
+
+  defp split_valid_and_aux(_, _), do: {nil, nil}
 
   defp check_build_deadline(nil), do: :ok
 
@@ -321,6 +455,17 @@ defmodule TonicNode.Forge.BlockBuilder do
   defp fits_ref_scripts?(tx, merged_utxo, acc) do
     tx_ref = tx_ref_scripts_size(tx, merged_utxo)
     acc.ref_scripts_size + tx_ref <= acc.max_ref_scripts_size
+  end
+
+  defp fits_body_size?(body_raw, wits_raw, aux_raw, %{dijkstra?: true} = acc) do
+    next_count = acc.selected_count + 1
+
+    next_tx_bytes =
+      2 + byte_size(body_raw) + byte_size(wits_raw) +
+        if(aux_raw == nil, do: 1, else: byte_size(aux_raw))
+
+    cbor_container_hdr_bytes(next_count) + acc.dijkstra_txs_bytes + next_tx_bytes +
+      acc.dijkstra_overhead_bytes <= acc.max_body_size
   end
 
   defp fits_body_size?(body_raw, wits_raw, aux_raw, acc) do

@@ -1,27 +1,50 @@
 defmodule Ledger.TxDecoder do
   alias Cbor.Annotated
   alias Codec.Conway.{Address, Certificates, Transaction}
+  alias Codec.Dijkstra.Block, as: DijkstraBlock
   alias Ledger.Value
 
   @spec decode_tx(binary()) :: {:ok, map()} | {:error, term()}
   def decode_tx(raw) when is_binary(raw) do
-    with {:ok, %Annotated{term: {arr_kind, [body_a, wits_a, _valid_a, aux_a]}} = ann}
+    with {:ok, %Annotated{term: {arr_kind, [body_a, wits_a, third_a, fourth_a]}} = ann}
          when arr_kind in [:array, :array_indef] <-
-           Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
-         {:ok, tx} <- Transaction.decode_transaction(ann) do
-      aux_raw = if tx.auxiliary_data == nil, do: nil, else: aux_a.raw
+           Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+      cond do
+        third_a.term in [{:simple, 20}, {:simple, 21}] ->
+          with {:ok, tx} <- Transaction.decode_transaction(ann) do
+            aux_raw = if tx.auxiliary_data == nil, do: nil, else: fourth_a.raw
 
-      {:ok,
-       build_tx_from_parts(
-         tx.body,
-         body_a,
-         tx.witness_set,
-         wits_a,
-         tx.is_valid,
-         tx.auxiliary_data,
-         aux_raw,
-         raw
-       )}
+            {:ok,
+             build_tx_from_parts(
+               tx.body,
+               body_a,
+               tx.witness_set,
+               wits_a,
+               tx.is_valid,
+               tx.auxiliary_data,
+               aux_raw,
+               raw
+             )}
+          end
+
+        fourth_a.term in [{:simple, 20}, {:simple, 21}] ->
+          with {:ok, tx} <- DijkstraBlock.decode_tx(ann) do
+            {:ok,
+             build_tx_from_parts(
+               tx.body,
+               body_a,
+               tx.witness_set,
+               wits_a,
+               tx.is_valid,
+               tx.auxiliary_data,
+               tx.aux_raw,
+               raw
+             )}
+          end
+
+        true ->
+          {:error, :invalid_transaction}
+      end
     else
       {:error, reason} -> {:error, reason}
       _ -> {:error, :invalid_transaction}

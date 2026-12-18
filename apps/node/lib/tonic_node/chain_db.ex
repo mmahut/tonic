@@ -138,10 +138,22 @@ defmodule TonicNode.ChainDB do
     :exit, _ -> :not_found
   end
 
+  def get_leios_tx(db, tx_hash) do
+    GenServer.call(db, {:get_leios_tx, tx_hash}, 30_000)
+  catch
+    :exit, _ -> :not_found
+  end
+
   def get_leios_announcement(db, rb_hash) do
     GenServer.call(db, {:get_leios_announcement, rb_hash}, 30_000)
   catch
     :exit, _ -> :not_found
+  end
+
+  def leios_committee(db) do
+    GenServer.call(db, :leios_committee, 30_000)
+  catch
+    :exit, _ -> {:ok, nil, []}
   end
 
   @impl true
@@ -483,12 +495,24 @@ defmodule TonicNode.ChainDB do
     {:reply, LeiosStore.get_eb(state.leios_store, eb_hash), state}
   end
 
+  def handle_call({:get_leios_tx, _tx_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, :not_found, state}
+  end
+
+  def handle_call({:get_leios_tx, tx_hash}, _from, state) do
+    {:reply, LeiosStore.get_tx(state.leios_store, tx_hash), state}
+  end
+
   def handle_call({:get_leios_announcement, _rb_hash}, _from, %{leios_store: nil} = state) do
     {:reply, :not_found, state}
   end
 
   def handle_call({:get_leios_announcement, rb_hash}, _from, state) do
     {:reply, LeiosStore.get_announcement(state.leios_store, rb_hash), state}
+  end
+
+  def handle_call(:leios_committee, _from, state) do
+    {:reply, {:ok, state.leios_committee, state.leios_committee_seats}, state}
   end
 
   def handle_call({:get_utxo, tx_in}, _from, state) do
