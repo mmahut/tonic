@@ -83,7 +83,7 @@ defmodule Ledger.State do
       when is_map(shelley_genesis) and is_list(opts) do
     initial_epoch = Keyword.get(opts, :epoch, 0)
 
-    utxo =
+    shelley_utxo =
       shelley_genesis
       |> Map.get("initialFunds", %{})
       |> Enum.reduce(%{}, fn {addr_hex, coin}, acc ->
@@ -94,7 +94,8 @@ defmodule Ledger.State do
         Map.put(acc, tx_in, out)
       end)
 
-    build_shelley_base(shelley_genesis, initial_epoch, utxo, opts)
+    extra_utxo = Keyword.get(opts, :extra_utxo, %{})
+    build_shelley_base(shelley_genesis, initial_epoch, Map.merge(extra_utxo, shelley_utxo), opts)
   end
 
   defp build_shelley_base(shelley_genesis, epoch, utxo, opts) do
@@ -140,17 +141,25 @@ defmodule Ledger.State do
     pp =
       case initial_era do
         :alonzo ->
-          PParams.upgrade_to_alonzo(%{base_pp | protocol_version: {5, 0}}, alonzo_genesis)
+          {maj, min} = base_pp.protocol_version
+          pv = if maj < 5, do: {5, 0}, else: {maj, min}
+          PParams.upgrade_to_alonzo(%{base_pp | protocol_version: pv}, alonzo_genesis)
 
         :babbage ->
+          {maj, min} = base_pp.protocol_version
+          pv = if maj < 7, do: {7, 0}, else: {maj, min}
+
           base_pp
-          |> Map.put(:protocol_version, {7, 0})
+          |> Map.put(:protocol_version, pv)
           |> PParams.upgrade_to_alonzo(alonzo_genesis)
           |> PParams.upgrade_to_babbage()
 
         :conway ->
+          {maj, min} = base_pp.protocol_version
+          pv = if maj < 9, do: {9, 0}, else: {maj, min}
+
           base_pp
-          |> Map.put(:protocol_version, {9, 0})
+          |> Map.put(:protocol_version, pv)
           |> PParams.upgrade_to_alonzo(alonzo_genesis)
           |> PParams.upgrade_to_babbage()
           |> PParams.upgrade_to_conway(conway_genesis)

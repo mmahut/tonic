@@ -2,18 +2,25 @@ defmodule TonicNode.ChainDB do
   use GenServer
 
   alias Consensus.{ChainSelection, SlotClock}
+  alias Consensus.Byron.Pbft, as: ByronPbft
   alias Consensus.Praos.HeaderValidator
   alias Consensus.Praos.State, as: PraosState
+  alias Consensus.Tpraos.Overlay
+  alias Ledger.Byron.Rules, as: ByronRules
+  alias Ledger.Byron.Update, as: ByronUpdate
   alias Ledger.{EpochBoundary, MemPackTxOut, PParams, State, TxDecoder}
   alias Ledger.Rules.Bbody
   alias Network.Point
   alias Storage.{FileLock, Immutable, LedgerStore, Snapshot, Volatile}
-  alias TonicNode.{DevnetGenesis, Log, Metrics, SnapshotUtil, StoreAccess}
+  alias TonicNode.{DevnetGenesis, Log, Metrics, PublicGenesis, SnapshotUtil, StoreAccess}
 
   @extra_ledger_state "node:ledger_state"
   @extra_snapshots "node:snapshots"
   @extra_ledger_state_tip "node:ledger_state_tip"
   @extra_praos_state "node:praos_state"
+  @extra_byron_state "node:byron_state"
+  @extra_byron_pbft "node:byron_pbft"
+  @extra_genesis_bundle "node:genesis_bundle"
   @extra_pool_distrs "node:pool_distrs"
   @extra_era_bounds "node:era_bounds"
   @extra_snapshot_tip "node:snapshot_tip"
@@ -191,6 +198,9 @@ defmodule TonicNode.ChainDB do
                 imm_tip_entry: boot.imm_tip_entry,
                 imm_overlay: nil,
                 ledger_state: %{boot.ledger_state | utxo: %{}},
+                byron_state: Map.get(boot, :byron_state),
+                byron_pbft: Map.get(boot, :byron_pbft),
+                genesis_bundle: Map.get(boot, :genesis_bundle),
                 pool_distrs: prune_pool_distrs(boot.pool_distrs, boot.ledger_state.epoch),
                 volatile_ledgers: vol_ledgers,
                 tip_utxo_undo: nil,
@@ -282,6 +292,19 @@ defmodule TonicNode.ChainDB do
       StoreAccess.put_extra_batch(
         state.store,
         imm_entry_extra_puts(state.imm_tip_entry, true),
+        sync: true
+      )
+    end
+
+    if state.byron_state != nil do
+      StoreAccess.put_extra_batch(
+        state.store,
+        byron_checkpoint_puts(
+          state.ledger_state,
+          state.tip,
+          state.byron_state,
+          state.byron_pbft
+        ),
         sync: true
       )
     end
@@ -926,6 +949,9 @@ defmodule TonicNode.ChainDB do
         raw_ledger_state = attach_snapshots(:erlang.binary_to_term(ls_bin), store)
         ledger_state = sync_network_state_params(raw_ledger_state, config, clock, true)
         praos_state = :erlang.binary_to_term(ps_bin)
+        byron_state = get_optional_extra_term(store, @extra_byron_state)
+        byron_pbft = get_optional_extra_term(store, @extra_byron_pbft)
+        genesis_bundle = get_optional_extra_term(store, @extra_genesis_bundle)
 
         pool_distrs =
           case StoreAccess.get_extra(store, @extra_pool_distrs) do
@@ -1054,7 +1080,12 @@ defmodule TonicNode.ChainDB do
                   imm_tip_entry
                 end
 
-              {:ok, Map.put(rec2, :imm_tip_entry, final_imm_entry)}
+              {:ok,
+               rec2
+               |> Map.put(:imm_tip_entry, final_imm_entry)
+               |> Map.put_new(:byron_state, byron_state)
+               |> Map.put_new(:byron_pbft, byron_pbft)
+               |> Map.put_new(:genesis_bundle, genesis_bundle)}
             end
           end
         end
@@ -1083,6 +1114,9 @@ defmodule TonicNode.ChainDB do
          imm_tip_entry
        ) do
     cond do
+      Map.get(ledger_state, :era) == :byron and ckpt_tip == store_tip ->
+        {:ok, ckpt_tip, ledger_state, unwrap_ckpt_praos(ckpt_ps_decoded) || tip_ps, pool_distrs}
+
       ckpt_ps_decoded != nil and ckpt_praos_matches_tip?(ckpt_ps_decoded, ckpt_tip) ->
         {:ok, ckpt_tip, ledger_state, unwrap_ckpt_praos(ckpt_ps_decoded), pool_distrs}
 
@@ -1525,10 +1559,10 @@ defmodule TonicNode.ChainDB do
           chain_tmp = ChainSelection.new(clock, cur_tip, cur_ps)
 
           {:ok, chain2} =
-            validate_and_step_chain(chain_tmp, hdr, %{}, st2.pparams, pds1, false, [])
+            validate_and_step_chain(chain_tmp, hdr, %{}, st2, pds1, false, [])
 
           fetched = fetch_needed_utxos(store, bbody.txs)
-          ctx = build_block_ctx(dw.slot, cur_tip, st2.epoch, config.network_id, era_history)
+          ctx = build_block_ctx(dw.slot, cur_tip, st2, clock, config.network_id, era_history)
 
           case Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx) do
             {:ok, next_ls} ->
@@ -1722,7 +1756,23 @@ defmodule TonicNode.ChainDB do
         Keyword.get(opts, :allow_empty_origin, false) == true
 
     if config.network in [:mainnet, :preprod, :preview] and not has_initial_opt? do
-      {:error, {:snapshot_required_for_public_network, config.network}}
+      if is_binary(config.config_path) or is_binary(config.genesis_dir) do
+        with {:ok, gen} <- PublicGenesis.load(config) do
+          gen_opts =
+            opts
+            |> Keyword.put(:initial_ledger_state, gen.ledger_state)
+            |> Keyword.put(:initial_praos_state, gen.praos_state)
+            |> Keyword.put(:initial_pool_distrs, gen.pool_distrs)
+            |> Keyword.put(:initial_utxos, gen.utxos)
+            |> Keyword.put(:initial_byron_state, gen.byron_state)
+            |> Keyword.put(:initial_byron_pbft, gen.byron_pbft)
+            |> Keyword.put(:initial_genesis_bundle, gen.genesis_bundle)
+
+          do_bootstrap_from_opts_or_origin(store, config, gen_opts)
+        end
+      else
+        {:error, {:snapshot_required_for_public_network, config.network}}
+      end
     else
       do_bootstrap_from_opts_or_origin(store, config, opts)
     end
@@ -1731,6 +1781,9 @@ defmodule TonicNode.ChainDB do
   defp do_bootstrap_from_opts_or_origin(store, config, opts) do
     init_tip = Keyword.get(opts, :initial_tip, :origin)
     init_utxos = Keyword.get(opts, :initial_utxos, %{})
+    init_byron_state = Keyword.get(opts, :initial_byron_state)
+    init_byron_pbft = Keyword.get(opts, :initial_byron_pbft)
+    init_genesis_bundle = Keyword.get(opts, :initial_genesis_bundle)
 
     init_ls =
       Keyword.get_lazy(opts, :initial_ledger_state, fn ->
@@ -1758,6 +1811,9 @@ defmodule TonicNode.ChainDB do
       pool_distrs: pool_distrs
     }
 
+    extra_genesis_puts =
+      byron_extra_puts(init_byron_state, init_byron_pbft, init_genesis_bundle)
+
     with :ok <-
            LedgerStore.begin_import(store)
            |> check_storage_write(:begin_import, store.path),
@@ -1780,7 +1836,8 @@ defmodule TonicNode.ChainDB do
            account: %{treasury: init_ls.treasury, reserves: init_ls.reserves},
            extra_puts:
              checkpoint_extra_puts(clean_ls, init_tip, init_ps, pool_distrs, true) ++
-               [{@extra_snapshot_tip, :erlang.term_to_binary(init_tip)} | imm_entry_extra_puts(imm_entry)]
+               [{@extra_snapshot_tip, :erlang.term_to_binary(init_tip)}] ++
+               extra_genesis_puts ++ imm_entry_extra_puts(imm_entry)
          },
          :ok <-
            LedgerStore.commit_import(store, commit_meta)
@@ -1794,6 +1851,9 @@ defmodule TonicNode.ChainDB do
          ledger_state: clean_ls,
          praos_state: init_ps,
          pool_distrs: pool_distrs,
+         byron_state: init_byron_state,
+         byron_pbft: init_byron_pbft,
+         genesis_bundle: init_genesis_bundle,
          imm_tip_entry: imm_entry
        }}
     end
@@ -1866,7 +1926,7 @@ defmodule TonicNode.ChainDB do
 
                 decoded_hdr ->
                   {_hot, seq_no, _c0, _sig} = decoded_hdr.body.operational_cert
-                  {vrf_out, _proof} = decoded_hdr.body.vrf_result
+                  vrf_out = extract_vrf_output(decoded_hdr.body)
 
                   %{
                     slot: info.slot,
@@ -1874,7 +1934,8 @@ defmodule TonicNode.ChainDB do
                     hash: info.hash,
                     issuer_vkey: decoded_hdr.body.issuer_vkey,
                     ocert_seq_no: seq_no,
-                    vrf_output: vrf_out
+                    vrf_output: vrf_out,
+                    consensus_era: Map.get(decoded_hdr, :consensus_era, :praos)
                   }
               end
 
@@ -1925,59 +1986,69 @@ defmodule TonicNode.ChainDB do
       if point_known?(state, decoded_wrap.slot, hash) do
         {:ok, :duplicate, state}
       else
-        with {:ok, consensus_hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
-             {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped) do
-          vol_meta = %{
-            slot: decoded_wrap.slot,
-            block_no: decoded_wrap.block_no,
-            hash: hash,
-            prev_hash: decoded_wrap.prev_hash || <<0::256>>,
-            bytes: raw_wrapped
-          }
+        if decoded_wrap.era_tag in [0, 1] do
+          apply_byron_block(raw_wrapped, decoded_wrap, validate_hdr?, opts, state)
+        else
+          with {:ok, prepared_state} <- maybe_byron_handoff(decoded_wrap.slot, state),
+               {:ok, consensus_hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
+               {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped) do
+            vol_meta = %{
+              slot: decoded_wrap.slot,
+              block_no: decoded_wrap.block_no,
+              hash: hash,
+              prev_hash: decoded_wrap.prev_hash || <<0::256>>,
+              bytes: raw_wrapped
+            }
 
-          expected_prev = if state.tip == :origin, do: nil, else: state.tip.hash
+            expected_prev = if prepared_state.tip == :origin, do: nil, else: prepared_state.tip.hash
 
-          cond do
-            decoded_wrap.prev_hash == expected_prev ->
-              forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
+            cond do
+              decoded_wrap.prev_hash == expected_prev ->
+                forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
 
-              with {:ok, :adopted, next_state} <-
-                     apply_forward_block(
-                       decoded_wrap,
-                       consensus_hdr,
-                       body_parts,
-                       bbody_decoded,
-                       forward_opts,
-                       state
-                     ),
-                   {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
-                {:ok, :adopted, final_state}
-              end
-
-            true ->
-              with :ok <-
-                     check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
-                   :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
-                   :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
-                   :ok <-
-                     prevalidate_non_extending_header(
-                       validate_hdr?,
-                       consensus_hdr,
-                       decoded_wrap,
-                       opts,
-                       state
-                     ),
-                   {:ok, vol2, _info} <-
-                     Volatile.put_block(state.vol, vol_meta)
-                     |> check_storage_write(:volatile_put_block, state.vol.dir) do
-                state_with_vol = %{state | vol: vol2}
-
-                if in_volatile_or_history?(state_with_vol, decoded_wrap.prev_hash) do
-                  try_ranked_fork_leaves(hash, opts, state_with_vol)
-                else
-                  {:ok, :stored_non_extending, state_with_vol}
+                with {:ok, :adopted, next_state} <-
+                       apply_forward_block(
+                         decoded_wrap,
+                         consensus_hdr,
+                         body_parts,
+                         bbody_decoded,
+                         forward_opts,
+                         prepared_state
+                       ),
+                     {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+                  {:ok, :adopted, final_state}
                 end
-              end
+
+              true ->
+                with :ok <-
+                       check_forward_slot_bound(
+                         validate_hdr?,
+                         prepared_state.clock,
+                         decoded_wrap.slot,
+                         opts
+                       ),
+                     :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
+                     :ok <- check_volatile_capacity(prepared_state, decoded_wrap.prev_hash),
+                     :ok <-
+                       prevalidate_non_extending_header(
+                         validate_hdr?,
+                         consensus_hdr,
+                         decoded_wrap,
+                         opts,
+                         prepared_state
+                       ),
+                     {:ok, vol2, _info} <-
+                       Volatile.put_block(prepared_state.vol, vol_meta)
+                       |> check_storage_write(:volatile_put_block, prepared_state.vol.dir) do
+                  state_with_vol = %{prepared_state | vol: vol2}
+
+                  if in_volatile_or_history?(state_with_vol, decoded_wrap.prev_hash) do
+                    try_ranked_fork_leaves(hash, opts, state_with_vol)
+                  else
+                    {:ok, :stored_non_extending, state_with_vol}
+                  end
+                end
+            end
           end
         end
       end
@@ -1985,6 +2056,228 @@ defmodule TonicNode.ChainDB do
   rescue
     e ->
       {:error, {:unexpected_block_error, Exception.message(e)}}
+  end
+
+  defp apply_byron_block(_raw_wrapped, _decoded_wrap, _validate_hdr?, _opts, %{byron_state: nil}) do
+    {:error, :unexpected_byron_block}
+  end
+
+  defp apply_byron_block(raw_wrapped, decoded_wrap, validate_hdr?, opts, state) do
+    expected_prev =
+      if state.tip == :origin, do: state.byron_pbft.last_hash, else: state.tip.hash
+
+    vol_prev = if state.tip == :origin, do: <<0::256>>, else: decoded_wrap.prev_hash || <<0::256>>
+
+    vol_meta = %{
+      slot: decoded_wrap.slot,
+      block_no: decoded_wrap.block_no,
+      hash: decoded_wrap.hash,
+      prev_hash: vol_prev,
+      bytes: raw_wrapped
+    }
+
+    if decoded_wrap.prev_hash == expected_prev do
+      with {:ok, byron_blk} <-
+             Codec.Byron.decode_wrapped_block(raw_wrapped,
+               epoch_slots: state.byron_state.epoch_slots
+             ),
+           {:ok, next_pbft} <-
+             (if validate_hdr? do
+                ByronPbft.validate_block(byron_blk, state.byron_pbft)
+              else
+                {:ok, state.byron_pbft}
+              end),
+           {:ok, next_bs} <- ByronRules.apply_block(byron_blk, state.byron_state),
+           {:ok, vol2} <- maybe_put_volatile(state.vol, vol_meta) do
+        new_tip = %{
+          slot: decoded_wrap.slot,
+          block_no: decoded_wrap.block_no,
+          hash: decoded_wrap.hash
+        }
+
+        next_ls = %{state.ledger_state | epoch: next_bs.epoch}
+        epoch_changed? = next_ls.epoch != state.ledger_state.epoch
+
+        checkpoint? =
+          epoch_changed? or Keyword.get(opts, :checkpoint, false) or
+            state.blocks_since_ckpt + 1 >= state.checkpoint_interval
+
+        extra_puts =
+          if checkpoint? do
+            byron_checkpoint_puts(next_ls, new_tip, next_bs, next_pbft)
+          else
+            []
+          end
+
+        next_entry = %{tip: new_tip, praos_state: state.chain.praos_state}
+
+        next_history =
+          Enum.take([next_entry | state.chain.history], state.chain.clock.security_param + 1)
+
+        next_hashes = MapSet.new(next_history, &tip_map_key(&1.tip))
+        chain2 = %{state.chain | tip: new_tip, history: next_history, history_hashes: next_hashes}
+
+        all_vol_ledgers =
+          Map.put(state.volatile_ledgers, new_tip.hash, %{
+            tip: new_tip,
+            ledger_state: next_ls,
+            praos_state: chain2.praos_state,
+            pool_distrs: state.pool_distrs
+          })
+
+        promote_mode = Keyword.get(opts, :promote_immutable, true)
+        imm_persist = imm_persist_opts(state)
+
+        with :ok <-
+               LedgerStore.apply_block(
+                 state.store,
+                 new_tip,
+                 %{
+                   utxo_deletes: [],
+                   utxo_inserts: [],
+                   extra_puts: extra_puts,
+                   epoch: next_ls.epoch
+                 },
+                 sync: Keyword.get(opts, :sync, checkpoint?)
+               )
+               |> check_storage_write(:apply_block, state.store.path),
+             {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} <-
+               (if promote_mode == true do
+                  maybe_promote_immutable(
+                    vol2,
+                    state.imm,
+                    state.imm_by_slot,
+                    state.imm_by_hash,
+                    new_tip.hash,
+                    state.snapshot_tip,
+                    state.config.k,
+                    state.store,
+                    all_vol_ledgers,
+                    state.imm_tip_entry,
+                    state.clock,
+                    state.era_history,
+                    state.config,
+                    imm_persist,
+                    new_tip,
+                    state.imm_overlay
+                  )
+                else
+                  {:ok, vol2, state.imm, state.imm_tip_entry, state.imm_blocks_since_persist,
+                   state.imm_persisted_epoch, state.imm_overlay}
+                end) do
+          pruned_vol_ledgers = Map.take(all_vol_ledgers, MapSet.to_list(chain2.history_hashes))
+          tx_count = length(Map.get(byron_blk, :txs, []))
+
+          next_state = %{
+            state
+            | vol: vol3,
+              imm: imm2,
+              chain: chain2,
+              tip: new_tip,
+              imm_tip_entry: next_imm_tip_entry,
+              imm_overlay: next_imm_overlay,
+              imm_blocks_since_persist: next_imm_since,
+              imm_persisted_epoch: next_imm_ep,
+              ledger_state: next_ls,
+              byron_state: next_bs,
+              byron_pbft: next_pbft,
+              volatile_ledgers: pruned_vol_ledgers,
+              forge_ctx_cache: %{},
+              blocks_since_ckpt: if(checkpoint?, do: 0, else: state.blocks_since_ckpt + 1)
+          }
+
+          Metrics.inc_counter(state.metrics, :tonic_blocks_applied_total, 1)
+          Metrics.inc_counter(state.metrics, :tonic_txs_applied_total, tx_count)
+          update_tip_metrics(next_state)
+          broadcast_chain_update(next_state)
+          if promote_mode == :async, do: send(self(), :promote_immutable)
+          {:ok, :adopted, next_state}
+        end
+      end
+    else
+      with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+           {:ok, vol2, _info} <-
+             Volatile.put_block(state.vol, vol_meta)
+             |> check_storage_write(:volatile_put_block, state.vol.dir) do
+        {:ok, :stored_non_extending, %{state | vol: vol2}}
+      end
+    end
+  end
+
+  defp maybe_byron_handoff(_slot, %{byron_state: nil} = state), do: {:ok, state}
+
+  defp maybe_byron_handoff(slot, %{byron_state: bs, genesis_bundle: bundle} = state)
+       when is_map(bundle) do
+    slot_epoch = SlotClock.slot_to_epoch(state.clock, slot)
+    byron_ep = ByronUpdate.apply_epoch_boundary(bs, slot_epoch)
+
+    with {:ok, handoff_ls} <-
+           State.from_byron_handoff(byron_ep, bundle.shelley_json,
+             alonzo_genesis: bundle.alonzo_json,
+             conway_genesis: bundle.conway_json
+           ) do
+      utxo_entries =
+        Enum.map(handoff_ls.utxo, fn {tx_in, out} ->
+          norm_out = ensure_address_raw(out)
+          {StoreAccess.encode_tx_in_key(tx_in), MemPackTxOut.encode(norm_out)}
+        end)
+
+      clean_ls = %{handoff_ls | utxo: %{}}
+      init_nonce = {:nonce, Crypto.blake2b_256(bundle.shelley_raw)}
+
+      init_ps = %PraosState{
+        last_slot: :origin,
+        ocert_counters: %{},
+        evolving_nonce: init_nonce,
+        candidate_nonce: init_nonce,
+        epoch_nonce: init_nonce,
+        previous_epoch_nonce: :neutral,
+        lab_nonce: :neutral,
+        last_epoch_block_nonce: :neutral
+      }
+
+      pds = SnapshotUtil.pool_distrs_from_ledger_state(clean_ls)
+
+      with :ok <-
+             (if utxo_entries != [] do
+                LedgerStore.bulk_put_utxos(state.store, utxo_entries, sync: true)
+                |> check_storage_write(:bulk_put_utxos, state.store.path)
+              else
+                :ok
+              end),
+           :ok <-
+             StoreAccess.put_extra_batch(
+               state.store,
+               checkpoint_extra_puts(clean_ls, state.tip, init_ps, pds, true) ++
+                 [
+                   {@extra_byron_state, :erlang.term_to_binary(nil)},
+                   {@extra_byron_pbft, :erlang.term_to_binary(nil)}
+                 ],
+               sync: true
+             )
+             |> check_storage_write(:put_extra_batch, state.store.path) do
+        chain2 = %{state.chain | praos_state: init_ps}
+
+        vol_ledgers =
+          Map.put(state.volatile_ledgers, tip_map_key(state.tip), %{
+            tip: state.tip,
+            ledger_state: clean_ls,
+            praos_state: init_ps,
+            pool_distrs: pds
+          })
+
+        {:ok,
+         %{
+           state
+           | chain: chain2,
+             ledger_state: clean_ls,
+             pool_distrs: pds,
+             byron_state: nil,
+             byron_pbft: nil,
+             volatile_ledgers: vol_ledgers
+         }}
+      end
+    end
   end
 
   defp check_volatile_capacity(state, prev_hash) do
@@ -2039,10 +2332,13 @@ defmodule TonicNode.ChainDB do
           now_ms: now_ms,
           expected_prev: parent_tip,
           ledger_view: ledger_view_from_pp(ls_for_slot.pparams),
-          max_major_pv: state.clock.max_major_pv
+          max_major_pv: state.clock.max_major_pv,
+          gen_delegs: ls_for_slot.gen_delegs,
+          d: ls_for_slot.pparams.d,
+          extra_entropy: ls_for_slot.pparams.extra_entropy
         ]
 
-        case HeaderValidator.validate_header(consensus_hdr, parent_ps, pd_for_slot, val_opts) do
+        case validate_header_for_era(consensus_hdr, parent_ps, pd_for_slot, val_opts) do
           {:ok, _next_ps, _hash} -> :ok
           {:error, _} = err -> err
         end
@@ -2062,10 +2358,13 @@ defmodule TonicNode.ChainDB do
             now_ms: now_ms,
             expected_prev: hist_entry.tip,
             ledger_view: ledger_view_from_pp(ls_for_slot.pparams),
-            max_major_pv: state.clock.max_major_pv
+            max_major_pv: state.clock.max_major_pv,
+            gen_delegs: ls_for_slot.gen_delegs,
+            d: ls_for_slot.pparams.d,
+            extra_entropy: ls_for_slot.pparams.extra_entropy
           ]
 
-          case HeaderValidator.validate_header(
+          case validate_header_for_era(
                  consensus_hdr,
                  hist_entry.praos_state,
                  state.pool_distrs,
@@ -2239,12 +2538,13 @@ defmodule TonicNode.ChainDB do
     with {:ok, raw_wrapped, _} <- Volatile.get_block(vol, info.hash),
          {:ok, hdr, _} <- Consensus.decode_block_header(raw_wrapped) do
       {_hot_vk, seq_no, _c0, _sig} = hdr.body.operational_cert
-      {vrf_output, _proof} = hdr.body.vrf_result
+      vrf_output = extract_vrf_output(hdr.body)
 
       Map.merge(base, %{
         issuer_vkey: hdr.body.issuer_vkey,
         ocert_seq_no: seq_no,
-        vrf_output: vrf_output
+        vrf_output: vrf_output,
+        consensus_era: Map.get(hdr, :consensus_era, :praos)
       })
     else
       _ -> base
@@ -2291,7 +2591,7 @@ defmodule TonicNode.ChainDB do
              state.chain,
              consensus_hdr,
              body_parts,
-             st2.pparams,
+             st2,
              pool_distrs1,
              validate_hdr?,
              opts
@@ -2418,7 +2718,14 @@ defmodule TonicNode.ChainDB do
         fetched_utxos = fetch_needed_utxos(state.store, bbody_decoded.txs)
 
         ctx =
-          build_block_ctx(slot, state.tip, st2.epoch, state.config.network_id, state.era_history)
+          build_block_ctx(
+            slot,
+            state.tip,
+            st2,
+            state.clock,
+            state.config.network_id,
+            state.era_history
+          )
 
         with {:ok, next_ledger} <-
                Bbody.apply_block(bbody_decoded, %{st2 | utxo: fetched_utxos}, ctx) do
@@ -2486,7 +2793,10 @@ defmodule TonicNode.ChainDB do
               clock: state.clock,
               now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
               ledger_view: ledger_view_from_pp(fork_ls.pparams),
-              max_major_pv: state.clock.max_major_pv
+              max_major_pv: state.clock.max_major_pv,
+              gen_delegs: fork_ls.gen_delegs,
+              d: fork_ls.pparams.d,
+              extra_entropy: fork_ls.pparams.extra_entropy
             ]
 
             case ChainSelection.switch_fork(
@@ -3090,11 +3400,12 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp validate_and_step_chain(chain, hdr, _body_parts, _pp, _pds, false, _opts) do
+  defp validate_and_step_chain(chain, hdr, _body_parts, st_or_pp, _pds, false, _opts) do
+    pp = if match?(%State{}, st_or_pp), do: st_or_pp.pparams, else: st_or_pp
     {_hot, seq_no, _c0, _sig} = hdr.body.operational_cert
-    {vrf_out, _proof} = hdr.body.vrf_result
+    vrf_out = extract_vrf_output(hdr.body)
     hash = Consensus.header_hash(hdr)
-    next_ps = step_praos_state(chain.praos_state, hdr, chain.clock)
+    next_ps = step_praos_state(chain.praos_state, hdr, chain.clock, pp.extra_entropy)
 
     new_tip = %{
       slot: hdr.body.slot,
@@ -3102,7 +3413,8 @@ defmodule TonicNode.ChainDB do
       hash: hash,
       issuer_vkey: hdr.body.issuer_vkey,
       ocert_seq_no: seq_no,
-      vrf_output: vrf_out
+      vrf_output: vrf_out,
+      consensus_era: Map.get(hdr, :consensus_era, :praos)
     }
 
     next_history =
@@ -3116,6 +3428,26 @@ defmodule TonicNode.ChainDB do
 
     {:ok,
      %{chain | tip: new_tip, praos_state: next_ps, history: next_history, history_hashes: hashes}}
+  end
+
+  defp validate_and_step_chain(chain, hdr, body_parts, %State{} = st, pool_distrs, true, opts) do
+    pp = st.pparams
+
+    val_opts = [
+      clock: chain.clock,
+      now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
+      ledger_view: ledger_view_from_pp(pp),
+      max_major_pv: chain.clock.max_major_pv,
+      gen_delegs: st.gen_delegs,
+      d: pp.d,
+      extra_entropy: pp.extra_entropy
+    ]
+
+    with :ok <- Consensus.validate_block_body(hdr, body_parts),
+         {:ok, next_chain, _hash} <-
+           ChainSelection.apply_header(chain, hdr, pool_distrs, val_opts) do
+      {:ok, next_chain}
+    end
   end
 
   defp validate_and_step_chain(chain, hdr, body_parts, pp, pool_distrs, true, opts) do
@@ -4632,6 +4964,32 @@ defmodule TonicNode.ChainDB do
     }
   end
 
+  defp build_block_ctx(slot, tip, %State{} = st, clock, network_id, era_history) do
+    forecast_slot = if tip == :origin, do: slot, else: tip.slot
+    pv_major = PParams.major_version(st.pparams)
+
+    base = %{
+      slot: slot,
+      forecast_slot: forecast_slot,
+      epoch: st.epoch,
+      network_id: network_id,
+      era_history: era_history
+    }
+
+    if pv_major < 9 do
+      ep_first = SlotClock.epoch_first_slot(clock, st.epoch)
+      {f_num, f_den} = clock.active_slot_coeff
+
+      Map.merge(base, %{
+        is_overlay: Overlay.is_overlay_slot?(ep_first, st.pparams.d, slot),
+        next_epoch_first_slot: SlotClock.epoch_first_slot(clock, st.epoch + 1),
+        stability_window: div(2 * clock.security_param * f_den, f_num)
+      })
+    else
+      base
+    end
+  end
+
   defp build_block_ctx(slot, tip, epoch, network_id, era_history) do
     forecast_slot = if tip == :origin, do: slot, else: tip.slot
 
@@ -4994,13 +5352,66 @@ defmodule TonicNode.ChainDB do
   defp praos_matches_tip?(%PraosState{last_slot: {:at, slot}}, %{slot: slot}), do: true
   defp praos_matches_tip?(_ps, _tip), do: false
 
-  defp step_praos_state(praos_state, hdr, clock) do
+  defp validate_header_for_era(hdr, ps, pool_distrs, opts) do
+    if Map.get(hdr, :consensus_era) == :tpraos do
+      Consensus.validate_tpraos_header(hdr, ps, pool_distrs, opts)
+    else
+      HeaderValidator.validate_header(hdr, ps, pool_distrs, opts)
+    end
+  end
+
+  defp step_praos_state(praos_state, hdr, clock, extra_entropy \\ :neutral) do
     body = hdr.body
     {_hot, seq_no, _c0, _sig} = body.operational_cert
-    {vrf_out, _proof} = body.vrf_result
     pool_id = Crypto.blake2b_224(body.issuer_vkey)
-    ticked = PraosState.tick(praos_state, body.slot, clock)
-    PraosState.update(ticked, body.slot, pool_id, seq_no, vrf_out, body.prev_hash, clock)
+    ticked = PraosState.tick(praos_state, body.slot, clock, extra_entropy)
+
+    case body do
+      %{nonce_vrf: {nonce_out, _proof}} ->
+        PraosState.update_tpraos(
+          ticked,
+          body.slot,
+          pool_id,
+          seq_no,
+          nonce_out,
+          body.prev_hash,
+          clock
+        )
+
+      %{vrf_result: {vrf_out, _proof}} ->
+        PraosState.update(ticked, body.slot, pool_id, seq_no, vrf_out, body.prev_hash, clock)
+    end
+  end
+
+  defp extract_vrf_output(%{vrf_result: {out, _proof}}), do: out
+  defp extract_vrf_output(%{leader_vrf: {out, _proof}}), do: out
+
+  defp get_optional_extra_term(store, key) do
+    case StoreAccess.get_extra(store, key) do
+      {:ok, bin} -> :erlang.binary_to_term(bin)
+      _ -> nil
+    end
+  end
+
+  defp byron_extra_puts(nil, nil, nil), do: []
+
+  defp byron_extra_puts(bs, pbft, bundle) do
+    [
+      {@extra_byron_state, :erlang.term_to_binary(bs)},
+      {@extra_byron_pbft, :erlang.term_to_binary(pbft)},
+      {@extra_genesis_bundle, :erlang.term_to_binary(bundle)}
+    ]
+  end
+
+  defp byron_checkpoint_puts(ls, tip, bs, pbft) do
+    stripped_ls = %{ls | utxo: %{}, snapshots: %{}}
+
+    [
+      {@extra_ledger_state, :erlang.term_to_binary(stripped_ls)},
+      {@extra_ledger_state_tip, :erlang.term_to_binary(tip)},
+      {@extra_byron_state, :erlang.term_to_binary(bs)},
+      {@extra_byron_pbft, :erlang.term_to_binary(pbft)}
+    ]
   end
 
   defp maybe_prepend_epoch_puts(puts, false, _snaps, _pds), do: puts
@@ -5028,6 +5439,9 @@ defmodule TonicNode.ChainDB do
       max_lovelace_supply: Map.get(genesis, :max_lovelace_supply, 45_000_000_000_000_000)
     }
   end
+
+  defp sync_network_state_params(%State{era: :byron} = ls, _config, _clock, _recompute_rupd?),
+    do: ls
 
   defp sync_network_state_params(%State{} = ls, config, clock, recompute_rupd?) do
     params = network_state_params(config, clock)

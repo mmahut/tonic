@@ -1,6 +1,7 @@
 defmodule Consensus.ChainSelection do
   alias Consensus.Praos.{HeaderValidator, State, Vrf}
   alias Consensus.SlotClock
+  alias Consensus.Tpraos.HeaderValidator, as: TpraosHeaderValidator
 
   @enforce_keys [:clock, :tip, :praos_state, :history, :history_hashes]
   defstruct [:clock, :tip, :praos_state, :history, :history_hashes]
@@ -71,7 +72,7 @@ defmodule Consensus.ChainSelection do
       |> Keyword.put(:expected_prev, expected_prev(chain.tip))
 
     with {:ok, next_state, hash} <-
-           HeaderValidator.validate_header(header, chain.praos_state, pool_distr_source, val_opts) do
+           validate_header_for_era(header, chain.praos_state, pool_distr_source, val_opts) do
       new_tip = tip_from_header(header, hash)
       {:ok, push_tip(chain, new_tip, next_state), hash}
     end
@@ -160,12 +161,16 @@ defmodule Consensus.ChainSelection do
   end
 
   defp vrf_tiebreak?(
-         %{slot: ours_slot, vrf_output: <<ours_vrf::binary-size(64)>>},
-         %{slot: cand_slot, vrf_output: <<cand_vrf::binary-size(64)>>},
+         %{slot: ours_slot, vrf_output: <<ours_vrf::binary-size(64)>>} = ours,
+         %{slot: cand_slot, vrf_output: <<cand_vrf::binary-size(64)>>} = cand,
          clock
        ) do
-    cand_leader = Vrf.leader_hash(cand_vrf)
-    ours_leader = Vrf.leader_hash(ours_vrf)
+    {cand_leader, ours_leader} =
+      if Map.get(cand, :consensus_era) == :tpraos or Map.get(ours, :consensus_era) == :tpraos do
+        {cand_vrf, ours_vrf}
+      else
+        {Vrf.leader_hash(cand_vrf), Vrf.leader_hash(ours_vrf)}
+      end
 
     case SlotClock.vrf_tiebreaker_slots(clock, ours_slot) do
       :unrestricted ->
@@ -231,7 +236,7 @@ defmodule Consensus.ChainSelection do
     Enum.reduce_while(headers, {:ok, [], base_entry}, fn header, {:ok, acc, prev_entry} ->
       val_opts = Keyword.put(opts, :expected_prev, expected_prev(prev_entry.tip))
 
-      case HeaderValidator.validate_header(
+      case validate_header_for_era(
              header,
              prev_entry.praos_state,
              pool_distr_source,
@@ -251,10 +256,23 @@ defmodule Consensus.ChainSelection do
     end
   end
 
+  defp validate_header_for_era(header, praos_state, pool_distr_source, opts) do
+    if Map.get(header, :consensus_era) == :tpraos do
+      TpraosHeaderValidator.validate_header(header, praos_state, pool_distr_source, opts)
+    else
+      HeaderValidator.validate_header(header, praos_state, pool_distr_source, opts)
+    end
+  end
+
   defp tip_from_header(header, hash) do
     body = header.body
     {_hot_vk, seq_no, _c0, _sig} = body.operational_cert
-    {vrf_output, _proof} = body.vrf_result
+
+    vrf_output =
+      case body do
+        %{vrf_result: {out, _proof}} -> out
+        %{leader_vrf: {out, _proof}} -> out
+      end
 
     %{
       slot: body.slot,
@@ -262,7 +280,8 @@ defmodule Consensus.ChainSelection do
       hash: hash,
       issuer_vkey: body.issuer_vkey,
       ocert_seq_no: seq_no,
-      vrf_output: vrf_output
+      vrf_output: vrf_output,
+      consensus_era: Map.get(header, :consensus_era, :praos)
     }
   end
 
