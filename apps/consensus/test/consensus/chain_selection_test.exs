@@ -134,6 +134,47 @@ defmodule Consensus.ChainSelectionTest do
     assert hash2 != f3_hash
   end
 
+  test "equal-length Praos tiebreaker compares Vrf.leader_hash rather than raw 64-byte output" do
+    clock = SlotClock.preprod()
+
+    candidates =
+      for i <- 1..100 do
+        v = Crypto.blake2b_512(<<"vrf", i::32>>)
+        {v, Vrf.leader_hash(v)}
+      end
+
+    {ours_vrf, cand_vrf} =
+      Enum.find_value(candidates, fn {v1, h1} ->
+        Enum.find_value(candidates, fn {v2, h2} ->
+          if v1 < v2 and h1 > h2, do: {v1, v2}, else: nil
+        end)
+      end)
+
+    assert Vrf.leader_hash(cand_vrf) < Vrf.leader_hash(ours_vrf)
+    refute cand_vrf < ours_vrf
+
+    ours = %{
+      slot: 140_100_005,
+      block_no: 100,
+      hash: :binary.copy(<<0x01>>, 32),
+      issuer_vkey: :binary.copy(<<0xAA>>, 32),
+      ocert_seq_no: 0,
+      vrf_output: ours_vrf
+    }
+
+    cand = %{
+      slot: 140_100_005,
+      block_no: 100,
+      hash: :binary.copy(<<0x02>>, 32),
+      issuer_vkey: :binary.copy(<<0xBB>>, 32),
+      ocert_seq_no: 0,
+      vrf_output: cand_vrf
+    }
+
+    assert ChainSelection.prefer_candidate?(ours, cand, clock)
+    refute ChainSelection.prefer_candidate?(cand, ours, clock)
+  end
+
   defp make_keys(seed_byte) do
     cold_seed = :binary.copy(<<seed_byte>>, 32)
     {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)

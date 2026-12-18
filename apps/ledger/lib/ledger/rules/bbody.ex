@@ -81,8 +81,7 @@ defmodule Ledger.Rules.Bbody do
     hb = decoded_block.header.body
     pp = state.pparams
 
-    with :ok <- check_header_prot_ver(hb, pp, state.network_id),
-         :ok <- check_body_size(decoded_block, hb, pp),
+    with :ok <- check_body_size(decoded_block, hb, pp),
          :ok <- check_body_hash(decoded_block, hb),
          :ok <- check_block_ex_units(decoded_block.txs, pp),
          {:ok, next_state, total_ref_size} <-
@@ -93,18 +92,6 @@ defmodule Ledger.Rules.Bbody do
       {:ok, %{next_state | blocks_cur: blocks_cur}}
     end
   end
-
-  defp check_header_prot_ver(hb, %PParams{protocol_version: {cur_major, _}}, 1) do
-    {hb_major, _} = hb.protocol_version
-
-    if hb_major > cur_major + 1 do
-      {:error, {:header_prot_ver_too_high, hb_major, cur_major + 1}}
-    else
-      :ok
-    end
-  end
-
-  defp check_header_prot_ver(_hb, _pp, _network_id), do: :ok
 
   defp check_body_size(block, hb, %PParams{max_block_body_size: max_size}) do
     cond do
