@@ -322,8 +322,7 @@ defmodule TonicNode.DevnetGenesis do
       Map.new(raw_pools, fn {pool_hex, pjson} ->
         pool_id = decode_hex!(pool_hex)
         vrf = decode_hex!(Map.fetch!(pjson, "vrf"))
-        reward_kh = get_in(pjson, ["accountAddress", "credential", "keyHash"]) |> decode_hex!()
-        reward_cred = {0, reward_kh}
+        reward_cred = parse_pool_reward_cred(pjson, pool_id)
         owners = pjson |> Map.get("owners", []) |> Enum.map(&decode_hex!/1) |> MapSet.new()
 
         {pool_id,
@@ -865,5 +864,18 @@ defmodule TonicNode.DevnetGenesis do
 
   defp decode_hex!(hex) when is_binary(hex) do
     Base.decode16!(String.trim(hex), case: :mixed)
+  end
+
+  defp parse_pool_reward_cred(pjson, pool_id) do
+    acct = Map.get(pjson, "rewardAccount") || Map.get(pjson, "accountAddress") || %{}
+    cred = Map.get(acct, "credential") || %{}
+
+    cond do
+      is_binary(Map.get(cred, "keyHash")) -> {0, decode_hex!(Map.get(cred, "keyHash"))}
+      is_binary(Map.get(cred, "key hash")) -> {0, decode_hex!(Map.get(cred, "key hash"))}
+      is_binary(Map.get(cred, "scriptHash")) -> {1, decode_hex!(Map.get(cred, "scriptHash"))}
+      is_binary(Map.get(cred, "script hash")) -> {1, decode_hex!(Map.get(cred, "script hash"))}
+      true -> {0, pool_id}
+    end
   end
 end

@@ -449,6 +449,35 @@ defmodule TonicNode.Forge.DevnetGenesisTest do
              DevnetGenesis.load(tmp, config_json: %{"TestConwayHardForkAtEpoch" => 0})
 
     assert gen_hf.ledger_state.pparams.protocol_version == {9, 0}
+
+    pid_hex = Base.encode16(:binary.copy(<<0x11>>, 28), case: :lower)
+    vrf_hex = Base.encode16(:binary.copy(<<0x22>>, 32), case: :lower)
+    rkh_hex = Base.encode16(:binary.copy(<<0x33>>, 28), case: :lower)
+
+    std_staking =
+      early_pv
+      |> Map.put("staking", %{
+        "pools" => %{
+          pid_hex => %{
+            "vrf" => vrf_hex,
+            "pledge" => 0,
+            "cost" => 0,
+            "margin" => 0,
+            "owners" => [],
+            "rewardAccount" => %{"credential" => %{"key hash" => rkh_hex}, "network" => "Testnet"}
+          }
+        },
+        "stake" => %{}
+      })
+
+    File.write!(shelley_path, JSON.encode!(std_staking))
+
+    assert {:ok, gen_std} =
+             DevnetGenesis.load(tmp, config_json: %{"TestConwayHardForkAtEpoch" => 0})
+
+    assert gen_std.ledger_state.pools[Base.decode16!(pid_hex, case: :lower)].reward_cred ==
+             {0, Base.decode16!(rkh_hex, case: :lower)}
+
     File.rm(conway_path)
   end
 
