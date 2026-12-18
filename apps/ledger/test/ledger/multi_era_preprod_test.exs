@@ -319,4 +319,28 @@ defmodule Ledger.MultiEraPreprodTest do
       assert final_ps.last_slot == {:at, 1_533_596}
     end
   end
+
+  test "ScriptIntegrity uses 0x80 empty redeemers before Conway and 0xA0 in Conway" do
+    datums = <<0x81, 0xD8, 0x79, 0x80>>
+    expected_pre_conway = Base.decode16!("2f50ea2546f8ce020ca45bfcf2abeb02ff18af2283466f888ae489184b3d2d39", case: :lower)
+    expected_conway = Base.decode16!("244926529564c04ffdea89005076a6b6aac5e4a2f38182cd48bfbc734b3be296", case: :lower)
+
+    assert {:ok, ^expected_pre_conway} =
+             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{protocol_version: {6, 0}})
+
+    assert {:ok, ^expected_pre_conway} =
+             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{protocol_version: {7, 0}})
+
+    assert {:ok, ^expected_conway} =
+             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{protocol_version: {9, 0}})
+
+    assert {:ok, ^expected_conway} =
+             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{protocol_version: {10, 0}})
+
+    assert {:ok, ^expected_pre_conway} =
+             Ledger.ScriptIntegrity.compute(<<0x80>>, datums, [], %Ledger.PParams{protocol_version: {9, 0}})
+
+    assert {:ok, ^expected_conway} =
+             Ledger.ScriptIntegrity.compute(<<0xA0>>, datums, [], %Ledger.PParams{protocol_version: {7, 0}})
+  end
 end

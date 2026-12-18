@@ -3,7 +3,7 @@ defmodule Ledger.ScriptIntegrity do
 
   @spec compute(binary() | nil, binary() | nil, [atom()], PParams.t()) ::
           {:ok, <<_::256>> | nil} | {:error, {:missing_cost_model, atom()}}
-  def compute(redeemers_raw, datums_raw, used_langs, %PParams{cost_models: cost_models}) do
+  def compute(redeemers_raw, datums_raw, used_langs, %PParams{cost_models: cost_models} = pp) do
     langs = used_langs |> Enum.uniq()
     has_redeemers = is_binary(redeemers_raw) and redeemers_raw != <<>> and redeemers_raw != <<0xA0>> and redeemers_raw != <<0x80>>
     has_datums = is_binary(datums_raw) and datums_raw != <<>>
@@ -12,7 +12,8 @@ defmodule Ledger.ScriptIntegrity do
       {:ok, nil}
     else
       with {:ok, lang_views_raw} <- encode_lang_views(langs, cost_models) do
-        r_bytes = if is_binary(redeemers_raw) and redeemers_raw != <<>>, do: redeemers_raw, else: <<0xA0>>
+        empty_redeemers = if PParams.major_version(pp) >= 9, do: <<0xA0>>, else: <<0x80>>
+        r_bytes = if is_binary(redeemers_raw) and redeemers_raw != <<>>, do: redeemers_raw, else: empty_redeemers
         d_bytes = if has_datums, do: datums_raw, else: <<>>
         {:ok, Crypto.blake2b_256(r_bytes <> d_bytes <> lang_views_raw)}
       end
