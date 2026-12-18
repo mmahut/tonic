@@ -32,7 +32,10 @@ defmodule TonicNode.Metrics do
     :tonic_peer_disconnects_total,
     :tonic_blocks_rejected_total,
     :tonic_mempool_rejected_total,
-    :tonic_txsub_dropped_total
+    :tonic_txsub_dropped_total,
+    :tonic_peer_sharing_requests_total,
+    :tonic_peer_sharing_peers_shared_total,
+    :tonic_peer_sharing_peers_discovered_total
   ]
 
   @latency_buckets [1, 2, 5, 10, 20, 50, 100, 250, 1_000]

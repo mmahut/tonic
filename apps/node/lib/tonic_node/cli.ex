@@ -58,7 +58,8 @@ defmodule TonicNode.CLI do
             allow_mainnet_forging: :boolean,
             shadow_forge: :boolean,
             print_leader_schedule: :boolean,
-            genesis_dir: :string
+            genesis_dir: :string,
+            peer_sharing: :boolean
           ]
         )
 
@@ -92,6 +93,7 @@ defmodule TonicNode.CLI do
             |> maybe_put(:shadow_forge, opts[:shadow_forge])
             |> maybe_put(:print_leader_schedule, opts[:print_leader_schedule])
             |> maybe_put(:genesis_dir, opts[:genesis_dir])
+            |> maybe_put(:peer_sharing, opts[:peer_sharing])
             |> Keyword.put(:validate_headers, not Keyword.get(opts, :no_validate_headers, false))
 
           case TonicNode.start_link(node_opts) do
@@ -306,6 +308,7 @@ defmodule TonicNode.CLI do
       --shelley-operational-certificate <path>
       --producer-id <int>
       --cip0203-payload / --no-cip0203-payload
+      --peer-sharing / --no-peer-sharing
       --allow-mainnet-forging
       --allow-preview-forging
       --print-leader-schedule

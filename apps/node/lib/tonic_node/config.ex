@@ -36,7 +36,8 @@ defmodule TonicNode.Config do
     :header_minor_version,
     :allow_preview_forging,
     :allow_mainnet_forging,
-    :shadow_forge
+    :shadow_forge,
+    :peer_sharing
   ]
 
   @type t :: %__MODULE__{}
@@ -109,6 +110,17 @@ defmodule TonicNode.Config do
         genesis_config = build_genesis_config(clock, network_id, shelley_json)
         era_history = build_era_history(clock)
 
+        peer_sharing =
+          if shadow_forge or forging? do
+            false
+          else
+            if Keyword.has_key?(opts, :peer_sharing) do
+              Keyword.get(opts, :peer_sharing) == true
+            else
+              Map.get(cfg_json, "PeerSharing", false) in [true, 1, "PeerSharingEnabled"]
+            end
+          end
+
         {:ok,
          %__MODULE__{
            network: network,
@@ -137,7 +149,8 @@ defmodule TonicNode.Config do
            header_minor_version: header_minor_version,
            allow_preview_forging: allow_preview_forging,
            allow_mainnet_forging: allow_mainnet_forging,
-           shadow_forge: shadow_forge
+           shadow_forge: shadow_forge,
+           peer_sharing: peer_sharing
          }}
       end
     end

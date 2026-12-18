@@ -56,6 +56,7 @@ defmodule TonicNode.Supervisor do
     chain_db_name = {:via, Registry, {TonicNode.Registry, {node_id, :chain_db}}}
     soak_recorder_name = {:via, Registry, {TonicNode.Registry, {node_id, :soak_recorder}}}
     mempool_name = {:via, Registry, {TonicNode.Registry, {node_id, :mempool}}}
+    sync_manager_name = {:via, Registry, {TonicNode.Registry, {node_id, :sync_manager}}}
 
     metrics_child =
       {Metrics,
@@ -179,9 +180,13 @@ defmodule TonicNode.Supervisor do
             :batch_size,
             :initiator_only,
             :watchdog_interval_ms,
-            :stall_threshold_ms
+            :stall_threshold_ms,
+            :allow_private_peers,
+            :on_peers_shared,
+            :on_peers_discovered
           ])
           |> Keyword.merge(
+            name: sync_manager_name,
             config: config,
             chain_db: chain_db_name,
             mempool: mempool_name,
@@ -210,6 +215,13 @@ defmodule TonicNode.Supervisor do
              network_magic: config.network_magic,
              initiator_only: false,
              loopback_only: config.shadow_forge == true,
+             peer_sharing: if(config.peer_sharing and not config.shadow_forge, do: 1, else: 0),
+             peer_sharing_provider:
+               if(sync_children != [], do: {SyncManager, sync_manager_name}, else: nil),
+             on_peers_shared: fn count ->
+               Metrics.inc_counter(metrics_name, :tonic_peer_sharing_requests_total, 1)
+               Metrics.inc_counter(metrics_name, :tonic_peer_sharing_peers_shared_total, count)
+             end,
              chain_provider: {ChainDB, chain_db_name},
              mempool_provider: {Mempool, mempool_name},
              on_headers_served: fn _mode, n ->

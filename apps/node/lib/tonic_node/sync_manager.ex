@@ -13,6 +13,8 @@ defmodule TonicNode.SyncManager do
   @max_invalid_hashes 1_024
   @default_max_orphan_batches 8
   @max_pending_per_peer 512
+  @max_discovered_peers 256
+  @default_share_request_amount 10
 
   def start_link(opts) do
     {gen_opts, mgr_opts} = Keyword.split(opts, [:name])
@@ -20,6 +22,18 @@ defmodule TonicNode.SyncManager do
   end
 
   def peer_pids(manager), do: GenServer.call(manager, :peer_pids)
+
+  def share_peers(manager, amount, opts \\ []) do
+    GenServer.call(manager, {:share_peers, amount, opts})
+  catch
+    :exit, _ -> []
+  end
+
+  def discovered_peers(manager), do: GenServer.call(manager, :discovered_peers)
+
+  def request_peers(manager, peer_pid, amount, timeout \\ 65_000) do
+    GenServer.call(manager, {:request_peers, peer_pid, amount, timeout}, timeout + 5_000)
+  end
 
   @impl true
   def init(opts) do
@@ -68,8 +82,13 @@ defmodule TonicNode.SyncManager do
       shadow_forge: shadow_forge,
       on_headers_served: Keyword.get(opts, :on_headers_served),
       on_blocks_served: Keyword.get(opts, :on_blocks_served),
+      on_peers_shared: Keyword.get(opts, :on_peers_shared),
+      on_peers_discovered: Keyword.get(opts, :on_peers_discovered),
+      allow_private_peers: Keyword.get(opts, :allow_private_peers, false) == true,
       points_fn: points_fn,
       peers: %{},
+      connected_peer_addrs: %{},
+      discovered_peers: MapSet.new(),
       pending_by_peer: %{},
       pending_counts: %{},
       fetch_inflight: MapSet.new(),
@@ -124,6 +143,41 @@ defmodule TonicNode.SyncManager do
   @impl true
   def handle_call(:peer_pids, _from, state) do
     {:reply, Map.keys(state.peers), state}
+  end
+
+  def handle_call({:share_peers, amount, opts}, _from, state) do
+    remote_ip = Keyword.get(opts, :remote_ip)
+    limit = max(0, min(amount, 230))
+
+    candidates =
+      (Map.values(state.connected_peer_addrs) ++ MapSet.to_list(state.discovered_peers))
+      |> Enum.uniq()
+      |> Enum.filter(&shareable_peer?(&1, remote_ip, state))
+      |> Enum.take_random(limit)
+      |> Enum.map(fn {ip, port} -> %{ip: ip, port: port} end)
+
+    {:reply, candidates, state}
+  end
+
+  def handle_call(:discovered_peers, _from, state) do
+    {:reply, MapSet.to_list(state.discovered_peers), state}
+  end
+
+  def handle_call({:request_peers, peer_pid, amount, timeout}, from, state) do
+    mgr = self()
+
+    Task.start(fn ->
+      result = Peer.share_request(peer_pid, amount, timeout)
+
+      case result do
+        {:ok, peers} -> send(mgr, {:peer_sharing_discovered, peer_pid, peers})
+        _ -> :ok
+      end
+
+      GenServer.reply(from, result)
+    end)
+
+    {:noreply, state}
   end
 
   @impl true
@@ -191,13 +245,74 @@ defmodule TonicNode.SyncManager do
     {:noreply, next}
   end
 
-  def handle_info({:network_peer, _peer_pid, {:connected, info}}, state) do
+  def handle_info({:network_peer, peer_pid, {:connected, info}}, state) do
     Log.info("sync_manager", "peer_connected", %{
       version: info.version,
       tip_block_no: info.tip.block_no
     })
 
-    {:noreply, state}
+    next =
+      case Map.get(state.peers, peer_pid) do
+        %{host: host, port: port} ->
+          case resolve_peer_addr(host, port) do
+            {:ok, addr} ->
+              %{state | connected_peer_addrs: Map.put(state.connected_peer_addrs, peer_pid, addr)}
+
+            :error ->
+              state
+          end
+
+        _ ->
+          state
+      end
+
+    if peer_sharing_enabled?(next) and Map.get(info, :peer_sharing_enabled, false) do
+      mgr = self()
+
+      Task.start(fn ->
+        case Peer.share_request(peer_pid, @default_share_request_amount, 15_000) do
+          {:ok, peers} -> send(mgr, {:peer_sharing_discovered, peer_pid, peers})
+          _ -> :ok
+        end
+      end)
+    end
+
+    {:noreply, next}
+  end
+
+  def handle_info({:peer_sharing_discovered, _peer_pid, peers}, state) when is_list(peers) do
+    {discovered, added} =
+      Enum.reduce(peers, {state.discovered_peers, 0}, fn
+        %{ip: ip, port: port}, {set, count} when is_tuple(ip) and is_integer(port) ->
+          entry = {ip, port}
+
+          cond do
+            MapSet.member?(set, entry) ->
+              {set, count}
+
+            MapSet.size(set) >= @max_discovered_peers ->
+              {set, count}
+
+            not shareable_peer?(entry, nil, state) ->
+              {set, count}
+
+            true ->
+              {MapSet.put(set, entry), count + 1}
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    if added > 0 do
+      Metrics.inc_counter(state.metrics, :tonic_peer_sharing_peers_discovered_total, added)
+
+      if is_function(state.on_peers_discovered, 1) do
+        state.on_peers_discovered.(added)
+      end
+    end
+
+    {:noreply, %{state | discovered_peers: discovered}}
   end
 
   def handle_info({:network_peer, _peer_pid, {:disconnected, reason}}, state) do
@@ -321,6 +436,7 @@ defmodule TonicNode.SyncManager do
         next = %{
           state
           | peers: rest_peers,
+            connected_peer_addrs: Map.delete(state.connected_peer_addrs, pid),
             pending_by_peer: Map.delete(state.pending_by_peer, pid),
             pending_counts: Map.delete(state.pending_counts, pid),
             fetch_inflight: MapSet.delete(state.fetch_inflight, pid),
@@ -360,10 +476,19 @@ defmodule TonicNode.SyncManager do
       fetch_blocks: false,
       initiator_only: state.initiator_only,
       shadow_forge: state.shadow_forge,
-      peer_sharing: 0,
+      peer_sharing: if(peer_sharing_enabled?(state), do: 1, else: 0),
+      peer_sharing_provider: {__MODULE__, self()},
       chain_provider: {ChainDB, state.chain_db},
       on_headers_served: state.on_headers_served,
       on_blocks_served: state.on_blocks_served,
+      on_peers_shared: fn count ->
+        Metrics.inc_counter(state.metrics, :tonic_peer_sharing_requests_total, 1)
+        Metrics.inc_counter(state.metrics, :tonic_peer_sharing_peers_shared_total, count)
+
+        if is_function(state.on_peers_shared, 1) do
+          state.on_peers_shared.(count)
+        end
+      end,
       mempool_provider: if(state.mempool, do: {Mempool, state.mempool}, else: nil),
       subscriber: self()
     ]
@@ -768,6 +893,89 @@ defmodule TonicNode.SyncManager do
     ChainDB.sync_mempool(chain_db)
   catch
     :exit, _ -> :ok
+  end
+
+  defp peer_sharing_enabled?(state) do
+    Map.get(state.config, :peer_sharing, false) == true and not state.shadow_forge
+  end
+
+  defp resolve_peer_addr(host, port) when is_integer(port) and port > 0 and port <= 65535 do
+    cond do
+      is_tuple(host) and tuple_size(host) in [4, 8] ->
+        {:ok, {host, port}}
+
+      is_binary(host) ->
+        charlist = String.to_charlist(host)
+
+        case :inet.parse_address(charlist) do
+          {:ok, ip} ->
+            {:ok, {ip, port}}
+
+          {:error, _} ->
+            case :inet.getaddr(charlist, :inet) do
+              {:ok, ip} ->
+                {:ok, {ip, port}}
+
+              {:error, _} ->
+                case :inet.getaddr(charlist, :inet6) do
+                  {:ok, ip} -> {:ok, {ip, port}}
+                  {:error, _} -> :error
+                end
+            end
+        end
+
+      true ->
+        :error
+    end
+  end
+
+  defp resolve_peer_addr(_host, _port), do: :error
+
+  defp shareable_peer?({ip, port}, remote_ip, state)
+       when is_integer(port) and port > 0 and port <= 65535 do
+    valid_remote? = remote_ip == nil or ip != remote_ip
+    not_unspecified? = ip != {0, 0, 0, 0} and ip != {0, 0, 0, 0, 0, 0, 0, 0}
+
+    allowed_addr? =
+      state.allow_private_peers or Map.get(state.config, :network) == :devnet or public_ip?(ip)
+
+    valid_remote? and not_unspecified? and allowed_addr?
+  end
+
+  defp shareable_peer?(_, _remote_ip, _state), do: false
+
+  defp public_ip?({a, b, _c, _d}) do
+    cond do
+      a == 0 -> false
+      a == 10 -> false
+      a == 100 and b in 64..127 -> false
+      a == 127 -> false
+      a == 169 and b == 254 -> false
+      a == 172 and b in 16..31 -> false
+      a == 192 and b == 168 -> false
+      a >= 224 -> false
+      true -> true
+    end
+  end
+
+  defp public_ip?({0, 0, 0, 0, 0, 0, 0, 0}), do: false
+  defp public_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: false
+
+  defp public_ip?({0, 0, 0, 0, 0, 0xFFFF, hi, lo}) do
+    a = Bitwise.bsr(hi, 8)
+    b = Bitwise.band(hi, 0xFF)
+    c = Bitwise.bsr(lo, 8)
+    d = Bitwise.band(lo, 0xFF)
+    public_ip?({a, b, c, d})
+  end
+
+  defp public_ip?({w1, _w2, _w3, _w4, _w5, _w6, _w7, _w8}) do
+    cond do
+      Bitwise.band(w1, 0xFE00) == 0xFC00 -> false
+      Bitwise.band(w1, 0xFFC0) == 0xFE80 -> false
+      Bitwise.band(w1, 0xFF00) == 0xFF00 -> false
+      true -> true
+    end
   end
 
   defp extract_block_hash(blk) when is_binary(blk) do
