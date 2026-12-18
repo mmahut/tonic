@@ -55,6 +55,7 @@ defmodule TonicNode.CLI do
             producer_id: :integer,
             cip0203_payload: :boolean,
             allow_preview_forging: :boolean,
+            allow_musashi_forging: :boolean,
             allow_mainnet_forging: :boolean,
             shadow_forge: :boolean,
             print_leader_schedule: :boolean,
@@ -88,6 +89,7 @@ defmodule TonicNode.CLI do
             |> maybe_put(:producer_id, opts[:producer_id])
             |> maybe_put(:cip0203_payload, opts[:cip0203_payload])
             |> maybe_put(:allow_preview_forging, opts[:allow_preview_forging])
+            |> maybe_put(:allow_musashi_forging, opts[:allow_musashi_forging])
             |> maybe_put(:allow_mainnet_forging, opts[:allow_mainnet_forging])
             |> maybe_put(:shadow_forge, opts[:shadow_forge])
             |> maybe_put(:print_leader_schedule, opts[:print_leader_schedule])
@@ -142,6 +144,7 @@ defmodule TonicNode.CLI do
             producer_id: :integer,
             cip0203_payload: :boolean,
             allow_preview_forging: :boolean,
+            allow_musashi_forging: :boolean,
             allow_mainnet_forging: :boolean,
             shadow_forge: :boolean,
             genesis_dir: :string,
@@ -168,6 +171,7 @@ defmodule TonicNode.CLI do
           |> maybe_put(:producer_id, opts[:producer_id])
           |> maybe_put(:cip0203_payload, opts[:cip0203_payload])
           |> maybe_put(:allow_preview_forging, opts[:allow_preview_forging])
+          |> maybe_put(:allow_musashi_forging, opts[:allow_musashi_forging])
           |> maybe_put(:allow_mainnet_forging, opts[:allow_mainnet_forging])
           |> maybe_put(:shadow_forge, opts[:shadow_forge])
           |> maybe_put(:genesis_dir, opts[:genesis_dir])
@@ -292,7 +296,7 @@ defmodule TonicNode.CLI do
     Usage: tonic run [options]
 
     Common options:
-      --network <mainnet|preview|preprod|sanchonet|devnet>
+      --network <mainnet|preview|preprod|sanchonet|musashi|devnet>
       --config <path>
       --topology <path>
       --database-path <dir>
@@ -308,6 +312,7 @@ defmodule TonicNode.CLI do
       --cip0203-payload / --no-cip0203-payload
       --allow-mainnet-forging
       --allow-preview-forging
+      --allow-musashi-forging
       --print-leader-schedule
       --soak-report <path>
     """)
@@ -318,7 +323,7 @@ defmodule TonicNode.CLI do
     Usage: tonic leader-schedule [options]
 
     Common options:
-      --network <mainnet|preview|preprod|sanchonet|devnet>
+      --network <mainnet|preview|preprod|sanchonet|musashi|devnet>
       --config <path>
       --topology <path>
       --database-path <dir>
@@ -329,6 +334,7 @@ defmodule TonicNode.CLI do
       --producer-id <int>
       --allow-mainnet-forging
       --allow-preview-forging
+      --allow-musashi-forging
       --epoch <int>
       --json
     """)
@@ -380,6 +386,7 @@ defmodule TonicNode.CLI do
   defp parse_network("preprod", _on_error), do: :preprod
   defp parse_network("preview", _on_error), do: :preview
   defp parse_network("sanchonet", _on_error), do: :sanchonet
+  defp parse_network("musashi", _on_error), do: :musashi
   defp parse_network("mainnet", _on_error), do: :mainnet
   defp parse_network("devnet", _on_error), do: :devnet
   defp parse_network(other, on_error), do: on_error.("Unknown network #{inspect(other)}")

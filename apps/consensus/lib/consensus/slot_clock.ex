@@ -404,6 +404,75 @@ defmodule Consensus.SlotClock do
     }
   end
 
+  @spec musashi() :: t()
+  def musashi do
+    empty_era = fn idx, name ->
+      %{
+        index: idx,
+        name: name,
+        start_epoch: 0,
+        start_slot: 0,
+        start_time_ms: 0,
+        end_epoch: 0,
+        end_slot: 0,
+        end_time_ms: 0,
+        epoch_size: 21_600,
+        slot_length_ms: 1_000,
+        randomness_stabilisation_window: 8_640,
+        vrf_tiebreaker_slots: :unrestricted
+      }
+    end
+
+    %__MODULE__{
+      network_magic: 164,
+      system_start_ms: 1_796_256_000_000,
+      security_param: 108,
+      active_slot_coeff: {1, 20},
+      slots_per_kes_period: 129_600,
+      max_kes_evolutions: 62,
+      max_major_pv: 12,
+      max_header_size: 1_100,
+      max_body_size: 90_112,
+      clock_skew_ms: 2_000,
+      eras: [
+        empty_era.(0, :byron),
+        empty_era.(1, :shelley),
+        empty_era.(2, :allegra),
+        empty_era.(3, :mary),
+        empty_era.(4, :alonzo),
+        empty_era.(5, :babbage),
+        %{
+          index: 6,
+          name: :conway,
+          start_epoch: 0,
+          start_slot: 0,
+          start_time_ms: 0,
+          end_epoch: 9,
+          end_slot: 194_400,
+          end_time_ms: 194_400_000,
+          epoch_size: 21_600,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 8_640,
+          vrf_tiebreaker_slots: 5
+        },
+        %{
+          index: 7,
+          name: :dijkstra,
+          start_epoch: 9,
+          start_slot: 194_400,
+          start_time_ms: 194_400_000,
+          end_epoch: nil,
+          end_slot: nil,
+          end_time_ms: nil,
+          epoch_size: 21_600,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 8_640,
+          vrf_tiebreaker_slots: 5
+        }
+      ]
+    }
+  end
+
   @spec devnet(keyword()) :: t()
   def devnet(opts \\ []) do
     network_magic = Keyword.get(opts, :network_magic, 42)

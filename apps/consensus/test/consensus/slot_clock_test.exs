@@ -103,4 +103,23 @@ defmodule Consensus.SlotClockTest do
     assert SlotClock.slot_to_unix_ms(clock, 4_492_800) == 1_596_059_091_000
     assert SlotClock.slot_to_unix_ms(clock, 133_660_800) == 1_725_227_091_000
   end
+
+  test "musashi HardFork era transitions match live Dijkstra testnet bounds" do
+    clock = SlotClock.musashi()
+
+    assert clock.network_magic == 164
+    assert clock.max_major_pv == 12
+    assert SlotClock.era_for_slot(clock, 0).name == :conway
+    assert SlotClock.era_for_slot(clock, 194_399).name == :conway
+    assert SlotClock.era_for_slot(clock, 194_400).name == :dijkstra
+    assert SlotClock.slot_to_epoch(clock, 194_399) == 8
+    assert SlotClock.slot_to_epoch(clock, 194_400) == 9
+    assert SlotClock.slot_to_epoch(clock, 1_084_318) == 50
+    assert SlotClock.epoch_first_slot(clock, 50) == 1_080_000
+
+    for slot <- [0, 194_399, 194_400, 1_084_318] do
+      ms = SlotClock.slot_to_unix_ms(clock, slot)
+      assert {:ok, ^slot} = SlotClock.unix_ms_to_slot(clock, ms)
+    end
+  end
 end

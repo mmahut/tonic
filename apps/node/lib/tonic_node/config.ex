@@ -5,9 +5,10 @@ defmodule TonicNode.Config do
 
   @preprod_rupd_offset 172_800
   @preview_rupd_offset 34_560
+  @musashi_rupd_offset 8_640
   @mainnet_rupd_offset 172_800
   @allowed_devnet_forge_magics [42]
-  @public_network_magics [1, 2, 4, 764_824_073]
+  @public_network_magics [1, 2, 4, 164, 764_824_073]
 
   defstruct [
     :network,
@@ -17,6 +18,8 @@ defmodule TonicNode.Config do
     :era_history,
     :rupd_offset,
     :genesis_config,
+    :dijkstra_genesis,
+    :leios_params,
     :data_dir,
     :socket_path,
     :listen_host,
@@ -35,6 +38,7 @@ defmodule TonicNode.Config do
     :cip0203_payload,
     :header_minor_version,
     :allow_preview_forging,
+    :allow_musashi_forging,
     :allow_mainnet_forging,
     :shadow_forge
   ]
@@ -50,6 +54,7 @@ defmodule TonicNode.Config do
     producer_id = Keyword.get(opts, :producer_id, 0)
     cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
     allow_preview_forging = Keyword.get(opts, :allow_preview_forging, false) == true
+    allow_musashi_forging = Keyword.get(opts, :allow_musashi_forging, false) == true
     allow_mainnet_forging = Keyword.get(opts, :allow_mainnet_forging, false) == true
     shadow_forge = Keyword.get(opts, :shadow_forge, false) == true
     forging? = forge != nil or Keyword.has_key?(opts, :credentials)
@@ -59,7 +64,8 @@ defmodule TonicNode.Config do
       Keyword.get(opts, :listen_host) ||
         if(shadow_forge or forging?, do: {127, 0, 0, 1}, else: {0, 0, 0, 0})
 
-    with {:ok, cfg_json, shelley_json} <- maybe_load_config_json(config_path, genesis_dir),
+    with {:ok, cfg_json, shelley_json, dijkstra_json} <-
+           maybe_load_config_json(config_path, genesis_dir),
          {:ok, peers} <- load_peers(topology_path, Keyword.get(opts, :peers, [])),
          :ok <- validate_listen_host(listen_host),
          :ok <- validate_shadow_host(listen_host, shadow_forge) do
@@ -82,6 +88,7 @@ defmodule TonicNode.Config do
                network_id,
                forging?,
                allow_preview_forging: allow_preview_forging,
+               allow_musashi_forging: allow_musashi_forging,
                allow_mainnet_forging: allow_mainnet_forging,
                shadow_forge: shadow_forge
              ),
@@ -108,6 +115,7 @@ defmodule TonicNode.Config do
 
         genesis_config = build_genesis_config(clock, network_id, shelley_json)
         era_history = build_era_history(clock)
+        leios_params = extract_leios_params(dijkstra_json, network)
 
         {:ok,
          %__MODULE__{
@@ -118,6 +126,8 @@ defmodule TonicNode.Config do
            era_history: era_history,
            rupd_offset: rupd_offset,
            genesis_config: genesis_config,
+           dijkstra_genesis: dijkstra_json,
+           leios_params: leios_params,
            data_dir: Keyword.get(opts, :data_dir, "data/#{network}"),
            socket_path: Keyword.get(opts, :socket_path),
            listen_host: listen_host,
@@ -136,6 +146,7 @@ defmodule TonicNode.Config do
            cip0203_payload: cip0203_payload,
            header_minor_version: header_minor_version,
            allow_preview_forging: allow_preview_forging,
+           allow_musashi_forging: allow_musashi_forging,
            allow_mainnet_forging: allow_mainnet_forging,
            shadow_forge: shadow_forge
          }}
@@ -147,6 +158,7 @@ defmodule TonicNode.Config do
   def validate_config_forging(%__MODULE__{} = cfg, opts \\ []) when is_list(opts) do
     forging? = cfg.forge != nil or Keyword.has_key?(opts, :credentials)
     allow_preview? = Keyword.get(opts, :allow_preview_forging, cfg.allow_preview_forging == true)
+    allow_musashi? = Keyword.get(opts, :allow_musashi_forging, cfg.allow_musashi_forging == true)
     allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, cfg.allow_mainnet_forging == true)
     shadow_forge? = Keyword.get(opts, :shadow_forge, cfg.shadow_forge == true)
 
@@ -158,6 +170,7 @@ defmodule TonicNode.Config do
              cfg.network_id,
              forging?,
              allow_preview_forging: allow_preview?,
+             allow_musashi_forging: allow_musashi?,
              allow_mainnet_forging: allow_mainnet?,
              shadow_forge: shadow_forge?
            ),
@@ -185,6 +198,7 @@ defmodule TonicNode.Config do
 
   def validate_forge_allowed(network, network_magic, network_id, true, opts) do
     allow_preview? = Keyword.get(opts, :allow_preview_forging, false) == true
+    allow_musashi? = Keyword.get(opts, :allow_musashi_forging, false) == true
     allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, false) == true
     shadow_forge? = Keyword.get(opts, :shadow_forge, false) == true
 
@@ -198,6 +212,10 @@ defmodule TonicNode.Config do
 
       network == :preview and network_magic == 2 and network_id == 0 and
           (allow_preview? or shadow_forge?) ->
+        :ok
+
+      network == :musashi and network_magic == 164 and network_id == 0 and
+          (allow_musashi? or shadow_forge?) ->
         :ok
 
       network_magic in @public_network_magics or network != :devnet ->
@@ -271,14 +289,16 @@ defmodule TonicNode.Config do
 
   defp loopback_host?(_), do: false
 
-  defp maybe_load_config_json(nil, nil), do: {:ok, %{}, %{}}
+  defp maybe_load_config_json(nil, nil), do: {:ok, %{}, %{}, %{}}
 
   defp maybe_load_config_json(nil, genesis_dir) when is_binary(genesis_dir) do
     shelley_path = Path.join(genesis_dir, "shelley-genesis.json")
+    dijkstra_path = Path.join(genesis_dir, "dijkstra-genesis.json")
 
     with {:ok, s_raw} <- File.read(shelley_path),
-         {:ok, s_json} <- decode_json(s_raw) do
-      {:ok, %{}, s_json}
+         {:ok, s_json} <- decode_json(s_raw),
+         {:ok, d_json} <- maybe_read_optional_json(dijkstra_path) do
+      {:ok, %{}, s_json, d_json}
     end
   end
 
@@ -287,19 +307,28 @@ defmodule TonicNode.Config do
          {:ok, cfg} <- decode_json(raw) do
       base_dir = Path.dirname(path)
       shelley_rel = Map.get(cfg, "ShelleyGenesisFile")
+      dijkstra_rel = Map.get(cfg, "DijkstraGenesisFile")
 
-      case shelley_rel do
-        rel when is_binary(rel) ->
-          shelley_path = Path.expand(rel, base_dir)
-
-          with {:ok, s_raw} <- File.read(shelley_path),
-               {:ok, s_json} <- decode_json(s_raw) do
-            {:ok, cfg, s_json}
-          end
-
-        _ ->
-          {:ok, cfg, %{}}
+      with {:ok, s_json} <- load_optional_json_ref(shelley_rel, base_dir),
+           {:ok, d_json} <- load_optional_json_ref(dijkstra_rel, base_dir) do
+        {:ok, cfg, s_json, d_json}
       end
+    end
+  end
+
+  defp load_optional_json_ref(rel, base_dir) when is_binary(rel) do
+    with {:ok, raw} <- File.read(Path.expand(rel, base_dir)) do
+      decode_json(raw)
+    end
+  end
+
+  defp load_optional_json_ref(_rel, _base_dir), do: {:ok, %{}}
+
+  defp maybe_read_optional_json(path) do
+    case File.read(path) do
+      {:ok, raw} -> decode_json(raw)
+      {:error, :enoent} -> {:ok, %{}}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -314,7 +343,7 @@ defmodule TonicNode.Config do
 
   defp infer_network(opts, shelley_json) do
     case Keyword.get(opts, :network) do
-      net when net in [:preprod, :preview, :sanchonet, :mainnet, :devnet] ->
+      net when net in [:preprod, :preview, :sanchonet, :musashi, :mainnet, :devnet] ->
         net
 
       nil ->
@@ -333,6 +362,9 @@ defmodule TonicNode.Config do
 
           magic == 4 ->
             :sanchonet
+
+          magic == 164 ->
+            :musashi
 
           Keyword.get(opts, :genesis_dir) != nil ->
             :devnet
@@ -367,6 +399,7 @@ defmodule TonicNode.Config do
   defp base_clock_for(:preview), do: SlotClock.preview()
   defp base_clock_for(:preprod), do: SlotClock.preprod()
   defp base_clock_for(:sanchonet), do: SlotClock.preview()
+  defp base_clock_for(:musashi), do: SlotClock.musashi()
   defp base_clock_for(:devnet), do: SlotClock.devnet()
   defp base_clock_for(:mainnet), do: SlotClock.mainnet()
 
@@ -467,10 +500,40 @@ defmodule TonicNode.Config do
   def default_rupd_offset(:preprod, _clock), do: @preprod_rupd_offset
   def default_rupd_offset(:preview, _clock), do: @preview_rupd_offset
   def default_rupd_offset(:sanchonet, _clock), do: @preview_rupd_offset
+  def default_rupd_offset(:musashi, _clock), do: @musashi_rupd_offset
   def default_rupd_offset(:mainnet, _clock), do: @mainnet_rupd_offset
 
   def default_rupd_offset(:devnet, clock) do
     SlotClock.randomness_stabilisation_window(clock, 0)
+  end
+
+  defp extract_leios_params(dj, network) when map_size(dj) == 0 do
+    if network == :musashi do
+      extract_leios_params(%{"leiosCommitteeSize" => 900}, :musashi)
+    else
+      nil
+    end
+  end
+
+  defp extract_leios_params(dj, _network) do
+    %{
+      announcement_period_ms: Map.get(dj, "leiosAnnouncementPeriodLength", 1_000),
+      vote_period_ms: Map.get(dj, "leiosVotePeriodLength", 4_000),
+      diffusion_period_ms: Map.get(dj, "leiosDiffusionPeriodLength", 7_000),
+      committee_size: Map.get(dj, "leiosCommitteeSize", 900),
+      quorum_threshold: Map.get(dj, "leiosQuorumStakeThreshold", 0.75),
+      max_eb_txs_size: Map.get(dj, "maxEndorserBlockTxsSize", 260_000),
+      max_eb_refs_size: Map.get(dj, "maxEndorserBlockReferencesSize", 40_000),
+      max_eb_ex_units:
+        Map.get(dj, "maxEndorserBlockExecutionUnits", %{
+          "memory" => 720_000_000,
+          "steps" => 200_000_000_000
+        }),
+      max_ref_script_size_per_eb: Map.get(dj, "maxRefScriptSizePerEndorserBlock", 4_000_000),
+      max_ref_script_size_per_block: Map.get(dj, "maxRefScriptSizePerBlock", 1_048_576),
+      max_ref_script_size_per_tx: Map.get(dj, "maxRefScriptSizePerTx", 204_800),
+      plutus_v4_cost_model: Map.get(dj, "plutusV4CostModel")
+    }
   end
 
   defp default_log_level(%{"TraceOptions" => _}), do: :info

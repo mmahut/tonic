@@ -15,6 +15,8 @@ defmodule Network.Mux.SDU do
   @proto_keep_alive 8
   @proto_local_tx_monitor 9
   @proto_peer_sharing 10
+  @proto_leios_notify 18
+  @proto_leios_fetch 19
   @n2c_ingress_limit 4_294_967_295
 
   defstruct [:timestamp, :mode, :protocol_id, :payload]
@@ -33,6 +35,8 @@ defmodule Network.Mux.SDU do
   def proto_keep_alive, do: @proto_keep_alive
   def proto_local_tx_monitor, do: @proto_local_tx_monitor
   def proto_peer_sharing, do: @proto_peer_sharing
+  def proto_leios_notify, do: @proto_leios_notify
+  def proto_leios_fetch, do: @proto_leios_fetch
 
   def ingress_limit(@proto_handshake), do: 5_760
   def ingress_limit(@proto_chain_sync), do: 462_000
@@ -44,6 +48,8 @@ defmodule Network.Mux.SDU do
   def ingress_limit(@proto_keep_alive), do: 1_408
   def ingress_limit(@proto_local_tx_monitor), do: @n2c_ingress_limit
   def ingress_limit(@proto_peer_sharing), do: 5_760
+  def ingress_limit(@proto_leios_notify), do: 2_097_152
+  def ingress_limit(@proto_leios_fetch), do: 23_068_694
   def ingress_limit(_), do: {:error, :unknown_protocol}
 
   def monotonic_timestamp_u32 do
