@@ -70,4 +70,49 @@ defmodule Consensus.GenesisTest do
     assert {g5, []} = Genesis.evaluate_lop(%{g4 | gsm_state: :caught_up}, 50_000)
     assert g5.peer_buckets.fast.tokens == 10.0
   end
+
+  test "tracks peer header forks, locks LoE at fork slot, handles rollbacks, and evicts sparser long-range fork via GDD" do
+    clock = SlotClock.preprod()
+    g0 = Genesis.new(clock, sgen_window_slots: 100)
+
+    h1 = <<1::256>>
+    h2 = <<2::256>>
+
+    g1 =
+      g0
+      |> Genesis.record_peer_header(:honest, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, 1_000)
+      |> Genesis.record_peer_header(:honest, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, 1_100)
+      |> Genesis.record_peer_header(:adv, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, 1_000)
+      |> Genesis.record_peer_header(:adv, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, 1_100)
+
+    refute Genesis.diverged?(g1)
+    assert Genesis.loe_anchor_slot(g1) == 20
+    assert Genesis.evaluate_gdd(g1) == :ok
+
+    ha3 = <<103::256>>
+    hb3 = <<203::256>>
+
+    g2 =
+      g1
+      |> Genesis.record_peer_header(:adv, %{slot: 50, block_no: 3, hash: hb3, prev_hash: h2}, 1_200)
+      |> Genesis.record_peer_header(:adv, %{slot: 120, block_no: 4, hash: <<204::256>>, prev_hash: hb3}, 1_300)
+      |> Genesis.record_peer_header(:honest, %{slot: 30, block_no: 3, hash: ha3, prev_hash: h2}, 1_400)
+
+    assert Genesis.diverged?(g2)
+    assert Genesis.loe_anchor_slot(g2) == 20
+    assert Genesis.evaluate_gdd(g2) == :ok
+
+    g3 =
+      g2
+      |> Genesis.record_peer_header(:honest, %{slot: 60, block_no: 4, hash: <<104::256>>, prev_hash: ha3}, 1_500)
+      |> Genesis.record_peer_header(:honest, %{slot: 90, block_no: 5, hash: <<105::256>>, prev_hash: <<104::256>>}, 1_600)
+      |> Genesis.record_peer_header(:honest, %{slot: 120, block_no: 6, hash: <<106::256>>, prev_hash: <<105::256>>}, 1_700)
+
+    assert Genesis.evaluate_gdd(g3) == {:disconnect, [:adv]}
+
+    g_rb = Genesis.record_peer_rollback(g3, :adv, {20, h2})
+    refute Genesis.diverged?(g_rb)
+    assert Genesis.loe_anchor_slot(g_rb) == 20
+    assert Genesis.evaluate_gdd(g_rb) == :ok
+  end
 end

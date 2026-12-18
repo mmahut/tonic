@@ -297,6 +297,8 @@ defmodule TonicNode.ChainDB do
     end
 
     if state.byron_state != nil do
+      _ = Volatile.sync(state.vol)
+
       StoreAccess.put_extra_batch(
         state.store,
         byron_checkpoint_puts(
@@ -307,6 +309,10 @@ defmodule TonicNode.ChainDB do
         ),
         sync: true
       )
+    else
+      if state.blocks_since_ckpt > 0 do
+        _ = Volatile.sync(state.vol)
+      end
     end
 
     LedgerStore.close(state.store)
@@ -2068,7 +2074,7 @@ defmodule TonicNode.ChainDB do
             state.byron_state != nil ->
               with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
                    {:ok, vol2, _info} <-
-                     Volatile.put_block(state.vol, vol_meta)
+                     Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
                      |> check_storage_write(:volatile_put_block, state.vol.dir) do
                 {:ok, :stored_non_extending, %{state | vol: vol2}}
               end
@@ -2089,7 +2095,7 @@ defmodule TonicNode.ChainDB do
                        state
                      ),
                    {:ok, vol2, _info} <-
-                     Volatile.put_block(state.vol, vol_meta)
+                     Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
                      |> check_storage_write(:volatile_put_block, state.vol.dir) do
                 state_with_vol = %{state | vol: vol2}
 
@@ -2137,7 +2143,7 @@ defmodule TonicNode.ChainDB do
     else
       with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
            {:ok, vol2, _info} <-
-             Volatile.put_block(state.vol, vol_meta)
+             Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
              |> check_storage_write(:volatile_put_block, state.vol.dir) do
         {:ok, :stored_non_extending, %{state | vol: vol2}}
       end
@@ -2161,8 +2167,7 @@ defmodule TonicNode.ChainDB do
             else
               {:ok, state.byron_pbft}
             end),
-         {:ok, next_bs} <- ByronRules.apply_block(byron_blk, state.byron_state),
-         {:ok, vol2} <- maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta)) do
+         {:ok, next_bs} <- ByronRules.apply_block(byron_blk, state.byron_state) do
         new_tip = %{
           slot: decoded_wrap.slot,
           block_no: decoded_wrap.block_no,
@@ -2175,6 +2180,8 @@ defmodule TonicNode.ChainDB do
         checkpoint? =
           epoch_changed? or Keyword.get(opts, :checkpoint, false) or
             state.blocks_since_ckpt + 1 >= state.checkpoint_interval
+
+        sync_write? = Keyword.get(opts, :sync, checkpoint?) or checkpoint?
 
         extra_puts =
           if checkpoint? do
@@ -2202,7 +2209,8 @@ defmodule TonicNode.ChainDB do
         promote_mode = Keyword.get(opts, :promote_immutable, true)
         imm_persist = imm_persist_opts(state)
 
-        with :ok <-
+        with {:ok, vol2} <- maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta), sync_write?),
+             :ok <-
                LedgerStore.apply_block(
                  state.store,
                  new_tip,
@@ -2212,7 +2220,7 @@ defmodule TonicNode.ChainDB do
                    extra_puts: extra_puts,
                    epoch: next_ls.epoch
                  },
-                 sync: Keyword.get(opts, :sync, checkpoint?)
+                 sync: sync_write?
                )
                |> check_storage_write(:apply_block, state.store.path),
              {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} <-
@@ -2724,7 +2732,10 @@ defmodule TonicNode.ChainDB do
       imm_overlay_after_tip =
         advance_imm_overlay_for_tip(state.imm_overlay, state.tip, new_tip, tip_undo)
 
-      with {:ok, vol_after_put} <- maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta)),
+      sync_write? = Keyword.get(opts, :sync, checkpoint?) or checkpoint?
+
+      with {:ok, vol_after_put} <-
+             maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta), sync_write?),
            state = %{state | vol: vol_after_put},
            :ok <-
              LedgerStore.apply_block(
@@ -2736,7 +2747,7 @@ defmodule TonicNode.ChainDB do
                  extra_puts: extra_puts,
                  epoch: clean_ls_epoch(clean_ledger)
                },
-               sync: Keyword.get(opts, :sync, true)
+               sync: sync_write?
              )
              |> check_storage_write(:apply_block, state.store.path),
            {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} <-
@@ -2849,10 +2860,11 @@ defmodule TonicNode.ChainDB do
     %{tip_hash: tip_hash, spent: spent, created: created}
   end
 
-  defp maybe_put_volatile(vol, nil), do: {:ok, vol}
+  defp maybe_put_volatile(vol, nil, _sync?), do: {:ok, vol}
 
-  defp maybe_put_volatile(vol, vol_meta) do
-    case Volatile.put_block(vol, vol_meta) |> check_storage_write(:volatile_put_block, vol.dir) do
+  defp maybe_put_volatile(vol, vol_meta, sync?) do
+    case Volatile.put_block(vol, vol_meta, sync: sync?)
+         |> check_storage_write(:volatile_put_block, vol.dir) do
       {:ok, vol2, _info} -> {:ok, vol2}
       {:error, _} = err -> err
     end

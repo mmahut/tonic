@@ -1242,6 +1242,118 @@ defmodule TonicNode.SyncManagerTest do
     GenServer.stop(db)
   end
 
+  test "Genesis mode gates fetches with LoE, disconnects sparser fork via GDD, and unblocks honest fetches",
+       %{tmp: tmp} do
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TonicNode.TestChainHelper.base_ledger_state()
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        genesis_mode: true,
+        genesis_tick_ms: 60_000,
+        genesis_opts: [sgen_window_slots: 100],
+        batch_size: 2
+      )
+
+    test_pid = self()
+
+    spawn_peer = fn name ->
+      spawn(fn ->
+        loop = fn f ->
+          receive do
+            {:stop} ->
+              :ok
+
+            msg ->
+              send(test_pid, {name, msg})
+              f.(f)
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    honest = spawn_peer.(:honest)
+    adv = spawn_peer.(:adv)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{
+            honest => %{host: "127.0.0.1", port: 49_991},
+            adv => %{host: "127.0.0.1", port: 49_992}
+          },
+          fetch_inflight: MapSet.new([honest, adv])
+      }
+    end)
+
+    h1 = <<1::256>>
+    h2 = <<2::256>>
+    adv_b3 = <<113::256>>
+    adv_b4 = <<114::256>>
+    hon_b3 = <<213::256>>
+    hon_b4 = <<214::256>>
+    hon_b5 = <<215::256>>
+
+    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, %{block_no: 10}}})
+    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, %{block_no: 10}}})
+    send(mgr, {:network_peer, adv, {:roll_forward, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, %{block_no: 10}}})
+    send(mgr, {:network_peer, adv, {:roll_forward, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, %{block_no: 10}}})
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | pending_by_peer: %{},
+          pending_counts: %{},
+          fetch_inflight: MapSet.new()
+      }
+    end)
+
+    send(mgr, {:network_peer, adv, {:roll_forward, %{slot: 70, block_no: 3, hash: adv_b3, prev_hash: h2}, %{block_no: 10}}})
+    send(mgr, {:network_peer, adv, {:roll_forward, %{slot: 120, block_no: 4, hash: adv_b4, prev_hash: adv_b3}, %{block_no: 10}}})
+    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 40, block_no: 3, hash: hon_b3, prev_hash: h2}, %{block_no: 10}}})
+
+    st_loe = :sys.get_state(mgr)
+    assert Consensus.Genesis.diverged?(st_loe.genesis)
+    assert Consensus.Genesis.loe_anchor_slot(st_loe.genesis) == 20
+    refute MapSet.member?(st_loe.fetch_inflight, honest)
+    refute MapSet.member?(st_loe.fetch_inflight, adv)
+
+    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 80, block_no: 4, hash: hon_b4, prev_hash: hon_b3}, %{block_no: 10}}})
+    st_mid = :sys.get_state(mgr)
+    assert Map.has_key?(st_mid.peers, adv)
+    refute MapSet.member?(st_mid.fetch_inflight, honest)
+    assert st_mid.pending_counts[honest] == 2
+
+    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 120, block_no: 5, hash: hon_b5, prev_hash: hon_b4}, %{block_no: 10}}})
+
+    wait_until(1_000, fn ->
+      not Process.alive?(adv)
+    end)
+
+    st_after = :sys.get_state(mgr)
+    assert st_after.pending_counts[adv] == nil
+    assert MapSet.member?(st_after.fetch_inflight, honest) or st_after.pending_counts[honest] < 3
+    assert Map.get(st_after.peer_backoff_ms, %{host: "127.0.0.1", port: 49_992}, 0) > 0
+
+    send(honest, {:stop})
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
   defp wait_until(timeout_ms, fun) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(deadline, fun)

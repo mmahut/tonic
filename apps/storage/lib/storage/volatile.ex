@@ -70,14 +70,17 @@ defmodule Storage.Volatile do
     end)
   end
 
-  @spec put_block(t(), map()) :: {:ok, t(), block_info()} | {:error, term()}
+  @spec put_block(t(), map(), keyword()) :: {:ok, t(), block_info()} | {:error, term()}
   def put_block(
         %__MODULE__{} = db,
-        %{slot: slot, block_no: block_no, hash: hash, prev_hash: prev_hash, bytes: bytes}
+        %{slot: slot, block_no: block_no, hash: hash, prev_hash: prev_hash, bytes: bytes},
+        opts \\ []
       )
       when is_integer(slot) and slot >= 0 and is_integer(block_no) and block_no >= 0 and
              is_binary(hash) and byte_size(hash) == 32 and is_binary(prev_hash) and
-             byte_size(prev_hash) == 32 and is_binary(bytes) do
+             byte_size(prev_hash) == 32 and is_binary(bytes) and is_list(opts) do
+    sync? = Keyword.get(opts, :sync, true)
+
     case Map.get(db.by_hash, hash) do
       %{} = existing ->
         {:ok, db, existing}
@@ -102,8 +105,8 @@ defmodule Storage.Volatile do
         checksum = :erlang.crc32(payload)
         record = <<@magic, size::32-big, checksum::32-big, payload::binary>>
 
-        with :ok <- append_sync(path, record),
-             :ok <- if(new_file?, do: Storage.Fs.sync_dir(db.dir), else: :ok) do
+        with :ok <- append_data(path, record, sync?),
+             :ok <- if(new_file? and sync?, do: Storage.Fs.sync_dir(db.dir), else: :ok) do
           info = %{
             slot: slot,
             block_no: block_no,
@@ -501,11 +504,30 @@ defmodule Storage.Volatile do
     end
   end
 
-  defp append_sync(path, data) do
+  @spec sync(t()) :: :ok | {:error, term()}
+  def sync(%__MODULE__{} = db) do
+    path = block_file_path(db.dir, db.active_file_id)
+
+    if File.exists?(path) do
+      with {:ok, fd} <- :file.open(String.to_charlist(path), [:read, :binary, :raw]) do
+        try do
+          with :ok <- :file.sync(fd) do
+            Storage.Fs.sync_dir(db.dir)
+          end
+        after
+          :file.close(fd)
+        end
+      end
+    else
+      :ok
+    end
+  end
+
+  defp append_data(path, data, sync?) do
     with {:ok, fd} <- :file.open(String.to_charlist(path), [:append, :binary, :raw]) do
       try do
         with :ok <- :file.write(fd, data),
-             :ok <- :file.sync(fd) do
+             :ok <- if(sync?, do: :file.sync(fd), else: :ok) do
           :ok
         end
       after

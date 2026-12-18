@@ -127,4 +127,29 @@ defmodule Storage.VolatileTest do
 
     assert Volatile.count(recovered) == 2
   end
+
+  test "supports unsynced batched puts followed by explicit sync and reopen", %{dir: dir} do
+    vol_dir = Path.join(dir, "batch_sync_vol")
+    {:ok, db} = Volatile.open(vol_dir, blocks_per_file: 4)
+    genesis = <<0::256>>
+    h1 = Crypto.blake2b_256("bs-1")
+    h2 = Crypto.blake2b_256("bs-2")
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 1, block_no: 0, hash: h1, prev_hash: genesis, bytes: "b1"},
+        sync: false
+      )
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 2, block_no: 1, hash: h2, prev_hash: h1, bytes: "b2"},
+        sync: false
+      )
+
+    assert :ok = Volatile.sync(db)
+
+    {:ok, reopened} = Volatile.open(vol_dir, blocks_per_file: 4)
+    assert Volatile.count(reopened) == 2
+    assert {:ok, "b1", _} = Volatile.get_block(reopened, h1)
+    assert {:ok, "b2", _} = Volatile.get_block(reopened, h2)
+  end
 end
