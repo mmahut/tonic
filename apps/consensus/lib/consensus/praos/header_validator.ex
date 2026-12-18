@@ -1,6 +1,7 @@
 defmodule Consensus.Praos.HeaderValidator do
   alias Cbor.Annotated
   alias Codec.Conway.Block
+  alias Codec.MultiEra.Block, as: MultiEraBlock
   alias Consensus.Praos.{LeaderThreshold, State, Vrf}
   alias Consensus.SlotClock
 
@@ -44,11 +45,16 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  @spec decode_block_header(binary()) :: {:ok, header(), [Annotated.t()]} | {:error, term()}
+  @spec decode_block_header(binary()) :: {:ok, map(), [Annotated.t()]} | {:error, term()}
   def decode_block_header(raw) when is_binary(raw) do
     with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
       case unwrap_era_block(ann) do
-        {:ok, [hdr_a, bodies_a, wits_a, aux_a, invalid_a]} ->
+        {:ok, era, [hdr_a | body_parts]} when era in [2, 3, 4, 5] ->
+          with {:ok, header} <- MultiEraBlock.decode_tpraos_header(hdr_a) do
+            {:ok, header, body_parts}
+          end
+
+        {:ok, _era, [hdr_a, bodies_a, wits_a, aux_a, invalid_a]} ->
           with {:ok, header} <- Block.decode_header(hdr_a) do
             {:ok, header, [bodies_a, wits_a, aux_a, invalid_a]}
           end
@@ -134,7 +140,7 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  @spec validate_block_body(header(), [Annotated.t()]) :: :ok | {:error, term()}
+  @spec validate_block_body(map(), [Annotated.t()]) :: :ok | {:error, term()}
   def validate_block_body(
         %{body: %{block_body_size: expected_size, block_body_hash: expected_hash}},
         [
@@ -144,19 +150,38 @@ defmodule Consensus.Praos.HeaderValidator do
           %Annotated{raw: invalid_raw}
         ]
       ) do
-    actual_size =
-      byte_size(bodies_raw) + byte_size(wits_raw) + byte_size(aux_raw) + byte_size(invalid_raw)
+    validate_body_sections(expected_size, expected_hash, [
+      bodies_raw,
+      wits_raw,
+      aux_raw,
+      invalid_raw
+    ])
+  end
+
+  def validate_block_body(
+        %{body: %{block_body_size: expected_size, block_body_hash: expected_hash}},
+        [
+          %Annotated{raw: bodies_raw},
+          %Annotated{raw: wits_raw},
+          %Annotated{raw: aux_raw}
+        ]
+      ) do
+    validate_body_sections(expected_size, expected_hash, [bodies_raw, wits_raw, aux_raw])
+  end
+
+  def validate_block_body(_header, _body_parts), do: {:error, :invalid_block_body_parts}
+
+  defp validate_body_sections(expected_size, expected_hash, sections) do
+    actual_size = Enum.reduce(sections, 0, fn raw, acc -> acc + byte_size(raw) end)
 
     if actual_size != expected_size do
       {:error, {:block_body_size_mismatch, expected_size, actual_size}}
     else
       actual_hash =
-        Crypto.blake2b_256(
-          Crypto.blake2b_256(bodies_raw) <>
-            Crypto.blake2b_256(wits_raw) <>
-            Crypto.blake2b_256(aux_raw) <>
-            Crypto.blake2b_256(invalid_raw)
-        )
+        sections
+        |> Enum.map(&Crypto.blake2b_256/1)
+        |> IO.iodata_to_binary()
+        |> Crypto.blake2b_256()
 
       if actual_hash == expected_hash do
         :ok
@@ -166,9 +191,8 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  def validate_block_body(_header, _body_parts), do: {:error, :invalid_block_body_parts}
-
-  defp resolve_ledger_view(opts, clock) do
+  @doc false
+  def resolve_ledger_view(opts, clock) do
     base =
       case Keyword.get(opts, :ledger_view) do
         %{
@@ -191,27 +215,33 @@ defmodule Consensus.Praos.HeaderValidator do
   end
 
   defp decode_header_annotated(%Annotated{
-         term: {:array, [%Annotated{term: {:uint, 6}}, inner_a]}
+         term: {:array, [%Annotated{term: {:uint, era}}, inner_a]}
        }) do
     case inner_a do
-      %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}} ->
+      %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}} when era in [1, 2, 3, 4] ->
+        with {:ok, hdr_ann} <- Cbor.decode(hdr_bytes) do
+          MultiEraBlock.decode_tpraos_header(hdr_ann)
+        end
+
+      %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}} when era in [5, 6] ->
         decode_header(hdr_bytes)
 
-      %Annotated{term: {:array, [hdr_a, _b, _w, _a, _i]}} ->
+      %Annotated{term: {:array, [hdr_a | rest]}}
+      when era in [2, 3, 4, 5] and length(rest) in [3, 4] ->
+        MultiEraBlock.decode_tpraos_header(hdr_a)
+
+      %Annotated{term: {:array, [hdr_a, _b, _w, _a, _i]}} when era in [6, 7] ->
         Block.decode_header(hdr_a)
 
-      %Annotated{term: {:array, [_, _]}} ->
+      %Annotated{term: {:array, [_, _]}} when era in [1, 2, 3, 4] ->
+        MultiEraBlock.decode_tpraos_header(inner_a)
+
+      %Annotated{term: {:array, [_, _]}} when era in [5, 6] ->
         Block.decode_header(inner_a)
 
       _ ->
         {:error, :invalid_header}
     end
-  end
-
-  defp decode_header_annotated(%Annotated{
-         term: {:array, [%Annotated{term: {:uint, 7}}, %Annotated{term: {:array, [hdr_a, _b, _w, _a, _i]}}]}
-       }) do
-    Block.decode_header(hdr_a)
   end
 
   defp decode_header_annotated(%Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}}) do
@@ -229,19 +259,20 @@ defmodule Consensus.Praos.HeaderValidator do
   defp unwrap_era_block(%Annotated{
          term: {:array, [%Annotated{term: {:uint, era}}, %Annotated{term: {:array, items}}]}
        })
-       when era in [6, 7] and length(items) == 5 do
-    {:ok, items}
+       when (era in [2, 3, 4] and length(items) == 4) or (era in [5, 6, 7] and length(items) == 5) do
+    {:ok, era, items}
   end
 
   defp unwrap_era_block(%Annotated{term: {:array, items}}) when length(items) == 5 do
-    {:ok, items}
+    {:ok, 7, items}
   end
 
   defp unwrap_era_block(_), do: {:error, :not_a_conway_block}
 
-  defp check_future_slot(_clock, _slot, nil), do: :ok
+  @doc false
+  def check_future_slot(_clock, _slot, nil), do: :ok
 
-  defp check_future_slot(clock, slot, now_ms) when is_integer(now_ms) do
+  def check_future_slot(clock, slot, now_ms) when is_integer(now_ms) do
     case SlotClock.check_future_slot(clock, slot, now_ms) do
       :ok -> :ok
       {:delay, delay_ms} -> {:error, {:slot_from_near_future, delay_ms}}
@@ -249,9 +280,10 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp check_continuity(_body, nil), do: :ok
+  @doc false
+  def check_continuity(_body, nil), do: :ok
 
-  defp check_continuity(body, :origin) do
+  def check_continuity(body, :origin) do
     cond do
       body.prev_hash != nil -> {:error, {:unexpected_prev_hash, body.prev_hash}}
       body.block_number != 0 -> {:error, {:invalid_block_number, 0, body.block_number}}
@@ -259,7 +291,7 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp check_continuity(body, %{slot: prev_slot, block_no: prev_bno, hash: prev_hash}) do
+  def check_continuity(body, %{slot: prev_slot, block_no: prev_bno, hash: prev_hash}) do
     cond do
       body.slot <= prev_slot ->
         {:error, {:slot_not_increasing, prev_slot, body.slot}}
@@ -275,7 +307,8 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp check_envelope(
+  @doc false
+  def check_envelope(
          header,
          %{
            max_header_size: max_header_size,
@@ -302,11 +335,12 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp resolve_pool_distr(fun, epoch) when is_function(fun, 1) do
+  @doc false
+  def resolve_pool_distr(fun, epoch) when is_function(fun, 1) do
     fun.(epoch)
   end
 
-  defp resolve_pool_distr(map, epoch) when is_map(map) do
+  def resolve_pool_distr(map, epoch) when is_map(map) do
     case Map.fetch(map, epoch) do
       {:ok, distr} when is_map(distr) ->
         {:ok, distr}
@@ -320,7 +354,8 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp check_ocert_counter(counters, pool_distr, pool_id, seq_no) do
+  @doc false
+  def check_ocert_counter(counters, pool_distr, pool_id, seq_no) do
     current =
       case Map.fetch(counters, pool_id) do
         {:ok, m} -> {:ok, m}
@@ -342,7 +377,8 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp check_kes_period(%SlotClock{max_kes_evolutions: max_evo} = clock, slot, c0) do
+  @doc false
+  def check_kes_period(%SlotClock{max_kes_evolutions: max_evo} = clock, slot, c0) do
     kp = SlotClock.slot_to_kes_period(clock, slot)
 
     cond do
@@ -352,7 +388,8 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp check_ocert_signature(issuer_vkey, hot_vk, seq_no, c0, ocert_sig) do
+  @doc false
+  def check_ocert_signature(issuer_vkey, hot_vk, seq_no, c0, ocert_sig) do
     msg = ocert_signable(hot_vk, seq_no, c0)
 
     if Crypto.ed25519_verify(issuer_vkey, msg, ocert_sig) do
@@ -362,7 +399,8 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp check_kes_signature(hot_vk, kes_t, body_raw, kes_sig) do
+  @doc false
+  def check_kes_signature(hot_vk, kes_t, body_raw, kes_sig) do
     if Crypto.kes_verify(hot_vk, kes_t, body_raw, kes_sig) do
       :ok
     else
@@ -370,14 +408,16 @@ defmodule Consensus.Praos.HeaderValidator do
     end
   end
 
-  defp lookup_pool(pool_distr, pool_id) do
+  @doc false
+  def lookup_pool(pool_distr, pool_id) do
     case Map.fetch(pool_distr, pool_id) do
       {:ok, pool} -> {:ok, pool}
       :error -> {:error, {:unknown_vrf_key, pool_id}}
     end
   end
 
-  defp check_vrf_key(vrf_vkey, expected_vrf_hash) do
+  @doc false
+  def check_vrf_key(vrf_vkey, expected_vrf_hash) do
     actual_hash = Crypto.blake2b_256(vrf_vkey)
 
     if actual_hash == expected_vrf_hash do

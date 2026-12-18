@@ -232,6 +232,40 @@ defmodule Codec.Conway.Governance do
 
   def encode_protocol_version({maj, min}), do: {:array, [{:uint, maj}, {:uint, min}]}
 
+  @legacy_pparam_keys MapSet.new(0..24)
+
+  def decode_legacy_protocol_param_update(%Annotated{} = ann) do
+    with {:ok, fields} <- Helpers.decode_uint_map(ann, @legacy_pparam_keys) do
+      decode_legacy_pparam_fields(Map.to_list(fields), %{})
+    end
+  end
+
+  defp decode_legacy_pparam_fields([], acc), do: {:ok, acc}
+
+  defp decode_legacy_pparam_fields([{k, v_ann} | rest], acc) do
+    case decode_legacy_pparam_value(k, v_ann) do
+      {:ok, val} -> decode_legacy_pparam_fields(rest, Map.put(acc, k, val))
+      {:error, _} = err -> err
+    end
+  end
+
+  defp decode_legacy_pparam_value(12, ann), do: Helpers.decode_unit_interval(ann)
+
+  defp decode_legacy_pparam_value(13, ann) do
+    with {:ok, [tag_a | rest]} <- Helpers.decode_array(ann),
+         {:ok, tag} <- Helpers.decode_uint(tag_a) do
+      case {tag, rest} do
+        {0, []} -> {:ok, :neutral}
+        {1, [b_a]} -> with {:ok, b} <- Helpers.decode_fixed_bytes(b_a, 32), do: {:ok, {:nonce, b}}
+        _ -> {:error, :invalid_extra_entropy}
+      end
+    end
+  end
+
+  defp decode_legacy_pparam_value(14, ann), do: decode_protocol_version(ann)
+  defp decode_legacy_pparam_value(15, ann), do: Helpers.decode_uint(ann)
+  defp decode_legacy_pparam_value(k, ann), do: decode_pparam_value(k, ann)
+
   def decode_protocol_param_update(%Annotated{} = ann) do
     with {:ok, fields} <- Helpers.decode_uint_map(ann, @pparam_keys) do
       decode_pparam_fields(Map.to_list(fields), [])

@@ -88,12 +88,74 @@ defmodule Codec.Conway.Certificates do
     {:array, [{:text, url}, {:bytes, hash}]}
   end
 
-  def decode_certificate(%Annotated{} = ann) do
+  def decode_certificate(%Annotated{} = ann, opts \\ []) do
+    era = Keyword.get(opts, :era, :conway)
+
     with {:ok, [tag_ann | rest]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint(tag_ann) do
-      decode_cert_variant(tag, rest)
+      decode_cert_variant(tag, rest, era)
     else
       _ -> {:error, :invalid_certificate}
+    end
+  end
+
+  defp decode_cert_variant(tag, rest, :conway), do: decode_cert_variant(tag, rest)
+
+  defp decode_cert_variant(
+         3,
+         [
+           op_a,
+           vrf_a,
+           pledge_a,
+           cost_a,
+           margin_a,
+           reward_a,
+           owners_a,
+           relays_a,
+           meta_a
+         ],
+         _era
+       ) do
+    with {:ok, op} <- Helpers.decode_fixed_bytes(op_a, 28),
+         {:ok, vrf} <- Helpers.decode_fixed_bytes(vrf_a, 32),
+         {:ok, pledge} <- Helpers.decode_uint(pledge_a),
+         {:ok, cost} <- Helpers.decode_uint(cost_a),
+         {:ok, margin} <- Helpers.decode_unit_interval(margin_a),
+         {:ok, reward} <- Address.decode_reward_account(reward_a),
+         {:ok, owners} <-
+           Helpers.decode_set(owners_a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: false),
+         {:ok, relays} <- Helpers.decode_list(relays_a, &decode_relay/1),
+         {:ok, meta} <- Helpers.decode_nullable(meta_a, &decode_pool_metadata/1) do
+      {:ok, {:pool_reg, op, vrf, pledge, cost, margin, reward, owners, relays, meta}}
+    end
+  end
+
+  defp decode_cert_variant(5, [gen_a, del_a, vrf_a], _era) do
+    with {:ok, gen_hash} <- Helpers.decode_fixed_bytes(gen_a, 28),
+         {:ok, del_hash} <- Helpers.decode_fixed_bytes(del_a, 28),
+         {:ok, vrf_hash} <- Helpers.decode_fixed_bytes(vrf_a, 32) do
+      {:ok, {:gen_deleg, gen_hash, del_hash, vrf_hash}}
+    end
+  end
+
+  defp decode_cert_variant(6, [mir_a], _era) do
+    with {:ok, [pot_a, target_a]} <- Helpers.decode_array(mir_a),
+         {:ok, pot_tag} <- Helpers.decode_uint_range(pot_a, 0, 1),
+         pot = if(pot_tag == 0, do: :reserves, else: :treasury),
+         {:ok, target} <- decode_mir_target(target_a) do
+      {:ok, {:mir, pot, target}}
+    end
+  end
+
+  defp decode_cert_variant(tag, rest, _era), do: decode_cert_variant(tag, rest)
+
+  defp decode_mir_target(%Annotated{term: {:uint, coin}}), do: {:ok, {:other_pot, coin}}
+
+  defp decode_mir_target(%Annotated{} = ann) do
+    Helpers.decode_map_unique(ann, &decode_credential/1, &Helpers.decode_int64/1)
+    |> case do
+      {:ok, pairs} -> {:ok, {:stake_creds, pairs}}
+      err -> err
     end
   end
 
@@ -334,9 +396,12 @@ defmodule Codec.Conway.Certificates do
      ]}
   end
 
-  def decode_certificates(%Annotated{} = ann) do
-    Helpers.decode_set(ann, &decode_certificate/1,
-      nonempty: true,
+  def decode_certificates(%Annotated{} = ann, opts \\ []) do
+    era = Keyword.get(opts, :era, :conway)
+    nonempty = era == :conway
+
+    Helpers.decode_set(ann, &decode_certificate(&1, era: era),
+      nonempty: nonempty,
       key_fn: &certificate_unique_key/1
     )
   end
@@ -353,9 +418,11 @@ defmodule Codec.Conway.Certificates do
     Helpers.encode_set(set, &encode_certificate/1)
   end
 
-  def decode_withdrawals(%Annotated{} = ann) do
+  def decode_withdrawals(%Annotated{} = ann, opts \\ []) do
+    nonempty = Keyword.get(opts, :era, :conway) == :conway
+
     Helpers.decode_map_unique(ann, &Address.decode_reward_account/1, &Helpers.decode_uint/1,
-      nonempty: true
+      nonempty: nonempty
     )
   end
 

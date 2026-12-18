@@ -10,6 +10,7 @@ defmodule Consensus do
   }
 
   alias Consensus.{ChainSelection, OracleAudit, SlotClock}
+  alias Consensus.Tpraos.HeaderValidator, as: TpraosHeaderValidator
 
   defdelegate mainnet_clock(), to: SlotClock, as: :mainnet
   defdelegate preprod_clock(), to: SlotClock, as: :preprod
@@ -19,6 +20,11 @@ defmodule Consensus do
   defdelegate decode_block_header(raw), to: HeaderValidator
   defdelegate header_hash(header), to: HeaderValidator
   defdelegate validate_header(header, state, pool_distrs, opts \\ []), to: HeaderValidator
+
+  defdelegate validate_tpraos_header(header, state, pool_distrs, opts \\ []),
+    to: TpraosHeaderValidator,
+    as: :validate_header
+
   defdelegate validate_block_body(header, body_parts), to: HeaderValidator
   defdelegate extract_snapshot_file(path), to: SnapshotExtractor, as: :extract_file
   defdelegate extract_snapshot_binary(bin), to: SnapshotExtractor, as: :extract_binary

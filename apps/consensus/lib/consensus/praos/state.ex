@@ -37,8 +37,8 @@ defmodule Consensus.Praos.State do
           last_epoch_block_nonce: Nonce.t()
         }
 
-  @spec tick(t(), non_neg_integer(), SlotClock.t()) :: t()
-  def tick(%__MODULE__{} = state, slot, %SlotClock{} = clock)
+  @spec tick(t(), non_neg_integer(), SlotClock.t(), Nonce.t()) :: t()
+  def tick(%__MODULE__{} = state, slot, %SlotClock{} = clock, extra_entropy \\ :neutral)
       when is_integer(slot) and slot >= 0 do
     prev_epoch =
       case state.last_slot do
@@ -49,9 +49,14 @@ defmodule Consensus.Praos.State do
     cur_epoch = SlotClock.slot_to_epoch(clock, slot)
 
     if cur_epoch > prev_epoch do
+      epoch_nonce =
+        state.candidate_nonce
+        |> Nonce.combine(state.last_epoch_block_nonce)
+        |> Nonce.combine(extra_entropy)
+
       %__MODULE__{
         state
-        | epoch_nonce: Nonce.combine(state.candidate_nonce, state.last_epoch_block_nonce),
+        | epoch_nonce: epoch_nonce,
           previous_epoch_nonce: state.epoch_nonce,
           last_epoch_block_nonce: state.lab_nonce
       }
@@ -66,7 +71,7 @@ defmodule Consensus.Praos.State do
           <<_::224>>,
           non_neg_integer(),
           <<_::512>>,
-          nil | <<_::256>>,
+          nil | :genesis | <<_::256>>,
           SlotClock.t()
         ) :: t()
   def update(
@@ -79,7 +84,48 @@ defmodule Consensus.Praos.State do
         %SlotClock{} = clock
       )
       when is_integer(slot) and slot >= 0 and is_integer(ocert_seq_no) and ocert_seq_no >= 0 do
-    eta = Vrf.nonce_value(vrf_output)
+    apply_block_update(
+      state,
+      slot,
+      pool_id,
+      ocert_seq_no,
+      Vrf.nonce_value(vrf_output),
+      prev_hash,
+      clock
+    )
+  end
+
+  @spec update_tpraos(
+          t(),
+          non_neg_integer(),
+          <<_::224>>,
+          non_neg_integer(),
+          <<_::512>>,
+          nil | :genesis | <<_::256>>,
+          SlotClock.t()
+        ) :: t()
+  def update_tpraos(
+        %__MODULE__{} = state,
+        slot,
+        <<pool_id::binary-size(28)>>,
+        ocert_seq_no,
+        <<nonce_vrf_output::binary-size(64)>>,
+        prev_hash,
+        %SlotClock{} = clock
+      )
+      when is_integer(slot) and slot >= 0 and is_integer(ocert_seq_no) and ocert_seq_no >= 0 do
+    apply_block_update(
+      state,
+      slot,
+      pool_id,
+      ocert_seq_no,
+      Consensus.Tpraos.Vrf.nonce_value(nonce_vrf_output),
+      prev_hash,
+      clock
+    )
+  end
+
+  defp apply_block_update(state, slot, pool_id, ocert_seq_no, eta, prev_hash, clock) do
     new_evolving = Nonce.combine(state.evolving_nonce, eta)
     cur_epoch = SlotClock.slot_to_epoch(clock, slot)
     next_epoch_first_slot = SlotClock.epoch_first_slot(clock, cur_epoch + 1)

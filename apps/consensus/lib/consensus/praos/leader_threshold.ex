@@ -4,6 +4,7 @@ defmodule Consensus.Praos.LeaderThreshold do
   @bound_x 3 * @scale
   @max_n 1000
   @cert_max Bitwise.bsl(1, 256)
+  @cert_max_512 Bitwise.bsl(1, 512)
   @active_slot_log_1_20 -512_932_943_875_505_334_261_962_382_072_846
 
   @spec scale() :: pos_integer()
@@ -11,6 +12,9 @@ defmodule Consensus.Praos.LeaderThreshold do
 
   @spec cert_max() :: pos_integer()
   def cert_max, do: @cert_max
+
+  @spec cert_max_512() :: pos_integer()
+  def cert_max_512, do: @cert_max_512
 
   @spec fp_from_int(integer()) :: integer()
   def fp_from_int(n) when is_integer(n), do: n * @scale
@@ -53,18 +57,17 @@ defmodule Consensus.Praos.LeaderThreshold do
           {non_neg_integer(), pos_integer()},
           {pos_integer(), pos_integer()}
         ) :: boolean()
-  def check_leader_nat_value(_cert_nat, {_stake_num, _stake_den}, {f_num, f_den})
-      when f_num >= f_den do
-    true
+  def check_leader_nat_value(cert_nat, stake_ratio, active_slot_coeff) do
+    do_check_leader(cert_nat, @cert_max, stake_ratio, active_slot_coeff)
   end
 
-  def check_leader_nat_value(cert_nat, {stake_num, stake_den}, active_slot_coeff)
-      when is_integer(cert_nat) and cert_nat >= 0 and cert_nat < @cert_max and
-             is_integer(stake_num) and stake_num >= 0 and is_integer(stake_den) and stake_den > 0 do
-    case evaluate(cert_nat, {stake_num, stake_den}, active_slot_coeff) do
-      {:below, _acc, _iters} -> true
-      _ -> false
-    end
+  @spec check_leader_nat_value_512(
+          non_neg_integer(),
+          {non_neg_integer(), pos_integer()},
+          {pos_integer(), pos_integer()}
+        ) :: boolean()
+  def check_leader_nat_value_512(cert_nat, stake_ratio, active_slot_coeff) do
+    do_check_leader(cert_nat, @cert_max_512, stake_ratio, active_slot_coeff)
   end
 
   @spec evaluate(
@@ -75,10 +78,40 @@ defmodule Consensus.Praos.LeaderThreshold do
           {:below, integer(), non_neg_integer()}
           | {:above, integer(), non_neg_integer()}
           | {:max_reached, non_neg_integer()}
-  def evaluate(cert_nat, {stake_num, stake_den}, active_slot_coeff) do
+  def evaluate(cert_nat, stake_ratio, active_slot_coeff) do
+    do_evaluate(cert_nat, @cert_max, stake_ratio, active_slot_coeff)
+  end
+
+  @spec evaluate_512(
+          non_neg_integer(),
+          {non_neg_integer(), pos_integer()},
+          {pos_integer(), pos_integer()}
+        ) ::
+          {:below, integer(), non_neg_integer()}
+          | {:above, integer(), non_neg_integer()}
+          | {:max_reached, non_neg_integer()}
+  def evaluate_512(cert_nat, stake_ratio, active_slot_coeff) do
+    do_evaluate(cert_nat, @cert_max_512, stake_ratio, active_slot_coeff)
+  end
+
+  defp do_check_leader(_cert_nat, _cert_max, {_stake_num, _stake_den}, {f_num, f_den})
+       when f_num >= f_den do
+    true
+  end
+
+  defp do_check_leader(cert_nat, cert_max, {stake_num, stake_den}, active_slot_coeff)
+       when is_integer(cert_nat) and cert_nat >= 0 and cert_nat < cert_max and
+              is_integer(stake_num) and stake_num >= 0 and is_integer(stake_den) and stake_den > 0 do
+    case do_evaluate(cert_nat, cert_max, {stake_num, stake_den}, active_slot_coeff) do
+      {:below, _acc, _iters} -> true
+      _ -> false
+    end
+  end
+
+  defp do_evaluate(cert_nat, cert_max, {stake_num, stake_den}, active_slot_coeff) do
     sigma_fp = fp_from_rational(stake_num, stake_den)
     c = active_slot_log(active_slot_coeff)
-    recip_q = fp_from_rational(@cert_max, @cert_max - cert_nat)
+    recip_q = fp_from_rational(cert_max, cert_max - cert_nat)
     x = -fp_mul(sigma_fp, c)
     taylor_exp_cmp(@bound_x, recip_q, x)
   end
