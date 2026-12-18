@@ -80,18 +80,7 @@ defmodule Network.Protocol.PeerSharingServer do
          {:ok, next_state} <- transition(:ps_idle, {:recv, msg}) do
       case {msg, next_state} do
         {{:share_request, amount}, :ps_busy} ->
-          peers = select_peers(amount, data)
-
-          {payload, sent_peers} =
-            PeerSharing.encode_share_peers_within_limit(peers, data.max_msg_size)
-
-          with {:ok, :ps_idle} <- transition(:ps_busy, {:send, :share_peers}),
-               :ok <- safe_send(data.mux, payload) do
-            notify_shared(data.on_peers_shared, length(sent_peers))
-            {:keep_state, data}
-          else
-            {:error, reason} -> {:stop, {:shutdown, reason}, data}
-          end
+          handle_share_request(amount, data)
 
         {:done, :ps_done} ->
           {:next_state, :ps_done, data}
@@ -116,7 +105,26 @@ defmodule Network.Protocol.PeerSharingServer do
       max_msg_size: data.max_msg_size
     )
 
-    {:stop, {:shutdown, {:agency_violation, :ps_done, ann.raw}}, data}
+    case PeerSharing.decode_message(ann) do
+      {:ok, {:share_request, amount}} ->
+        handle_share_request(amount, data)
+
+      _ ->
+        {:stop, {:shutdown, {:agency_violation, :ps_done, ann.raw}}, data}
+    end
+  end
+
+  defp handle_share_request(amount, data) do
+    peers = select_peers(amount, data)
+    {payload, sent_peers} = PeerSharing.encode_share_peers_within_limit(peers, data.max_msg_size)
+
+    with {:ok, :ps_idle} <- transition(:ps_busy, {:send, :share_peers}),
+         :ok <- safe_send(data.mux, payload) do
+      notify_shared(data.on_peers_shared, length(sent_peers))
+      {:next_state, :ps_idle, data}
+    else
+      {:error, reason} -> {:stop, {:shutdown, reason}, data}
+    end
   end
 
   defp select_peers(0, _data), do: []
