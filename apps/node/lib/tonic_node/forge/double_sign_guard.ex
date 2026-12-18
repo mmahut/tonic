@@ -127,6 +127,16 @@ defmodule TonicNode.Forge.DoubleSignGuard do
   end
 
   @impl true
+  def handle_info({port, {:exit_status, status}}, %{lock_port: port} = state)
+      when is_port(port) do
+    reason = {:exit_status, status}
+    {:stop, {:lock_lost, reason}, %{state | lock_port: nil, halted_reason: {:lock_lost, reason}}}
+  end
+
+  def handle_info({:EXIT, port, reason}, %{lock_port: port} = state) when is_port(port) do
+    {:stop, {:lock_lost, reason}, %{state | lock_port: nil, halted_reason: {:lock_lost, reason}}}
+  end
+
   def handle_info({:EXIT, port, _reason}, state) when is_port(port) do
     {:noreply, state}
   end
