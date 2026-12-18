@@ -8,6 +8,11 @@ defmodule Ledger.Fee do
     1 + byte_size(body_raw) + byte_size(wits_raw) + aux_len
   end
 
+  @spec size_tx_for_fee(binary(), binary(), binary() | nil, non_neg_integer()) :: pos_integer()
+  def size_tx_for_fee(body_raw, wits_raw, aux_raw, _pv_major) do
+    size_tx_for_fee(body_raw, wits_raw, aux_raw)
+  end
+
   @spec linear_fee(pos_integer(), PParams.t()) :: non_neg_integer()
   def linear_fee(tx_size, %PParams{min_fee_a: a, min_fee_b: b}) do
     tx_size * a + b
@@ -58,6 +63,45 @@ defmodule Ledger.Fee do
   def min_utxo(output_cbor_bytes, %PParams{coins_per_utxo_byte: coeff})
       when is_integer(output_cbor_bytes) and output_cbor_bytes >= 0 do
     (160 + output_cbor_bytes) * coeff
+  end
+
+  @spec min_utxo(map(), PParams.t(), non_neg_integer()) :: non_neg_integer()
+  def min_utxo(_output, %PParams{min_utxo_value: min_val}, pv_major) when pv_major < 4 do
+    min_val
+  end
+
+  def min_utxo(output, %PParams{min_utxo_value: min_val}, 4) do
+    if Ledger.Value.ada_only?(output.value) do
+      min_val
+    else
+      entry_size = 27 + mary_value_size(output.value)
+      max(min_val, div(entry_size * min_val, 27))
+    end
+  end
+
+  def min_utxo(output, %PParams{coins_per_utxo_word: coeff}, pv_major)
+      when pv_major in [5, 6] do
+    datum_words = if output.datum != nil, do: 10, else: 0
+    (27 + mary_value_size(output.value) + datum_words) * coeff
+  end
+
+  def min_utxo(output, %PParams{} = pp, _pv_major) do
+    min_utxo(byte_size(output.raw), pp)
+  end
+
+  defp mary_value_size(%{multiasset: ma}) when map_size(ma) == 0, do: 2
+
+  defp mary_value_size(%{multiasset: ma}) do
+    num_pids = map_size(ma)
+
+    {num_assets, sum_name_len} =
+      Enum.reduce(ma, {0, 0}, fn {_pid, assets}, {a_cnt, len_sum} ->
+        Enum.reduce(assets, {a_cnt, len_sum}, fn {name, _qty}, {c, l} ->
+          {c + 1, l + byte_size(name)}
+        end)
+      end)
+
+    6 + div(num_assets * 12 + sum_name_len + num_pids * 28 + 7, 8)
   end
 
   @spec required_collateral(non_neg_integer(), PParams.t()) :: non_neg_integer()

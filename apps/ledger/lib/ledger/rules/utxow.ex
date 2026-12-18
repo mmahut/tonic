@@ -19,14 +19,14 @@ defmodule Ledger.Rules.Utxow do
          scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
          {script_purposes, needed_vkeys, needed_byron} <-
            collect_needed_witnesses(tx, state, inputs_list),
-         :ok <- check_missing_vkeys(tx, needed_vkeys, needed_byron),
+         :ok <- check_missing_vkeys(tx, state, needed_vkeys, needed_byron, pv_major),
          :ok <- check_script_sets(script_purposes, witness_scripts, ref_scripts, scripts_by_hash),
          :ok <- check_native_scripts(tx, script_purposes, scripts_by_hash),
          {:ok, datums_by_hash, script_purposes} <-
            check_datums(tx, state, script_purposes, scripts_by_hash, inputs_list, ref_inputs_list),
          {:ok, redeemers_map, used_plutus_langs} <-
            check_redeemers(tx, script_purposes, scripts_by_hash),
-         :ok <- check_script_integrity_hash(tx, state.pparams, used_plutus_langs),
+         :ok <- check_script_integrity_hash(tx, state.pparams, used_plutus_langs, pv_major),
          {:ok, all_passed} <-
            if(Map.get(ctx, :skip_phase2, false) == true and tx.is_valid == true,
              do: {:ok, true},
@@ -142,6 +142,8 @@ defmodule Ledger.Rules.Utxow do
       {:ok, Map.new(natives ++ plutus_entries)}
     end
   end
+
+  defp check_output_reference_scripts(_tx, pv_major) when pv_major < 7, do: :ok
 
   defp check_output_reference_scripts(tx, pv_major) do
     outputs =
@@ -286,6 +288,20 @@ defmodule Ledger.Rules.Utxow do
         end
       end)
 
+    ppup_vkeys =
+      case Map.get(tx.body, :update) do
+        {proposals_map, _target_epoch} when is_map(proposals_map) ->
+          Enum.reduce(Map.keys(proposals_map), MapSet.new(), fn gkey, acc ->
+            case Map.get(state.gen_delegs, gkey) do
+              %{delegate: del} -> MapSet.put(acc, del)
+              _ -> acc
+            end
+          end)
+
+        _ ->
+          MapSet.new()
+      end
+
     all_purposes =
       Enum.reverse(spend_purposes) ++
         mint_purposes ++
@@ -301,12 +317,13 @@ defmodule Ledger.Rules.Utxow do
       |> MapSet.union(vote_vkeys)
       |> MapSet.union(req_signers)
       |> MapSet.union(coll_vkeys)
+      |> MapSet.union(ppup_vkeys)
 
     all_byron = MapSet.union(spend_byron, coll_byron)
     {all_purposes, all_vkeys, all_byron}
   end
 
-  defp check_missing_vkeys(tx, needed_vkeys, needed_byron) do
+  defp check_missing_vkeys(tx, state, needed_vkeys, needed_byron, pv_major) do
     provided_vkeys =
       tx.witness_set.vkeys
       |> TxDecoder.unwrap_set()
@@ -317,11 +334,37 @@ defmodule Ledger.Rules.Utxow do
       |> TxDecoder.unwrap_set()
       |> MapSet.new(fn {vk, _sig, cc, attrs} -> TxDecoder.bootstrap_address_root(vk, cc, attrs) end)
 
-    if MapSet.subset?(needed_vkeys, provided_vkeys) and
-         MapSet.subset?(needed_byron, provided_byron) do
-      :ok
-    else
-      {:error, "MissingVerificationKeyWitnessesUTXOW"}
+    mir_ok? =
+      if pv_major >= 9 do
+        true
+      else
+        has_mir? =
+          tx.body.certs
+          |> TxDecoder.unwrap_set()
+          |> Enum.any?(&match?({:mir, _, _}, &1))
+
+        if has_mir? do
+          del_hashes =
+            state.gen_delegs
+            |> Map.values()
+            |> MapSet.new(& &1.delegate)
+
+          MapSet.size(MapSet.intersection(provided_vkeys, del_hashes)) >= state.update_quorum
+        else
+          true
+        end
+      end
+
+    cond do
+      not mir_ok? ->
+        {:error, "MIRInsufficientGenesisSigsUTXOW"}
+
+      MapSet.subset?(needed_vkeys, provided_vkeys) and
+          MapSet.subset?(needed_byron, provided_byron) ->
+        :ok
+
+      true ->
+        {:error, "MissingVerificationKeyWitnessesUTXOW"}
     end
   end
 
@@ -491,7 +534,9 @@ defmodule Ledger.Rules.Utxow do
     end
   end
 
-  defp check_script_integrity_hash(tx, %PParams{} = pp, used_langs) do
+  defp check_script_integrity_hash(_tx, _pp, _used_langs, pv_major) when pv_major < 5, do: :ok
+
+  defp check_script_integrity_hash(tx, %PParams{} = pp, used_langs, _pv_major) do
     case ScriptIntegrity.compute(
            tx.witness_set.redeemers_raw,
            tx.witness_set.datums_raw,
@@ -598,6 +643,8 @@ defmodule Ledger.Rules.Utxow do
   defp cert_witness_requirement({:reg_drep, cred, _dep, _anchor}), do: {:cred, cred}
   defp cert_witness_requirement({:unreg_drep, cred, _ref}), do: {:cred, cred}
   defp cert_witness_requirement({:update_drep, cred, _anchor}), do: {:cred, cred}
+  defp cert_witness_requirement({:gen_deleg, gen_hash, _del, _vrf}), do: {:vkeys, [gen_hash]}
+  defp cert_witness_requirement({:mir, _pot, _target}), do: :none
 
   defp voter_order_key({1, h}), do: {0, 0, h}
   defp voter_order_key({0, h}), do: {0, 1, h}

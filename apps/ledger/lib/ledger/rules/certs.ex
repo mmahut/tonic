@@ -1,10 +1,10 @@
 defmodule Ledger.Rules.Certs do
   alias Ledger.{State, TxDecoder}
 
-  @spec apply_certs(State.t(), [tuple()]) :: {:ok, State.t(), [tuple()]} | {:error, String.t()}
-  def apply_certs(%State{} = state, certs) when is_list(certs) do
+  @spec apply_certs(State.t(), [tuple()], map()) :: {:ok, State.t(), [tuple()]} | {:error, String.t()}
+  def apply_certs(%State{} = state, certs, ctx \\ %{}) when is_list(certs) and is_map(ctx) do
     Enum.reduce_while(certs, {:ok, state, []}, fn cert, {:ok, st, unreg_dreps} ->
-      case apply_cert(st, cert) do
+      case apply_cert(st, cert, ctx) do
         {:ok, next_st, unreg} ->
           next_unreg = if unreg, do: [unreg | unreg_dreps], else: unreg_dreps
           {:cont, {:ok, next_st, next_unreg}}
@@ -112,6 +112,104 @@ defmodule Ledger.Rules.Certs do
 
       %{acc | refunds: acc.refunds + ref}
     end
+  end
+
+  defp apply_cert(st, {:gen_deleg, gen_hash, del_hash, vrf_hash}, ctx) do
+    other_delegs = Map.delete(st.gen_delegs, gen_hash)
+
+    cond do
+      not Map.has_key?(st.gen_delegs, gen_hash) ->
+        {:error, "GenesisKeyNotInMappingDELEG"}
+
+      Enum.any?(other_delegs, fn {_gk, %{delegate: d}} -> d == del_hash end) ->
+        {:error, "DuplicateGenesisDelegateDELEG"}
+
+      Enum.any?(other_delegs, fn {_gk, %{vrf: v}} -> v == vrf_hash end) ->
+        {:error, "DuplicateGenesisVRFDELEG"}
+
+      true ->
+        slot = Map.get(ctx, :slot, 0) + Map.get(ctx, :stability_window, 0)
+        entry = %{delegate: del_hash, vrf: vrf_hash}
+        next_future = Map.put(st.future_gen_delegs, {slot, gen_hash}, entry)
+        {:ok, %{st | future_gen_delegs: next_future}, nil}
+    end
+  end
+
+  defp apply_cert(st, {:mir, pot, {:other_pot, coin}}, _ctx) do
+    pv_major = elem(st.pparams.protocol_version, 0)
+
+    cond do
+      pv_major >= 9 ->
+        {:error, "MIRCertificateNotSupportedInConway"}
+
+      pot == :reserves ->
+        avail = st.reserves - st.inst_rewards.delta_reserves - sum_map(st.inst_rewards.reserves)
+
+        if coin > avail do
+          {:error, "InsufficientForInstantaneousRewardsMIR"}
+        else
+          next_ir = %{
+            st.inst_rewards
+            | delta_reserves: st.inst_rewards.delta_reserves + coin,
+              delta_treasury: st.inst_rewards.delta_treasury - coin
+          }
+
+          {:ok, %{st | inst_rewards: next_ir}, nil}
+        end
+
+      pot == :treasury ->
+        avail = st.treasury - st.inst_rewards.delta_treasury - sum_map(st.inst_rewards.treasury)
+
+        if coin > avail do
+          {:error, "InsufficientForInstantaneousRewardsMIR"}
+        else
+          next_ir = %{
+            st.inst_rewards
+            | delta_treasury: st.inst_rewards.delta_treasury + coin,
+              delta_reserves: st.inst_rewards.delta_reserves - coin
+          }
+
+          {:ok, %{st | inst_rewards: next_ir}, nil}
+        end
+    end
+  end
+
+  defp apply_cert(st, {:mir, pot, {:stake_creds, pairs}}, _ctx) do
+    pv_major = elem(st.pparams.protocol_version, 0)
+
+    if pv_major >= 9 do
+      {:error, "MIRCertificateNotSupportedInConway"}
+    else
+      added = Map.new(pairs)
+
+      case pot do
+        :reserves ->
+          merged = Map.merge(st.inst_rewards.reserves, added)
+          needed = sum_map(merged) + st.inst_rewards.delta_reserves
+
+          if needed > st.reserves do
+            {:error, "InsufficientForInstantaneousRewardsMIR"}
+          else
+            {:ok, %{st | inst_rewards: %{st.inst_rewards | reserves: merged}}, nil}
+          end
+
+        :treasury ->
+          merged = Map.merge(st.inst_rewards.treasury, added)
+          needed = sum_map(merged) + st.inst_rewards.delta_treasury
+
+          if needed > st.treasury do
+            {:error, "InsufficientForInstantaneousRewardsMIR"}
+          else
+            {:ok, %{st | inst_rewards: %{st.inst_rewards | treasury: merged}}, nil}
+          end
+      end
+    end
+  end
+
+  defp apply_cert(st, cert, _ctx), do: apply_cert(st, cert)
+
+  defp sum_map(map) do
+    Enum.reduce(map, 0, fn {_k, v}, acc -> acc + v end)
   end
 
   defp apply_cert(st, {:reg_cert, cred}) do

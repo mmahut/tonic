@@ -1,6 +1,7 @@
 defmodule Ledger.Rules.Bbody do
   alias Cbor.Annotated
   alias Codec.Conway.{Block, Helpers}
+  alias Codec.MultiEra.Block, as: MultiEraBlock
   alias Ledger.{PParams, State, TxDecoder}
   alias Ledger.Rules.Ledger, as: LedgerRule
   alias Ledger.Rules.Utxo
@@ -8,16 +9,29 @@ defmodule Ledger.Rules.Bbody do
   @spec decode_block_raw(binary()) :: {:ok, map()} | {:error, term()}
   def decode_block_raw(raw) when is_binary(raw) do
     with {:ok, %Annotated{} = root} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
-      ann =
-        case root.term do
-          {k, [%Annotated{term: {:uint, _era}}, block_ann]} when k in [:array, :array_indef] ->
-            block_ann
+      case root.term do
+        {k, [%Annotated{term: {:uint, era_tag}}, block_ann]}
+        when k in [:array, :array_indef] and era_tag in 2..6 ->
+          decode_multi_era_annotated(root, block_ann)
 
-          _ ->
-            root
-        end
+        {k, [%Annotated{term: {:uint, _era}}, block_ann]} when k in [:array, :array_indef] ->
+          decode_block_annotated(block_ann)
 
-      decode_block_annotated(ann)
+        _ ->
+          decode_block_annotated(root)
+      end
+    end
+  end
+
+  defp decode_multi_era_annotated(%Annotated{} = root, %Annotated{} = block_ann) do
+    with {:ok, block} <- MultiEraBlock.decode_wrapped_block_annotated(root),
+         {:ok, items} <- Helpers.decode_array(block_ann),
+         {:ok, body_anns} <- Helpers.decode_array(Enum.at(items, 1)),
+         {:ok, wit_anns} <- Helpers.decode_array(Enum.at(items, 2)),
+         {:ok, aux_pairs} <- Helpers.decode_map(Enum.at(items, 3)) do
+      hdr_a = Enum.at(items, 0)
+      body_parts = Enum.drop(items, 1)
+      build_decoded_block(block, hdr_a, body_anns, wit_anns, aux_pairs, body_parts)
     end
   end
 
@@ -28,68 +42,81 @@ defmodule Ledger.Rules.Bbody do
          {:ok, body_anns} <- Helpers.decode_array(bodies_a),
          {:ok, wit_anns} <- Helpers.decode_array(wits_a),
          {:ok, aux_pairs} <- Helpers.decode_map(aux_a) do
-      aux_raw_map =
-        Map.new(aux_pairs, fn {%Annotated{term: {:uint, idx}}, val_a} ->
-          {idx, val_a.raw}
-        end)
-
-      aux_dec_map = Map.new(block.auxiliary_data_set)
-      invalid_set = MapSet.new(block.invalid_transactions)
-
-      txs =
-        block.transaction_bodies
-        |> Enum.zip(body_anns)
-        |> Enum.zip(Enum.zip(block.transaction_witness_sets, wit_anns))
-        |> Enum.with_index()
-        |> Enum.map(fn {{{body, body_a}, {wits, wits_a}}, idx} ->
-          TxDecoder.build_tx_from_parts(
-            body,
-            body_a,
-            wits,
-            wits_a,
-            not MapSet.member?(invalid_set, idx),
-            Map.get(aux_dec_map, idx),
-            Map.get(aux_raw_map, idx)
-          )
-        end)
-
-      body_size =
-        byte_size(bodies_a.raw) + byte_size(wits_a.raw) + byte_size(aux_a.raw) +
-          byte_size(invalid_a.raw)
-
-      body_hash =
-        Crypto.blake2b_256(
-          Crypto.blake2b_256(bodies_a.raw) <>
-            Crypto.blake2b_256(wits_a.raw) <>
-            Crypto.blake2b_256(aux_a.raw) <>
-            Crypto.blake2b_256(invalid_a.raw)
-        )
-
-      {:ok,
-       %{
-         header: block.header,
-         header_hash: Crypto.blake2b_256(hdr_a.raw),
-         txs: txs,
-         computed_body_size: body_size,
-         computed_body_hash: body_hash
-       }}
+      build_decoded_block(
+        block,
+        hdr_a,
+        body_anns,
+        wit_anns,
+        aux_pairs,
+        [bodies_a, wits_a, aux_a, invalid_a]
+      )
     end
+  end
+
+  defp build_decoded_block(block, hdr_a, body_anns, wit_anns, aux_pairs, body_part_anns) do
+    aux_raw_map =
+      Map.new(aux_pairs, fn {%Annotated{term: {:uint, idx}}, val_a} ->
+        {idx, val_a.raw}
+      end)
+
+    aux_dec_map = Map.new(block.auxiliary_data_set)
+    invalid_set = MapSet.new(block.invalid_transactions)
+
+    txs =
+      block.transaction_bodies
+      |> Enum.zip(body_anns)
+      |> Enum.zip(Enum.zip(block.transaction_witness_sets, wit_anns))
+      |> Enum.with_index()
+      |> Enum.map(fn {{{body, body_a}, {wits, wits_a}}, idx} ->
+        TxDecoder.build_tx_from_parts(
+          body,
+          body_a,
+          wits,
+          wits_a,
+          not MapSet.member?(invalid_set, idx),
+          Map.get(aux_dec_map, idx),
+          Map.get(aux_raw_map, idx)
+        )
+      end)
+
+    raw_parts = Enum.map(body_part_anns, & &1.raw)
+    body_size = Enum.reduce(raw_parts, 0, fn raw, acc -> acc + byte_size(raw) end)
+
+    body_hash =
+      raw_parts
+      |> Enum.map(&Crypto.blake2b_256/1)
+      |> IO.iodata_to_binary()
+      |> Crypto.blake2b_256()
+
+    {:ok,
+     %{
+       header: block.header,
+       header_hash: Crypto.blake2b_256(hdr_a.raw),
+       txs: txs,
+       computed_body_size: body_size,
+       computed_body_hash: body_hash
+     }}
   end
 
   @spec apply_block(map(), State.t(), map()) :: {:ok, State.t()} | {:error, term()}
   def apply_block(decoded_block, %State{} = state, ctx) do
     hb = decoded_block.header.body
     pp = state.pparams
+    pv_major = PParams.major_version(pp)
 
     with :ok <- check_body_size(decoded_block, hb, pp),
          :ok <- check_body_hash(decoded_block, hb),
-         :ok <- check_block_ex_units(decoded_block.txs, pp),
+         :ok <- check_block_ex_units(decoded_block.txs, pp, pv_major),
          {:ok, next_state, total_ref_size} <-
            apply_txs(decoded_block.txs, state, Map.put(ctx, :slot, hb.slot)),
-         :ok <- check_block_ref_scripts_size(total_ref_size, pp) do
-      pool_id = Crypto.blake2b_224(hb.issuer_vkey)
-      blocks_cur = Map.update(next_state.blocks_cur, pool_id, 1, &(&1 + 1))
-      {:ok, %{next_state | blocks_cur: blocks_cur}}
+         :ok <- check_block_ref_scripts_size(total_ref_size, pp, pv_major) do
+      if Map.get(ctx, :is_overlay, false) do
+        {:ok, next_state}
+      else
+        pool_id = Crypto.blake2b_224(hb.issuer_vkey)
+        blocks_cur = Map.update(next_state.blocks_cur, pool_id, 1, &(&1 + 1))
+        {:ok, %{next_state | blocks_cur: blocks_cur}}
+      end
     end
   end
 
@@ -114,7 +141,9 @@ defmodule Ledger.Rules.Bbody do
     end
   end
 
-  defp check_block_ex_units(txs, %PParams{max_block_ex_units: max_eu}) do
+  defp check_block_ex_units(_txs, _pp, pv_major) when pv_major < 5, do: :ok
+
+  defp check_block_ex_units(txs, %PParams{max_block_ex_units: max_eu}, _pv_major) do
     total =
       Enum.reduce(txs, %{mem: 0, steps: 0}, fn tx, acc ->
         eu = tx.witness_set.redeemers |> TxDecoder.normalize_redeemers() |> Utxo.total_ex_units()
@@ -128,7 +157,13 @@ defmodule Ledger.Rules.Bbody do
     end
   end
 
-  defp check_block_ref_scripts_size(total_size, %PParams{max_ref_scripts_size_per_block: max_size}) do
+  defp check_block_ref_scripts_size(_total_size, _pp, pv_major) when pv_major < 9, do: :ok
+
+  defp check_block_ref_scripts_size(
+         total_size,
+         %PParams{max_ref_scripts_size_per_block: max_size},
+         _pv_major
+       ) do
     if total_size <= max_size do
       :ok
     else

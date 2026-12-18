@@ -1,6 +1,6 @@
 defmodule Ledger.Rules.Ledger do
   alias Ledger.{PParams, State, TxDecoder}
-  alias Ledger.Rules.{Certs, Gov, Utxo, Utxow}
+  alias Ledger.Rules.{Certs, Gov, Ppup, Utxo, Utxow}
 
   @spec apply_tx(map(), State.t(), map()) :: {:ok, State.t()} | {:error, String.t()}
   def apply_tx(tx, %State{} = state, ctx) do
@@ -10,6 +10,22 @@ defmodule Ledger.Rules.Ledger do
       apply_valid_tx(tx, state, ctx, pv_major)
     else
       apply_invalid_tx(tx, state, ctx)
+    end
+  end
+
+  defp apply_valid_tx(tx, %State{} = state, ctx, pv_major) when pv_major < 9 do
+    certs = TxDecoder.unwrap_set(tx.body.certs)
+
+    with {:ok, state_after_wdrls} <- apply_withdrawals(tx, state),
+         {:ok, state_after_certs, _unreg_dreps} <-
+           Certs.apply_certs(state_after_wdrls, certs, ctx),
+         {:ok, state_after_ppup} <-
+           Ppup.apply_update(state_after_certs, Map.get(tx.body, :update), ctx.slot, ctx),
+         {:ok, state_after_utxow} <-
+           Utxow.validate_and_apply(tx, state_after_ppup, ctx, %{initial_state: state}) do
+      {cert_deps, cert_refs} = Certs.cert_deposits_and_refunds(state, certs)
+      next_deposited = state_after_utxow.deposited + cert_deps - cert_refs
+      {:ok, %{state_after_utxow | deposited: next_deposited}}
     end
   end
 

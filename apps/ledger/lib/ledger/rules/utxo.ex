@@ -15,15 +15,15 @@ defmodule Ledger.Rules.Utxo do
 
     with :ok <- check_non_empty_inputs(inputs),
          :ok <- check_disjoint_ref_inputs(inputs, ref_inputs, pv_major),
-         :ok <- check_validity_interval(body.validity_start, body.ttl, slot),
+         :ok <- check_validity_interval(body.validity_start, body.ttl, slot, pv_major),
          :ok <- check_all_inputs_exist(inputs, ref_inputs, coll_inputs, state.utxo),
          :ok <- check_max_tx_size(tx, pp),
          ref_scripts_size = compute_ref_scripts_size(inputs, ref_inputs, state.utxo),
          :ok <- check_min_fee(tx, redeemers, ref_scripts_size, pp),
-         :ok <- check_max_ex_units(redeemers, pp),
+         :ok <- check_max_ex_units(redeemers, pp, pv_major),
          :ok <- check_outputs(body.outputs_norm, body.collateral_return_norm, state.network_id, pp),
          :ok <- check_network_ids(body, state.network_id),
-         :ok <- check_collateral(body, coll_inputs, has_redeemers, state.utxo, pp),
+         :ok <- check_collateral(body, coll_inputs, has_redeemers, state.utxo, pp, pv_major),
          :ok <- check_value_conservation(tx, inputs, state, opts) do
       :ok
     end
@@ -68,7 +68,15 @@ defmodule Ledger.Rules.Utxo do
 
   defp check_disjoint_ref_inputs(_inputs, _ref_inputs, _pv_major), do: :ok
 
-  defp check_validity_interval(start_slot, ttl, slot) do
+  defp check_validity_interval(_start_slot, ttl, slot, pv_major) when pv_major <= 2 do
+    if ttl != nil and slot <= ttl do
+      :ok
+    else
+      {:error, "OutsideValidityIntervalUTxO"}
+    end
+  end
+
+  defp check_validity_interval(start_slot, ttl, slot, _pv_major) do
     start_ok = start_slot == nil or start_slot <= slot
     ttl_ok = ttl == nil or slot < ttl
 
@@ -99,7 +107,9 @@ defmodule Ledger.Rules.Utxo do
     end
   end
 
-  defp check_max_ex_units(redeemers, pp) do
+  defp check_max_ex_units(_redeemers, _pp, pv_major) when pv_major < 5, do: :ok
+
+  defp check_max_ex_units(redeemers, pp, _pv_major) do
     eu = total_ex_units(redeemers)
 
     if eu.mem <= pp.max_tx_ex_units.mem and eu.steps <= pp.max_tx_ex_units.steps do
@@ -110,9 +120,22 @@ defmodule Ledger.Rules.Utxo do
   end
 
   defp check_min_fee(tx, redeemers, ref_scripts_size, pp) do
-    size = Fee.size_tx_for_fee(tx.body.raw, tx.witness_set.raw, tx.aux_raw)
-    eu = total_ex_units(redeemers)
-    min_fee = Fee.min_fee(size, eu, ref_scripts_size, pp)
+    pv_major = PParams.major_version(pp)
+    size = Fee.size_tx_for_fee(tx.body.raw, tx.witness_set.raw, tx.aux_raw, pv_major)
+
+    min_fee =
+      cond do
+        pv_major < 5 ->
+          Fee.linear_fee(size, pp)
+
+        pv_major < 9 ->
+          eu = total_ex_units(redeemers)
+          Fee.linear_fee(size, pp) + Fee.tx_script_fee(eu, pp)
+
+        true ->
+          eu = total_ex_units(redeemers)
+          Fee.min_fee(size, eu, ref_scripts_size, pp)
+      end
 
     if tx.body.fee >= min_fee do
       :ok
@@ -122,10 +145,11 @@ defmodule Ledger.Rules.Utxo do
   end
 
   defp check_outputs(outputs, coll_return, expected_net, pp) do
+    pv_major = PParams.major_version(pp)
     all_outs = if coll_return, do: outputs ++ [coll_return], else: outputs
 
     Enum.reduce_while(all_outs, :ok, fn out, :ok ->
-      min_coin = Fee.min_utxo(byte_size(out.raw), pp)
+      min_coin = Fee.min_utxo(out, pp, pv_major)
 
       cond do
         out.address_info.network_id != expected_net ->
@@ -134,7 +158,7 @@ defmodule Ledger.Rules.Utxo do
         out.address_info.byron_attrs_size > 64 ->
           {:halt, {:error, "OutputBootAddrAttrsTooBig"}}
 
-        canonical_value_size(out.value) > pp.max_val_size ->
+        pv_major >= 5 and pp.max_val_size > 0 and canonical_value_size(out.value) > pp.max_val_size ->
           {:halt, {:error, "OutputTooBigUTxO"}}
 
         not Value.non_negative?(out.value) or out.value.coin < min_coin ->
@@ -163,7 +187,12 @@ defmodule Ledger.Rules.Utxo do
     end
   end
 
-  defp check_collateral(_body, coll_inputs, false, _utxo, pp) do
+  defp check_collateral(_body, _coll_inputs, _has_redeemers, _utxo, _pp, pv_major)
+       when pv_major < 5 do
+    :ok
+  end
+
+  defp check_collateral(_body, coll_inputs, false, _utxo, pp, _pv_major) do
     if length(coll_inputs) > pp.max_collateral_inputs do
       {:error, "TooManyCollateralInputs"}
     else
@@ -171,7 +200,7 @@ defmodule Ledger.Rules.Utxo do
     end
   end
 
-  defp check_collateral(body, coll_inputs, true, utxo, pp) do
+  defp check_collateral(body, coll_inputs, true, utxo, pp, _pv_major) do
     cond do
       coll_inputs == [] ->
         {:error, "NoCollateralInputs"}

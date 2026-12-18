@@ -28,6 +28,10 @@ defmodule Ledger.PParams do
             ref_script_base: {15, 1},
             ref_script_multiplier: {6, 5},
             coins_per_utxo_byte: 4_310,
+            coins_per_utxo_word: 0,
+            min_utxo_value: 0,
+            d: {0, 1},
+            extra_entropy: :neutral,
             max_block_body_size: 90_112,
             max_block_header_size: 1_100,
             max_tx_size: 16_384,
@@ -260,6 +264,156 @@ defmodule Ledger.PParams do
     end)
   end
 
+  @spec from_shelley_genesis(map()) :: t()
+  def from_shelley_genesis(genesis) when is_map(genesis) do
+    m = Map.get(genesis, "protocolParams", genesis)
+    ver = Map.get(m, "protocolVersion", %{"major" => 2, "minor" => 0})
+
+    %__MODULE__{
+      min_fee_a: Map.get(m, "minFeeA", 44),
+      min_fee_b: Map.get(m, "minFeeB", 155_381),
+      max_block_body_size: Map.get(m, "maxBlockBodySize", 65_536),
+      max_tx_size: Map.get(m, "maxTxSize", 16_384),
+      max_block_header_size: Map.get(m, "maxBlockHeaderSize", 1_100),
+      key_deposit: Map.get(m, "keyDeposit", 2_000_000),
+      pool_deposit: Map.get(m, "poolDeposit", 500_000_000),
+      pool_retire_max_epoch: Map.get(m, "eMax", 18),
+      n_opt: Map.get(m, "nOpt", 150),
+      a0: parse_json_rat(Map.get(m, "a0"), {3, 10}),
+      rho: parse_json_rat(Map.get(m, "rho"), {3, 1_000}),
+      tau: parse_json_rat(Map.get(m, "tau"), {2, 10}),
+      d: parse_json_rat(Map.get(m, "decentralisationParam"), {1, 1}),
+      extra_entropy: parse_extra_entropy(Map.get(m, "extraEntropy")),
+      protocol_version: {Map.get(ver, "major", 2), Map.get(ver, "minor", 0)},
+      min_utxo_value: Map.get(m, "minUTxOValue", 1_000_000),
+      min_pool_cost: Map.get(m, "minPoolCost", 340_000_000),
+      coins_per_utxo_byte: 0,
+      coins_per_utxo_word: 0,
+      max_val_size: 0,
+      collateral_percentage: 0,
+      max_collateral_inputs: 0,
+      max_tx_ex_units: %{mem: 0, steps: 0},
+      max_block_ex_units: %{mem: 0, steps: 0},
+      ref_script_base: {0, 1},
+      cost_models: %{},
+      unknown_cost_models: %{}
+    }
+  end
+
+  @spec apply_legacy_update(t(), map()) :: t()
+  def apply_legacy_update(%__MODULE__{} = pp, update) when is_map(update) do
+    pv_major = major_version(pp)
+
+    pp_core = apply_update(pp, Map.drop(update, [12, 13, 14, 15, 17]))
+
+    Enum.reduce(update, pp_core, fn {k, v}, acc ->
+      case k do
+        12 ->
+          %{acc | d: to_rat(v)}
+
+        13 ->
+          %{acc | extra_entropy: normalize_extra_entropy(v)}
+
+        14 ->
+          %{acc | protocol_version: normalize_pv(v)}
+
+        15 ->
+          %{acc | min_utxo_value: v}
+
+        17 ->
+          if pv_major in [5, 6] do
+            %{acc | coins_per_utxo_word: v}
+          else
+            %{acc | coins_per_utxo_byte: v}
+          end
+
+        _ ->
+          acc
+      end
+    end)
+  end
+
+  @spec upgrade_to_alonzo(t(), map() | nil) :: t()
+  def upgrade_to_alonzo(%__MODULE__{} = pp, nil), do: upgrade_to_alonzo(pp, %{})
+
+  def upgrade_to_alonzo(%__MODULE__{} = pp, alonzo_genesis) when is_map(alonzo_genesis) do
+    prices = Map.get(alonzo_genesis, "executionPrices", %{})
+    tx_ex = Map.get(alonzo_genesis, "maxTxExUnits", %{})
+    blk_ex = Map.get(alonzo_genesis, "maxBlockExUnits", %{})
+    cms = parse_alonzo_cost_models(Map.get(alonzo_genesis, "costModels", %{}))
+
+    %{
+      pp
+      | coins_per_utxo_word: Map.get(alonzo_genesis, "lovelacePerUTxOWord", 34_482),
+        price_mem: parse_json_rat(Map.get(prices, "prMem"), pp.price_mem),
+        price_step: parse_json_rat(Map.get(prices, "prSteps"), pp.price_step),
+        max_tx_ex_units: %{
+          mem: Map.get(tx_ex, "exUnitsMem", 10_000_000),
+          steps: Map.get(tx_ex, "exUnitsSteps", 10_000_000_000)
+        },
+        max_block_ex_units: %{
+          mem: Map.get(blk_ex, "exUnitsMem", 50_000_000),
+          steps: Map.get(blk_ex, "exUnitsSteps", 40_000_000_000)
+        },
+        max_val_size: Map.get(alonzo_genesis, "maxValueSize", 5_000),
+        collateral_percentage: Map.get(alonzo_genesis, "collateralPercentage", 150),
+        max_collateral_inputs: Map.get(alonzo_genesis, "maxCollateralInputs", 3),
+        cost_models: Map.merge(pp.cost_models, cms)
+    }
+  end
+
+  @spec upgrade_to_babbage(t()) :: t()
+  def upgrade_to_babbage(%__MODULE__{} = pp) do
+    coins_per_byte =
+      if pp.coins_per_utxo_byte > 0 do
+        pp.coins_per_utxo_byte
+      else
+        div(pp.coins_per_utxo_word, 8)
+      end
+
+    %{pp | coins_per_utxo_byte: coins_per_byte, d: {0, 1}, extra_entropy: :neutral}
+  end
+
+  @spec upgrade_to_conway(t(), map() | nil) :: t()
+  def upgrade_to_conway(%__MODULE__{} = pp, nil), do: upgrade_to_conway(pp, %{})
+
+  def upgrade_to_conway(%__MODULE__{} = pp, conway_genesis) when is_map(conway_genesis) do
+    cms =
+      case Map.get(conway_genesis, "plutusV3CostModel") do
+        vals when is_list(vals) -> Map.put(pp.cost_models, :v3, vals)
+        _ -> pp.cost_models
+      end
+
+    ref_base =
+      case Map.get(conway_genesis, "minFeeRefScriptCostPerByte") do
+        nil -> pp.ref_script_base
+        v -> parse_json_rat(v, pp.ref_script_base)
+      end
+
+    %{
+      pp
+      | pool_voting_thresholds:
+          Map.merge(
+            @default_pool_voting_thresholds,
+            parse_thresholds(Map.get(conway_genesis, "poolVotingThresholds", %{}))
+          ),
+        drep_voting_thresholds:
+          Map.merge(
+            @default_drep_voting_thresholds,
+            parse_thresholds(Map.get(conway_genesis, "dRepVotingThresholds", %{}))
+          ),
+        committee_min_size: Map.get(conway_genesis, "committeeMinSize", pp.committee_min_size),
+        committee_max_term_length:
+          Map.get(conway_genesis, "committeeMaxTermLength", pp.committee_max_term_length),
+        gov_action_lifetime: Map.get(conway_genesis, "govActionLifetime", pp.gov_action_lifetime),
+        gov_action_deposit: Map.get(conway_genesis, "govActionDeposit", pp.gov_action_deposit),
+        drep_deposit: Map.get(conway_genesis, "dRepDeposit", pp.drep_deposit),
+        drep_activity: Map.get(conway_genesis, "dRepActivity", pp.drep_activity),
+        ref_script_base: ref_base,
+        cost_models: cms
+    }
+  end
+
   defp to_rat({n, d}), do: Rational.new(n, d)
 
   defp update_prices(acc, {pm, ps}), do: %{acc | price_mem: to_rat(pm), price_step: to_rat(ps)}
@@ -348,18 +502,88 @@ defmodule Ledger.PParams do
     "pp_technical_group" => :pp_technical_group,
     "pp_governance_group" => :pp_governance_group,
     "treasury_withdrawal" => :treasury_withdrawal,
-    "treasury_withdrawals" => :treasury_withdrawal
+    "treasury_withdrawals" => :treasury_withdrawal,
+    "committeeNormal" => :committee_normal,
+    "committeeNoConfidence" => :committee_no_confidence,
+    "hardForkInitiation" => :hard_fork_initiation,
+    "motionNoConfidence" => :motion_no_confidence,
+    "ppSecurityGroup" => :security_voting_threshold,
+    "updateToConstitution" => :update_constitution,
+    "ppNetworkGroup" => :pp_network_group,
+    "ppEconomicGroup" => :pp_economic_group,
+    "ppTechnicalGroup" => :pp_technical_group,
+    "ppGovGroup" => :pp_governance_group,
+    "treasuryWithdrawal" => :treasury_withdrawal
   }
 
   defp parse_thresholds(map) when is_map(map) do
     Enum.reduce(map, %{}, fn {k, v}, acc ->
       case Map.fetch(@threshold_keys, k) do
         {:ok, atom_key} ->
-          Map.put(acc, atom_key, Rational.from_json(v))
+          Map.put(acc, atom_key, parse_json_rat(v, {1, 1}))
 
         :error ->
           raise ArgumentError, "unknown voting threshold key: #{inspect(k)}"
       end
+    end)
+  end
+
+  defp parse_json_rat(nil, default), do: default
+  defp parse_json_rat(n, _default) when is_integer(n), do: {n, 1}
+  defp parse_json_rat(%{"numerator" => n, "denominator" => d}, _default), do: Rational.new(n, d)
+
+  defp parse_json_rat(f, _default) when is_float(f) do
+    f
+    |> :erlang.float_to_binary([:short])
+    |> parse_decimal_string()
+  end
+
+  defp parse_decimal_string(str) do
+    case String.split(str, ".") do
+      [int_part] ->
+        {String.to_integer(int_part), 1}
+
+      [int_part, frac_part] ->
+        den = round(:math.pow(10, byte_size(frac_part)))
+        num = String.to_integer(int_part <> frac_part)
+        Rational.new(num, den)
+    end
+  end
+
+  defp parse_extra_entropy(%{"tag" => "NeutralNonce"}), do: :neutral
+
+  defp parse_extra_entropy(%{"contents" => hex}) when is_binary(hex) do
+    {:nonce, Base.decode16!(hex, case: :lower)}
+  end
+
+  defp parse_extra_entropy(_), do: :neutral
+
+  defp normalize_extra_entropy(:neutral), do: :neutral
+  defp normalize_extra_entropy({:nonce, <<_::256>>} = n), do: n
+  defp normalize_extra_entropy(<<_::256>> = b), do: {:nonce, b}
+  defp normalize_extra_entropy(_), do: :neutral
+
+  defp normalize_pv({maj, min}) when is_integer(maj) and is_integer(min), do: {maj, min}
+  defp normalize_pv([maj, min]) when is_integer(maj) and is_integer(min), do: {maj, min}
+
+  defp parse_alonzo_cost_models(map) when is_map(map) do
+    Enum.reduce(map, %{}, fn
+      {"PlutusV1", vals}, acc when is_map(vals) ->
+        ordered = vals |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+        Map.put(acc, :v1, ordered)
+
+      {"PlutusV1", vals}, acc when is_list(vals) ->
+        Map.put(acc, :v1, vals)
+
+      {"PlutusV2", vals}, acc when is_map(vals) ->
+        ordered = vals |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&elem(&1, 1))
+        Map.put(acc, :v2, ordered)
+
+      {"PlutusV2", vals}, acc when is_list(vals) ->
+        Map.put(acc, :v2, vals)
+
+      _, acc ->
+        acc
     end)
   end
 

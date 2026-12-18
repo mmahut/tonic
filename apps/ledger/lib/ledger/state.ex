@@ -1,7 +1,8 @@
 defmodule Ledger.State do
-  alias Ledger.PParams
+  alias Ledger.{Byron, PParams, Rational, TxDecoder}
 
-  defstruct epoch: 0,
+  defstruct era: :conway,
+            epoch: 0,
             network_id: 0,
             utxo: %{},
             stake_distr: %{},
@@ -10,6 +11,13 @@ defmodule Ledger.State do
             future_pools: %{},
             retiring: %{},
             vrf_key_hashes: %{},
+            gen_delegs: %{},
+            future_gen_delegs: %{},
+            inst_rewards: %{reserves: %{}, treasury: %{}, delta_reserves: 0, delta_treasury: 0},
+            ppup: %{proposals: %{}, future_proposals: %{}},
+            update_quorum: 5,
+            alonzo_genesis: nil,
+            conway_genesis: nil,
             dreps: %{},
             committee_present: true,
             committee_members: %{},
@@ -51,6 +59,144 @@ defmodule Ledger.State do
   def new(opts \\ []) do
     struct(__MODULE__, opts)
   end
+
+  @spec era_for_pv_major(non_neg_integer()) :: atom()
+  def era_for_pv_major(maj) when maj <= 1, do: :byron
+  def era_for_pv_major(2), do: :shelley
+  def era_for_pv_major(3), do: :allegra
+  def era_for_pv_major(4), do: :mary
+  def era_for_pv_major(maj) when maj in [5, 6], do: :alonzo
+  def era_for_pv_major(maj) when maj in [7, 8], do: :babbage
+  def era_for_pv_major(maj) when maj >= 9, do: :conway
+
+  @spec from_byron_handoff(Byron.State.t(), map(), keyword()) :: {:ok, t()} | {:error, term()}
+  def from_byron_handoff(%Byron.State{} = byron_state, shelley_genesis, opts \\ [])
+      when is_map(shelley_genesis) and is_list(opts) do
+    with {:ok, handoff} <- Byron.State.to_shelley_handoff(byron_state) do
+      base = build_shelley_base(shelley_genesis, handoff.transition_epoch, handoff.utxo, opts)
+      {:ok, base}
+    end
+  end
+
+  @spec from_shelley_genesis(map(), keyword()) :: t()
+  def from_shelley_genesis(shelley_genesis, opts \\ [])
+      when is_map(shelley_genesis) and is_list(opts) do
+    initial_epoch = Keyword.get(opts, :epoch, 0)
+
+    utxo =
+      shelley_genesis
+      |> Map.get("initialFunds", %{})
+      |> Enum.reduce(%{}, fn {addr_hex, coin}, acc ->
+        addr_raw = Base.decode16!(addr_hex, case: :lower)
+        tx_in = pseudo_txin_from_address(addr_raw)
+        encoded_out = Cbor.encode({:array, [{:bytes, addr_raw}, {:uint, coin}]})
+        {:ok, out} = TxDecoder.decode_utxo_output(encoded_out)
+        Map.put(acc, tx_in, out)
+      end)
+
+    build_shelley_base(shelley_genesis, initial_epoch, utxo, opts)
+  end
+
+  defp build_shelley_base(shelley_genesis, epoch, utxo, opts) do
+    net_id =
+      case Map.get(shelley_genesis, "networkId", "Testnet") do
+        "Mainnet" -> 1
+        _ -> 0
+      end
+
+    max_supply = Map.get(shelley_genesis, "maxLovelaceSupply", 45_000_000_000_000_000)
+
+    gen_delegs =
+      shelley_genesis
+      |> Map.get("genDelegs", %{})
+      |> Map.new(fn {k, v} ->
+        {Base.decode16!(k, case: :lower),
+         %{
+           delegate: Base.decode16!(v["delegate"], case: :lower),
+           vrf: Base.decode16!(v["vrf"], case: :lower)
+         }}
+      end)
+
+    asc = parse_active_slot_coeff(Map.get(shelley_genesis, "activeSlotsCoeff", 0.05))
+    slots_per_epoch = Map.get(shelley_genesis, "epochLength", 432_000)
+    update_quorum = Map.get(shelley_genesis, "updateQuorum", 5)
+    alonzo_genesis = Keyword.get(opts, :alonzo_genesis)
+    conway_genesis = Keyword.get(opts, :conway_genesis)
+
+    utxo_lovelace =
+      Enum.reduce(utxo, 0, fn {_tx_in, out}, acc -> acc + out.value.coin end)
+
+    stake_distr =
+      Enum.reduce(utxo, %{}, fn {_tx_in, out}, acc ->
+        case out.address_info.stake_cred do
+          nil -> acc
+          cred -> Map.update(acc, cred, out.value.coin, &(&1 + out.value.coin))
+        end
+      end)
+
+    base_pp = PParams.from_shelley_genesis(shelley_genesis)
+    initial_era = Keyword.get(opts, :initial_era, era_for_pv_major(PParams.major_version(base_pp)))
+
+    pp =
+      case initial_era do
+        :alonzo ->
+          PParams.upgrade_to_alonzo(%{base_pp | protocol_version: {5, 0}}, alonzo_genesis)
+
+        :babbage ->
+          base_pp
+          |> Map.put(:protocol_version, {7, 0})
+          |> PParams.upgrade_to_alonzo(alonzo_genesis)
+          |> PParams.upgrade_to_babbage()
+
+        :conway ->
+          base_pp
+          |> Map.put(:protocol_version, {9, 0})
+          |> PParams.upgrade_to_alonzo(alonzo_genesis)
+          |> PParams.upgrade_to_babbage()
+          |> PParams.upgrade_to_conway(conway_genesis)
+
+        _ ->
+          base_pp
+      end
+
+    %__MODULE__{
+      era: initial_era,
+      epoch: epoch,
+      network_id: net_id,
+      utxo: utxo,
+      stake_distr: stake_distr,
+      gen_delegs: gen_delegs,
+      update_quorum: update_quorum,
+      alonzo_genesis: alonzo_genesis,
+      conway_genesis: conway_genesis,
+      reserves: max_supply - utxo_lovelace,
+      max_lovelace_supply: max_supply,
+      active_slot_coeff: asc,
+      slots_per_epoch: slots_per_epoch,
+      pparams: pp,
+      prev_pparams: pp
+    }
+  end
+
+  defp pseudo_txin_from_address(addr_raw) do
+    {Crypto.blake2b_256(addr_raw), 0}
+  end
+
+  defp parse_active_slot_coeff(f) when is_float(f) do
+    f
+    |> :erlang.float_to_binary([:short])
+    |> String.split(".")
+    |> case do
+      [i] ->
+        {String.to_integer(i), 1}
+
+      [i, frac] ->
+        Rational.new(String.to_integer(i <> frac), round(:math.pow(10, byte_size(frac))))
+    end
+  end
+
+  defp parse_active_slot_coeff(n) when is_integer(n), do: {n, 1}
+  defp parse_active_slot_coeff({_, _} = r), do: r
 
   @spec total_obligation(t()) :: non_neg_integer()
   def total_obligation(%__MODULE__{} = st) do

@@ -1,5 +1,6 @@
 defmodule Ledger.EpochBoundary do
   alias Ledger.{PParams, Rational, State, TxDecoder}
+  alias Ledger.Rules.Ppup
 
   @network_group_keys MapSet.new([2, 3, 4, 20, 21, 22, 24])
   @economic_group_keys MapSet.new([0, 1, 5, 6, 10, 11, 16, 17, 19, 33])
@@ -29,7 +30,23 @@ defmodule Ledger.EpochBoundary do
       raise ArgumentError, "expected_blocks must be positive, got #{expected_blocks}"
     end
 
-    eta = min_rat({1, 1}, Rational.new(total_blocks, expected_blocks))
+    {d_num, d_den} = pp.d || {0, 1}
+
+    eta =
+      if d_num * 10 >= d_den * 8 do
+        {1, 1}
+      else
+        one_minus_d = Rational.sub({1, 1}, {d_num, d_den})
+
+        eff_expected =
+          Rational.floor_int(Rational.mul(one_minus_d, Rational.from_int(expected_blocks)))
+
+        if eff_expected <= 0 do
+          {1, 1}
+        else
+          min_rat({1, 1}, Rational.new(total_blocks, eff_expected))
+        end
+      end
 
     delta_r1 =
       Rational.floor_int(Rational.mul(Rational.mul(eta, pp.rho), Rational.from_int(reserves)))
@@ -133,24 +150,199 @@ defmodule Ledger.EpochBoundary do
     if new_epoch <= state.epoch do
       state
     else
-      st1 = apply_reward_update_filtered(state)
-      st2 = take_snapshot(st1, Map.get(opts, :stake_distr))
-      st3 = pool_reap(st2, new_epoch)
-      st4 = apply_pulser_and_epoch_gov(st3, new_epoch)
-      st5 = apply_donation_to_treasury(st4)
-      st6 = apply_hardfork(st5)
+      pv_major = PParams.major_version(state.pparams)
 
-      st7 = %{
-        st6
-        | epoch: new_epoch,
-          blocks_prev: st6.blocks_cur,
-          blocks_cur: %{},
-          reward_update: nil
-      }
+      if pv_major < 9 do
+        apply_pre_conway_new_epoch(state, new_epoch, opts)
+      else
+        apply_conway_new_epoch(state, new_epoch, opts)
+      end
+    end
+  end
 
+  defp apply_pre_conway_new_epoch(%State{} = state, new_epoch, opts) do
+    st0 = state |> apply_inst_rewards() |> apply_reward_update_filtered()
+    st1 = take_snapshot(st0, Map.get(opts, :stake_distr))
+    st2 = pool_reap(st1, new_epoch)
+    st3 = Ppup.adopt_epoch_ppup(st2)
+    st4 = apply_donation_to_treasury(st3)
+    st5 = adopt_future_gen_delegs(st4, new_epoch)
+    st6 = apply_hfc_transition(st5)
+
+    st7 = %{
+      st6
+      | epoch: new_epoch,
+        blocks_prev: st6.blocks_cur,
+        blocks_cur: %{},
+        reward_update: nil
+    }
+
+    if PParams.major_version(st7.pparams) >= 9 do
       pulser = compute_drep_pulser(st7, new_epoch, opts)
       %{st7 | drep_pulser_ratify: pulser}
+    else
+      st7
     end
+  end
+
+  defp apply_conway_new_epoch(%State{} = state, new_epoch, opts) do
+    st1 = apply_reward_update_filtered(state)
+    st2 = take_snapshot(st1, Map.get(opts, :stake_distr))
+    st3 = pool_reap(st2, new_epoch)
+    st4 = apply_pulser_and_epoch_gov(st3, new_epoch)
+    st5 = apply_donation_to_treasury(st4)
+    st6 = apply_hardfork(st5)
+
+    st7 = %{
+      st6
+      | epoch: new_epoch,
+        blocks_prev: st6.blocks_cur,
+        blocks_cur: %{},
+        reward_update: nil
+    }
+
+    pulser = compute_drep_pulser(st7, new_epoch, opts)
+    %{st7 | drep_pulser_ratify: pulser}
+  end
+
+  defp apply_inst_rewards(%State{inst_rewards: ir} = state) do
+    if map_size(ir.reserves) == 0 and map_size(ir.treasury) == 0 and
+         ir.delta_reserves == 0 and ir.delta_treasury == 0 do
+      state
+    else
+      {accts1, res_paid} = credit_inst_pot(state.accounts, ir.reserves)
+      {accts2, treas_paid} = credit_inst_pot(accts1, ir.treasury)
+
+      %{
+        state
+        | accounts: accts2,
+          reserves: state.reserves - res_paid - ir.delta_reserves,
+          treasury: state.treasury - treas_paid - ir.delta_treasury,
+          inst_rewards: %{reserves: %{}, treasury: %{}, delta_reserves: 0, delta_treasury: 0}
+      }
+    end
+  end
+
+  defp credit_inst_pot(accounts, payouts) do
+    Enum.reduce(payouts, {accounts, 0}, fn {cred, amt}, {accts, paid} ->
+      case Map.get(accts, cred) do
+        nil -> {accts, paid}
+        acct -> {Map.put(accts, cred, %{acct | rewards: acct.rewards + amt}), paid + amt}
+      end
+    end)
+  end
+
+  @spec adopt_future_gen_delegs(State.t(), non_neg_integer()) :: State.t()
+  def adopt_future_gen_delegs(%State{future_gen_delegs: fg} = state, epoch_or_slot) do
+    if map_size(fg) == 0 do
+      state
+    else
+      cutoff =
+        if epoch_or_slot < state.slots_per_epoch do
+          epoch_or_slot * state.slots_per_epoch
+        else
+          epoch_or_slot
+        end
+
+      {due, pending} =
+        Enum.split_with(fg, fn {{slot, _gh}, _pair} -> slot <= cutoff end)
+
+      next_gd =
+        Enum.reduce(due, state.gen_delegs, fn {{_slot, gh}, pair}, acc ->
+          Map.put(acc, gh, pair)
+        end)
+
+      %{state | gen_delegs: next_gd, future_gen_delegs: Map.new(pending)}
+    end
+  end
+
+  defp apply_hfc_transition(%State{pparams: cur_pp, prev_pparams: prev_pp} = state) do
+    old_maj = PParams.major_version(prev_pp)
+    new_maj = PParams.major_version(cur_pp)
+
+    if old_maj == new_maj do
+      state
+    else
+      upgraded_pp =
+        cur_pp
+        |> maybe_upgrade_alonzo(old_maj, new_maj, state.alonzo_genesis)
+        |> maybe_upgrade_babbage(old_maj, new_maj)
+        |> maybe_upgrade_conway(old_maj, new_maj, state.conway_genesis)
+
+      base_state = %{state | pparams: upgraded_pp, era: State.era_for_pv_major(new_maj)}
+
+      if old_maj < 9 and new_maj >= 9 do
+        init_conway_governance_from_genesis(base_state, state.conway_genesis)
+      else
+        apply_hardfork(base_state)
+      end
+    end
+  end
+
+  defp maybe_upgrade_alonzo(pp, old_maj, new_maj, alonzo_genesis)
+       when old_maj < 5 and new_maj >= 5 do
+    PParams.upgrade_to_alonzo(pp, alonzo_genesis)
+  end
+
+  defp maybe_upgrade_alonzo(pp, _old_maj, _new_maj, _alonzo_genesis), do: pp
+
+  defp maybe_upgrade_babbage(pp, old_maj, new_maj)
+       when old_maj < 7 and new_maj >= 7 do
+    PParams.upgrade_to_babbage(pp)
+  end
+
+  defp maybe_upgrade_babbage(pp, _old_maj, _new_maj), do: pp
+
+  defp maybe_upgrade_conway(pp, old_maj, new_maj, conway_genesis)
+       when old_maj < 9 and new_maj >= 9 do
+    PParams.upgrade_to_conway(pp, conway_genesis)
+  end
+
+  defp maybe_upgrade_conway(pp, _old_maj, _new_maj, _conway_genesis), do: pp
+
+  defp init_conway_governance_from_genesis(%State{} = state, nil), do: state
+
+  defp init_conway_governance_from_genesis(%State{} = state, cg) when is_map(cg) do
+    comm = Map.get(cg, "committee", %{})
+    thresh = Map.get(comm, "threshold", %{"numerator" => 1, "denominator" => 1})
+    quorum = Rational.new(Map.get(thresh, "numerator", 1), Map.get(thresh, "denominator", 1))
+
+    members =
+      comm
+      |> Map.get("members", %{})
+      |> Map.new(fn {k, exp} ->
+        cred =
+          case String.split(k, "-", parts: 2) do
+            ["scriptHash", hex] -> {1, Base.decode16!(hex, case: :lower)}
+            ["keyHash", hex] -> {0, Base.decode16!(hex, case: :lower)}
+            [_, hex] -> {0, Base.decode16!(hex, case: :lower)}
+          end
+
+        {cred, exp}
+      end)
+
+    const = Map.get(cg, "constitution", %{})
+    anc = Map.get(const, "anchor")
+
+    anchor =
+      case anc do
+        %{"dataHash" => h, "url" => u} -> %{url: u, data_hash: Base.decode16!(h, case: :lower)}
+        _ -> nil
+      end
+
+    script =
+      case Map.get(const, "script") do
+        hex when is_binary(hex) -> Base.decode16!(hex, case: :lower)
+        _ -> nil
+      end
+
+    %{
+      state
+      | committee_present: map_size(members) > 0,
+        committee_members: members,
+        committee_quorum: quorum,
+        constitution: %{anchor: anchor, guardrails_script: script}
+    }
   end
 
   @spec apply_reward_update_filtered(State.t()) :: State.t()
