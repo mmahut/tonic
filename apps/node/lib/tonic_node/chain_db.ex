@@ -1683,7 +1683,8 @@ defmodule TonicNode.ChainDB do
                      DevnetGenesis.load(genesis_dir,
                        k: config.k,
                        network_magic: config.network_magic,
-                       forging?: config.forge != nil
+                       forging?: config.forge != nil,
+                       config_json: config.config_json
                      ) do
                 rupd_offset =
                   if config.network == :devnet,

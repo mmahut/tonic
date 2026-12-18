@@ -364,11 +364,14 @@ defmodule TonicNode.DevnetGenesis do
   defp build_pparams(sj, aj, cj, opts) do
     sp = Map.get(sj, "protocolParams", %{})
     base = %PParams{}
+    config_json = Keyword.get(opts, :config_json) || %{}
+    conway_ep0? = Map.get(config_json, "TestConwayHardForkAtEpoch") == 0
+    min_pv = if conway_ep0?, do: 9, else: 10
 
     pv_res =
       case Keyword.get(opts, :protocol_version) do
         {maj, min} when is_integer(maj) and is_integer(min) ->
-          if maj >= 10,
+          if maj >= min_pv,
             do: {:ok, {maj, min}},
             else: {:error, {:unsupported_devnet_protocol_version, {maj, min}}}
 
@@ -377,10 +380,18 @@ defmodule TonicNode.DevnetGenesis do
           maj = Map.get(ver, "major", 10)
           min = Map.get(ver, "minor", 0)
 
-          if is_integer(maj) and is_integer(min) and maj >= 10 do
-            {:ok, {maj, min}}
-          else
-            {:error, {:unsupported_devnet_protocol_version, {maj, min}}}
+          cond do
+            not (is_integer(maj) and is_integer(min)) ->
+              {:error, {:unsupported_devnet_protocol_version, {maj, min}}}
+
+            conway_ep0? ->
+              {:ok, if(maj < 9, do: {9, 0}, else: {maj, min})}
+
+            maj >= 10 ->
+              {:ok, {maj, min}}
+
+            true ->
+              {:error, {:unsupported_devnet_protocol_version, {maj, min}}}
           end
       end
 

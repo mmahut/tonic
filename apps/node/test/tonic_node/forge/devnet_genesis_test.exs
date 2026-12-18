@@ -440,6 +440,15 @@ defmodule TonicNode.Forge.DevnetGenesisTest do
     assert {:error, :mainnet_forging_forbidden} = DevnetGenesis.load(tmp)
     assert {:ok, gen_ro} = DevnetGenesis.load(tmp, forging?: false)
     assert gen_ro.clock.network_magic == 764_824_073
+
+    early_pv = put_in(shelley, ["protocolParams", "protocolVersion", "major"], 2)
+    File.write!(shelley_path, JSON.encode!(early_pv))
+    assert {:error, {:unsupported_devnet_protocol_version, {2, 0}}} = DevnetGenesis.load(tmp)
+
+    assert {:ok, gen_hf} =
+             DevnetGenesis.load(tmp, config_json: %{"TestConwayHardForkAtEpoch" => 0})
+
+    assert gen_hf.ledger_state.pparams.protocol_version == {9, 0}
     File.rm(conway_path)
   end
 
