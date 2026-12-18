@@ -13,6 +13,31 @@ defmodule Network.Topology do
     end
   end
 
+  def load_peer_snapshot(path) when is_binary(path) do
+    with {:ok, raw} <- File.read(path),
+         {:ok, decoded} <- decode_json(raw) do
+      parse_peer_snapshot(decoded)
+    end
+  end
+
+  def parse_peer_snapshot(%{"bigLedgerPools" => pools}) when is_list(pools) do
+    relays =
+      pools
+      |> Enum.flat_map(fn
+        %{"relays" => list} when is_list(list) ->
+          Enum.map(list, &snapshot_relay_to_peer/1)
+
+        _ ->
+          []
+      end)
+      |> Enum.filter(&(validate_peer(&1) == :ok))
+      |> Enum.uniq_by(fn p -> {p.host, p.port} end)
+
+    {:ok, relays}
+  end
+
+  def parse_peer_snapshot(_), do: {:error, :invalid_peer_snapshot}
+
   def parse_detailed(map) when is_map(map) do
     with {:ok, peers} <- parse(map) do
       {:ok,
@@ -20,6 +45,7 @@ defmodule Network.Topology do
          peers: peers,
          local_roots: parse_local_root_groups(map),
          public_roots: parse_public_root_groups(map),
+         bootstrap_peers: extract_bootstrap_peers(map),
          use_ledger_after_slot: Map.get(map, "useLedgerAfterSlot"),
          peer_snapshot_file: Map.get(map, "peerSnapshotFile")
        }}
@@ -165,6 +191,19 @@ defmodule Network.Topology do
   defp access_point_to_peer(_, source, trusted, _meta) do
     %{host: nil, port: nil, source: source, trusted: trusted}
   end
+
+  defp snapshot_relay_to_peer(relay) when is_map(relay) do
+    host =
+      Map.get(relay, "address") ||
+        Map.get(relay, "host") ||
+        Map.get(relay, "ipv4") ||
+        Map.get(relay, "ipv6")
+
+    %{host: host, port: Map.get(relay, "port"), source: :peer_snapshot, trusted: false}
+  end
+
+  defp snapshot_relay_to_peer(_),
+    do: %{host: nil, port: nil, source: :peer_snapshot, trusted: false}
 
   defp validate_peer(%{host: host, port: port})
        when is_binary(host) and byte_size(host) > 0 and is_integer(port) and port >= 1 and

@@ -297,6 +297,236 @@ defmodule TonicNode.PeerSharingIntegrationTest do
     if dyn_status.port == port_c, do: TonicNode.stop(sup_d), else: TonicNode.stop(sup_c)
   end
 
+  @tag :tmp_dir
+  test "Config.load controls dynamic peers via topology.json useLedgerAfterSlot and peerSnapshotFile",
+       %{tmp_dir: tmp} do
+    snapshot_path = Path.join(tmp, "peer-snapshot.json")
+
+    File.write!(
+      snapshot_path,
+      JSON.encode!(%{
+        "bigLedgerPools" => [
+          %{"relays" => [%{"address" => "198.51.100.20", "port" => 3001}]}
+        ]
+      })
+    )
+
+    topo_ledger_path = Path.join(tmp, "topology-ledger.json")
+
+    File.write!(
+      topo_ledger_path,
+      JSON.encode!(%{
+        "bootstrapPeers" => [%{"address" => "198.51.100.1", "port" => 3001}],
+        "useLedgerAfterSlot" => 0,
+        "peerSnapshotFile" => "peer-snapshot.json"
+      })
+    )
+
+    assert {:ok, cfg_default} =
+             Config.load(
+               network: :preprod,
+               data_dir: Path.join(tmp, "d1"),
+               topology_path: topo_ledger_path
+             )
+
+    assert cfg_default.use_ledger_after_slot == 0
+    assert [%{host: "198.51.100.20", port: 3001, source: :peer_snapshot}] = cfg_default.peer_snapshot_peers
+    assert cfg_default.target_dynamic_peers == 4
+
+    config_json_path = Path.join(tmp, "config.json")
+    File.write!(config_json_path, JSON.encode!(%{"TargetNumberOfActivePeers" => 12}))
+
+    assert {:ok, cfg_target} =
+             Config.load(
+               network: :preprod,
+               data_dir: Path.join(tmp, "d2"),
+               config_path: config_json_path,
+               topology_path: topo_ledger_path
+             )
+
+    assert cfg_target.target_dynamic_peers == 12
+
+    topo_disabled_path = Path.join(tmp, "topology-disabled.json")
+
+    File.write!(
+      topo_disabled_path,
+      JSON.encode!(%{
+        "bootstrapPeers" => [%{"address" => "198.51.100.1", "port" => 3001}],
+        "useLedgerAfterSlot" => -1
+      })
+    )
+
+    assert {:ok, cfg_disabled} =
+             Config.load(
+               network: :preprod,
+               data_dir: Path.join(tmp, "d3"),
+               topology_path: topo_disabled_path
+             )
+
+    assert cfg_disabled.use_ledger_after_slot == -1
+    assert cfg_disabled.peer_snapshot_peers == []
+    assert cfg_disabled.target_dynamic_peers == 0
+  end
+
+  @tag :tmp_dir
+  test "SyncManager discovers and connects to ledger and peer-snapshot peers when peer_sharing is false",
+       %{tmp_dir: tmp} do
+    start_node = fn name ->
+      {:ok, cfg} =
+        Config.load(
+          network: :preprod,
+          data_dir: Path.join(tmp, name),
+          listen_host: {127, 0, 0, 1},
+          listen_port: 0,
+          metrics_port: 0,
+          peers: [],
+          validate_headers: false,
+          peer_sharing: false
+        )
+
+      {:ok, sup} =
+        TonicNode.start_link(
+          config: cfg,
+          initial_ledger_state: TestChainHelper.base_ledger_state()
+        )
+
+      {sup, Network.N2N.Server.port(TonicNode.pids(sup).n2n_server)}
+    end
+
+    {sup_a, port_a} = start_node.("node_a")
+    {sup_c, port_c} = start_node.("node_c")
+    {sup_d, port_d} = start_node.("node_d")
+
+    File.write!(
+      Path.join(tmp, "peer-snapshot.json"),
+      JSON.encode!(%{
+        "bigLedgerPools" => [
+          %{"relays" => [%{"address" => "127.0.0.1", "port" => port_d}]}
+        ]
+      })
+    )
+
+    topo_path = Path.join(tmp, "topology.json")
+
+    File.write!(
+      topo_path,
+      JSON.encode!(%{
+        "localRoots" => [
+          %{
+            "accessPoints" => [%{"address" => "127.0.0.1", "port" => port_a}],
+            "advertise" => false,
+            "trustable" => true,
+            "valency" => 1
+          }
+        ],
+        "useLedgerAfterSlot" => 0,
+        "peerSnapshotFile" => "peer-snapshot.json"
+      })
+    )
+
+    base_ledger = TestChainHelper.base_ledger_state()
+
+    ledger_with_relays = %{
+      base_ledger
+      | pools: %{
+          <<1::224>> => %{
+            relays: [
+              {:single_host_addr, port_c, <<127, 0, 0, 1>>, nil}
+            ]
+          }
+        }
+    }
+
+    {:ok, cfg_b} =
+      Config.load(
+        network: :preprod,
+        data_dir: Path.join(tmp, "node_b"),
+        topology_path: topo_path,
+        listen_host: {127, 0, 0, 1},
+        listen_port: 0,
+        metrics_port: 0,
+        validate_headers: false,
+        peer_sharing: false,
+        target_dynamic_peers: 2
+      )
+
+    {:ok, sup_b} =
+      TonicNode.start_link(
+        config: cfg_b,
+        initial_ledger_state: ledger_with_relays,
+        allow_private_peers: true,
+        governor_interval_ms: 50
+      )
+
+    pids_b = TonicNode.pids(sup_b)
+
+    assert {:ok, 0, [%{host: {127, 0, 0, 1}, port: ^port_c}]} =
+             TonicNode.ChainDB.ledger_relays(pids_b.chain_db)
+
+    wait_until(fn ->
+      discovered = SyncManager.discovered_peers(pids_b.sync_manager)
+      {{127, 0, 0, 1}, port_c} in discovered and {{127, 0, 0, 1}, port_d} in discovered
+    end)
+
+    wait_until(fn ->
+      length(SyncManager.dynamic_peer_pids(pids_b.sync_manager)) == 2
+    end)
+
+    ports =
+      pids_b.sync_manager
+      |> SyncManager.dynamic_peer_pids()
+      |> Enum.map(&Network.Peer.status(&1).port)
+      |> Enum.sort()
+
+    assert Enum.sort([port_c, port_d]) == ports
+
+    TonicNode.stop(sup_b)
+    TonicNode.stop(sup_a)
+    TonicNode.stop(sup_c)
+    TonicNode.stop(sup_d)
+  end
+
+  @tag :tmp_dir
+  test "ChainDB.ledger_relays extracts single_host_addr ipv4/ipv6 and single_host_name relays",
+       %{tmp_dir: tmp} do
+    base_ledger = TestChainHelper.base_ledger_state()
+
+    ledger_with_relays = %{
+      base_ledger
+      | pools: %{
+          <<1::224>> => %{
+            relays: [
+              {:single_host_addr, 3001, <<198, 51, 100, 1>>, <<0::112, 1::16>>},
+              {:single_host_name, 3002, "relay.example.invalid"},
+              {:multi_host_name, "multi.example.invalid"}
+            ]
+          },
+          <<2::224>> => %{
+            relays: [
+              {:single_host_addr, 3001, <<198, 51, 100, 1>>, nil}
+            ]
+          }
+        }
+    }
+
+    {:ok, cfg} = Config.load(network: :preprod, data_dir: Path.join(tmp, "db"))
+
+    {:ok, db} =
+      TonicNode.ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: ledger_with_relays
+      )
+
+    assert {:ok, 0, relays} = TonicNode.ChainDB.ledger_relays(db)
+
+    assert length(relays) == 3
+    assert %{host: {198, 51, 100, 1}, port: 3001} in relays
+    assert %{host: {0, 0, 0, 0, 0, 0, 0, 1}, port: 3001} in relays
+    assert %{host: "relay.example.invalid", port: 3002} in relays
+
+    GenServer.stop(db)
+  end
+
   defp wait_until(fun, attempts \\ 80)
 
   defp wait_until(fun, attempts) when attempts > 0 do

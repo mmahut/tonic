@@ -41,6 +41,7 @@ defmodule TonicNode.ChainDB do
   def clock(db), do: GenServer.call(db, :clock, 30_000)
   def state_summary(db), do: GenServer.call(db, :state_summary, 30_000)
   def ledger_state(db), do: GenServer.call(db, :ledger_state, 30_000)
+  def ledger_relays(db), do: GenServer.call(db, :ledger_relays, 30_000)
 
   def forging_context(db, slot) when is_integer(slot) and slot >= 0,
     do: GenServer.call(db, {:forging_context, slot}, 30_000)
@@ -339,6 +340,17 @@ defmodule TonicNode.ChainDB do
 
   def handle_call(:ledger_state, _from, state) do
     {:reply, state.ledger_state, state}
+  end
+
+  def handle_call(:ledger_relays, _from, state) do
+    tip_slot =
+      case state.tip do
+        %{slot: slot} -> slot
+        _ -> 0
+      end
+
+    relays = extract_ledger_relays(Map.get(state.ledger_state, :pools, %{}))
+    {:reply, {:ok, tip_slot, relays}, state}
   end
 
   def handle_call({:forging_context, slot}, _from, state) do
@@ -4566,6 +4578,47 @@ defmodule TonicNode.ChainDB do
   defp to_net_tip(%{slot: slot, block_no: bno, hash: hash}) do
     %{point: {slot, hash}, block_no: bno}
   end
+
+  defp extract_ledger_relays(pools) when is_map(pools) do
+    pools
+    |> Map.values()
+    |> Enum.flat_map(fn pool ->
+      pool
+      |> Map.get(:relays, [])
+      |> Enum.flat_map(&pool_relay_endpoints/1)
+    end)
+    |> Enum.uniq()
+  end
+
+  defp extract_ledger_relays(_), do: []
+
+  defp pool_relay_endpoints({:single_host_addr, port, ipv4, ipv6})
+       when is_integer(port) and port >= 1 and port <= 65_535 do
+    v4 =
+      case ipv4 do
+        <<a, b, c, d>> -> [%{host: {a, b, c, d}, port: port}]
+        _ -> []
+      end
+
+    v6 =
+      case ipv6 do
+        <<w1::16, w2::16, w3::16, w4::16, w5::16, w6::16, w7::16, w8::16>> ->
+          [%{host: {w1, w2, w3, w4, w5, w6, w7, w8}, port: port}]
+
+        _ ->
+          []
+      end
+
+    v4 ++ v6
+  end
+
+  defp pool_relay_endpoints({:single_host_name, port, dns})
+       when is_integer(port) and port >= 1 and port <= 65_535 and is_binary(dns) and
+              byte_size(dns) > 0 do
+    [%{host: dns, port: port}]
+  end
+
+  defp pool_relay_endpoints(_), do: []
 
   defp ledger_view_from_pp(%PParams{} = pp) do
     %{

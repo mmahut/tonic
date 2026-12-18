@@ -104,6 +104,7 @@ defmodule TonicNode.SyncManager do
       dynamic_peer_cooldown_until: %{},
       peer_sharing_capable: MapSet.new(),
       last_peer_sharing_refresh_ms: now_ms,
+      last_ledger_peer_refresh_ms: nil,
       connected_peer_addrs: %{},
       discovered_peers: MapSet.new(),
       pending_by_peer: %{},
@@ -142,8 +143,12 @@ defmodule TonicNode.SyncManager do
     Metrics.set_gauge(metrics, :tonic_peers_outbound, map_size(peers))
     schedule_watchdog(watchdog_interval_ms)
 
-    if peer_sharing_enabled?(base_state) and target_dynamic_peers > 0 do
+    if dynamic_peers_enabled?(base_state) do
       schedule_governor(governor_interval_ms)
+
+      if ledger_peers_configured?(base_state) do
+        send(self(), :refresh_ledger_peers)
+      end
     end
 
     {:ok, %{base_state | peers: peers, peer_last_progress_ms: peer_progress}}
@@ -331,39 +336,21 @@ defmodule TonicNode.SyncManager do
   end
 
   def handle_info({:peer_sharing_discovered, _peer_pid, peers}, state) when is_list(peers) do
-    {discovered, added} =
-      Enum.reduce(peers, {state.discovered_peers, 0}, fn
-        %{ip: ip, port: port}, {set, count} when is_tuple(ip) and is_integer(port) ->
-          entry = {ip, port}
+    {:noreply, merge_discovered_peers(peers, state)}
+  end
 
-          cond do
-            MapSet.member?(set, entry) ->
-              {set, count}
+  def handle_info({:ledger_peers_discovered, peers}, state) when is_list(peers) do
+    {:noreply, merge_discovered_peers(peers, state)}
+  end
 
-            MapSet.size(set) >= @max_discovered_peers ->
-              {set, count}
-
-            not shareable_peer?(entry, nil, state) ->
-              {set, count}
-
-            true ->
-              {MapSet.put(set, entry), count + 1}
-          end
-
-        _, acc ->
-          acc
-      end)
-
-    if added > 0 do
-      Metrics.inc_counter(state.metrics, :tonic_peer_sharing_peers_discovered_total, added)
-
-      if is_function(state.on_peers_discovered, 1) do
-        state.on_peers_discovered.(added)
-      end
+  def handle_info(:refresh_ledger_peers, state) do
+    if dynamic_peers_enabled?(state) and ledger_peers_configured?(state) do
+      now_ms = System.monotonic_time(:millisecond)
+      request_ledger_peer_sample(self(), state)
+      {:noreply, %{state | last_ledger_peer_refresh_ms: now_ms}}
+    else
+      {:noreply, state}
     end
-
-    next = reconcile_dynamic_peers(%{state | discovered_peers: discovered})
-    {:noreply, next}
   end
 
   def handle_info({:network_peer, peer_pid, {:disconnected, reason}}, state) do
@@ -561,6 +548,15 @@ defmodule TonicNode.SyncManager do
         state
       end
 
+    next =
+      if dynamic_peers_enabled?(next) and ledger_peers_configured?(next) and
+           ledger_refresh_due?(next, now_ms) do
+        request_ledger_peer_sample(self(), next)
+        %{next | last_ledger_peer_refresh_ms: now_ms}
+      else
+        next
+      end
+
     {:noreply, reconcile_dynamic_peers(next)}
   end
 
@@ -693,8 +689,83 @@ defmodule TonicNode.SyncManager do
     end)
   end
 
+  defp request_ledger_peer_sample(mgr, state) do
+    chain_db = state.chain_db
+    use_after = Map.get(state.config, :use_ledger_after_slot)
+    snapshot_peers = Map.get(state.config, :peer_snapshot_peers, [])
+    limit = max(state.target_dynamic_peers * 8, 64)
+
+    Task.start(fn ->
+      ledger_relays =
+        if is_integer(use_after) and use_after >= 0 do
+          case safe_ledger_relays(chain_db) do
+            {:ok, tip_slot, relays} when tip_slot >= use_after -> relays
+            _ -> []
+          end
+        else
+          []
+        end
+
+      resolved =
+        (ledger_relays ++ snapshot_peers)
+        |> Enum.uniq_by(fn p -> {Map.get(p, :host), Map.get(p, :port)} end)
+        |> Enum.shuffle()
+        |> Stream.flat_map(fn
+          %{host: host, port: port} ->
+            case resolve_peer_addr(host, port) do
+              {:ok, {ip, resolved_port}} -> [%{ip: ip, port: resolved_port}]
+              :error -> []
+            end
+
+          %{ip: ip, port: port} when is_tuple(ip) and is_integer(port) ->
+            [%{ip: ip, port: port}]
+
+          _ ->
+            []
+        end)
+        |> Enum.take(limit)
+
+      send(mgr, {:ledger_peers_discovered, resolved})
+    end)
+  end
+
+  defp merge_discovered_peers(peers, state) do
+    {discovered, added} =
+      Enum.reduce(peers, {state.discovered_peers, 0}, fn
+        %{ip: ip, port: port}, {set, count} when is_tuple(ip) and is_integer(port) ->
+          entry = {ip, port}
+
+          cond do
+            MapSet.member?(set, entry) ->
+              {set, count}
+
+            MapSet.size(set) >= @max_discovered_peers ->
+              {set, count}
+
+            not shareable_peer?(entry, nil, state) ->
+              {set, count}
+
+            true ->
+              {MapSet.put(set, entry), count + 1}
+          end
+
+        _, acc ->
+          acc
+      end)
+
+    if added > 0 do
+      Metrics.inc_counter(state.metrics, :tonic_peer_sharing_peers_discovered_total, added)
+
+      if is_function(state.on_peers_discovered, 1) do
+        state.on_peers_discovered.(added)
+      end
+    end
+
+    reconcile_dynamic_peers(%{state | discovered_peers: discovered})
+  end
+
   defp reconcile_dynamic_peers(state) do
-    if peer_sharing_enabled?(state) and state.target_dynamic_peers > 0 do
+    if dynamic_peers_enabled?(state) do
       needed = state.target_dynamic_peers - map_size(state.dynamic_peers)
 
       if needed > 0 do
@@ -1252,8 +1323,30 @@ defmodule TonicNode.SyncManager do
     :exit, _ -> :ok
   end
 
+  defp safe_ledger_relays(chain_db) do
+    ChainDB.ledger_relays(chain_db)
+  catch
+    :exit, reason -> {:error, {:chain_db_unavailable, reason}}
+  end
+
   defp peer_sharing_enabled?(state) do
     Map.get(state.config, :peer_sharing, false) == true and not state.shadow_forge
+  end
+
+  defp dynamic_peers_enabled?(state) do
+    not state.shadow_forge and state.target_dynamic_peers > 0
+  end
+
+  defp ledger_peers_configured?(state) do
+    use_after = Map.get(state.config, :use_ledger_after_slot)
+    snapshot_peers = Map.get(state.config, :peer_snapshot_peers, [])
+    (is_integer(use_after) and use_after >= 0) or snapshot_peers != []
+  end
+
+  defp ledger_refresh_due?(%{last_ledger_peer_refresh_ms: nil}, _now_ms), do: true
+
+  defp ledger_refresh_due?(state, now_ms) do
+    now_ms - state.last_ledger_peer_refresh_ms >= state.peer_sharing_refresh_ms
   end
 
   defp resolve_peer_addr(host, port) when is_integer(port) and port > 0 and port <= 65535 do

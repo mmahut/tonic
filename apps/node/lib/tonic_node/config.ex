@@ -38,7 +38,9 @@ defmodule TonicNode.Config do
     :allow_mainnet_forging,
     :shadow_forge,
     :peer_sharing,
-    :target_dynamic_peers
+    :target_dynamic_peers,
+    :use_ledger_after_slot,
+    :peer_snapshot_peers
   ]
 
   @type t :: %__MODULE__{}
@@ -62,9 +64,12 @@ defmodule TonicNode.Config do
         if(shadow_forge or forging?, do: {127, 0, 0, 1}, else: {0, 0, 0, 0})
 
     with {:ok, cfg_json, shelley_json} <- maybe_load_config_json(config_path, genesis_dir),
-         {:ok, peers} <- load_peers(topology_path, Keyword.get(opts, :peers, [])),
+         {:ok, topo} <- load_topology(topology_path, Keyword.get(opts, :peers, [])),
          :ok <- validate_listen_host(listen_host),
          :ok <- validate_shadow_host(listen_host, shadow_forge) do
+      peers = topo.peers
+      use_ledger_after_slot = topo.use_ledger_after_slot
+      peer_snapshot_peers = topo.peer_snapshot_peers
       network = infer_network(opts, shelley_json)
       base_clock = base_clock_for(network)
 
@@ -122,11 +127,32 @@ defmodule TonicNode.Config do
             end
           end
 
+        ledger_p2p? =
+          (is_integer(use_ledger_after_slot) and use_ledger_after_slot >= 0) or
+            peer_snapshot_peers != []
+
+        config_target_peers =
+          case Map.get(cfg_json, "TargetNumberOfActivePeers") do
+            n when is_integer(n) and n > 0 -> n
+            _ -> nil
+          end
+
         target_dynamic_peers =
-          if peer_sharing do
-            Keyword.get(opts, :target_dynamic_peers, Map.get(cfg_json, "TargetNumberOfActivePeers", 0))
-          else
-            0
+          cond do
+            shadow_forge ->
+              0
+
+            Keyword.has_key?(opts, :target_dynamic_peers) ->
+              max(Keyword.get(opts, :target_dynamic_peers) || 0, 0)
+
+            ledger_p2p? ->
+              config_target_peers || 4
+
+            peer_sharing ->
+              config_target_peers || 0
+
+            true ->
+              0
           end
 
         {:ok,
@@ -159,7 +185,9 @@ defmodule TonicNode.Config do
            allow_mainnet_forging: allow_mainnet_forging,
            shadow_forge: shadow_forge,
            peer_sharing: peer_sharing,
-           target_dynamic_peers: target_dynamic_peers
+           target_dynamic_peers: target_dynamic_peers,
+           use_ledger_after_slot: use_ledger_after_slot,
+           peer_snapshot_peers: peer_snapshot_peers
          }}
       end
     end
@@ -325,14 +353,38 @@ defmodule TonicNode.Config do
     end
   end
 
-  defp load_peers(nil, explicit_peers), do: {:ok, explicit_peers}
+  defp load_topology(nil, explicit_peers) do
+    {:ok, %{peers: explicit_peers, use_ledger_after_slot: nil, peer_snapshot_peers: []}}
+  end
 
-  defp load_peers(path, explicit_peers) when is_binary(path) do
-    case Topology.load_file(path) do
-      {:ok, loaded} -> {:ok, loaded ++ explicit_peers}
-      {:error, _} = err -> err
+  defp load_topology(path, explicit_peers) when is_binary(path) do
+    case Topology.load_file_detailed(path) do
+      {:ok, detailed} ->
+        snapshot_peers = load_snapshot_peers(detailed.peer_snapshot_file, path)
+
+        {:ok,
+         %{
+           peers: detailed.peers ++ explicit_peers,
+           use_ledger_after_slot: detailed.use_ledger_after_slot,
+           peer_snapshot_peers: snapshot_peers
+         }}
+
+      {:error, _} = err ->
+        err
     end
   end
+
+  defp load_snapshot_peers(rel_path, topology_path)
+       when is_binary(rel_path) and byte_size(rel_path) > 0 do
+    full_path = Path.expand(rel_path, Path.dirname(topology_path))
+
+    case Topology.load_peer_snapshot(full_path) do
+      {:ok, peers} -> peers
+      {:error, _} -> []
+    end
+  end
+
+  defp load_snapshot_peers(_, _), do: []
 
   defp infer_network(opts, shelley_json) do
     case Keyword.get(opts, :network) do
