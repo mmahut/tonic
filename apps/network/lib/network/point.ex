@@ -299,10 +299,27 @@ defmodule Network.Point do
 
   defp extract_body_commitment(_hb_items, _era_tag), do: {nil, nil}
 
-  defp verify_body_parts(era_tag, %{body_size: expected_size, body_hash: expected_hash}, parts)
+  defp verify_body_parts(8, %{body_size: expected_size, body_hash: expected_hash}, [body_raw])
        when is_integer(expected_size) and is_binary(expected_hash) do
+    actual_size = byte_size(body_raw)
+
+    if actual_size != expected_size do
+      {:error, {:block_body_size_mismatch, expected_size, actual_size}}
+    else
+      actual_hash = Crypto.blake2b_256(body_raw)
+
+      if actual_hash == expected_hash do
+        :ok
+      else
+        {:error, {:block_body_hash_mismatch, expected_hash, actual_hash}}
+      end
+    end
+  end
+
+  defp verify_body_parts(era_tag, %{body_size: expected_size, body_hash: expected_hash}, parts)
+       when is_integer(expected_size) and is_binary(expected_hash) and era_tag in 2..7 do
     valid_count? =
-      (era_tag in 2..4 and length(parts) == 3) or (era_tag in 5..8 and length(parts) == 4)
+      (era_tag in 2..4 and length(parts) == 3) or (era_tag in 5..7 and length(parts) == 4)
 
     if not valid_count? do
       {:error, :invalid_block_body_parts}

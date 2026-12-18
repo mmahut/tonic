@@ -137,6 +137,35 @@ defmodule Codec.Conway.Certificates do
     end
   end
 
+  defp decode_cert_variant(3, [
+         op_a,
+         vrf_a,
+         leios_key_a,
+         pledge_a,
+         cost_a,
+         margin_a,
+         reward_a,
+         owners_a,
+         relays_a,
+         meta_a
+       ]) do
+    with {:ok, op} <- Helpers.decode_fixed_bytes(op_a, 28),
+         {:ok, vrf} <- Helpers.decode_fixed_bytes(vrf_a, 32),
+         {:ok, leios_key} <- Helpers.decode_nullable(leios_key_a, &decode_leios_key/1),
+         {:ok, pledge} <- Helpers.decode_uint(pledge_a),
+         {:ok, cost} <- Helpers.decode_uint(cost_a),
+         {:ok, margin} <- Helpers.decode_unit_interval(margin_a),
+         {:ok, reward} <- Address.decode_reward_account(reward_a),
+         {:ok, owners} <-
+           Helpers.decode_set(owners_a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: false),
+         {:ok, relays} <- Helpers.decode_list(relays_a, &decode_relay/1),
+         {:ok, meta} <- Helpers.decode_nullable(meta_a, &decode_pool_metadata/1) do
+      {:ok,
+       {:pool_reg_dijkstra, op, vrf, leios_key, pledge, cost, margin, reward, owners, relays,
+        meta}}
+    end
+  end
+
   defp decode_cert_variant(4, [pool_a, epoch_a]) do
     with {:ok, pool} <- Helpers.decode_fixed_bytes(pool_a, 28),
          {:ok, epoch} <- Helpers.decode_uint(epoch_a) do
@@ -259,6 +288,28 @@ defmodule Codec.Conway.Certificates do
      ]}
   end
 
+  def encode_certificate(
+        {:pool_reg_dijkstra, op, vrf, leios_key, pledge, cost, margin, reward, owners, relays,
+         meta}
+      ) do
+    {:array,
+     [
+       {:uint, 3},
+       {:bytes, op},
+       {:bytes, vrf},
+       Helpers.encode_nullable(leios_key, fn {pk, pop} ->
+         {:array, [{:bytes, pk}, {:bytes, pop}]}
+       end),
+       {:uint, pledge},
+       {:uint, cost},
+       Helpers.encode_rational(margin),
+       Address.encode_reward_account(reward),
+       Helpers.encode_set({true, Enum.sort(elem(owners, 1))}, &{:bytes, &1}),
+       {:array, Enum.map(relays, &encode_relay/1)},
+       Helpers.encode_nullable(meta, &encode_pool_metadata/1)
+     ]}
+  end
+
   def encode_certificate({:pool_retire, pool, epoch}) do
     {:array, [{:uint, 4}, {:bytes, pool}, {:uint, epoch}]}
   end
@@ -353,5 +404,17 @@ defmodule Codec.Conway.Certificates do
 
     {:map,
      Enum.map(sorted, fn {acct, coin} -> {Address.encode_reward_account(acct), {:uint, coin}} end)}
+  end
+
+  defp decode_leios_key(%Annotated{} = ann) do
+    with {:ok, [pk_a, pop_a]} <- Helpers.decode_array(ann),
+         {:ok, pk} <- Helpers.decode_bytes(pk_a),
+         true <- byte_size(pk) in [96, 192],
+         {:ok, pop} <- Helpers.decode_bytes(pop_a),
+         true <- byte_size(pop) in [48, 96] do
+      {:ok, {pk, pop}}
+    else
+      _ -> {:error, :invalid_leios_key}
+    end
   end
 end
