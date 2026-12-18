@@ -200,4 +200,105 @@ defmodule TonicNode.GenesisBootstrapTest do
       :ok = GenServer.stop(db, :normal)
     end
   end
+
+  test "ChainDB promotes Byron EBB and slot 0 block to Immutable without non_monotonic_slot" do
+    cfg_path = Path.join(@bundle_dir, "preprod/config.json")
+
+    if File.exists?(cfg_path) and File.exists?(Path.join(@preprod_imm_dir, "00000.chunk")) do
+      data_dir = tmp_dir("tonic_ebb_promote")
+
+      on_exit(fn ->
+        File.rm_rf(data_dir)
+      end)
+
+      {:ok, base_cfg} =
+        Config.load(
+          network: :preprod,
+          config_path: cfg_path,
+          data_dir: data_dir,
+          validate_headers: false
+        )
+
+      cfg = %{base_cfg | k: 1}
+      {:ok, db1} = ChainDB.start_link(config: cfg, checkpoint_interval: 16)
+
+      {ebb_raw, ebb_hash} = hd(read_chunk_blocks(@preprod_imm_dir, 0))
+      assert {:ok, :adopted, tip0} = ChainDB.add_block(db1, ebb_raw, sync: false)
+      assert tip0.hash == ebb_hash
+
+      {blk1_raw, blk1_hash} = build_empty_byron_block(ebb_hash, 0, 0, 1)
+      assert {:ok, :adopted, tip1} = ChainDB.add_block(db1, blk1_raw, sync: false)
+      assert tip1.hash == blk1_hash
+      assert tip1.slot == 0
+
+      {blk2_raw, blk2_hash} = build_empty_byron_block(blk1_hash, 0, 1, 2)
+      assert {:ok, :adopted, tip2} = ChainDB.add_block(db1, blk2_raw, sync: false)
+      assert tip2.hash == blk2_hash
+      assert {:ok, %{point: {0, ^blk1_hash}, block_no: 1}} = ChainDB.immutable_tip(db1)
+
+      {blk3_raw, blk3_hash} = build_empty_byron_block(blk2_hash, 0, 2, 3)
+      assert {:ok, :adopted, tip3} = ChainDB.add_block(db1, blk3_raw, sync: false)
+      assert tip3.hash == blk3_hash
+
+      assert {:ok, %{point: {1, ^blk2_hash}, block_no: 2}} = ChainDB.immutable_tip(db1)
+
+      :ok = GenServer.stop(db1, :normal)
+
+      {:ok, db2} = ChainDB.start_link(config: cfg, checkpoint_interval: 16)
+      assert {:ok, %{point: {2, ^blk3_hash}, block_no: 3}} = ChainDB.tip(db2)
+      assert {:ok, %{point: {1, ^blk2_hash}, block_no: 2}} = ChainDB.immutable_tip(db2)
+      :ok = GenServer.stop(db2, :normal)
+    end
+  end
+
+  defp build_empty_byron_block(prev_hash, epoch, slot_in_epoch, block_no) do
+    empty_list_raw = Cbor.encode({:array, []})
+    tx_merkle = Codec.Byron.Block.tx_merkle_root([])
+    wit_hash = Crypto.blake2b_256(empty_list_raw)
+    dlg_raw = empty_list_raw
+    upd_raw = Cbor.encode({:array, [{:array, []}, {:array, []}]})
+    ssc_cbor = {:array, [{:uint, 3}, {:tag, 258, {:array, []}}]}
+    extra_cbor = {:array, [{:map, []}]}
+
+    header =
+      {:array,
+       [
+         {:uint, 76_482_407_3},
+         {:bytes, prev_hash},
+         {:array,
+          [
+            {:array, [{:uint, 0}, {:bytes, tx_merkle}, {:bytes, wit_hash}]},
+            {:array, [{:uint, 3}, {:bytes, Crypto.blake2b_256(Cbor.encode(ssc_cbor))}]},
+            {:bytes, Crypto.blake2b_256(dlg_raw)},
+            {:bytes, Crypto.blake2b_256(upd_raw)}
+          ]},
+         {:array,
+          [
+            {:array, [{:uint, epoch}, {:uint, slot_in_epoch}]},
+            {:bytes, <<1::512>>},
+            {:array, [{:uint, block_no}]},
+            {:array,
+             [
+               {:uint, 2},
+               {:array,
+                [
+                  {:array, [{:uint, 0}, {:bytes, <<1::512>>}, {:bytes, <<2::512>>}, {:bytes, <<3::512>>}]},
+                  {:bytes, <<4::512>>}
+                ]}
+             ]}
+          ]},
+         {:array,
+          [
+            {:array, [{:uint, 1}, {:uint, 0}, {:uint, 0}]},
+            {:array, [{:text, "cardano-sl"}, {:uint, 1}]},
+            {:map, []},
+            {:bytes, Crypto.blake2b_256(Cbor.encode(extra_cbor))}
+          ]}
+       ]}
+
+    body = {:array, [{:raw, empty_list_raw}, ssc_cbor, {:raw, dlg_raw}, {:raw, upd_raw}]}
+    raw_wrapped = Cbor.encode({:array, [{:uint, 1}, {:array, [header, body, extra_cbor]}]})
+    {:ok, dw} = Network.Point.decode_wrapped_block(raw_wrapped)
+    {raw_wrapped, dw.hash}
+  end
 end

@@ -175,4 +175,34 @@ defmodule Storage.ImmutableTest do
     File.mkdir_p!(sync_dir)
     assert :ok = Storage.Fs.sync_dir(sync_dir)
   end
+
+  test "appends EBB and regular block sharing slot 0 monotonically", %{dir: dir} do
+    imm_dir = Path.join(dir, "ebb_imm")
+    {:ok, db} = Immutable.open(imm_dir, chunk_size: 100, index_hashes: true)
+    h_ebb = Crypto.blake2b_256("ebb-slot-0")
+    h_blk = Crypto.blake2b_256("blk-slot-0")
+    b_ebb = Cbor.encode({:array, [{:uint, 0}, {:bytes, "ebb"}]})
+    b_blk = Cbor.encode({:array, [{:uint, 1}, {:bytes, "blk"}]})
+
+    assert {:ok, db, e_ebb} =
+             Immutable.append(db, %{slot: 0, hash: h_ebb, bytes: b_ebb, is_ebb: true})
+
+    assert e_ebb.rel_slot == 0
+    assert e_ebb.is_ebb == true
+
+    assert {:ok, db, e_blk} =
+             Immutable.append(db, %{slot: 0, hash: h_blk, bytes: b_blk, is_ebb: false})
+
+    assert e_blk.rel_slot == 1
+    assert e_blk.is_ebb == false
+    assert {:ok, ^b_ebb, _} = Immutable.get_by_hash(db, h_ebb)
+    assert {:ok, ^b_blk, _} = Immutable.get_by_hash(db, h_blk)
+    assert {:ok, ^b_blk, _} = Immutable.get_by_slot(db, 0)
+    assert {:ok, %{blocks: 2}} = Immutable.verify_chunk(imm_dir, 0)
+
+    {:ok, reopened} = Immutable.open(imm_dir, chunk_size: 100, index_hashes: true)
+    assert Immutable.tip(reopened).header_hash == h_blk
+    assert {:ok, ^b_ebb, _} = Immutable.get_by_hash(reopened, h_ebb)
+    assert {:ok, ^b_blk, _} = Immutable.get_by_hash(reopened, h_blk)
+  end
 end

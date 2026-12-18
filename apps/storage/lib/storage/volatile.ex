@@ -220,7 +220,9 @@ defmodule Storage.Volatile do
 
         with {:ok, imm2} <- append_promoted_blocks(vol, imm, to_promote) do
           last_promoted = List.last(to_promote)
-          {:ok, vol2, _removed} = gc(vol, last_promoted.slot + 1)
+          last_is_ebb? = imm2.tip != nil and imm2.tip.is_ebb
+          gc_slot = if last_is_ebb?, do: last_promoted.slot, else: last_promoted.slot + 1
+          {:ok, vol2, _removed} = gc(vol, gc_slot)
           {:ok, vol2, imm2, promote_count}
         end
       end
@@ -328,10 +330,19 @@ defmodule Storage.Volatile do
   defp append_promoted_blocks(vol, imm, [info | rest]) do
     with {:ok, bytes, _} <- get_block(vol, info.hash),
          {:ok, imm2, _entry} <-
-           Immutable.append(imm, %{slot: info.slot, hash: info.hash, bytes: bytes}) do
+           Immutable.append(imm, %{
+             slot: info.slot,
+             hash: info.hash,
+             bytes: bytes,
+             is_ebb: ebb_wrapped_bytes?(bytes)
+           }) do
       append_promoted_blocks(vol, imm2, rest)
     end
   end
+
+  defp ebb_wrapped_bytes?(<<130, 0, _::binary>>), do: true
+  defp ebb_wrapped_bytes?(<<159, 0, _::binary>>), do: true
+  defp ebb_wrapped_bytes?(_), do: false
 
   defp walk_back(_db, hash, anchor, acc, _seen) when hash == anchor do
     {:ok, acc}

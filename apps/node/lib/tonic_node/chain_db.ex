@@ -324,11 +324,11 @@ defmodule TonicNode.ChainDB do
   def handle_call(:immutable_tip, _from, state) do
     imm_t =
       case Immutable.tip(state.imm) do
-        %{block_or_ebb: slot, header_hash: hash} ->
-          bno =
+        %{header_hash: hash} = tip_entry ->
+          {slot, bno} =
             case :ets.lookup(state.imm_by_hash, hash) do
-              [{^hash, ^slot, b}] -> b
-              _ -> 0
+              [{^hash, s, b}] -> {s, b}
+              _ -> {imm_entry_slot(tip_entry, state.imm.chunk_size), 0}
             end
 
           %{point: {slot, hash}, block_no: bno}
@@ -1292,8 +1292,8 @@ defmodule TonicNode.ChainDB do
             end),
          :ok <-
            (case Immutable.tip(imm) do
-              %{block_or_ebb: imm_tip_slot} ->
-                if :ets.lookup(imm_by_slot, imm_tip_slot) == [] do
+              %{header_hash: imm_tip_hash} ->
+                if :ets.lookup(imm_by_hash, imm_tip_hash) == [] do
                   last_slot =
                     case :ets.last(imm_by_slot) do
                       :"$end_of_table" -> -1
@@ -1302,10 +1302,13 @@ defmodule TonicNode.ChainDB do
 
                   missing =
                     Immutable.chunks(imm)
-                    |> Enum.filter(fn chunk_no -> (chunk_no + 1) * 21_600 > last_slot end)
+                    |> Enum.filter(fn chunk_no -> (chunk_no + 1) * imm.chunk_size > last_slot end)
                     |> Enum.flat_map(fn chunk_no ->
                       case Immutable.iter_chunk(imm.dir, chunk_no, [], fn {bytes, sec}, acc ->
-                             if sec.block_or_ebb > last_slot do
+                             sec_slot = imm_entry_slot(sec, imm.chunk_size)
+
+                             if sec_slot > last_slot or
+                                  :ets.lookup(imm_by_hash, sec.header_hash) == [] do
                                case Point.decode_wrapped_block(bytes) do
                                  {:ok, dw} ->
                                    [%{slot: dw.slot, block_no: dw.block_no, hash: dw.hash} | acc]
@@ -3593,16 +3596,19 @@ defmodule TonicNode.ChainDB do
           append_res =
             Enum.reduce_while(to_promote, {:ok, {imm, []}}, fn info, {:ok, {cur_imm, acc}} ->
               with {:ok, raw_bytes, _} <- Volatile.get_block(vol, info.hash),
+                   is_ebb = ebb_wrapped_bytes?(raw_bytes),
                    {:ok, next_imm, _entry} <-
                      Immutable.append(cur_imm, %{
                        slot: info.slot,
                        hash: info.hash,
-                       bytes: raw_bytes
+                       bytes: raw_bytes,
+                       is_ebb: is_ebb
                      })
                      |> check_storage_write(:immutable_append, cur_imm.dir) do
                 {:cont,
                  {:ok,
-                  {next_imm, [%{slot: info.slot, block_no: info.block_no, hash: info.hash} | acc]}}}
+                  {next_imm,
+                   [%{slot: info.slot, block_no: info.block_no, hash: info.hash, is_ebb: is_ebb} | acc]}}}
               else
                 {:error, _} = err -> {:halt, err}
                 other -> {:halt, check_storage_write(other, :immutable_append, cur_imm.dir)}
@@ -3613,8 +3619,13 @@ defmodule TonicNode.ChainDB do
 
           with {:ok, {imm2, new_entries}} <- append_res,
                ordered_entries = Enum.reverse(new_entries),
+               gc_slot =
+                 if(List.last(ordered_entries).is_ebb,
+                   do: last_promoted.slot,
+                   else: last_promoted.slot + 1
+                 ),
                {:ok, vol2, _} <-
-                 Volatile.gc(vol, last_promoted.slot + 1)
+                 Volatile.gc(vol, gc_slot)
                  |> check_storage_write(:volatile_gc, vol.dir),
                :ok <-
                  LedgerStore.set_metadata(
@@ -3742,10 +3753,17 @@ defmodule TonicNode.ChainDB do
 
   defp fallback_imm_anchor_coords(imm, hash) do
     case Immutable.tip(imm) do
-      %{block_or_ebb: s, header_hash: ^hash} -> {s, 0}
+      %{header_hash: ^hash} = entry -> {imm_entry_slot(entry, imm.chunk_size), 0}
       _ -> {0, 0}
     end
   end
+
+  defp ebb_wrapped_bytes?(<<130, 0, _::binary>>), do: true
+  defp ebb_wrapped_bytes?(<<159, 0, _::binary>>), do: true
+  defp ebb_wrapped_bytes?(_), do: false
+
+  defp imm_entry_slot(%{is_ebb: true, block_or_ebb: epoch}, chunk_size), do: epoch * chunk_size
+  defp imm_entry_slot(%{block_or_ebb: slot}, _chunk_size), do: slot
 
   defp reconstruct_promoted_imm_entry(
          imm,
