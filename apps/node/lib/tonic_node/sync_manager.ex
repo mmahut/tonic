@@ -1,6 +1,7 @@
 defmodule TonicNode.SyncManager do
   use GenServer
 
+  alias Consensus.{Genesis, SlotClock}
   alias Network.{Peer, Point}
   alias TonicNode.{ChainDB, Log, Metrics}
 
@@ -81,11 +82,30 @@ defmodule TonicNode.SyncManager do
     governor_interval_ms = Keyword.get(opts, :governor_interval_ms, 30_000)
     peer_sharing_refresh_ms = Keyword.get(opts, :peer_sharing_refresh_ms, 300_000)
 
+    cfg_json = Map.get(config, :config_json) || %{}
+
+    genesis_mode? =
+      Keyword.get_lazy(opts, :genesis_mode, fn ->
+        Map.get(cfg_json, "ConsensusMode") == "GenesisMode" or
+          (snap_origin? and config.network in [:mainnet, :preprod, :preview])
+      end) == true
+
+    genesis = if genesis_mode?, do: Genesis.new(config.clock), else: nil
+
+    if genesis != nil do
+      Metrics.set_gauge(
+        metrics,
+        :tonic_genesis_caught_up,
+        if(genesis.gsm_state == :caught_up, do: 1, else: 0)
+      )
+    end
+
     base_state = %{
       config: config,
       chain_db: chain_db,
       mempool: mempool,
       metrics: metrics,
+      genesis: genesis,
       batch_size: batch_size,
       initiator_only: initiator_only,
       shadow_forge: shadow_forge,
@@ -235,11 +255,19 @@ defmodule TonicNode.SyncManager do
           updated_rev = [{pt, server_tip.block_no, header.block_no} | existing_rev]
           now_ms = System.monotonic_time(:millisecond)
 
+          next_genesis =
+            if state.genesis != nil do
+              Genesis.record_peer_header(state.genesis, peer_pid, header, now_ms)
+            else
+              nil
+            end
+
           next = %{
             state
             | pending_by_peer: Map.put(state.pending_by_peer, peer_pid, updated_rev),
               pending_counts: Map.put(state.pending_counts, peer_pid, count + 1),
-              peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms)
+              peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms),
+              genesis: next_genesis
           }
 
           {:noreply, maybe_dispatch_fetches(next, peer_pid)}
@@ -527,6 +555,7 @@ defmodule TonicNode.SyncManager do
           check_per_peer_stalls(state, now_ms)
       end
 
+    state = evaluate_genesis_watchdog(state, now_ms)
     {:noreply, state}
   end
 
@@ -582,6 +611,7 @@ defmodule TonicNode.SyncManager do
           state
           | peers: rest_peers,
             dynamic_peers: rest_dynamic,
+            genesis: if(state.genesis != nil, do: Genesis.remove_peer(state.genesis, pid)),
             peer_sharing_capable: MapSet.delete(state.peer_sharing_capable, pid),
             connected_peer_addrs: Map.delete(state.connected_peer_addrs, pid),
             pending_by_peer: Map.delete(state.pending_by_peer, pid),
@@ -1335,6 +1365,48 @@ defmodule TonicNode.SyncManager do
     ChainDB.ledger_relays(chain_db)
   catch
     :exit, reason -> {:error, {:chain_db_unavailable, reason}}
+  end
+
+  defp evaluate_genesis_watchdog(%{genesis: nil} = state, _now_ms), do: state
+
+  defp evaluate_genesis_watchdog(%{genesis: genesis} = state, now_ms) do
+    tip_slot =
+      case state.last_observed_tip do
+        %{point: {slot, _hash}} -> slot
+        _ -> 0
+      end
+
+    now_slot =
+      case SlotClock.unix_ms_to_slot(state.config.clock, System.system_time(:millisecond)) do
+        {:ok, s} -> s
+        _ -> tip_slot
+      end
+
+    {g1, gsm_event} = Genesis.update_gsm(genesis, tip_slot, now_slot)
+
+    case gsm_event do
+      {:transition, new_gsm} ->
+        Log.info("sync_manager", "gsm_transition", %{state: new_gsm, tip_slot: tip_slot})
+        Metrics.set_gauge(state.metrics, :tonic_genesis_caught_up, if(new_gsm == :caught_up, do: 1, else: 0))
+
+      :unchanged ->
+        :ok
+    end
+
+    {g2, stalled_pids} = Genesis.evaluate_lop(g1, now_ms)
+
+    if stalled_pids != [] and map_size(state.peers) >= 2 do
+      max_evict = map_size(state.peers) - 1
+
+      stalled_pids
+      |> Enum.take(max_evict)
+      |> Enum.each(fn pid ->
+        Log.warning("sync_manager", "lop_disconnect", %{peer: inspect(pid)})
+        if Process.alive?(pid), do: Process.exit(pid, :shutdown)
+      end)
+    end
+
+    %{state | genesis: g2}
   end
 
   defp peer_sharing_enabled?(state) do

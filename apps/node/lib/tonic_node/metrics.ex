@@ -14,7 +14,8 @@ defmodule TonicNode.Metrics do
     :tonic_forge_kes_remaining_periods,
     :tonic_forge_latency_ms_last,
     :tonic_forge_latency_ms_p50,
-    :tonic_forge_latency_ms_p90
+    :tonic_forge_latency_ms_p90,
+    :tonic_genesis_caught_up
   ]
 
   @counter_keys [
