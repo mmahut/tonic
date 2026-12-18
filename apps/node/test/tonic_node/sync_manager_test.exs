@@ -1089,6 +1089,72 @@ defmodule TonicNode.SyncManagerTest do
     GenServer.stop(db)
   end
 
+  test "volatile capacity backpressure triggers delayed resync without rejecting blocks or evicting peers",
+       %{tmp: tmp} do
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TonicNode.TestChainHelper.base_ledger_state(),
+        max_volatile_blocks: 0
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        initial_backoff_ms: 500,
+        max_backoff_ms: 1_000,
+        max_peer_strikes: 1,
+        watchdog_interval_ms: 60_000,
+        stall_threshold_ms: 60_000
+      )
+
+    peer_pid =
+      spawn(fn ->
+        receive do
+          {:stop} -> :ok
+        end
+      end)
+
+    peer_ref = Process.monitor(peer_pid)
+
+    :sys.replace_state(mgr, fn s ->
+      %{s | peers: %{peer_pid => %{host: "127.0.0.1", port: 39_998}}}
+    end)
+
+    fork_blk = TonicNode.TestChainHelper.build_conway_block(1, 10, :binary.copy(<<0x55>>, 32), [])
+
+    assert {:error, :volatile_capacity_exceeded} =
+             ChainDB.add_block(db, fork_blk.raw_wrapped, validate_header: false)
+
+    capture_log(fn ->
+      send(
+        mgr,
+        {:batch_applied, peer_pid, {:error, fork_blk.hash, :volatile_capacity_exceeded}}
+      )
+
+      _ = :sys.get_state(mgr)
+    end)
+
+    refute_receive {:DOWN, ^peer_ref, :process, ^peer_pid, _}, 100
+
+    st = :sys.get_state(mgr)
+    assert MapSet.member?(st.peer_paused, peer_pid)
+    assert Map.get(st.peer_strikes, peer_pid) == nil
+    refute MapSet.member?(st.invalid_hashes, fork_blk.hash)
+    assert Metrics.snapshot(metrics)[:tonic_blocks_rejected_total] == 0
+
+    send(peer_pid, {:stop})
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
   defp wait_until(timeout_ms, fun) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(deadline, fun)

@@ -211,7 +211,11 @@ defmodule TonicNode.ChainDB do
                 max_volatile_orphans:
                   Keyword.get(opts, :max_volatile_orphans, max(config.k * 2, 256)),
                 max_volatile_blocks:
-                  Keyword.get(opts, :max_volatile_blocks, max(config.k * 4, 1_024))
+                  Keyword.get(
+                    opts,
+                    :max_volatile_blocks,
+                    vol.blocks_per_file + max(config.k * 4, 1_024)
+                  )
               }
 
               update_tip_metrics(state)
