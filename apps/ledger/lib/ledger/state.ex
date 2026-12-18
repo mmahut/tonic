@@ -1,5 +1,5 @@
 defmodule Ledger.State do
-  alias Ledger.{Byron, PParams, Rational, TxDecoder}
+  alias Ledger.{Byron, PParams, TxDecoder}
 
   defstruct era: :conway,
             epoch: 0,
@@ -192,16 +192,7 @@ defmodule Ledger.State do
   end
 
   defp parse_active_slot_coeff(f) when is_float(f) do
-    f
-    |> :erlang.float_to_binary([:short])
-    |> String.split(".")
-    |> case do
-      [i] ->
-        {String.to_integer(i), 1}
-
-      [i, frac] ->
-        Rational.new(String.to_integer(i <> frac), round(:math.pow(10, byte_size(frac))))
-    end
+    PParams.parse_json_rat(f, {1, 20})
   end
 
   defp parse_active_slot_coeff(n) when is_integer(n), do: {n, 1}

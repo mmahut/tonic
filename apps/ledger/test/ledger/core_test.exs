@@ -1,7 +1,7 @@
 defmodule Ledger.CoreTest do
   use ExUnit.Case, async: true
 
-  alias Ledger.{Fee, NativeScript, PParams, Rational, Value}
+  alias Ledger.{Fee, NativeScript, PParams, Rational, State, Value}
 
   test "rational arithmetic reduces and rounds exactly without floats" do
     assert Rational.new(6, 8) == {3, 4}
@@ -55,5 +55,33 @@ defmodule Ledger.CoreTest do
     refute NativeScript.evaluate({:invalid_before, 11}, keys, {10, 20})
     assert NativeScript.evaluate({:invalid_hereafter, 20}, keys, {10, 20})
     refute NativeScript.evaluate({:invalid_hereafter, 19}, keys, {10, 20})
+  end
+
+  test "scientific notation floats in alonzo and shelley genesis parse into exact rationals" do
+    pp =
+      PParams.upgrade_to_alonzo(%PParams{}, %{
+        "executionPrices" => %{
+          "prMem" => 0.0577,
+          "prSteps" => 0.0000721
+        }
+      })
+
+    assert pp.price_mem == {577, 10_000}
+    assert pp.price_step == {721, 10_000_000}
+
+    st =
+      State.from_shelley_genesis(
+        %{
+          "activeSlotsCoeff" => 0.00005,
+          "epochLength" => 86_400,
+          "networkId" => "Testnet",
+          "maxLovelaceSupply" => 45_000_000_000_000_000
+        },
+        initial_era: :alonzo,
+        alonzo_genesis: %{"executionPrices" => %{"prSteps" => 0.0000721}}
+      )
+
+    assert st.active_slot_coeff == {1, 20_000}
+    assert st.pparams.price_step == {721, 10_000_000}
   end
 end

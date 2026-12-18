@@ -1798,7 +1798,7 @@ defmodule TonicNode.ChainDB do
         Keyword.has_key?(opts, :initial_tip) or
         Keyword.get(opts, :allow_empty_origin, false) == true
 
-    if config.network in [:mainnet, :preprod, :preview] and not has_initial_opt? do
+    if config.network in [:mainnet, :preprod, :preview, :sanchonet] and not has_initial_opt? do
       if is_binary(config.config_path) or is_binary(config.genesis_dir) do
         with {:ok, gen} <- PublicGenesis.load(config) do
           gen_opts =

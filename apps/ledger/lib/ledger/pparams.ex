@@ -528,27 +528,42 @@ defmodule Ledger.PParams do
     end)
   end
 
-  defp parse_json_rat(nil, default), do: default
-  defp parse_json_rat(n, _default) when is_integer(n), do: {n, 1}
-  defp parse_json_rat(%{"numerator" => n, "denominator" => d}, _default), do: Rational.new(n, d)
+  @doc false
+  def parse_json_rat(nil, default), do: default
+  def parse_json_rat(n, _default) when is_integer(n), do: {n, 1}
+  def parse_json_rat(%{"numerator" => n, "denominator" => d}, _default), do: Rational.new(n, d)
 
-  defp parse_json_rat(f, _default) when is_float(f) do
+  def parse_json_rat(f, _default) when is_float(f) do
     f
     |> :erlang.float_to_binary([:short])
     |> parse_decimal_string()
   end
 
   defp parse_decimal_string(str) do
-    case String.split(str, ".") do
-      [int_part] ->
-        {String.to_integer(int_part), 1}
+    {mantissa, exp} =
+      case String.split(str, ~r/[eE]/, parts: 2) do
+        [m] -> {m, 0}
+        [m, e] -> {m, String.to_integer(e)}
+      end
 
-      [int_part, frac_part] ->
-        den = round(:math.pow(10, byte_size(frac_part)))
-        num = String.to_integer(int_part <> frac_part)
-        Rational.new(num, den)
+    {digits, frac_len} =
+      case String.split(mantissa, ".", parts: 2) do
+        [int_part] -> {int_part, 0}
+        [int_part, frac_part] -> {int_part <> frac_part, byte_size(frac_part)}
+      end
+
+    num = String.to_integer(digits)
+    shift = exp - frac_len
+
+    if shift >= 0 do
+      Rational.new(num * pow10(shift), 1)
+    else
+      Rational.new(num, pow10(-shift))
     end
   end
+
+  defp pow10(0), do: 1
+  defp pow10(n) when is_integer(n) and n > 0, do: Integer.pow(10, n)
 
   defp parse_extra_entropy(%{"tag" => "NeutralNonce"}), do: :neutral
 
