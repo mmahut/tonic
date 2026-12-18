@@ -76,5 +76,55 @@ defmodule Consensus.LeaderThresholdTest do
   test "degenerate f = 1 always elects leader" do
     max_nat = LeaderThreshold.cert_max() - 1
     assert LeaderThreshold.check_leader_nat_value(max_nat, {0, 1}, {1, 1}) == true
+    assert LeaderThreshold.active_slot_log({1, 1}) == 0
+    assert LeaderThreshold.active_slot_log({2, 1}) == 0
+  end
+
+  test "active_slot_log matches GHC Data.Fixed E34 for non-terminating decimal f and tiny 1 - f" do
+    assert LeaderThreshold.active_slot_log({1, 3}) == -4_054_651_081_081_643_819_780_132_467_554_583
+    assert LeaderThreshold.active_slot_log({2, 3}) == -10_986_122_886_681_096_913_952_452_433_287_364
+    assert LeaderThreshold.active_slot_log({6, 7}) == -19_459_101_490_553_133_051_053_527_933_328_838
+
+    den = 100_000_000_000_000_000_000_000_000_000_000_000
+
+    assert LeaderThreshold.active_slot_log({den - 1, den}) ==
+             -780_000_000_000_000_000_000_000_000_000_000_000
+  end
+
+  test "leadership eligibility boundary witness for f = 1/3 matches upstream Haskell" do
+    cert_nat =
+      38_597_363_079_105_398_474_523_671_804_543_780_458_114_055_534_147_539_484_394_512_901_305_624_021_029
+
+    assert LeaderThreshold.evaluate(cert_nat, {1, 1}, {1, 3}) ==
+             {:above, 1_500_000_000_000_000_000_000_000_196_936_662_3, 24}
+
+    assert LeaderThreshold.check_leader_nat_value(cert_nat, {1, 1}, {1, 3}) == false
+  end
+
+  test "E34 fp_div signed floor and taylor_exp_cmp invariants" do
+    scale = LeaderThreshold.scale()
+
+    assert LeaderThreshold.fp_div(-1, 3) == -3_333_333_333_333_333_333_333_333_333_333_334
+    assert LeaderThreshold.fp_div(1, -3) == -3_333_333_333_333_333_333_333_333_333_333_334
+    assert LeaderThreshold.fp_div(-1, -3) == 3_333_333_333_333_333_333_333_333_333_333_333
+
+    assert LeaderThreshold.taylor_exp_cmp(3 * scale, scale, 0) == {:above, scale, 1}
+
+    tiny_x = LeaderThreshold.fp_from_rational(1, 1_000_000_000_000)
+    expected_tiny = scale + tiny_x + 5_000_000_000
+
+    assert {:below, ^expected_tiny, 2} =
+             LeaderThreshold.taylor_exp_cmp(3 * scale, scale + tiny_x, tiny_x)
+
+    assert {:above, ^expected_tiny, 2} =
+             LeaderThreshold.taylor_exp_cmp(3 * scale, expected_tiny + 1_000, tiny_x)
+
+    neg_x = -LeaderThreshold.fp_from_rational(1, 10)
+    exp_neg = LeaderThreshold.exp_fp(neg_x)
+    assert {:above, _, _} = LeaderThreshold.taylor_exp_cmp(3 * scale, exp_neg + 100_000_000_000, neg_x)
+    assert {:below, _, _} = LeaderThreshold.taylor_exp_cmp(3 * scale, exp_neg - 100_000_000_000, neg_x)
+
+    assert LeaderThreshold.taylor_exp_cmp(10_000 * scale, scale, 1_001 * scale) ==
+             {:max_reached, 1000}
   end
 end
