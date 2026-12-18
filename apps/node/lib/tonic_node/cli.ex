@@ -59,7 +59,8 @@ defmodule TonicNode.CLI do
             shadow_forge: :boolean,
             print_leader_schedule: :boolean,
             genesis_dir: :string,
-            peer_sharing: :boolean
+            peer_sharing: :boolean,
+            target_dynamic_peers: :integer
           ]
         )
 
@@ -94,6 +95,7 @@ defmodule TonicNode.CLI do
             |> maybe_put(:print_leader_schedule, opts[:print_leader_schedule])
             |> maybe_put(:genesis_dir, opts[:genesis_dir])
             |> maybe_put(:peer_sharing, opts[:peer_sharing])
+            |> maybe_put(:target_dynamic_peers, opts[:target_dynamic_peers])
             |> Keyword.put(:validate_headers, not Keyword.get(opts, :no_validate_headers, false))
 
           case TonicNode.start_link(node_opts) do
@@ -309,6 +311,7 @@ defmodule TonicNode.CLI do
       --producer-id <int>
       --cip0203-payload / --no-cip0203-payload
       --peer-sharing / --no-peer-sharing
+      --target-dynamic-peers <int>
       --allow-mainnet-forging
       --allow-preview-forging
       --print-leader-schedule
