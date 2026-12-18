@@ -13,6 +13,7 @@ defmodule Crypto do
   @callback ed25519_derive_public(binary()) :: {:ok, <<_::256>>} | {:error, atom()}
   @callback ed25519_sign(binary(), binary()) :: {:ok, <<_::512>>} | {:error, atom()}
   @callback ed25519_verify(binary(), binary(), binary()) :: boolean()
+  @callback ed25519_verify_byron(binary(), binary(), binary()) :: boolean()
 
   @callback secp256k1_ecdsa_verify(binary(), binary(), binary()) ::
               {:ok, boolean()} | {:error, atom()}
@@ -68,6 +69,7 @@ defmodule Crypto do
   def ed25519_derive_public(skey), do: Crypto.Pure.ed25519_derive_public(skey)
   def ed25519_sign(skey, msg), do: Crypto.Pure.ed25519_sign(skey, msg)
   def ed25519_verify(vkey, msg, sig), do: Crypto.Pure.ed25519_verify(vkey, msg, sig)
+  def ed25519_verify_byron(vkey, msg, sig), do: Crypto.Pure.ed25519_verify_byron(vkey, msg, sig)
 
   def secp256k1_ecdsa_verify(vkey, msg_hash, sig),
     do: Crypto.Pure.secp256k1_ecdsa_verify(vkey, msg_hash, sig)

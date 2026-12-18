@@ -40,6 +40,8 @@ defmodule Crypto.Pure do
   def ed25519_sign(skey, msg), do: Ed25519.sign(skey, msg)
   @impl Crypto
   def ed25519_verify(vkey, msg, sig), do: Ed25519.verify(vkey, msg, sig)
+  @impl Crypto
+  def ed25519_verify_byron(vkey, msg, sig), do: Ed25519.verify_byron(vkey, msg, sig)
 
   @impl Crypto
   def secp256k1_ecdsa_verify(vkey, msg_hash, sig),

@@ -23,7 +23,8 @@ defmodule Codec.MixProject do
 
   defp deps do
     [
-      {:cbor, in_umbrella: true}
+      {:cbor, in_umbrella: true},
+      {:tonic_crypto, in_umbrella: true}
     ]
   end
 end

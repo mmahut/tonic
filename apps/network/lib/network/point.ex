@@ -1,5 +1,6 @@
 defmodule Network.Point do
   alias Cbor.Annotated
+  alias Codec.Byron.Block, as: ByronBlock
   alias Network.Mux.CborScanner
 
   @header_eras %{
@@ -97,54 +98,64 @@ defmodule Network.Point do
 
   def decode_tip(_), do: {:error, :invalid_tip}
 
-  def decode_wrapped_header(%Annotated{
-        term:
-          {k,
-           [
-             %Annotated{term: {:uint, 0}},
-             %Annotated{
-               term:
-                 {k2,
-                  [
-                    %Annotated{
-                      term:
-                        {k3,
-                         [
-                           %Annotated{term: {:uint, byron_type}},
-                           %Annotated{term: {:uint, block_size}}
-                         ]}
-                    },
-                    %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, raw_header}}}}
-                  ]}
-             }
-           ]}
-      })
+  def decode_wrapped_header(ann, opts \\ [])
+
+  def decode_wrapped_header(
+        %Annotated{
+          term:
+            {k,
+             [
+               %Annotated{term: {:uint, 0}},
+               %Annotated{
+                 term:
+                   {k2,
+                    [
+                      %Annotated{
+                        term:
+                          {k3,
+                           [
+                             %Annotated{term: {:uint, byron_type}},
+                             %Annotated{term: {:uint, block_size}}
+                           ]}
+                      },
+                      %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, raw_header}}}}
+                    ]}
+               }
+             ]}
+        },
+        opts
+      )
       when k in [:array, :array_indef] and k2 in [:array, :array_indef] and
              k3 in [:array, :array_indef] and byron_type in [0, 1] do
-    hash = Crypto.blake2b_256(<<0x82, byron_type>> <> raw_header)
-
-    {:ok,
-     %{
-       era: if(byron_type == 0, do: :byron_ebb, else: :byron),
-       era_tag: 0,
-       byron_type: byron_type,
-       block_size: block_size,
-       hash: hash,
-       slot: nil,
-       block_no: nil,
-       prev_hash: nil,
-       raw: raw_header
-     }}
+    with {:ok, bh} <- ByronBlock.decode_header(byron_type, raw_header, opts) do
+      {:ok,
+       %{
+         era: bh.era,
+         era_tag: 0,
+         byron_type: byron_type,
+         is_ebb: bh.is_ebb,
+         block_size: block_size,
+         hash: bh.hash,
+         slot: bh.slot,
+         epoch: bh.epoch,
+         block_no: bh.block_no,
+         prev_hash: bh.prev_hash,
+         raw: raw_header
+       }}
+    end
   end
 
-  def decode_wrapped_header(%Annotated{
-        term:
-          {k,
-           [
-             %Annotated{term: {:uint, era_tag}},
-             %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, raw_header}}}}
-           ]}
-      })
+  def decode_wrapped_header(
+        %Annotated{
+          term:
+            {k,
+             [
+               %Annotated{term: {:uint, era_tag}},
+               %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, raw_header}}}}
+             ]}
+        },
+        _opts
+      )
       when k in [:array, :array_indef] and era_tag in 1..7 do
     era = Map.fetch!(@header_eras, era_tag)
     hash = Crypto.blake2b_256(raw_header)
@@ -163,7 +174,7 @@ defmodule Network.Point do
     end
   end
 
-  def decode_wrapped_header(_), do: {:error, :invalid_wrapped_header}
+  def decode_wrapped_header(_, _opts), do: {:error, :invalid_wrapped_header}
 
   def verify_block_body(raw_wrapped) when is_binary(raw_wrapped) do
     case decode_wrapped_block(raw_wrapped, verify_body: true) do
@@ -183,20 +194,22 @@ defmodule Network.Point do
            CborScanner.scan_array_elements(block_raw, max_depth: Cbor.block_max_depth()) do
       case era_tag do
         tag when tag in [0, 1] ->
-          hash = Crypto.blake2b_256(<<0x82, tag>> <> header_raw)
-
-          {:ok,
-           %{
-             era: era,
-             era_tag: tag,
-             hash: hash,
-             slot: nil,
-             block_no: nil,
-             prev_hash: nil,
-             raw_header: header_raw,
-             raw_block: block_raw,
-             raw_wrapped: raw_wrapped
-           }}
+          with {:ok, bh} <- ByronBlock.decode_header(tag, header_raw, opts) do
+            {:ok,
+             %{
+               era: era,
+               era_tag: tag,
+               is_ebb: bh.is_ebb,
+               hash: bh.hash,
+               slot: bh.slot,
+               epoch: bh.epoch,
+               block_no: bh.block_no,
+               prev_hash: bh.prev_hash,
+               raw_header: header_raw,
+               raw_block: block_raw,
+               raw_wrapped: raw_wrapped
+             }}
+          end
 
         tag ->
           hash = Crypto.blake2b_256(header_raw)
