@@ -29,9 +29,16 @@ defmodule Codec.Conway.Transaction do
                 ])
 
   def decode_multiasset_positive_coin(%Annotated{} = ann, opts \\ []) do
-    nonempty = Keyword.get(opts, :era, :conway) == :conway
+    conway? = Keyword.get(opts, :era, :conway) == :conway
 
-    with {:ok, ma} <-
+    amt_dec =
+      if conway? do
+        &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64())
+      else
+        &Helpers.decode_uint_range(&1, 0, Helpers.max_uint64())
+      end
+
+    with {:ok, raw_ma} <-
            Helpers.decode_map_unique(
              ann,
              &Helpers.decode_fixed_bytes(&1, 28),
@@ -39,11 +46,14 @@ defmodule Codec.Conway.Transaction do
                Helpers.decode_map_unique(
                  inner,
                  &Helpers.decode_bounded_bytes_len(&1, 32),
-                 &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64()),
-                 nonempty: nonempty
+                 amt_dec,
+                 nonempty: conway?,
+                 unique: conway?
                )
-             end
+             end,
+             unique: conway?
            ),
+         ma = if(conway?, do: raw_ma, else: prune_zero_multiasset(raw_ma)),
          true <- multiasset_small_enough?(ma) do
       {:ok, ma}
     else
@@ -65,9 +75,10 @@ defmodule Codec.Conway.Transaction do
   end
 
   def decode_mint(%Annotated{} = ann, opts \\ []) do
-    nonempty = Keyword.get(opts, :era, :conway) == :conway
+    conway? = Keyword.get(opts, :era, :conway) == :conway
+    amt_dec = if conway?, do: &Helpers.decode_nonzero_int64/1, else: &Helpers.decode_int64/1
 
-    with {:ok, ma} <-
+    with {:ok, raw_ma} <-
            Helpers.decode_map_unique(
              ann,
              &Helpers.decode_fixed_bytes(&1, 28),
@@ -75,18 +86,29 @@ defmodule Codec.Conway.Transaction do
                Helpers.decode_map_unique(
                  inner,
                  &Helpers.decode_bounded_bytes_len(&1, 32),
-                 &Helpers.decode_nonzero_int64/1,
-                 nonempty: nonempty
+                 amt_dec,
+                 nonempty: conway?,
+                 unique: conway?
                )
              end,
-             nonempty: nonempty
+             nonempty: conway?,
+             unique: conway?
            ),
+         ma = if(conway?, do: raw_ma, else: prune_zero_multiasset(raw_ma)),
          true <- multiasset_small_enough?(ma) do
       {:ok, ma}
     else
       false -> {:error, :mint_too_large}
       {:error, _} = err -> err
     end
+  end
+
+  defp prune_zero_multiasset(ma) do
+    ma
+    |> Enum.map(fn {pid, assets} ->
+      {pid, Enum.reject(assets, fn {_name, amt} -> amt == 0 end)}
+    end)
+    |> Enum.reject(fn {_pid, assets} -> assets == [] end)
   end
 
   def encode_mint(policies) do
@@ -106,7 +128,7 @@ defmodule Codec.Conway.Transaction do
   def decode_value(%Annotated{term: {:uint, coin}}, _opts), do: {:ok, {:coin, coin}}
 
   def decode_value(%Annotated{} = ann, opts) do
-    with {:ok, [coin_a, ma_a]} <- Helpers.decode_definite_array(ann),
+    with {:ok, [coin_a, ma_a]} <- Helpers.decode_array(ann),
          {:ok, coin} <- Helpers.decode_uint(coin_a),
          {:ok, ma} <- decode_multiasset_positive_coin(ma_a, opts) do
       {:ok, {:value, coin, ma}}
@@ -297,7 +319,9 @@ defmodule Codec.Conway.Transaction do
         do: &Helpers.decode_nonempty_list_or_set/2,
         else: &decode_list_or_set_any/2
 
-    set_dec = fn a, f -> Helpers.decode_set(a, f, nonempty: era == :conway) end
+    set_dec = fn a, f ->
+      Helpers.decode_set(a, f, nonempty: era == :conway, unique: era == :conway)
+    end
 
     with {:ok, fields} <- Helpers.decode_uint_map(ann, @tx_wits_keys),
          {:ok, vkeys} <-
@@ -375,7 +399,7 @@ defmodule Codec.Conway.Transaction do
          {:ok, outputs_a} <- fetch_req(fields, 1),
          {:ok, fee_a} <- fetch_req(fields, 2),
          {:ok, inputs} <-
-           Helpers.decode_set(inputs_a, in_dec, nonempty: false),
+           Helpers.decode_set(inputs_a, in_dec, nonempty: false, unique: req_nonempty),
          {:ok, outputs} <-
            Helpers.decode_list(outputs_a, &decode_transaction_output(&1, era: era)),
          {:ok, fee} <- Helpers.decode_uint(fee_a),
@@ -389,18 +413,21 @@ defmodule Codec.Conway.Transaction do
          {:ok, script_data_hash} <- decode_opt(fields, 11, &Helpers.decode_fixed_bytes(&1, 32)),
          {:ok, collateral} <-
            decode_opt(fields, 13, fn a ->
-             Helpers.decode_set(a, in_dec, nonempty: req_nonempty)
+             Helpers.decode_set(a, in_dec, nonempty: req_nonempty, unique: req_nonempty)
            end),
          {:ok, req_signers} <-
            decode_opt(fields, 14, fn a ->
-             Helpers.decode_set(a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: req_nonempty)
+             Helpers.decode_set(a, &Helpers.decode_fixed_bytes(&1, 28),
+               nonempty: req_nonempty,
+               unique: req_nonempty
+             )
            end),
          {:ok, network_id} <- decode_opt(fields, 15, &Helpers.decode_uint_range(&1, 0, 1)),
          {:ok, coll_return} <- decode_opt(fields, 16, &decode_transaction_output(&1, era: era)),
          {:ok, total_coll} <- decode_opt(fields, 17, &Helpers.decode_uint/1),
          {:ok, ref_inputs} <-
            decode_opt(fields, 18, fn a ->
-             Helpers.decode_set(a, in_dec, nonempty: req_nonempty)
+             Helpers.decode_set(a, in_dec, nonempty: req_nonempty, unique: req_nonempty)
            end),
          {:ok, voting} <- decode_opt(fields, 19, &Governance.decode_voting_procedures/1),
          {:ok, proposals} <- decode_opt(fields, 20, &Governance.decode_proposal_procedures/1),

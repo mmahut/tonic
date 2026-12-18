@@ -114,7 +114,7 @@ defmodule Codec.Conway.Certificates do
            relays_a,
            meta_a
          ],
-         _era
+         era
        ) do
     with {:ok, op} <- Helpers.decode_fixed_bytes(op_a, 28),
          {:ok, vrf} <- Helpers.decode_fixed_bytes(vrf_a, 32),
@@ -123,7 +123,10 @@ defmodule Codec.Conway.Certificates do
          {:ok, margin} <- Helpers.decode_unit_interval(margin_a),
          {:ok, reward} <- Address.decode_reward_account(reward_a),
          {:ok, owners} <-
-           Helpers.decode_set(owners_a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: false),
+           Helpers.decode_set(owners_a, &Helpers.decode_fixed_bytes(&1, 28),
+             nonempty: false,
+             unique: era == :conway
+           ),
          {:ok, relays} <- Helpers.decode_list(relays_a, &decode_relay/1),
          {:ok, meta} <- Helpers.decode_nullable(meta_a, &decode_pool_metadata/1) do
       {:ok, {:pool_reg, op, vrf, pledge, cost, margin, reward, owners, relays, meta}}
@@ -398,12 +401,17 @@ defmodule Codec.Conway.Certificates do
 
   def decode_certificates(%Annotated{} = ann, opts \\ []) do
     era = Keyword.get(opts, :era, :conway)
-    nonempty = era == :conway
 
-    Helpers.decode_set(ann, &decode_certificate(&1, era: era),
-      nonempty: nonempty,
-      key_fn: &certificate_unique_key/1
-    )
+    if era == :conway do
+      Helpers.decode_set(ann, &decode_certificate(&1, era: :conway),
+        nonempty: true,
+        key_fn: &certificate_unique_key/1
+      )
+    else
+      with {:ok, list} <- Helpers.decode_list(ann, &decode_certificate(&1, era: era)) do
+        {:ok, {false, list}}
+      end
+    end
   end
 
   defp certificate_unique_key(
@@ -419,10 +427,11 @@ defmodule Codec.Conway.Certificates do
   end
 
   def decode_withdrawals(%Annotated{} = ann, opts \\ []) do
-    nonempty = Keyword.get(opts, :era, :conway) == :conway
+    conway? = Keyword.get(opts, :era, :conway) == :conway
 
     Helpers.decode_map_unique(ann, &Address.decode_reward_account/1, &Helpers.decode_uint/1,
-      nonempty: nonempty
+      nonempty: conway?,
+      unique: conway?
     )
   end
 

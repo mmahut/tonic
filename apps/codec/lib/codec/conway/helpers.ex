@@ -144,13 +144,19 @@ defmodule Codec.Conway.Helpers do
 
   defp decode_set_items(ann, elem_decoder, opts) do
     nonempty = Keyword.get(opts, :nonempty, false)
+    unique = Keyword.get(opts, :unique, true)
     key_fn = Keyword.get(opts, :key_fn, & &1)
 
     with {:ok, items} <- decode_array(ann),
          {:ok, decoded} <- map_ok(items, elem_decoder),
-         :ok <- check_nonempty(decoded, nonempty),
-         :ok <- check_unique(decoded, key_fn) do
-      {:ok, {Keyword.get(opts, :tagged, false), decoded}}
+         :ok <- check_nonempty(decoded, nonempty) do
+      if unique do
+        with :ok <- check_unique(decoded, key_fn) do
+          {:ok, {Keyword.get(opts, :tagged, false), decoded}}
+        end
+      else
+        {:ok, {Keyword.get(opts, :tagged, false), Enum.uniq_by(decoded, key_fn)}}
+      end
     end
   end
 
@@ -166,25 +172,45 @@ defmodule Codec.Conway.Helpers do
 
   def decode_map_unique(%Annotated{} = ann, key_decoder, val_decoder, opts \\ []) do
     nonempty = Keyword.get(opts, :nonempty, false)
+    unique = Keyword.get(opts, :unique, true)
     key_norm = Keyword.get(opts, :key_norm, & &1)
 
     with {:ok, entries} <- decode_map(ann),
          :ok <- check_nonempty(entries, nonempty) do
-      decode_map_entries(entries, key_decoder, val_decoder, key_norm, MapSet.new(), [])
+      decode_map_entries(entries, key_decoder, val_decoder, key_norm, unique, %{}, [])
     end
   end
 
-  defp decode_map_entries([], _kd, _vd, _kn, _seen, acc), do: {:ok, Enum.reverse(acc)}
+  defp decode_map_entries([], _kd, _vd, _kn, _unique, _seen, acc),
+    do: {:ok, Enum.reverse(acc)}
 
-  defp decode_map_entries([{k_ann, v_ann} | rest], kd, vd, kn, seen, acc) do
+  defp decode_map_entries([{k_ann, v_ann} | rest], kd, vd, kn, true, seen, acc) do
     with {:ok, k} <- kd.(k_ann),
          norm_k = kn.(k),
-         false <- MapSet.member?(seen, norm_k),
+         false <- Map.has_key?(seen, norm_k),
          {:ok, v} <- vd.(v_ann) do
-      decode_map_entries(rest, kd, vd, kn, MapSet.put(seen, norm_k), [{k, v} | acc])
+      decode_map_entries(rest, kd, vd, kn, true, Map.put(seen, norm_k, true), [{k, v} | acc])
     else
       true -> {:error, :duplicate_map_key}
       {:error, _} = err -> err
+    end
+  end
+
+  defp decode_map_entries([{k_ann, v_ann} | rest], kd, vd, kn, false, seen, acc) do
+    with {:ok, k} <- kd.(k_ann),
+         {:ok, v} <- vd.(v_ann) do
+      norm_k = kn.(k)
+
+      if Map.has_key?(seen, norm_k) do
+        updated =
+          Enum.map(acc, fn {ek, _} = pair ->
+            if kn.(ek) == norm_k, do: {k, v}, else: pair
+          end)
+
+        decode_map_entries(rest, kd, vd, kn, false, seen, updated)
+      else
+        decode_map_entries(rest, kd, vd, kn, false, Map.put(seen, norm_k, true), [{k, v} | acc])
+      end
     end
   end
 
