@@ -43,7 +43,12 @@ defmodule Ledger.State do
             active_slot_coeff: {1, 20},
             slots_per_epoch: 432_000,
             reward_update: nil,
-            drep_pulser_ratify: nil
+            drep_pulser_ratify: nil,
+            era: :conway,
+            pool_bls_keys: %{},
+            leios_set_seats: [],
+            leios_seen_txs: MapSet.new(),
+            leios_pending_ebs: %{}
 
   @type t :: %__MODULE__{}
 

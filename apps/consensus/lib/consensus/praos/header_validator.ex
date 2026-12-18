@@ -66,6 +66,11 @@ defmodule Consensus.Praos.HeaderValidator do
   end
 
   @spec header_hash(header()) :: <<_::256>>
+  def header_hash(%{body: %{has_leios_cert: _}, body_raw: body_raw, body_signature: sig})
+      when is_binary(body_raw) and is_binary(sig) do
+    Crypto.blake2b_256(body_raw <> sig)
+  end
+
   def header_hash(%{raw: raw}) when is_binary(raw) do
     Crypto.blake2b_256(raw)
   end

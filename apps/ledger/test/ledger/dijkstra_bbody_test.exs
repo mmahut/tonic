@@ -20,6 +20,10 @@ defmodule Ledger.DijkstraBbodyTest do
     assert {:ok, blk} = Bbody.decode_block_raw(raw)
     assert blk.era == :dijkstra
     assert blk.has_leios_cert == true
+    expected_hdr_hash = Crypto.blake2b_256(blk.header.body_raw <> blk.header.body_signature)
+    assert wb.hash == expected_hdr_hash
+    assert blk.header_hash == expected_hdr_hash
+    assert HeaderValidator.header_hash(hdr) == expected_hdr_hash
     assert blk.computed_body_hash == blk.header.body.block_body_hash
     assert blk.computed_body_size == blk.header.body.block_body_size
 

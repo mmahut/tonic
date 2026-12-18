@@ -2,6 +2,7 @@ defmodule Consensus.Praos.SnapshotExtractor do
   alias Consensus.Praos.State
 
   @conway_telescope_len 7
+  @dijkstra_telescope_len 8
 
   @type pool_entry :: %{
           stake: non_neg_integer(),
@@ -18,7 +19,8 @@ defmodule Consensus.Praos.SnapshotExtractor do
         }
 
   @type extracted :: %{
-          tip: :origin | %{slot: non_neg_integer(), block_no: non_neg_integer(), hash: <<_::256>>},
+          tip:
+            :origin | %{slot: non_neg_integer(), block_no: non_neg_integer(), hash: <<_::256>>},
           epoch: non_neg_integer(),
           praos_state: State.t(),
           ledger_view: ledger_view(),
@@ -47,6 +49,7 @@ defmodule Consensus.Praos.SnapshotExtractor do
          {:ok, praos_state} <- parse_header_state(hs_a) do
       {:ok,
        %{
+         era: ls_data.era,
          tip: ls_data.tip,
          epoch: ls_data.epoch,
          praos_state: praos_state,
@@ -58,8 +61,11 @@ defmodule Consensus.Praos.SnapshotExtractor do
          next_total_active_stake: ls_data.next_total_stake,
          pool_distrs: %{
            ls_data.epoch => ls_data.pool_distr,
-           ls_data.epoch + 1 => ls_data.next_pool_distr
-         }
+           (ls_data.epoch + 1) => ls_data.next_pool_distr
+         },
+         pool_bls_keys: ls_data.pool_bls_keys,
+         next_pool_bls_keys: ls_data.next_pool_bls_keys,
+         set_seats: ls_data.set_seats
        }}
     else
       {:error, reason} -> {:error, reason}
@@ -68,17 +74,33 @@ defmodule Consensus.Praos.SnapshotExtractor do
   end
 
   defp parse_ledger_state(ls_a) do
-    with {:array, telescope} when length(telescope) == @conway_telescope_len <- unwrap(ls_a),
+    with {:array, telescope}
+         when length(telescope) in [@conway_telescope_len, @dijkstra_telescope_len] <-
+           unwrap(ls_a),
          {:ok, era_bounds} <- parse_telescope_bounds(telescope),
          {:array, [_bound_a, era_wrap_a]} <- unwrap(List.last(telescope)),
-         {:ok, tip, nes_a} <- extract_era_state(era_wrap_a),
-         {:array, nes_fields} when length(nes_fields) >= 6 <- unwrap(nes_a),
+         {:ok, tip, nes_a} <- extract_era_state(era_wrap_a) do
+      if length(telescope) == @dijkstra_telescope_len do
+        parse_dijkstra_nes(tip, era_bounds, nes_a)
+      else
+        parse_conway_nes(tip, era_bounds, nes_a)
+      end
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_ledger_state}
+    end
+  end
+
+  defp parse_conway_nes(tip, era_bounds, nes_a) do
+    with {:array, nes_fields} when length(nes_fields) >= 6 <- unwrap(nes_a),
          {:uint, epoch} <- unwrap(Enum.at(nes_fields, 0)),
          {:ok, pool_distr, total_stake} <- parse_pool_distr(Enum.at(nes_fields, 5)),
-         {:ok, next_pool_distr, next_total_stake} <- parse_mark_pool_distr(Enum.at(nes_fields, 3)),
+         {:ok, next_pool_distr, next_total_stake} <-
+           parse_mark_pool_distr(Enum.at(nes_fields, 3)),
          {:ok, ledger_view} <- parse_ledger_view(Enum.at(nes_fields, 3)) do
       {:ok,
        %{
+         era: :conway,
          tip: tip,
          epoch: epoch,
          era_bounds: era_bounds,
@@ -86,11 +108,49 @@ defmodule Consensus.Praos.SnapshotExtractor do
          total_stake: total_stake,
          next_pool_distr: next_pool_distr,
          next_total_stake: next_total_stake,
-         ledger_view: ledger_view
+         ledger_view: ledger_view,
+         pool_bls_keys: %{},
+         next_pool_bls_keys: %{},
+         set_seats: []
        }}
     else
       {:error, reason} -> {:error, reason}
       _ -> {:error, :invalid_ledger_state}
+    end
+  end
+
+  defp parse_dijkstra_nes(tip, era_bounds, nes_a) do
+    with {:array, nes_fields} when length(nes_fields) >= 6 <- unwrap(nes_a),
+         {:uint, epoch} <- unwrap(Enum.at(nes_fields, 1)),
+         es_a = Enum.at(nes_fields, 4),
+         {:array, es_fields} when length(es_fields) >= 3 <- unwrap(es_a),
+         {:array, snaps} when length(snaps) >= 3 <- unwrap(Enum.at(es_fields, 2)),
+         {:array, [mark_ss_a | _]} <- unwrap(Enum.at(snaps, 0)),
+         {:array, [_set_ss_a, set_seats_a]} <- unwrap(Enum.at(snaps, 1)),
+         {:array, [go_ss_a | _]} <- unwrap(Enum.at(snaps, 2)),
+         {:ok, pool_distr, total_stake, pool_bls_keys} <- parse_dijkstra_snapshot_pools(go_ss_a),
+         {:ok, next_pool_distr, next_total_stake, next_pool_bls_keys} <-
+           parse_dijkstra_snapshot_pools(mark_ss_a),
+         {:ok, set_seats} <- parse_set_seats(set_seats_a),
+         {:ok, ledger_view} <- parse_ledger_view(es_a) do
+      {:ok,
+       %{
+         era: :dijkstra,
+         tip: tip,
+         epoch: epoch,
+         era_bounds: era_bounds,
+         pool_distr: pool_distr,
+         total_stake: total_stake,
+         next_pool_distr: next_pool_distr,
+         next_total_stake: next_total_stake,
+         ledger_view: ledger_view,
+         pool_bls_keys: pool_bls_keys,
+         next_pool_bls_keys: next_pool_bls_keys,
+         set_seats: set_seats
+       }}
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_dijkstra_ledger_state}
     end
   end
 
@@ -145,7 +205,7 @@ defmodule Consensus.Praos.SnapshotExtractor do
   end
 
   defp decode_bound(bound_a) do
-    with {:array, [time_a, slot_a, epoch_a]} <- unwrap(bound_a),
+    with {:array, [time_a, slot_a, epoch_a | _]} <- unwrap(bound_a),
          {:ok, time_ps} <- decode_non_neg_int(time_a),
          {:uint, slot} <- unwrap(slot_a),
          {:uint, epoch} <- unwrap(epoch_a) do
@@ -229,7 +289,8 @@ defmodule Consensus.Praos.SnapshotExtractor do
          {:array, lstate_fields} when length(lstate_fields) >= 2 <- unwrap(Enum.at(es_fields, 1)),
          {:array, utxostate_fields} when length(utxostate_fields) >= 4 <-
            unwrap(Enum.at(lstate_fields, 1)),
-         {:array, gov_fields} when length(gov_fields) >= 4 <- unwrap(Enum.at(utxostate_fields, 3)),
+         {:array, gov_fields} when length(gov_fields) >= 4 <-
+           unwrap(Enum.at(utxostate_fields, 3)),
          {:array, cur_pp} when length(cur_pp) >= 13 <- unwrap(Enum.at(gov_fields, 3)),
          {:uint, max_body_size} when max_body_size > 0 <- unwrap(Enum.at(cur_pp, 2)),
          {:uint, max_header_size} when max_header_size > 0 <- unwrap(Enum.at(cur_pp, 4)),
@@ -363,7 +424,9 @@ defmodule Consensus.Praos.SnapshotExtractor do
 
   defp parse_header_state(hs_a) do
     with {:array, [_tip_a, cds_tele_a]} <- unwrap(hs_a),
-         {:array, cds_tele} when length(cds_tele) == @conway_telescope_len <- unwrap(cds_tele_a),
+         {:array, cds_tele}
+         when length(cds_tele) in [@conway_telescope_len, @dijkstra_telescope_len] <-
+           unwrap(cds_tele_a),
          {:array, [_bound_a, era_cds_a]} <- unwrap(List.last(cds_tele)),
          {:ok, ps_fields} <- unwrap_praos_state_fields(era_cds_a),
          {:ok, last_slot} <- decode_with_origin_slot(Enum.at(ps_fields, 0)),
@@ -418,9 +481,10 @@ defmodule Consensus.Praos.SnapshotExtractor do
       {:array, []} ->
         {:ok, :origin}
 
-      {:array, [tag_a]} ->
-        case unwrap(tag_a) do
+      {:array, [val_a]} ->
+        case unwrap(val_a) do
           {:uint, 0} -> {:ok, :origin}
+          {:uint, slot} when is_integer(slot) and slot > 0 -> {:ok, {:at, slot}}
           _ -> {:error, :invalid_last_slot}
         end
 
@@ -478,4 +542,125 @@ defmodule Consensus.Praos.SnapshotExtractor do
 
   defp unwrap(%Cbor.Annotated{term: term}), do: term
   defp unwrap(term), do: term
+
+  defp parse_dijkstra_snapshot_pools(ss_a) do
+    with {:array, [_stake_a, pool_map_a | _]} <- unwrap(ss_a),
+         {:ok, pairs} <- unwrap_map(pool_map_a) do
+      Enum.reduce_while(pairs, {:ok, {%{}, %{}, 0}}, fn {k_a, v_a}, {:ok, {acc, bls_acc, sum}} ->
+        case {unwrap(k_a), unwrap(v_a)} do
+          {{:bytes, <<pool_id::binary-size(28)>>}, {:array, fields}} when length(fields) >= 6 ->
+            with {:uint, coin} <- unwrap(Enum.at(fields, 0)),
+                 {:ok, {stake_num, stake_den}} <- parse_strict_fraction(Enum.at(fields, 1)),
+                 {:bytes, <<vrf_hash::binary-size(32)>>} <- unwrap(Enum.at(fields, 4)),
+                 {:ok, bls_key} <- decode_dijkstra_pool_bls_opt(Enum.at(fields, 5)) do
+              bls_acc =
+                if bls_key != nil, do: Map.put(bls_acc, pool_id, bls_key), else: bls_acc
+
+              if coin > 0 do
+                entry = %{
+                  stake: stake_num,
+                  total_stake: stake_den,
+                  vrf_hash: vrf_hash
+                }
+
+                {:cont, {:ok, {Map.put(acc, pool_id, entry), bls_acc, sum + coin}}}
+              else
+                {:cont, {:ok, {acc, bls_acc, sum}}}
+              end
+            else
+              _ -> {:halt, {:error, {:malformed_dijkstra_pool_entry, pool_id}}}
+            end
+
+          _ ->
+            {:halt, {:error, :malformed_dijkstra_pool_entry}}
+        end
+      end)
+      |> case do
+        {:ok, {distr, bls_map, total}} when total > 0 ->
+          fixed =
+            Map.new(distr, fn {k, v} ->
+              if v.total_stake == 0, do: {k, %{v | total_stake: total}}, else: {k, v}
+            end)
+
+          {:ok, fixed, total, bls_map}
+
+        {:ok, {_distr, _bls_map, 0}} ->
+          {:error, :empty_dijkstra_pool_distr}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :invalid_dijkstra_snapshot}
+    end
+  end
+
+  defp decode_dijkstra_pool_bls_opt(opt_a) do
+    case unwrap(opt_a) do
+      {:array, []} ->
+        {:ok, nil}
+
+      {:simple, 22} ->
+        {:ok, nil}
+
+      {:array, [inner_a]} ->
+        case unwrap(inner_a) do
+          {:array, [pk_a, epoch_a]} ->
+            with {:bytes, pk} when byte_size(pk) in [96, 192] <- unwrap(pk_a),
+                 {:uint, reg_epoch} <- unwrap(epoch_a) do
+              {:ok, %{vkey: pk, registered_epoch: reg_epoch}}
+            else
+              _ -> {:error, :invalid_pool_bls_key}
+            end
+
+          _ ->
+            {:error, :invalid_pool_bls_key}
+        end
+
+      _ ->
+        {:error, :invalid_pool_bls_key}
+    end
+  end
+
+  defp parse_set_seats(seats_a) do
+    items =
+      case unwrap(seats_a) do
+        {:array, xs} -> {:ok, xs}
+        {:array_indef, xs} -> {:ok, xs}
+        _ -> {:error, :invalid_set_seats}
+      end
+
+    with {:ok, xs} <- items do
+      Enum.reduce_while(xs, {:ok, []}, fn item_a, {:ok, acc} ->
+        with {:array, [w_a, vk_opt_a]} <- unwrap(item_a),
+             {:ok, weight} <- parse_strict_fraction(w_a),
+             {:ok, bls_vkey} <- decode_seat_vkey_opt(vk_opt_a) do
+          {:cont, {:ok, [%{weight: weight, bls_vkey: bls_vkey} | acc]}}
+        else
+          _ -> {:halt, {:error, :invalid_set_seat}}
+        end
+      end)
+      |> case do
+        {:ok, rev} -> {:ok, Enum.reverse(rev)}
+        err -> err
+      end
+    end
+  end
+
+  defp decode_seat_vkey_opt(opt_a) do
+    case unwrap(opt_a) do
+      {:array, []} ->
+        {:ok, nil}
+
+      {:array, [pk_a]} ->
+        case unwrap(pk_a) do
+          {:bytes, pk} when byte_size(pk) in [96, 192] -> {:ok, pk}
+          _ -> {:error, :invalid_seat_vkey}
+        end
+
+      _ ->
+        {:error, :invalid_seat_vkey}
+    end
+  end
 end

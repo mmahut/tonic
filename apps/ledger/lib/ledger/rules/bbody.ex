@@ -43,7 +43,7 @@ defmodule Ledger.Rules.Bbody do
        %{
          era: :dijkstra,
          header: block.header,
-         header_hash: Crypto.blake2b_256(block.header_ann.raw),
+         header_hash: Crypto.blake2b_256(block.header.body_raw <> block.header.body_signature),
          txs: txs,
          leios_cert: block.leios_cert,
          peras_cert: block.peras_cert,

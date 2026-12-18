@@ -57,7 +57,8 @@ defmodule Ledger.PParams do
             drep_deposit: 500_000_000,
             drep_activity: 20,
             protocol_version: {10, 0},
-            cost_models: %{}
+            cost_models: %{},
+            leios: nil
 
   @type t :: %__MODULE__{}
 
@@ -161,6 +162,53 @@ defmodule Ledger.PParams do
          {:uint, drep_dep} <- u.(Enum.at(fields, 28)),
          {:uint, drep_act} <- u.(Enum.at(fields, 29)),
          {:ok, ref_base} <- decode_cbor_rat(Enum.at(fields, 30)) do
+      max_ref_blk =
+        case Enum.at(fields, 31) do
+          nil ->
+            1_048_576
+
+          ann ->
+            case u.(ann) do
+              {:uint, n} -> n
+              _ -> 1_048_576
+            end
+        end
+
+      max_ref_tx =
+        case Enum.at(fields, 32) do
+          nil ->
+            204_800
+
+          ann ->
+            case u.(ann) do
+              {:uint, n} -> n
+              _ -> 204_800
+            end
+        end
+
+      leios_pp =
+        if length(fields) >= 44 do
+          with {:uint, ann_ms} <- u.(Enum.at(fields, 37)),
+               {:uint, vote_ms} <- u.(Enum.at(fields, 38)),
+               {:uint, diff_ms} <- u.(Enum.at(fields, 39)),
+               {:uint, comm_sz} <- u.(Enum.at(fields, 40)),
+               {:ok, quorum} <- decode_cbor_rat(Enum.at(fields, 41)),
+               {:uint, max_eb_txs} <- u.(Enum.at(fields, 42)) do
+            %{
+              announcement_period_ms: ann_ms,
+              vote_period_ms: vote_ms,
+              diffusion_period_ms: diff_ms,
+              committee_size: comm_sz,
+              quorum_threshold: quorum,
+              max_eb_txs_size: max_eb_txs
+            }
+          else
+            _ -> nil
+          end
+        else
+          nil
+        end
+
       {:ok,
        %__MODULE__{
          min_fee_a: min_fee_a,
@@ -194,7 +242,10 @@ defmodule Ledger.PParams do
          gov_action_deposit: gov_dep,
          drep_deposit: drep_dep,
          drep_activity: drep_act,
-         ref_script_base: ref_base
+         ref_script_base: ref_base,
+         max_ref_scripts_size_per_block: max_ref_blk,
+         max_ref_scripts_size_per_tx: max_ref_tx,
+         leios: leios_pp
        }}
     else
       _ -> {:error, :invalid_pparams_cbor}
@@ -405,6 +456,7 @@ defmodule Ledger.PParams do
             {:uint, 0} -> :v1
             {:uint, 1} -> :v2
             {:uint, 2} -> :v3
+            {:uint, 3} -> :v4
             _ -> nil
           end
 
