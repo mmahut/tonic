@@ -49,4 +49,24 @@ defmodule Codec.MultiEraTest do
       end
     end
   end
+
+  test "pre-Conway witness sets allow empty redeemers and pre-Conway mints allow empty maps" do
+    {:ok, wit_ann} = Cbor.decode(<<0xA1, 0x05, 0x80>>)
+
+    assert {:ok, %{redeemers: %{format: :array, entries: []}}} =
+             Codec.Conway.Transaction.decode_transaction_witness_set(wit_ann, era: :alonzo)
+
+    assert {:ok, %{redeemers: %{format: :array, entries: []}}} =
+             Codec.Conway.Transaction.decode_transaction_witness_set(wit_ann, era: :babbage)
+
+    assert {:error, :empty_list} =
+             Codec.Conway.Transaction.decode_transaction_witness_set(wit_ann, era: :conway)
+
+    {:ok, empty_map_ann} = Cbor.decode(<<0xA0>>)
+
+    assert {:ok, []} = Codec.Conway.Transaction.decode_mint(empty_map_ann, era: :babbage)
+
+    assert {:error, :empty_collection} =
+             Codec.Conway.Transaction.decode_mint(empty_map_ann, era: :conway)
+  end
 end

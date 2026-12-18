@@ -240,17 +240,28 @@ defmodule Codec.Conway.Plutus do
     {:array, [{:uint, tag}, {:uint, idx}, encode_plutus_data(data), encode_ex_units(eu)]}
   end
 
-  def decode_redeemers(%Annotated{term: {k, _}, raw: raw} = ann)
+  def decode_redeemers(ann, opts \\ [])
+
+  def decode_redeemers(%Annotated{term: {k, _}, raw: raw} = ann, opts)
       when k in [:array, :array_indef] do
-    with {:ok, list} <- Helpers.decode_nonempty_list(ann, &decode_redeemer/1) do
+    nonempty = Keyword.get(opts, :nonempty, true)
+
+    res =
+      if nonempty,
+        do: Helpers.decode_nonempty_list(ann, &decode_redeemer/1),
+        else: Helpers.decode_list(ann, &decode_redeemer/1)
+
+    with {:ok, list} <- res do
       {:ok, %{format: :array, entries: deduplicate_redeemers_last_wins(list), raw: raw}}
     end
   end
 
-  def decode_redeemers(%Annotated{term: {k, _}, raw: <<first, _::binary>> = raw} = ann)
+  def decode_redeemers(%Annotated{term: {k, _}, raw: <<first, _::binary>> = raw} = ann, opts)
       when k in [:map, :map_indef] and first != 0xBB do
+    nonempty = Keyword.get(opts, :nonempty, true)
+
     with {:ok, entries} <- Helpers.decode_map(ann),
-         :ok <- Helpers.check_nonempty(entries, true),
+         :ok <- Helpers.check_nonempty(entries, nonempty),
          {:ok, pairs} <-
            Helpers.map_ok(entries, fn {ka, va} ->
              with {:ok, k_val} <- decode_redeemer_key(ka),
@@ -262,7 +273,7 @@ defmodule Codec.Conway.Plutus do
     end
   end
 
-  def decode_redeemers(_), do: {:error, :invalid_redeemers}
+  def decode_redeemers(_, _opts), do: {:error, :invalid_redeemers}
 
   def encode_redeemers(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 

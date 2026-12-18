@@ -28,7 +28,9 @@ defmodule Codec.Conway.Transaction do
                   22
                 ])
 
-  def decode_multiasset_positive_coin(%Annotated{} = ann) do
+  def decode_multiasset_positive_coin(%Annotated{} = ann, opts \\ []) do
+    nonempty = Keyword.get(opts, :era, :conway) == :conway
+
     with {:ok, ma} <-
            Helpers.decode_map_unique(
              ann,
@@ -38,7 +40,7 @@ defmodule Codec.Conway.Transaction do
                  inner,
                  &Helpers.decode_bounded_bytes_len(&1, 32),
                  &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64()),
-                 nonempty: true
+                 nonempty: nonempty
                )
              end
            ),
@@ -62,7 +64,9 @@ defmodule Codec.Conway.Transaction do
      end)}
   end
 
-  def decode_mint(%Annotated{} = ann) do
+  def decode_mint(%Annotated{} = ann, opts \\ []) do
+    nonempty = Keyword.get(opts, :era, :conway) == :conway
+
     with {:ok, ma} <-
            Helpers.decode_map_unique(
              ann,
@@ -72,10 +76,10 @@ defmodule Codec.Conway.Transaction do
                  inner,
                  &Helpers.decode_bounded_bytes_len(&1, 32),
                  &Helpers.decode_nonzero_int64/1,
-                 nonempty: true
+                 nonempty: nonempty
                )
              end,
-             nonempty: true
+             nonempty: nonempty
            ),
          true <- multiasset_small_enough?(ma) do
       {:ok, ma}
@@ -97,12 +101,14 @@ defmodule Codec.Conway.Transaction do
      end)}
   end
 
-  def decode_value(%Annotated{term: {:uint, coin}}), do: {:ok, {:coin, coin}}
+  def decode_value(ann, opts \\ [])
 
-  def decode_value(%Annotated{} = ann) do
+  def decode_value(%Annotated{term: {:uint, coin}}, _opts), do: {:ok, {:coin, coin}}
+
+  def decode_value(%Annotated{} = ann, opts) do
     with {:ok, [coin_a, ma_a]} <- Helpers.decode_definite_array(ann),
          {:ok, coin} <- Helpers.decode_uint(coin_a),
-         {:ok, ma} <- decode_multiasset_positive_coin(ma_a) do
+         {:ok, ma} <- decode_multiasset_positive_coin(ma_a, opts) do
       {:ok, {:value, coin, ma}}
     else
       _ -> {:error, :invalid_value}
@@ -164,18 +170,18 @@ defmodule Codec.Conway.Transaction do
   def encode_script_ref({script, _bytes}),
     do: {:tag, 24, {:bytes, Cbor.encode(Plutus.encode_script(script))}}
 
-  def decode_alonzo_transaction_output(%Annotated{} = ann) do
+  def decode_alonzo_transaction_output(%Annotated{} = ann, opts \\ []) do
     with {:ok, items} <- Helpers.decode_array(ann) do
       case items do
         [addr_a, val_a] ->
           with {:ok, addr} <- Address.decode_address(addr_a),
-               {:ok, val} <- decode_value(val_a) do
+               {:ok, val} <- decode_value(val_a, opts) do
             {:ok, %{address: addr, value: val, datum_hash: nil}}
           end
 
         [addr_a, val_a, dh_a] ->
           with {:ok, addr} <- Address.decode_address(addr_a),
-               {:ok, val} <- decode_value(val_a),
+               {:ok, val} <- decode_value(val_a, opts),
                {:ok, dh} <- Helpers.decode_fixed_bytes(dh_a, 32) do
             {:ok, %{address: addr, value: val, datum_hash: dh}}
           end
@@ -194,15 +200,17 @@ defmodule Codec.Conway.Transaction do
     {:array, [Address.encode_compact_address(addr), encode_value(val), {:bytes, dh}]}
   end
 
-  def decode_babbage_transaction_output(%Annotated{raw: <<0xBB, _::binary>>}),
+  def decode_babbage_transaction_output(ann, opts \\ [])
+
+  def decode_babbage_transaction_output(%Annotated{raw: <<0xBB, _::binary>>}, _opts),
     do: {:error, :widest_map_head}
 
-  def decode_babbage_transaction_output(%Annotated{} = ann) do
+  def decode_babbage_transaction_output(%Annotated{} = ann, opts) do
     with {:ok, fields} <- Helpers.decode_uint_map(ann, @babbage_out_keys),
          {:ok, addr_a} <- fetch_req(fields, 0),
          {:ok, val_a} <- fetch_req(fields, 1),
          {:ok, addr} <- Address.decode_address(addr_a),
-         {:ok, val} <- decode_value(val_a),
+         {:ok, val} <- decode_value(val_a, opts),
          {:ok, datum} <- decode_opt(fields, 2, &decode_datum_option/1),
          {:ok, sref} <- decode_opt(fields, 3, &decode_script_ref/1) do
       {:ok, %{address: addr, value: val, datum: datum, script_ref: sref}}
@@ -236,16 +244,19 @@ defmodule Codec.Conway.Transaction do
 
   defp decode_or_encode_datum(d), do: encode_datum_option(d)
 
-  def decode_transaction_output(%Annotated{term: {k, _}} = ann)
+  def decode_transaction_output(ann, opts \\ [])
+
+  def decode_transaction_output(%Annotated{term: {k, _}} = ann, opts)
       when k in [:array, :array_indef] do
-    with {:ok, out} <- decode_alonzo_transaction_output(ann), do: {:ok, {:alonzo, out}}
+    with {:ok, out} <- decode_alonzo_transaction_output(ann, opts), do: {:ok, {:alonzo, out}}
   end
 
-  def decode_transaction_output(%Annotated{term: {k, _}} = ann) when k in [:map, :map_indef] do
-    with {:ok, out} <- decode_babbage_transaction_output(ann), do: {:ok, {:babbage, out}}
+  def decode_transaction_output(%Annotated{term: {k, _}} = ann, opts)
+      when k in [:map, :map_indef] do
+    with {:ok, out} <- decode_babbage_transaction_output(ann, opts), do: {:ok, {:babbage, out}}
   end
 
-  def decode_transaction_output(_), do: {:error, :invalid_transaction_output}
+  def decode_transaction_output(_, _opts), do: {:error, :invalid_transaction_output}
 
   def encode_transaction_output({:alonzo, out}), do: encode_alonzo_transaction_output(out)
   def encode_transaction_output({:babbage, out}), do: encode_babbage_transaction_output(out)
@@ -309,7 +320,8 @@ defmodule Codec.Conway.Transaction do
            decode_opt(fields, 4, fn a ->
              list_or_set.(a, &Plutus.decode_plutus_data/1)
            end),
-         {:ok, redeemers} <- decode_opt(fields, 5, &Plutus.decode_redeemers/1),
+         {:ok, redeemers} <-
+           decode_opt(fields, 5, &Plutus.decode_redeemers(&1, nonempty: era == :conway)),
          {:ok, pv2} <-
            decode_opt(fields, 6, fn a ->
              set_dec.(a, &Plutus.decode_plutus_script/1)
@@ -364,7 +376,8 @@ defmodule Codec.Conway.Transaction do
          {:ok, fee_a} <- fetch_req(fields, 2),
          {:ok, inputs} <-
            Helpers.decode_set(inputs_a, in_dec, nonempty: false),
-         {:ok, outputs} <- Helpers.decode_list(outputs_a, &decode_transaction_output/1),
+         {:ok, outputs} <-
+           Helpers.decode_list(outputs_a, &decode_transaction_output(&1, era: era)),
          {:ok, fee} <- Helpers.decode_uint(fee_a),
          {:ok, ttl} <- decode_opt(fields, 3, &Helpers.decode_uint/1),
          {:ok, certs} <- decode_opt(fields, 4, &Certificates.decode_certificates(&1, era: era)),
@@ -372,7 +385,7 @@ defmodule Codec.Conway.Transaction do
          {:ok, update} <- decode_opt(fields, 6, &decode_legacy_update/1),
          {:ok, aux_hash} <- decode_opt(fields, 7, &Helpers.decode_fixed_bytes(&1, 32)),
          {:ok, validity_start} <- decode_opt(fields, 8, &Helpers.decode_uint/1),
-         {:ok, mint} <- decode_opt(fields, 9, &decode_mint/1),
+         {:ok, mint} <- decode_opt(fields, 9, &decode_mint(&1, era: era)),
          {:ok, script_data_hash} <- decode_opt(fields, 11, &Helpers.decode_fixed_bytes(&1, 32)),
          {:ok, collateral} <-
            decode_opt(fields, 13, fn a ->
@@ -383,7 +396,7 @@ defmodule Codec.Conway.Transaction do
              Helpers.decode_set(a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: req_nonempty)
            end),
          {:ok, network_id} <- decode_opt(fields, 15, &Helpers.decode_uint_range(&1, 0, 1)),
-         {:ok, coll_return} <- decode_opt(fields, 16, &decode_transaction_output/1),
+         {:ok, coll_return} <- decode_opt(fields, 16, &decode_transaction_output(&1, era: era)),
          {:ok, total_coll} <- decode_opt(fields, 17, &Helpers.decode_uint/1),
          {:ok, ref_inputs} <-
            decode_opt(fields, 18, fn a ->
