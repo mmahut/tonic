@@ -3836,7 +3836,7 @@ defmodule TonicNode.ChainDB do
              st2 = maybe_compute_rupd(st1, clock, dw.slot, config.rupd_offset),
              next_ps = if(cur_ps != nil, do: step_praos_state(cur_ps, hdr, clock), else: nil),
              fetched = fetch_needed_utxos_with_overlay(store, ov, bbody.txs),
-             ctx = build_block_ctx(dw.slot, cur_tip, st2.epoch, config.network_id, era_history),
+             ctx = build_block_ctx(dw.slot, cur_tip, st2, clock, config.network_id, era_history),
              {:ok, next_ls} <- Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx) do
           next_ov = apply_utxo_delta_to_overlay(ov, fetched, next_ls.utxo)
           next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
@@ -5037,18 +5037,6 @@ defmodule TonicNode.ChainDB do
     else
       base
     end
-  end
-
-  defp build_block_ctx(slot, tip, epoch, network_id, era_history) do
-    forecast_slot = if tip == :origin, do: slot, else: tip.slot
-
-    %{
-      slot: slot,
-      forecast_slot: forecast_slot,
-      epoch: epoch,
-      network_id: network_id,
-      era_history: era_history
-    }
   end
 
   defp extract_raw_wrapped(%{raw_wrapped: raw}) when is_binary(raw), do: raw

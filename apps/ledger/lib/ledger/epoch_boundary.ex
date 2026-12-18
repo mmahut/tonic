@@ -31,15 +31,23 @@ defmodule Ledger.EpochBoundary do
     end
 
     {d_num, d_den} = pp.d || {0, 1}
+    high_d? = d_num * 10 >= d_den * 8
+    prev_pv_major = PParams.major_version(pp)
+    forgo_prefilter? = prev_pv_major >= 7
 
     eta =
-      if d_num * 10 >= d_den * 8 do
+      if high_d? do
         {1, 1}
       else
         one_minus_d = Rational.sub({1, 1}, {d_num, d_den})
 
         eff_expected =
-          Rational.floor_int(Rational.mul(one_minus_d, Rational.from_int(expected_blocks)))
+          Rational.floor_int(
+            Rational.mul(
+              Rational.mul(one_minus_d, state.active_slot_coeff),
+              Rational.from_int(state.slots_per_epoch)
+            )
+          )
 
         if eff_expected <= 0 do
           {1, 1}
@@ -82,9 +90,16 @@ defmodule Ledger.EpochBoundary do
               acc
             else
               max_p = max_pool_reward(r, pool_stake, pledge, total_stake, pp.a0, pp.n_opt)
-              beta = Rational.new(blocks_made, total_blocks)
-              sigma_a = Rational.new(pool_stake, active_stake)
-              apparent_perf = Rational.div_r(beta, sigma_a)
+
+              apparent_perf =
+                if high_d? do
+                  {1, 1}
+                else
+                  beta = Rational.new(blocks_made, total_blocks)
+                  sigma_a = Rational.new(pool_stake, active_stake)
+                  Rational.div_r(beta, sigma_a)
+                end
+
               pool_r = Rational.floor_int(Rational.mul(apparent_perf, Rational.from_int(max_p)))
 
               distribute_pool_reward(
@@ -95,7 +110,9 @@ defmodule Ledger.EpochBoundary do
                 pool_stake,
                 owner_stake,
                 delegators,
-                owners_set
+                owners_set,
+                forgo_prefilter?,
+                state.accounts
               )
             end
           end
@@ -104,7 +121,7 @@ defmodule Ledger.EpochBoundary do
 
     paid_rewards =
       Enum.reduce(rs, 0, fn {_cred, entries}, acc ->
-        acc + Enum.reduce(entries, 0, fn {_kind, _pid, amt}, a -> a + amt end)
+        acc + sum_cred_rewards(entries, prev_pv_major)
       end)
 
     delta_r2 = r - paid_rewards
@@ -349,9 +366,11 @@ defmodule Ledger.EpochBoundary do
   def apply_reward_update_filtered(%State{reward_update: nil} = state), do: state
 
   def apply_reward_update_filtered(%State{reward_update: ru} = state) do
+    prev_pv_major = PParams.major_version(state.prev_pparams)
+
     {accounts, unreg_sum} =
       Enum.reduce(ru.rs, {state.accounts, 0}, fn {cred, entries}, {accts, unreg} ->
-        total_for_cred = Enum.reduce(entries, 0, fn {_kind, _pid, amt}, a -> a + amt end)
+        total_for_cred = sum_cred_rewards(entries, prev_pv_major)
 
         case Map.get(accts, cred) do
           nil ->
@@ -1241,7 +1260,9 @@ defmodule Ledger.EpochBoundary do
          pool_stake,
          owner_stake,
          delegators,
-         owners_set
+         owners_set,
+         forgo_prefilter?,
+         accounts
        ) do
     cost = Map.get(pool_params, :cost, 0)
     margin = Map.get(pool_params, :margin, {0, 1})
@@ -1272,7 +1293,7 @@ defmodule Ledger.EpochBoundary do
                   Rational.mul(Rational.from_int(rem_r), Rational.mul(one_minus_m, m_frac))
                 )
 
-              if m_r > 0 do
+              if m_r > 0 and (forgo_prefilter? or Map.has_key?(accounts, cred)) do
                 [{cred, {:member, pool_id, m_r}}]
               else
                 []
@@ -1284,7 +1305,7 @@ defmodule Ledger.EpochBoundary do
       end
 
     acc1 =
-      if leader_r > 0 do
+      if leader_r > 0 and (forgo_prefilter? or Map.has_key?(accounts, reward_cred)) do
         Map.update(acc, reward_cred, [{:leader, pool_id, leader_r}], fn xs ->
           [{:leader, pool_id, leader_r} | xs]
         end)
@@ -1295,6 +1316,21 @@ defmodule Ledger.EpochBoundary do
     Enum.reduce(member_entries, acc1, fn {cred, entry}, a ->
       Map.update(a, cred, [entry], fn xs -> [entry | xs] end)
     end)
+  end
+
+  defp sum_cred_rewards([], _pv_major), do: 0
+
+  defp sum_cred_rewards(entries, pv_major) when pv_major < 3 do
+    {_kind, _pid, amt} =
+      Enum.min_by(entries, fn {kind, pid, _amt} ->
+        {if(kind == :leader, do: 0, else: 1), pid}
+      end)
+
+    amt
+  end
+
+  defp sum_cred_rewards(entries, _pv_major) do
+    Enum.reduce(entries, 0, fn {_kind, _pid, amt}, acc -> acc + amt end)
   end
 
   defp mark_voting_pool_distr(snap) do
