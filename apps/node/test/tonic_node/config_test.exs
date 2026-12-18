@@ -241,4 +241,47 @@ defmodule TonicNode.ConfigTest do
 
     assert_receive {:cli_err, "--no-validate-headers is only allowed on devnet"}
   end
+
+  test "sanchonet clock filters unstarted eras in era_history and loads v2 config envelope" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_sanchonet_cfg_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+
+    shelley = %{
+      "networkMagic" => 4,
+      "networkId" => "Testnet",
+      "systemStart" => "2023-06-15T00:30:00Z",
+      "epochLength" => 86_400,
+      "securityParam" => 432,
+      "activeSlotsCoeff" => 0.05,
+      "slotsPerKESPeriod" => 129_600,
+      "maxKESEvolutions" => 62
+    }
+
+    File.write!(Path.join(tmp, "shelley-genesis.json"), JSON.encode!(shelley))
+
+    v2_cfg = %{
+      "Version" => 2,
+      "Configuration" => %{
+        "Protocol" => %{
+          "ShelleyGenesisFile" => "shelley-genesis.json",
+          "TestAlonzoHardForkAtEpoch" => 0
+        },
+        "Testing" => %{
+          "ExperimentalHardForksEnabled" => true
+        }
+      }
+    }
+
+    cfg_path = Path.join(tmp, "config.json")
+    File.write!(cfg_path, JSON.encode!(v2_cfg))
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    assert {:ok, cfg} = Config.load(config_path: cfg_path, network: :sanchonet)
+    assert cfg.clock.network_magic == 4
+    assert cfg.config_json["TestAlonzoHardForkAtEpoch"] == 0
+    assert cfg.config_json["ExperimentalHardForksEnabled"] == true
+    assert length(cfg.era_history.eras) == 5
+    assert Enum.all?(cfg.era_history.eras, &(&1.start_slot != nil))
+  end
 end

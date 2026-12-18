@@ -700,10 +700,18 @@ defmodule TonicNode.ChainDB do
 
   defp compute_forging_context(slot, tip, ledger_state, praos_state, pool_distrs, state) do
     slot_epoch = SlotClock.slot_to_epoch(state.clock, slot)
-    {st1, pds1} = advance_epochs_and_distrs(ledger_state, pool_distrs, slot_epoch)
-    st2 = maybe_compute_rupd(st1, state.clock, slot, state.config.rupd_offset)
+
+    {st1, pds1, clock1} =
+      advance_epochs_distrs_and_clock(ledger_state, pool_distrs, slot_epoch, state.clock)
+
+    era_history1 =
+      if clock1 == state.clock,
+        do: state.era_history,
+        else: TonicNode.Config.build_era_history(clock1)
+
+    st2 = maybe_compute_rupd(st1, clock1, slot, state.config.rupd_offset)
     pd = Map.get(pds1, slot_epoch, %{})
-    ticked_ps = PraosState.tick(praos_state, slot, state.clock)
+    ticked_ps = PraosState.tick(praos_state, slot, clock1)
 
     %{
       tip: tip,
@@ -712,8 +720,8 @@ defmodule TonicNode.ChainDB do
       ledger_state: st2,
       pool_distr: pd,
       pool_distrs: pds1,
-      clock: state.clock,
-      era_history: state.era_history,
+      clock: clock1,
+      era_history: era_history1,
       network_id: state.config.network_id
     }
   end
@@ -736,29 +744,45 @@ defmodule TonicNode.ChainDB do
           %{
             ledger_state: cached_st,
             pool_distrs: cached_pds,
-            pool_distr: cached_pd
+            pool_distr: cached_pd,
+            clock: cached_clock,
+            era_history: cached_eh
           } ->
-            {{cached_st, cached_pds, cached_pd}, cache}
+            {{cached_st, cached_pds, cached_pd, cached_clock, cached_eh}, cache}
 
           nil ->
-            {st1, pds1} =
-              advance_epochs_and_distrs(state.ledger_state, state.pool_distrs, slot_epoch)
+            {st1, pds1, clock1} =
+              advance_epochs_distrs_and_clock(
+                state.ledger_state,
+                state.pool_distrs,
+                slot_epoch,
+                state.clock
+              )
 
-            computed_st = maybe_compute_rupd(st1, state.clock, slot, state.config.rupd_offset)
+            era_history1 =
+              if clock1 == state.clock,
+                do: state.era_history,
+                else: TonicNode.Config.build_era_history(clock1)
+
+            computed_st = maybe_compute_rupd(st1, clock1, slot, state.config.rupd_offset)
             pd = Map.get(pds1, slot_epoch, %{})
 
             cache_entry = %{
               ledger_state: computed_st,
               pool_distrs: pds1,
-              pool_distr: pd
+              pool_distr: pd,
+              clock: clock1,
+              era_history: era_history1
             }
 
             trimmed_cache = if map_size(cache) >= 4, do: %{}, else: cache
-            {{computed_st, pds1, pd}, Map.put(trimmed_cache, cache_key, cache_entry)}
+
+            {{computed_st, pds1, pd, clock1, era_history1},
+             Map.put(trimmed_cache, cache_key, cache_entry)}
         end
 
-      {st2, pool_distrs1, pool_distr} = ctx_parts
-      ticked_ps = PraosState.tick(state.chain.praos_state, slot, state.clock)
+      {st2, pool_distrs1, pool_distr, clock1, era_history1} = ctx_parts
+      ticked_ps = PraosState.tick(state.chain.praos_state, slot, clock1)
 
       ctx = %{
         tip: state.tip,
@@ -767,8 +791,8 @@ defmodule TonicNode.ChainDB do
         ledger_state: st2,
         pool_distr: pool_distr,
         pool_distrs: pool_distrs1,
-        clock: state.clock,
-        era_history: state.era_history,
+        clock: clock1,
+        era_history: era_history1,
         network_id: state.config.network_id
       }
 
@@ -1551,21 +1575,30 @@ defmodule TonicNode.ChainDB do
     tail_raws
     |> Enum.with_index()
     |> Enum.reduce_while(
-      {:ok, {base_tip, clean_base, praos_state, pool_distrs, init_vl, init_praos}},
-      fn {raw_wrapped, idx}, {:ok, {cur_tip, cur_ls, cur_ps, cur_pds, acc_vl, acc_ps}} ->
+      {:ok, {base_tip, clean_base, praos_state, pool_distrs, init_vl, init_praos, clock, era_history}},
+      fn {raw_wrapped, idx},
+         {:ok, {cur_tip, cur_ls, cur_ps, cur_pds, acc_vl, acc_ps, cur_clock, cur_eh}} ->
         with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
              {:ok, hdr, _body_parts} <- Consensus.decode_block_header(raw_wrapped),
              {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped) do
-          slot_epoch = SlotClock.slot_to_epoch(clock, dw.slot)
-          {st1, pds1} = advance_epochs_and_distrs(cur_ls, cur_pds, slot_epoch)
-          st2 = maybe_compute_rupd(st1, clock, dw.slot, config.rupd_offset)
-          chain_tmp = ChainSelection.new(clock, cur_tip, cur_ps)
+          slot_epoch = SlotClock.slot_to_epoch(cur_clock, dw.slot)
+
+          {st1, pds1, next_clock} =
+            advance_epochs_distrs_and_clock(cur_ls, cur_pds, slot_epoch, cur_clock)
+
+          next_eh =
+            if next_clock == cur_clock,
+              do: cur_eh,
+              else: TonicNode.Config.build_era_history(next_clock)
+
+          st2 = maybe_compute_rupd(st1, next_clock, dw.slot, config.rupd_offset)
+          chain_tmp = ChainSelection.new(next_clock, cur_tip, cur_ps)
 
           {:ok, chain2} =
             validate_and_step_chain(chain_tmp, hdr, %{}, st2, pds1, false, [])
 
           fetched = fetch_needed_utxos(store, bbody.txs)
-          ctx = build_block_ctx(dw.slot, cur_tip, st2, clock, config.network_id, era_history)
+          ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh)
 
           case Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx) do
             {:ok, next_ls} ->
@@ -1587,6 +1620,7 @@ defmodule TonicNode.ChainDB do
                   clean_ls.snapshots,
                   pds1
                 )
+                |> maybe_prepend_era_bounds(next_clock, cur_clock)
 
               case LedgerStore.apply_block(
                      store,
@@ -1612,7 +1646,9 @@ defmodule TonicNode.ChainDB do
                   next_ps_map = Map.put(acc_ps, dw.hash, chain2.praos_state)
 
                   {:cont,
-                   {:ok, {next_tip, clean_ls, chain2.praos_state, pds1, next_vl, next_ps_map}}}
+                   {:ok,
+                    {next_tip, clean_ls, chain2.praos_state, pds1, next_vl, next_ps_map,
+                     next_clock, next_eh}}}
 
                 {:error, _} = err ->
                   {:halt, err}
@@ -1626,6 +1662,10 @@ defmodule TonicNode.ChainDB do
         end
       end
     )
+    |> case do
+      {:ok, {t, ls, ps, pds, vl, psm, _clk, _eh}} -> {:ok, {t, ls, ps, pds, vl, psm}}
+      other -> other
+    end
   end
 
   defp bootstrap_fresh(store, config, opts) do
@@ -2348,15 +2388,15 @@ defmodule TonicNode.ChainDB do
     case Map.get(state.volatile_ledgers, parent_key) do
       %{tip: parent_tip, praos_state: parent_ps, ledger_state: parent_ls, pool_distrs: parent_pd}
       when parent_ps != nil ->
-        {ls_for_slot, pd_for_slot} =
-          advance_epochs_and_distrs(parent_ls, parent_pd, slot_epoch)
+        {ls_for_slot, pd_for_slot, clock_for_slot} =
+          advance_epochs_distrs_and_clock(parent_ls, parent_pd, slot_epoch, state.clock)
 
         val_opts = [
-          clock: state.clock,
+          clock: clock_for_slot,
           now_ms: now_ms,
           expected_prev: parent_tip,
           ledger_view: ledger_view_from_pp(ls_for_slot.pparams),
-          max_major_pv: state.clock.max_major_pv,
+          max_major_pv: clock_for_slot.max_major_pv,
           gen_delegs: ls_for_slot.gen_delegs,
           d: ls_for_slot.pparams.d,
           extra_entropy: ls_for_slot.pparams.extra_entropy
@@ -2374,15 +2414,20 @@ defmodule TonicNode.ChainDB do
           end)
 
         if hist_entry != nil and Map.has_key?(state.pool_distrs, slot_epoch) do
-          {ls_for_slot, _pd} =
-            advance_epochs_and_distrs(state.ledger_state, state.pool_distrs, slot_epoch)
+          {ls_for_slot, _pd, clock_for_slot} =
+            advance_epochs_distrs_and_clock(
+              state.ledger_state,
+              state.pool_distrs,
+              slot_epoch,
+              state.clock
+            )
 
           val_opts = [
-            clock: state.clock,
+            clock: clock_for_slot,
             now_ms: now_ms,
             expected_prev: hist_entry.tip,
             ledger_view: ledger_view_from_pp(ls_for_slot.pparams),
-            max_major_pv: state.clock.max_major_pv,
+            max_major_pv: clock_for_slot.max_major_pv,
             gen_delegs: ls_for_slot.gen_delegs,
             d: ls_for_slot.pparams.d,
             extra_entropy: ls_for_slot.pparams.extra_entropy
@@ -2617,12 +2662,23 @@ defmodule TonicNode.ChainDB do
     with :ok <- check_forward_slot_bound(validate_hdr?, state.clock, slot, opts),
          :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
          slot_epoch = SlotClock.slot_to_epoch(state.clock, slot),
-         {st1, pool_distrs1} =
-           advance_epochs_and_distrs(state.ledger_state, state.pool_distrs, slot_epoch),
-         st2 = maybe_compute_rupd(st1, state.clock, slot, state.config.rupd_offset),
+         {st1, pool_distrs1, clock1} =
+           advance_epochs_distrs_and_clock(
+             state.ledger_state,
+             state.pool_distrs,
+             slot_epoch,
+             state.clock
+           ),
+         era_history1 =
+           if(clock1 == state.clock,
+             do: state.era_history,
+             else: TonicNode.Config.build_era_history(clock1)
+           ),
+         st2 = maybe_compute_rupd(st1, clock1, slot, state.config.rupd_offset),
+         chain1 = %{state.chain | clock: clock1},
          {:ok, chain2} <-
            validate_and_step_chain(
-             state.chain,
+             chain1,
              consensus_hdr,
              body_parts,
              st2,
@@ -2631,7 +2687,13 @@ defmodule TonicNode.ChainDB do
              opts
            ),
          {:ok, clean_ledger, utxo_deletes, utxo_inserts, tip_undo} <-
-           apply_or_reuse_bbody(bbody_decoded, st2, slot, state, opts) do
+           apply_or_reuse_bbody(
+             bbody_decoded,
+             st2,
+             slot,
+             %{state | clock: clock1, era_history: era_history1},
+             opts
+           ) do
       new_tip = %{slot: slot, block_no: block_no, hash: hash}
       epoch_changed? = clean_ledger.epoch != state.ledger_state.epoch
 
@@ -2644,6 +2706,7 @@ defmodule TonicNode.ChainDB do
         [{@extra_praos_state, :erlang.term_to_binary(chain2.praos_state)}]
         |> maybe_prepend_checkpoint_puts(checkpoint?, clean_ledger, new_tip, chain2.praos_state)
         |> maybe_prepend_epoch_puts(epoch_changed?, clean_ledger.snapshots, pool_distrs1)
+        |> maybe_prepend_era_bounds(clock1, state.clock)
 
       all_vol_ledgers =
         Map.put(state.volatile_ledgers, hash, %{
@@ -2687,8 +2750,8 @@ defmodule TonicNode.ChainDB do
                   state.store,
                   all_vol_ledgers,
                   state.imm_tip_entry,
-                  state.clock,
-                  state.era_history,
+                  clock1,
+                  era_history1,
                   state.config,
                   imm_persist,
                   new_tip,
@@ -2706,6 +2769,8 @@ defmodule TonicNode.ChainDB do
           | vol: vol3,
             imm: imm2,
             chain: chain2,
+            clock: clock1,
+            era_history: era_history1,
             tip: new_tip,
             imm_tip_entry: next_imm_tip_entry,
             imm_overlay: next_imm_overlay,
@@ -2820,21 +2885,26 @@ defmodule TonicNode.ChainDB do
               |> Enum.map(&SlotClock.slot_to_epoch(state.clock, &1.body.slot))
               |> Enum.max(fn -> base_ls.epoch end)
 
-            {fork_ls, fork_pd} =
-              advance_epochs_and_distrs(base_ls, base_pd, max(max_fork_epoch, base_ls.epoch))
+            {fork_ls, fork_pd, fork_clock} =
+              advance_epochs_distrs_and_clock(
+                base_ls,
+                base_pd,
+                max(max_fork_epoch, base_ls.epoch),
+                state.clock
+              )
 
             val_opts = [
-              clock: state.clock,
+              clock: fork_clock,
               now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
               ledger_view: ledger_view_from_pp(fork_ls.pparams),
-              max_major_pv: state.clock.max_major_pv,
+              max_major_pv: fork_clock.max_major_pv,
               gen_delegs: fork_ls.gen_delegs,
               d: fork_ls.pparams.d,
               extra_entropy: fork_ls.pparams.extra_entropy
             ]
 
             case ChainSelection.switch_fork(
-                   state.chain,
+                   %{state.chain | clock: fork_clock},
                    intersection_hash,
                    cand_headers,
                    fork_pd,
@@ -3499,16 +3569,33 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp advance_epochs_and_distrs(st, pool_distrs, slot_epoch) when slot_epoch <= st.epoch do
-    {st, pool_distrs}
+  defp advance_epochs_distrs_and_clock(st, pool_distrs, slot_epoch, clock)
+       when slot_epoch <= st.epoch do
+    {st, pool_distrs, clock}
   end
 
-  defp advance_epochs_and_distrs(st, pool_distrs, slot_epoch) do
-    Enum.reduce((st.epoch + 1)..slot_epoch, {st, pool_distrs}, fn next_ep, {cur_st, cur_pds} ->
+  defp advance_epochs_distrs_and_clock(st, pool_distrs, slot_epoch, clock) do
+    Enum.reduce((st.epoch + 1)..slot_epoch, {st, pool_distrs, clock}, fn next_ep,
+                                                                         {cur_st, cur_pds,
+                                                                          cur_clock} ->
       next_st = EpochBoundary.apply_new_epoch(cur_st, next_ep)
+
+      next_clock =
+        if next_st.era != cur_st.era do
+          SlotClock.transition_era(cur_clock, next_st.era, next_ep)
+        else
+          cur_clock
+        end
+
       updated_pds = Map.merge(cur_pds, SnapshotUtil.pool_distrs_from_ledger_state(next_st))
-      {next_st, updated_pds}
+      {next_st, updated_pds, next_clock}
     end)
+  end
+
+  defp maybe_prepend_era_bounds(puts, clock1, clock0) when clock1 == clock0, do: puts
+
+  defp maybe_prepend_era_bounds(puts, clock1, _clock0) do
+    [{@extra_era_bounds, :erlang.term_to_binary(SlotClock.era_bounds(clock1))} | puts]
   end
 
   defp maybe_compute_rupd(%State{reward_update: nil} = st, clock, slot, rupd_offset) do
@@ -3821,22 +3908,28 @@ defmodule TonicNode.ChainDB do
 
       init_acc =
         {prev_imm_tip_entry.tip, init_ls, prev_imm_tip_entry.praos_state,
-         prev_imm_tip_entry.pool_distrs, init_overlay}
+         prev_imm_tip_entry.pool_distrs, init_overlay, clock, era_history}
 
       Enum.reduce_while(ordered_entries, {:ok, init_acc}, fn info,
                                                              {:ok,
                                                               {cur_tip, cur_ls, cur_ps, cur_pds,
-                                                               ov}} ->
+                                                               ov, cur_clock, cur_eh}} ->
         with {:ok, raw_wrapped, _entry} <- Immutable.get_by_hash(imm, info.hash),
              {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
              {:ok, hdr, _body_parts} <- Consensus.decode_block_header(raw_wrapped),
              {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
-             slot_epoch = SlotClock.slot_to_epoch(clock, dw.slot),
-             {st1, pds1} = advance_epochs_and_distrs(cur_ls, cur_pds, slot_epoch),
-             st2 = maybe_compute_rupd(st1, clock, dw.slot, config.rupd_offset),
-             next_ps = if(cur_ps != nil, do: step_praos_state(cur_ps, hdr, clock), else: nil),
+             slot_epoch = SlotClock.slot_to_epoch(cur_clock, dw.slot),
+             {st1, pds1, next_clock} =
+               advance_epochs_distrs_and_clock(cur_ls, cur_pds, slot_epoch, cur_clock),
+             next_eh =
+               if(next_clock == cur_clock,
+                 do: cur_eh,
+                 else: TonicNode.Config.build_era_history(next_clock)
+               ),
+             st2 = maybe_compute_rupd(st1, next_clock, dw.slot, config.rupd_offset),
+             next_ps = if(cur_ps != nil, do: step_praos_state(cur_ps, hdr, next_clock), else: nil),
              fetched = fetch_needed_utxos_with_overlay(store, ov, bbody.txs),
-             ctx = build_block_ctx(dw.slot, cur_tip, st2, clock, config.network_id, era_history),
+             ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh),
              {:ok, next_ls} <- Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx) do
           next_ov = apply_utxo_delta_to_overlay(ov, fetched, next_ls.utxo)
           next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
@@ -3845,13 +3938,13 @@ defmodule TonicNode.ChainDB do
           {:cont,
            {:ok,
             {next_tip, clean_next_ls, next_ps, prune_pool_distrs(pds1, clean_next_ls.epoch),
-             next_ov}}}
+             next_ov, next_clock, next_eh}}}
         else
           err -> {:halt, {:error, err}}
         end
       end)
       |> case do
-        {:ok, {final_tip, final_ls, final_ps, final_pds, final_ov}} ->
+        {:ok, {final_tip, final_ls, final_ps, final_pds, final_ov, _final_clk, _final_eh}} ->
           next_cached_overlay =
             if store_tip != nil do
               %{store_tip: store_tip, imm_tip: final_tip, overlay: final_ov}

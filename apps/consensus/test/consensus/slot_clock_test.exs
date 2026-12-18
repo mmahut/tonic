@@ -103,4 +103,27 @@ defmodule Consensus.SlotClockTest do
     assert SlotClock.slot_to_unix_ms(clock, 4_492_800) == 1_596_059_091_000
     assert SlotClock.slot_to_unix_ms(clock, 133_660_800) == 1_725_227_091_000
   end
+
+  test "sanchonet starts in alonzo at epoch 0 and supports dynamic era transitions" do
+    clock = SlotClock.sanchonet()
+    assert clock.network_magic == 4
+    assert clock.system_start_ms == 1_686_789_000_000
+    assert SlotClock.era_for_slot(clock, 0).name == :alonzo
+    assert SlotClock.era_for_slot(clock, 1_000_000).name == :alonzo
+    assert SlotClock.era_for_epoch(clock, 5).name == :alonzo
+    assert {:ok, 86_400} = SlotClock.unix_ms_to_slot(clock, 1_686_789_000_000 + 86_400_000)
+
+    clock2 = SlotClock.transition_era(clock, :babbage, 2)
+    assert SlotClock.era_for_slot(clock2, 172_799).name == :alonzo
+    assert SlotClock.era_for_slot(clock2, 172_800).name == :babbage
+
+    clock3 = SlotClock.transition_era(clock2, :conway, 10)
+    assert SlotClock.era_for_slot(clock3, 863_999).name == :babbage
+    assert SlotClock.era_for_slot(clock3, 864_000).name == :conway
+    assert SlotClock.vrf_tiebreaker_slots(clock3, 864_000) == 5
+
+    bounds = SlotClock.era_bounds(clock3)
+    assert {:ok, restored} = SlotClock.with_era_bounds(SlotClock.sanchonet(), bounds)
+    assert SlotClock.era_for_slot(restored, 864_000).name == :conway
+  end
 end

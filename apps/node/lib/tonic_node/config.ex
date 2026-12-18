@@ -338,7 +338,8 @@ defmodule TonicNode.Config do
 
   defp maybe_load_config_json(path, _genesis_dir) when is_binary(path) do
     with {:ok, raw} <- File.read(path),
-         {:ok, cfg} <- decode_json(raw) do
+         {:ok, raw_cfg} <- decode_json(raw) do
+      cfg = unwrap_v2_config(raw_cfg)
       base_dir = Path.dirname(path)
       shelley_rel = Map.get(cfg, "ShelleyGenesisFile")
 
@@ -356,6 +357,14 @@ defmodule TonicNode.Config do
       end
     end
   end
+
+  defp unwrap_v2_config(%{"Version" => 2, "Configuration" => %{} = inner} = raw_cfg) do
+    protocol = Map.get(inner, "Protocol", %{})
+    testing = Map.get(inner, "Testing", %{})
+    raw_cfg |> Map.merge(protocol) |> Map.merge(testing)
+  end
+
+  defp unwrap_v2_config(cfg), do: cfg
 
   defp load_topology(nil, explicit_peers) do
     {:ok, %{peers: explicit_peers, use_ledger_after_slot: nil, peer_snapshot_peers: []}}
@@ -444,7 +453,7 @@ defmodule TonicNode.Config do
 
   defp base_clock_for(:preview), do: SlotClock.preview()
   defp base_clock_for(:preprod), do: SlotClock.preprod()
-  defp base_clock_for(:sanchonet), do: SlotClock.preview()
+  defp base_clock_for(:sanchonet), do: SlotClock.sanchonet()
   defp base_clock_for(:devnet), do: SlotClock.devnet()
   defp base_clock_for(:mainnet), do: SlotClock.mainnet()
 
@@ -524,7 +533,9 @@ defmodule TonicNode.Config do
 
   def build_era_history(%SlotClock{} = clock) do
     eras =
-      Enum.map(clock.eras, fn e ->
+      clock.eras
+      |> Enum.filter(&(&1.start_slot != nil))
+      |> Enum.map(fn e ->
         %{
           start_slot: e.start_slot,
           start_epoch: e.start_epoch,

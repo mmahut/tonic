@@ -404,6 +404,122 @@ defmodule Consensus.SlotClock do
     }
   end
 
+  @spec sanchonet() :: t()
+  def sanchonet do
+    %__MODULE__{
+      network_magic: 4,
+      system_start_ms: 1_686_789_000_000,
+      security_param: 432,
+      active_slot_coeff: {1, 20},
+      slots_per_kes_period: 129_600,
+      max_kes_evolutions: 62,
+      max_major_pv: 11,
+      max_header_size: 1_100,
+      max_body_size: 90_112,
+      clock_skew_ms: 2_000,
+      eras: [
+        %{
+          index: 0,
+          name: :byron,
+          start_epoch: 0,
+          start_slot: 0,
+          start_time_ms: 0,
+          end_epoch: 0,
+          end_slot: 0,
+          end_time_ms: 0,
+          epoch_size: 4_320,
+          slot_length_ms: 20_000,
+          randomness_stabilisation_window: 25_920,
+          vrf_tiebreaker_slots: :unrestricted
+        },
+        %{
+          index: 1,
+          name: :shelley,
+          start_epoch: 0,
+          start_slot: 0,
+          start_time_ms: 0,
+          end_epoch: 0,
+          end_slot: 0,
+          end_time_ms: 0,
+          epoch_size: 86_400,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 25_920,
+          vrf_tiebreaker_slots: :unrestricted
+        },
+        %{
+          index: 2,
+          name: :allegra,
+          start_epoch: 0,
+          start_slot: 0,
+          start_time_ms: 0,
+          end_epoch: 0,
+          end_slot: 0,
+          end_time_ms: 0,
+          epoch_size: 86_400,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 25_920,
+          vrf_tiebreaker_slots: :unrestricted
+        },
+        %{
+          index: 3,
+          name: :mary,
+          start_epoch: 0,
+          start_slot: 0,
+          start_time_ms: 0,
+          end_epoch: 0,
+          end_slot: 0,
+          end_time_ms: 0,
+          epoch_size: 86_400,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 25_920,
+          vrf_tiebreaker_slots: :unrestricted
+        },
+        %{
+          index: 4,
+          name: :alonzo,
+          start_epoch: 0,
+          start_slot: 0,
+          start_time_ms: 0,
+          end_epoch: nil,
+          end_slot: nil,
+          end_time_ms: nil,
+          epoch_size: 86_400,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 25_920,
+          vrf_tiebreaker_slots: :unrestricted
+        },
+        %{
+          index: 5,
+          name: :babbage,
+          start_epoch: nil,
+          start_slot: nil,
+          start_time_ms: nil,
+          end_epoch: nil,
+          end_slot: nil,
+          end_time_ms: nil,
+          epoch_size: 86_400,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 25_920,
+          vrf_tiebreaker_slots: :unrestricted
+        },
+        %{
+          index: 6,
+          name: :conway,
+          start_epoch: nil,
+          start_slot: nil,
+          start_time_ms: nil,
+          end_epoch: nil,
+          end_slot: nil,
+          end_time_ms: nil,
+          epoch_size: 86_400,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 34_560,
+          vrf_tiebreaker_slots: 5
+        }
+      ]
+    }
+  end
+
   @spec devnet(keyword()) :: t()
   def devnet(opts \\ []) do
     network_magic = Keyword.get(opts, :network_magic, 42)
@@ -498,6 +614,80 @@ defmodule Consensus.SlotClock do
 
   def with_era_bounds(_clock, _bounds), do: {:error, :era_bounds_length_mismatch}
 
+  @spec era_bounds(t()) :: [map()]
+  def era_bounds(%__MODULE__{eras: eras}) do
+    Enum.map(eras, fn e ->
+      Map.take(e, [
+        :start_epoch,
+        :start_slot,
+        :start_time_ms,
+        :end_epoch,
+        :end_slot,
+        :end_time_ms
+      ])
+    end)
+  end
+
+  @spec transition_era(t(), atom(), non_neg_integer()) :: t()
+  def transition_era(%__MODULE__{eras: eras} = clock, to_era_name, epoch)
+      when is_atom(to_era_name) and is_integer(epoch) and epoch >= 0 do
+    case Enum.find(eras, &(&1.name == to_era_name)) do
+      %{start_epoch: nil} = target ->
+        case Enum.find(eras, &(&1.start_epoch != nil and &1.end_epoch == nil)) do
+          nil ->
+            clock
+
+          open_era ->
+            if target.index <= open_era.index or epoch < open_era.start_epoch do
+              clock
+            else
+              t_slot = open_era.start_slot + (epoch - open_era.start_epoch) * open_era.epoch_size
+
+              t_time =
+                open_era.start_time_ms + (t_slot - open_era.start_slot) * open_era.slot_length_ms
+
+              updated_eras =
+                Enum.map(eras, fn e ->
+                  cond do
+                    e.index == open_era.index ->
+                      %{e | end_epoch: epoch, end_slot: t_slot, end_time_ms: t_time}
+
+                    e.index > open_era.index and e.index < target.index and e.start_epoch == nil ->
+                      %{
+                        e
+                        | start_epoch: epoch,
+                          start_slot: t_slot,
+                          start_time_ms: t_time,
+                          end_epoch: epoch,
+                          end_slot: t_slot,
+                          end_time_ms: t_time
+                      }
+
+                    e.index == target.index ->
+                      %{
+                        e
+                        | start_epoch: epoch,
+                          start_slot: t_slot,
+                          start_time_ms: t_time,
+                          end_epoch: nil,
+                          end_slot: nil,
+                          end_time_ms: nil
+                      }
+
+                    true ->
+                      e
+                  end
+                end)
+
+              %{clock | eras: updated_eras}
+            end
+        end
+
+      _ ->
+        clock
+    end
+  end
+
   @spec stability_window(t()) :: pos_integer()
   def stability_window(%__MODULE__{security_param: k, active_slot_coeff: {num, den}}) do
     ceil_div(3 * k * den, num)
@@ -517,14 +707,18 @@ defmodule Consensus.SlotClock do
 
   @spec era_for_slot(t(), non_neg_integer()) :: era()
   def era_for_slot(%__MODULE__{eras: eras}, slot) when is_integer(slot) and slot >= 0 do
-    Enum.find(eras, List.last(eras), fn era ->
+    started = Enum.filter(eras, &(&1.start_slot != nil))
+
+    Enum.find(started, List.last(started), fn era ->
       slot >= era.start_slot and (era.end_slot == nil or slot < era.end_slot)
     end)
   end
 
   @spec era_for_epoch(t(), non_neg_integer()) :: era()
   def era_for_epoch(%__MODULE__{eras: eras}, epoch) when is_integer(epoch) and epoch >= 0 do
-    Enum.find(eras, List.last(eras), fn era ->
+    started = Enum.filter(eras, &(&1.start_epoch != nil))
+
+    Enum.find(started, List.last(started), fn era ->
       epoch >= era.start_epoch and (era.end_epoch == nil or epoch < era.end_epoch)
     end)
   end
@@ -570,9 +764,10 @@ defmodule Consensus.SlotClock do
   def unix_ms_to_slot(%__MODULE__{system_start_ms: start_ms, eras: eras}, unix_ms)
       when is_integer(unix_ms) do
     rel_ms = unix_ms - start_ms
+    started = Enum.filter(eras, &(&1.start_time_ms != nil))
 
     era =
-      Enum.find(eras, List.last(eras), fn e ->
+      Enum.find(started, List.last(started), fn e ->
         rel_ms >= e.start_time_ms and (e.end_time_ms == nil or rel_ms < e.end_time_ms)
       end)
 
