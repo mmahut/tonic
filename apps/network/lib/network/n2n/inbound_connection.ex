@@ -8,6 +8,8 @@ defmodule Network.N2N.InboundConnection do
     ChainSyncServer,
     KeepAlive,
     KeepAliveServer,
+    LeiosFetchServer,
+    LeiosNotifyServer,
     TxSubmission2
   }
 
@@ -24,6 +26,8 @@ defmodule Network.N2N.InboundConnection do
       keep_alive_client: find_child(children, KeepAlive),
       chain_sync_server: find_child(children, ChainSyncServer),
       block_fetch_server: find_child(children, BlockFetchServer),
+      leios_notify_server: find_child(children, LeiosNotifyServer),
+      leios_fetch_server: find_child(children, LeiosFetchServer),
       tx_submission_server: find_child(children, TxSubmission2.Server),
       tx_submission_client: find_child(children, TxSubmission2.Client)
     }
@@ -153,7 +157,36 @@ defmodule Network.N2N.InboundConnection do
         []
       end
 
-    Supervisor.init(base_children ++ keep_alive_client_children ++ tx_children,
+    handshake_ver =
+      case Keyword.get(opts, :handshake) do
+        %{version: v} when is_integer(v) -> v
+        _ -> 0
+      end
+
+    leios_children =
+      if Keyword.get(opts, :leios, false) == true and handshake_ver >= 17 do
+        [
+          %{
+            id: LeiosNotifyServer,
+            start:
+              {LeiosNotifyServer, :start_link,
+               [[mux: mux_name, provider: Keyword.get(opts, :leios_notify_provider)]]},
+            restart: :temporary,
+            significant: true
+          },
+          %{
+            id: LeiosFetchServer,
+            start: {LeiosFetchServer, :start_link, [[mux: mux_name, provider: chain_provider]]},
+            restart: :temporary,
+            significant: true
+          }
+        ]
+      else
+        []
+      end
+
+    Supervisor.init(
+      base_children ++ keep_alive_client_children ++ tx_children ++ leios_children,
       strategy: :rest_for_one,
       max_restarts: 0,
       auto_shutdown: :any_significant

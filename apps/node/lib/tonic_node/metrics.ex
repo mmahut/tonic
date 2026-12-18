@@ -37,7 +37,9 @@ defmodule TonicNode.Metrics do
     :tonic_leios_ebs_fetched_total,
     :tonic_leios_eb_txs_fetched_total,
     :tonic_leios_votes_received_total,
+    :tonic_leios_votes_cast_total,
     :tonic_leios_certs_verified_total,
+    :tonic_leios_certs_aggregated_total,
     :tonic_leios_ebs_applied_total
   ]
 

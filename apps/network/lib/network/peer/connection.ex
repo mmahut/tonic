@@ -11,7 +11,9 @@ defmodule Network.Peer.Connection do
     KeepAlive,
     KeepAliveServer,
     LeiosFetch,
+    LeiosFetchServer,
     LeiosNotify,
+    LeiosNotifyServer,
     TxSubmission2
   }
 
@@ -31,7 +33,9 @@ defmodule Network.Peer.Connection do
       block_fetch: find_child(children, BlockFetch),
       block_fetch_server: find_child(children, BlockFetchServer),
       leios_notify: find_child(children, LeiosNotify),
+      leios_notify_server: find_child(children, LeiosNotifyServer),
       leios_fetch: find_child(children, LeiosFetch),
+      leios_fetch_server: find_child(children, LeiosFetchServer),
       tx_submission_client: find_child(children, TxSubmission2.Client),
       tx_submission_server: find_child(children, TxSubmission2.Server)
     }
@@ -218,7 +222,7 @@ defmodule Network.Peer.Connection do
 
         lf_opts = [mux: mux_name]
 
-        [
+        leios_client_children = [
           %{
             id: LeiosNotify,
             start: {LeiosNotify, :start_link, [ln_opts]},
@@ -232,6 +236,38 @@ defmodule Network.Peer.Connection do
             significant: true
           }
         ]
+
+        leios_server_children =
+          if not effective_initiator_only do
+            ln_srv_opts = [
+              mux: mux_name,
+              provider: Keyword.get(opts, :leios_notify_provider)
+            ]
+
+            lf_srv_opts = [
+              mux: mux_name,
+              provider: chain_provider
+            ]
+
+            [
+              %{
+                id: LeiosNotifyServer,
+                start: {LeiosNotifyServer, :start_link, [ln_srv_opts]},
+                restart: :temporary,
+                significant: true
+              },
+              %{
+                id: LeiosFetchServer,
+                start: {LeiosFetchServer, :start_link, [lf_srv_opts]},
+                restart: :temporary,
+                significant: true
+              }
+            ]
+          else
+            []
+          end
+
+        leios_client_children ++ leios_server_children
       else
         []
       end

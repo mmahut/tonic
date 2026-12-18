@@ -5,6 +5,7 @@ defmodule TonicNode.SyncManager do
   alias Network.{Peer, Point}
   alias Network.Protocol.{Handshake, LeiosFetch}
   alias TonicNode.{ChainDB, Log, Metrics}
+  alias TonicNode.Leios.VotePool
 
   @default_batch_size 32
   @flush_interval_ms 50
@@ -64,7 +65,11 @@ defmodule TonicNode.SyncManager do
       config: config,
       chain_db: chain_db,
       mempool: mempool,
+      vote_pool: Keyword.get(opts, :vote_pool),
       metrics: metrics,
+      rb_by_eb: %{},
+      rb_by_eb_queue: :queue.new(),
+      rb_by_eb_count: 0,
       batch_size: batch_size,
       initiator_only: initiator_only,
       shadow_forge: shadow_forge,
@@ -357,7 +362,13 @@ defmodule TonicNode.SyncManager do
 
     extra_leios_opts =
       if state.config.network == :musashi do
-        [versions: Handshake.leios_versions(), leios: true, leios_subscriber: self()]
+        base = [versions: Handshake.leios_versions(), leios: true, leios_subscriber: self()]
+
+        if state.vote_pool != nil do
+          Keyword.put(base, :leios_notify_provider, {VotePool, state.vote_pool})
+        else
+          base
+        end
       else
         []
       end
@@ -823,9 +834,11 @@ defmodule TonicNode.SyncManager do
         eb_hash: eb_hash,
         size: eb_size
       })
-    end
 
-    state
+      track_rb_by_eb(state, eb_hash, rb_hash)
+    else
+      _ -> state
+    end
   end
 
   defp handle_leios_notify({:block_offer, {_slot, eb_hash} = pt, _size}, state) do
@@ -852,9 +865,14 @@ defmodule TonicNode.SyncManager do
       [peer_pid | _] ->
         chain_db = state.chain_db
         metrics = state.metrics
+        vote_pool = state.vote_pool
+        rb_hash = Map.get(state.rb_by_eb, eb_hash)
 
         spawn(fn ->
-          ensure_eb_stored(peer_pid, pt, eb_hash, chain_db, metrics, true)
+          if ensure_eb_stored(peer_pid, pt, eb_hash, chain_db, metrics, true) == :ok and
+               vote_pool != nil and is_binary(rb_hash) do
+            VotePool.maybe_vote(vote_pool, rb_hash)
+          end
         end)
 
       [] ->
@@ -866,10 +884,43 @@ defmodule TonicNode.SyncManager do
 
   defp handle_leios_notify({:votes, votes}, state) when is_list(votes) do
     Metrics.inc_counter(state.metrics, :tonic_leios_votes_received_total, length(votes))
+
+    if state.vote_pool != nil do
+      vote_pool = state.vote_pool
+      spawn(fn -> VotePool.record_votes(vote_pool, votes) end)
+    end
+
     state
   end
 
   defp handle_leios_notify(_event, state), do: state
+
+  defp track_rb_by_eb(state, eb_hash, rb_hash) do
+    if Map.has_key?(state.rb_by_eb, eb_hash) do
+      %{state | rb_by_eb: Map.put(state.rb_by_eb, eb_hash, rb_hash)}
+    else
+      q = :queue.in(eb_hash, state.rb_by_eb_queue)
+      count = state.rb_by_eb_count + 1
+
+      if count > 128 do
+        {{:value, oldest}, q2} = :queue.out(q)
+
+        %{
+          state
+          | rb_by_eb: state.rb_by_eb |> Map.delete(oldest) |> Map.put(eb_hash, rb_hash),
+            rb_by_eb_queue: q2,
+            rb_by_eb_count: 128
+        }
+      else
+        %{
+          state
+          | rb_by_eb: Map.put(state.rb_by_eb, eb_hash, rb_hash),
+            rb_by_eb_queue: q,
+            rb_by_eb_count: count
+        }
+      end
+    end
+  end
 
   defp prefetch_batch_ebs(blocks, peer_pid, chain_db, metrics) do
     Enum.reduce_while(blocks, {:ok, %{}}, fn raw_wrapped, {:ok, local_anns} ->
