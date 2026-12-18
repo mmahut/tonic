@@ -42,9 +42,11 @@ defmodule Storage.Volatile do
   @spec open(String.t(), keyword()) :: {:ok, t()} | {:error, term()}
   def open(dir, opts \\ []) when is_binary(dir) and is_list(opts) do
     blocks_per_file = Keyword.get(opts, :blocks_per_file, @default_blocks_per_file)
+    recover_corrupt_files? = Keyword.get(opts, :recover_corrupt_files, false)
     File.mkdir_p!(dir)
 
-    file_ids = list_file_ids(dir)
+    raw_file_ids = list_file_ids(dir)
+    file_ids = remove_trailing_empty_files(dir, raw_file_ids)
     last_id = List.last(file_ids)
 
     initial = %__MODULE__{
@@ -59,7 +61,7 @@ defmodule Storage.Volatile do
     }
 
     Enum.reduce_while(file_ids, {:ok, initial}, fn file_id, {:ok, acc} ->
-      allow_truncate? = file_id == last_id
+      allow_truncate? = recover_corrupt_files? or file_id == last_id
 
       case recover_file(acc, file_id, allow_truncate?) do
         {:ok, next_acc} -> {:cont, {:ok, next_acc}}
@@ -89,6 +91,7 @@ defmodule Storage.Volatile do
           end
 
         path = block_file_path(db.dir, file_id)
+        new_file? = not File.exists?(path)
         offset = file_size(path)
         size = byte_size(bytes)
 
@@ -99,7 +102,8 @@ defmodule Storage.Volatile do
         checksum = :erlang.crc32(payload)
         record = <<@magic, size::32-big, checksum::32-big, payload::binary>>
 
-        with :ok <- append_sync(path, record) do
+        with :ok <- append_sync(path, record),
+             :ok <- if(new_file?, do: Storage.Fs.sync_dir(db.dir), else: :ok) do
           info = %{
             slot: slot,
             block_no: block_no,
@@ -238,6 +242,8 @@ defmodule Storage.Volatile do
         File.rm(block_file_path(db.dir, fid))
       end)
 
+      _ = Storage.Fs.sync_dir(db.dir)
+
       next_active =
         if MapSet.member?(removable_files, db.active_file_id) do
           db.active_file_id + 1
@@ -361,7 +367,8 @@ defmodule Storage.Volatile do
             {:ok, Enum.reduce(infos, db, fn info, acc -> index_info(acc, info) end)}
 
           allow_truncate? ->
-            with :ok <- truncate_file(path, valid_bytes) do
+            with :ok <- truncate_file(path, valid_bytes),
+                 :ok <- Storage.Fs.sync_dir(db.dir) do
               {:ok, Enum.reduce(infos, db, fn info, acc -> index_info(acc, info) end)}
             end
 
@@ -455,6 +462,31 @@ defmodule Storage.Volatile do
 
       {:error, _} ->
         []
+    end
+  end
+
+  defp remove_trailing_empty_files(dir, file_ids) do
+    {rev_kept, removed?} =
+      file_ids
+      |> Enum.reverse()
+      |> remove_leading_zero_byte_files(dir, false)
+
+    if removed?, do: _ = Storage.Fs.sync_dir(dir)
+    Enum.reverse(rev_kept)
+  end
+
+  defp remove_leading_zero_byte_files([], _dir, removed?), do: {[], removed?}
+
+  defp remove_leading_zero_byte_files([file_id | rest] = all, dir, removed?) do
+    path = block_file_path(dir, file_id)
+
+    case File.stat(path) do
+      {:ok, %{size: 0}} ->
+        _ = File.rm(path)
+        remove_leading_zero_byte_files(rest, dir, true)
+
+      _ ->
+        {all, removed?}
     end
   end
 

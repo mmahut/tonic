@@ -169,4 +169,10 @@ defmodule Storage.ImmutableTest do
     assert {:error, reason} = Immutable.append(db, %{slot: 2, hash: h2, bytes: "block-2"})
     assert reason in [:eacces, :eperm, :erofs]
   end
+
+  test "Storage.Fs.sync_dir returns :ok on a valid directory", %{dir: dir} do
+    sync_dir = Path.join(dir, "fsync_dir")
+    File.mkdir_p!(sync_dir)
+    assert :ok = Storage.Fs.sync_dir(sync_dir)
+  end
 end

@@ -97,4 +97,34 @@ defmodule Storage.VolatileTest do
 
     assert reason in [:eacces, :eperm, :erofs]
   end
+
+  test "recovers truncated file when trailing empty file exists and repairs corrupt non-tail file with option",
+       %{dir: dir} do
+    vol_dir = Path.join(dir, "empty_tail_vol")
+    {:ok, db} = Volatile.open(vol_dir, blocks_per_file: 1)
+    genesis = <<0::256>>
+    h1 = Crypto.blake2b_256("et-1")
+    h2 = Crypto.blake2b_256("et-2")
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 1, block_no: 0, hash: h1, prev_hash: genesis, bytes: "b1"})
+
+    {:ok, _db, _} =
+      Volatile.put_block(db, %{slot: 2, block_no: 1, hash: h2, prev_hash: h1, bytes: "b2"})
+
+    File.write!(Volatile.block_file_path(vol_dir, 1), <<"TNV1", 0, 0, 1>>, [:append])
+    File.write!(Volatile.block_file_path(vol_dir, 2), <<>>)
+
+    {:ok, reopened} = Volatile.open(vol_dir, blocks_per_file: 1)
+    assert Volatile.count(reopened) == 2
+    refute File.exists?(Volatile.block_file_path(vol_dir, 2))
+
+    File.write!(Volatile.block_file_path(vol_dir, 0), <<"bad-tail">>, [:append])
+    assert {:error, {:corrupt_volatile_file, 0, _}} = Volatile.open(vol_dir, blocks_per_file: 1)
+
+    assert {:ok, recovered} =
+             Volatile.open(vol_dir, blocks_per_file: 1, recover_corrupt_files: true)
+
+    assert Volatile.count(recovered) == 2
+  end
 end
