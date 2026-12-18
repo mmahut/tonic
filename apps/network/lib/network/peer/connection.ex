@@ -108,33 +108,45 @@ defmodule Network.Peer.Connection do
       busy_timeout_ms: Keyword.get(opts, :peer_sharing_busy_timeout_ms, 60_000)
     ]
 
-    children = [
-      %{id: Mux, start: {Mux, :start_link, [mux_opts]}, restart: :temporary, significant: true},
-      %{
-        id: KeepAlive,
-        start: {KeepAlive, :start_link, [ka_opts]},
-        restart: :temporary,
-        significant: true
-      },
-      %{
-        id: PeerSharing,
-        start: {PeerSharing, :start_link, [ps_opts]},
-        restart: :temporary,
-        significant: true
-      },
-      %{
-        id: ChainSync,
-        start: {ChainSync, :start_link, [cs_opts]},
-        restart: :temporary,
-        significant: true
-      },
-      %{
-        id: BlockFetch,
-        start: {BlockFetch, :start_link, [bf_opts]},
-        restart: :temporary,
-        significant: true
-      }
-    ]
+    ps_client_children =
+      if agreed_peer_sharing do
+        [
+          %{
+            id: PeerSharing,
+            start: {PeerSharing, :start_link, [ps_opts]},
+            restart: :temporary,
+            significant: true
+          }
+        ]
+      else
+        []
+      end
+
+    children =
+      [
+        %{id: Mux, start: {Mux, :start_link, [mux_opts]}, restart: :temporary, significant: true},
+        %{
+          id: KeepAlive,
+          start: {KeepAlive, :start_link, [ka_opts]},
+          restart: :temporary,
+          significant: true
+        }
+      ] ++
+        ps_client_children ++
+        [
+          %{
+            id: ChainSync,
+            start: {ChainSync, :start_link, [cs_opts]},
+            restart: :temporary,
+            significant: true
+          },
+          %{
+            id: BlockFetch,
+            start: {BlockFetch, :start_link, [bf_opts]},
+            restart: :temporary,
+            significant: true
+          }
+        ]
 
     chain_server_children =
       if not effective_initiator_only do
@@ -160,13 +172,27 @@ defmodule Network.Peer.Connection do
           |> Keyword.put_new(:client_timeout_ms, :infinity)
           |> Keyword.put(:mux, mux_name)
 
-        ps_srv_opts = [
-          mux: mux_name,
-          enabled: agreed_peer_sharing,
-          provider: Keyword.get(opts, :peer_sharing_provider),
-          remote_ip: resolve_remote_ip(Keyword.get(opts, :host)),
-          on_peers_shared: Keyword.get(opts, :on_peers_shared)
-        ]
+        ps_server_children =
+          if agreed_peer_sharing do
+            ps_srv_opts = [
+              mux: mux_name,
+              enabled: true,
+              provider: Keyword.get(opts, :peer_sharing_provider),
+              remote_ip: resolve_remote_ip(Keyword.get(opts, :host)),
+              on_peers_shared: Keyword.get(opts, :on_peers_shared)
+            ]
+
+            [
+              %{
+                id: PeerSharingServer,
+                start: {PeerSharingServer, :start_link, [ps_srv_opts]},
+                restart: :temporary,
+                significant: true
+              }
+            ]
+          else
+            []
+          end
 
         [
           %{
@@ -174,26 +200,23 @@ defmodule Network.Peer.Connection do
             start: {KeepAliveServer, :start_link, [ka_srv_opts]},
             restart: :temporary,
             significant: true
-          },
-          %{
-            id: PeerSharingServer,
-            start: {PeerSharingServer, :start_link, [ps_srv_opts]},
-            restart: :temporary,
-            significant: true
-          },
-          %{
-            id: ChainSyncServer,
-            start: {ChainSyncServer, :start_link, [cs_srv_opts]},
-            restart: :temporary,
-            significant: true
-          },
-          %{
-            id: BlockFetchServer,
-            start: {BlockFetchServer, :start_link, [bf_srv_opts]},
-            restart: :temporary,
-            significant: true
           }
-        ]
+        ] ++
+          ps_server_children ++
+          [
+            %{
+              id: ChainSyncServer,
+              start: {ChainSyncServer, :start_link, [cs_srv_opts]},
+              restart: :temporary,
+              significant: true
+            },
+            %{
+              id: BlockFetchServer,
+              start: {BlockFetchServer, :start_link, [bf_srv_opts]},
+              restart: :temporary,
+              significant: true
+            }
+          ]
       else
         []
       end

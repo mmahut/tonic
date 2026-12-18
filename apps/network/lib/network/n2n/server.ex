@@ -90,7 +90,45 @@ defmodule Network.N2N.Server do
      }, state}
   end
 
+  def handle_call({:admit_socket, ip}, _from, state) do
+    do_admit_socket(ip, nil, state)
+  end
+
   def handle_call({:admit_socket, ip, pid}, _from, state) do
+    do_admit_socket(ip, pid, state)
+  end
+
+  def handle_call({:register_handshake_worker, token, pid}, _from, state) do
+    case Map.get(state.handshakes, token) do
+      {nil, ip} ->
+        hs_ref = Process.monitor(pid)
+        {:reply, :ok, %{state | handshakes: Map.put(state.handshakes, token, {hs_ref, ip})}}
+
+      _ ->
+        {:reply, :error, state}
+    end
+  end
+
+  @impl true
+  def handle_cast({:release_handshake, token}, state) do
+    case Map.pop(state.handshakes, token) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {{hs_ref, ip}, rest} ->
+        if is_reference(hs_ref), do: Process.demonitor(hs_ref, [:flush])
+
+        {:noreply,
+         %{
+           state
+           | handshakes: rest,
+             by_ip: dec_ip(state.by_ip, ip),
+             by_subnet: dec_subnet(state.by_subnet, ip)
+         }}
+    end
+  end
+
+  defp do_admit_socket(ip, pid, state) do
     active = map_size(state.connections)
     in_hs = map_size(state.handshakes)
     ip_count = Map.get(state.by_ip, ip, 0)
@@ -115,7 +153,7 @@ defmodule Network.N2N.Server do
 
       true ->
         token = make_ref()
-        hs_ref = Process.monitor(pid)
+        hs_ref = if is_pid(pid), do: Process.monitor(pid), else: nil
         delay_ms = if active + in_hs >= state.soft_limit, do: state.soft_delay_ms, else: 0
 
         next_subnets =
@@ -221,25 +259,26 @@ defmodule Network.N2N.Server do
             _ -> :unknown
           end
 
-        pid =
-          spawn(fn ->
-            handle_accepted_socket(socket, ip, server_pid, conn_sup_pool, opts)
-          end)
-
-        case admit_socket(server_pid, ip, pid) do
+        case admit_socket(server_pid, ip) do
           {:ok, token, delay_ms} ->
-            case :gen_tcp.controlling_process(socket, pid) do
-              :ok ->
-                send(pid, {:socket_transferred, token, delay_ms})
+            pid =
+              spawn(fn ->
+                handle_accepted_socket(socket, ip, server_pid, conn_sup_pool, opts)
+              end)
 
-              {:error, _} ->
+            with :ok <- register_handshake_worker(server_pid, token, pid),
+                 :ok <- :gen_tcp.controlling_process(socket, pid) do
+              send(pid, {:socket_transferred, token, delay_ms})
+            else
+              _ ->
                 Process.exit(pid, :kill)
                 :gen_tcp.close(socket)
+                GenServer.cast(server_pid, {:release_handshake, token})
             end
 
-          {:reject, _reason} ->
-            Process.exit(pid, :kill)
+          {:reject, reason} ->
             :gen_tcp.close(socket)
+            if reason in [:hard_limit, :handshake_limit], do: Process.sleep(10)
         end
 
         accept_loop(listen_socket, server_pid, conn_sup_pool, opts)
@@ -253,10 +292,16 @@ defmodule Network.N2N.Server do
     end
   end
 
-  defp admit_socket(server_pid, ip, pid) do
-    GenServer.call(server_pid, {:admit_socket, ip, pid}, 5_000)
+  defp admit_socket(server_pid, ip) do
+    GenServer.call(server_pid, {:admit_socket, ip}, 5_000)
   catch
     :exit, _ -> {:reject, :server_down}
+  end
+
+  defp register_handshake_worker(server_pid, token, pid) do
+    GenServer.call(server_pid, {:register_handshake_worker, token, pid}, 5_000)
+  catch
+    :exit, _ -> :error
   end
 
   defp handle_accepted_socket(socket, ip, server_pid, conn_sup_pool, opts) do
@@ -273,7 +318,7 @@ defmodule Network.N2N.Server do
 
   defp do_handshake_and_start(socket, ip, token, server_pid, conn_sup_pool, opts) do
     hs_opts = [
-      timeout_ms: Keyword.get(opts, :handshake_timeout_ms, 5_000),
+      timeout_ms: Keyword.get(opts, :handshake_timeout_ms, 10_000),
       network_magic: Keyword.get(opts, :network_magic, 1),
       versions: Keyword.get(opts, :versions, Handshake.supported_responder_versions()),
       initiator_only: Keyword.get(opts, :initiator_only, false),

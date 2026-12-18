@@ -7,7 +7,7 @@ defmodule Network.Mux do
   @default_connect_timeout_ms 10_000
   @default_handshake_timeout_ms 10_000
   @default_sdu_timeout_ms 30_000
-  @default_inactivity_timeout_ms 120_000
+  @default_inactivity_timeout_ms :infinity
 
   def start_link(opts) do
     {gen_opts, mux_opts} = Keyword.split(opts, [:name])
@@ -210,7 +210,10 @@ defmodule Network.Mux do
       handler_raw: %{},
       awaiting_ack: MapSet.new(),
       monitors: %{},
-      framers: %{}
+      framers: %{},
+      egress_queues: %{},
+      egress_order: :queue.new(),
+      egress_flushing: false
     }
 
     if auto_activate do
@@ -301,21 +304,35 @@ defmodule Network.Mux do
     {:reply, {:error, reason}, state}
   end
 
-  def handle_call({:send_payload, protocol_id, local_role, payload}, _from, state) do
-    with {:ok, frames} <- SDU.encode_chunks(protocol_id, local_role, payload),
-         :ok <- :gen_tcp.send(state.socket, frames) do
-      {:reply, :ok, state}
-    else
+  def handle_call({:send_payload, protocol_id, local_role, payload}, from, state) do
+    case SDU.encode_chunks(protocol_id, local_role, payload) do
+      {:ok, [single_frame]} ->
+        if :queue.is_empty(state.egress_order) do
+          case :gen_tcp.send(state.socket, single_frame) do
+            :ok ->
+              {:reply, :ok, state}
+
+            {:error, reason} ->
+              notify_closed(state, reason)
+              {:stop, {:send_error, reason}, {:error, reason}, fail_pending_egress(state, reason)}
+          end
+        else
+          {:noreply, enqueue_egress(state, {protocol_id, local_role}, [single_frame], from)}
+        end
+
+      {:ok, frames} ->
+        {:noreply, enqueue_egress(state, {protocol_id, local_role}, frames, from)}
+
       {:error, reason} ->
-        notify_closed(state, reason)
-        {:stop, {:send_error, reason}, {:error, reason}, state}
+        {:reply, {:error, reason}, state}
     end
   end
 
   def handle_call(:close, _from, state) do
-    :gen_tcp.close(state.socket)
-    notify_closed(state, :closed)
-    {:stop, :normal, :ok, state}
+    next = fail_pending_egress(state, :closed)
+    :gen_tcp.close(next.socket)
+    notify_closed(next, :closed)
+    {:stop, :normal, :ok, next}
   end
 
   @impl true
@@ -391,8 +408,9 @@ defmodule Network.Mux do
 
   def handle_info({:tcp_closed, socket}, %{socket: socket} = state) do
     if all_one_by_one_drained?(state) or MapSet.size(state.awaiting_ack) == 0 do
-      notify_closed(state, :tcp_closed)
-      {:stop, {:shutdown, :tcp_closed}, state}
+      next = fail_pending_egress(state, :tcp_closed)
+      notify_closed(next, :tcp_closed)
+      {:stop, {:shutdown, :tcp_closed}, next}
     else
       Process.send_after(self(), :eof_drain_timeout, 5_000)
       {:noreply, %{state | eof_reason: :tcp_closed}}
@@ -400,34 +418,39 @@ defmodule Network.Mux do
   end
 
   def handle_info(:eof_drain_timeout, %{eof_reason: reason} = state) when not is_nil(reason) do
-    notify_closed(state, reason)
-    {:stop, {:shutdown, reason}, state}
+    next = fail_pending_egress(state, reason)
+    notify_closed(next, reason)
+    {:stop, {:shutdown, reason}, next}
   end
 
   def handle_info(:eof_drain_timeout, state), do: {:noreply, state}
 
   def handle_info({:tcp_error, socket, reason}, %{socket: socket} = state) do
-    notify_closed(state, reason)
-    {:stop, {:shutdown, {:tcp_error, reason}}, state}
+    next = fail_pending_egress(state, reason)
+    notify_closed(next, reason)
+    {:stop, {:shutdown, {:tcp_error, reason}}, next}
   end
 
   def handle_info({:sdu_timeout, timer_id}, %{sdu_timer_id: timer_id} = state)
       when not is_nil(timer_id) do
-    notify_closed(state, :sdu_timeout)
-    {:stop, {:shutdown, :sdu_timeout}, state}
+    next = fail_pending_egress(state, :sdu_timeout)
+    notify_closed(next, :sdu_timeout)
+    {:stop, {:shutdown, :sdu_timeout}, next}
   end
 
   def handle_info({:sdu_timeout, _stale_id}, state), do: {:noreply, state}
 
   def handle_info(:sdu_timeout, state) do
-    notify_closed(state, :sdu_timeout)
-    {:stop, {:shutdown, :sdu_timeout}, state}
+    next = fail_pending_egress(state, :sdu_timeout)
+    notify_closed(next, :sdu_timeout)
+    {:stop, {:shutdown, :sdu_timeout}, next}
   end
 
   def handle_info({:inactivity_timeout, timer_id}, %{inactivity_timer_id: timer_id} = state)
       when not is_nil(timer_id) do
-    notify_closed(state, :inactivity_timeout)
-    {:stop, {:shutdown, :inactivity_timeout}, state}
+    next = fail_pending_egress(state, :inactivity_timeout)
+    notify_closed(next, :inactivity_timeout)
+    {:stop, {:shutdown, :inactivity_timeout}, next}
   end
 
   def handle_info({:inactivity_timeout, _stale_id}, state), do: {:noreply, state}
@@ -450,10 +473,75 @@ defmodule Network.Mux do
     end
   end
 
+  def handle_info(:flush_egress, state) do
+    case :queue.out(state.egress_order) do
+      {:empty, _empty_order} ->
+        {:noreply, %{state | egress_flushing: false}}
+
+      {{:value, key}, rest_order} ->
+        case Map.get(state.egress_queues, key) do
+          nil ->
+            next = %{state | egress_order: rest_order}
+            maybe_schedule_flush(next)
+
+          proto_q ->
+            case :queue.out(proto_q) do
+              {:empty, _} ->
+                next = %{
+                  state
+                  | egress_queues: Map.delete(state.egress_queues, key),
+                    egress_order: rest_order
+                }
+
+                maybe_schedule_flush(next)
+
+              {{:value, {frame, maybe_from}}, rest_proto_q} ->
+                case :gen_tcp.send(state.socket, frame) do
+                  :ok ->
+                    if maybe_from != nil do
+                      GenServer.reply(maybe_from, :ok)
+                    end
+
+                    {next_queues, next_order} =
+                      if :queue.is_empty(rest_proto_q) do
+                        {Map.delete(state.egress_queues, key), rest_order}
+                      else
+                        {Map.put(state.egress_queues, key, rest_proto_q),
+                         :queue.in(key, rest_order)}
+                      end
+
+                    next = %{state | egress_queues: next_queues, egress_order: next_order}
+                    maybe_schedule_flush(next)
+
+                  {:error, reason} ->
+                    if maybe_from != nil do
+                      GenServer.reply(maybe_from, {:error, reason})
+                    end
+
+                    cleared =
+                      fail_pending_egress(
+                        %{
+                          state
+                          | egress_queues: Map.put(state.egress_queues, key, rest_proto_q),
+                            egress_order: rest_order,
+                            egress_flushing: false
+                        },
+                        reason
+                      )
+
+                    notify_closed(cleared, reason)
+                    {:stop, {:send_error, reason}, cleared}
+                end
+            end
+        end
+    end
+  end
+
   @impl true
   def terminate(_reason, state) do
     cancel_sdu_timer(state)
     cancel_inactivity_timer(state)
+    _ = fail_pending_egress(state, :terminated)
     if state.socket, do: :gen_tcp.close(state.socket)
     :ok
   end
@@ -679,6 +767,54 @@ defmodule Network.Mux do
     Enum.each(state.handlers, fn {{proto_id, _role}, pid} ->
       send(pid, {:mux_closed, proto_id, reason})
     end)
+  end
+
+  defp enqueue_egress(state, key, frames, from) do
+    tagged = tag_egress_frames(frames, from)
+    existing_q = Map.get(state.egress_queues, key, :queue.new())
+    already_queued? = Map.has_key?(state.egress_queues, key)
+
+    next_q = Enum.reduce(tagged, existing_q, fn entry, q -> :queue.in(entry, q) end)
+    next_queues = Map.put(state.egress_queues, key, next_q)
+
+    next_order =
+      if already_queued?,
+        do: state.egress_order,
+        else: :queue.in(key, state.egress_order)
+
+    next = %{state | egress_queues: next_queues, egress_order: next_order}
+
+    if next.egress_flushing do
+      next
+    else
+      send(self(), :flush_egress)
+      %{next | egress_flushing: true}
+    end
+  end
+
+  defp tag_egress_frames([last], from), do: [{last, from}]
+  defp tag_egress_frames([head | tail], from), do: [{head, nil} | tag_egress_frames(tail, from)]
+
+  defp maybe_schedule_flush(state) do
+    if :queue.is_empty(state.egress_order) do
+      {:noreply, %{state | egress_flushing: false}}
+    else
+      send(self(), :flush_egress)
+      {:noreply, %{state | egress_flushing: true}}
+    end
+  end
+
+  defp fail_pending_egress(state, reason) do
+    Enum.each(state.egress_queues, fn {_key, proto_q} ->
+      proto_q
+      |> :queue.to_list()
+      |> Enum.each(fn
+        {_frame, nil} -> :ok
+        {_frame, from} -> GenServer.reply(from, {:error, reason})
+      end)
+    end)
+
+    %{state | egress_queues: %{}, egress_order: :queue.new(), egress_flushing: false}
   end
 
   @impl true

@@ -145,4 +145,69 @@ defmodule Network.HandshakeAndKeepAliveTest do
       assert {:error, _} = KeepAlive.transition(state, event, expected)
     end
   end
+
+  test "Handshake supports simultaneous TCP open, initiator query mode, and closes silently on malformed propose" do
+    vd_full = Handshake.version_data(network_magic: 1, initiator_only: false, peer_sharing: 1)
+
+    {port1, sim_srv} =
+      start_mock_server(fn sock ->
+        {:initiator, 0, _propose} = recv_one_sdu(sock)
+
+        send_sdu(
+          sock,
+          0,
+          :initiator,
+          Handshake.encode_propose_versions(%{14 => vd_full, 15 => vd_full})
+        )
+
+        :ok
+      end)
+
+    {:ok, sock1} = :gen_tcp.connect(~c"127.0.0.1", port1, [:binary, active: false, packet: :raw])
+
+    assert {:ok,
+            %{
+              version: 15,
+              version_data: %{
+                network_magic: 1,
+                initiator_only: true,
+                peer_sharing: 1,
+                query: false
+              },
+              simultaneous_open: true
+            }} =
+             Handshake.execute(sock1,
+               network_magic: 1,
+               initiator_only: true,
+               peer_sharing: 1
+             )
+
+    :gen_tcp.close(sock1)
+    Task.await(sim_srv, 5_000)
+
+    {port2, query_srv} =
+      start_mock_server(fn sock ->
+        Handshake.accept(sock, network_magic: 1)
+      end)
+
+    {:ok, sock2} = :gen_tcp.connect(~c"127.0.0.1", port2, [:binary, active: false, packet: :raw])
+
+    assert {:query_reply, reply_table} =
+             Handshake.execute(sock2, network_magic: 1, query: true)
+
+    assert Map.has_key?(reply_table, 15)
+    :gen_tcp.close(sock2)
+    assert {:query_reply, _} = Task.await(query_srv, 5_000)
+
+    {port3, bad_srv} =
+      start_mock_server(fn sock ->
+        Handshake.accept(sock, network_magic: 1)
+      end)
+
+    {:ok, sock3} = :gen_tcp.connect(~c"127.0.0.1", port3, [:binary, active: false, packet: :raw])
+    send_sdu(sock3, 0, :initiator, Cbor.encode({:uint, 42}))
+    assert {:error, :closed} = :gen_tcp.recv(sock3, 0, 2_000)
+    :gen_tcp.close(sock3)
+    assert {:error, :invalid_propose_versions} = Task.await(bad_srv, 5_000)
+  end
 end

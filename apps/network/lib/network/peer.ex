@@ -115,11 +115,15 @@ defmodule Network.Peer do
     {:reply, reply, state}
   end
 
-  def handle_call(:peer_sharing_pid, _from, %{peer_sharing: nil} = state) do
+  def handle_call(:peer_sharing_pid, _from, %{conn_sup: nil} = state) do
     {:reply, {:error, :not_connected}, state}
   end
 
   def handle_call(:peer_sharing_pid, _from, %{peer_sharing_enabled: false} = state) do
+    {:reply, {:error, :peer_sharing_disabled}, state}
+  end
+
+  def handle_call(:peer_sharing_pid, _from, %{peer_sharing: nil} = state) do
     {:reply, {:error, :peer_sharing_disabled}, state}
   end
 

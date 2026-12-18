@@ -86,41 +86,53 @@ defmodule Network.N2N.InboundConnection do
 
     agreed_peer_sharing = Keyword.get(opts, :peer_sharing, 0) == 1 and handshake_ps == 1
 
-    ps_srv_opts = [
-      mux: mux_name,
-      enabled: agreed_peer_sharing,
-      provider: Keyword.get(opts, :peer_sharing_provider),
-      remote_ip: Keyword.get(opts, :remote_ip),
-      on_peers_shared: Keyword.get(opts, :on_peers_shared)
-    ]
+    ps_server_children =
+      if agreed_peer_sharing do
+        ps_srv_opts = [
+          mux: mux_name,
+          enabled: true,
+          provider: Keyword.get(opts, :peer_sharing_provider),
+          remote_ip: Keyword.get(opts, :remote_ip),
+          on_peers_shared: Keyword.get(opts, :on_peers_shared)
+        ]
 
-    base_children = [
-      %{id: Mux, start: {Mux, :start_link, [mux_opts]}, restart: :temporary, significant: true},
-      %{
-        id: KeepAliveServer,
-        start: {KeepAliveServer, :start_link, [ka_opts]},
-        restart: :temporary,
-        significant: true
-      },
-      %{
-        id: PeerSharingServer,
-        start: {PeerSharingServer, :start_link, [ps_srv_opts]},
-        restart: :temporary,
-        significant: true
-      },
-      %{
-        id: ChainSyncServer,
-        start: {ChainSyncServer, :start_link, [cs_opts]},
-        restart: :temporary,
-        significant: true
-      },
-      %{
-        id: BlockFetchServer,
-        start: {BlockFetchServer, :start_link, [bf_opts]},
-        restart: :temporary,
-        significant: true
-      }
-    ]
+        [
+          %{
+            id: PeerSharingServer,
+            start: {PeerSharingServer, :start_link, [ps_srv_opts]},
+            restart: :temporary,
+            significant: true
+          }
+        ]
+      else
+        []
+      end
+
+    base_children =
+      [
+        %{id: Mux, start: {Mux, :start_link, [mux_opts]}, restart: :temporary, significant: true},
+        %{
+          id: KeepAliveServer,
+          start: {KeepAliveServer, :start_link, [ka_opts]},
+          restart: :temporary,
+          significant: true
+        }
+      ] ++
+        ps_server_children ++
+        [
+          %{
+            id: ChainSyncServer,
+            start: {ChainSyncServer, :start_link, [cs_opts]},
+            restart: :temporary,
+            significant: true
+          },
+          %{
+            id: BlockFetchServer,
+            start: {BlockFetchServer, :start_link, [bf_opts]},
+            restart: :temporary,
+            significant: true
+          }
+        ]
 
     keep_alive_client_children =
       if duplex do
@@ -130,11 +142,25 @@ defmodule Network.N2N.InboundConnection do
           interval_ms: Keyword.get(opts, :keep_alive_interval_ms, 10_000)
         ]
 
-        ps_client_opts = [
-          mux: mux_name,
-          enabled: agreed_peer_sharing,
-          busy_timeout_ms: Keyword.get(opts, :peer_sharing_busy_timeout_ms, 60_000)
-        ]
+        ps_client_children =
+          if agreed_peer_sharing do
+            ps_client_opts = [
+              mux: mux_name,
+              enabled: true,
+              busy_timeout_ms: Keyword.get(opts, :peer_sharing_busy_timeout_ms, 60_000)
+            ]
+
+            [
+              %{
+                id: PeerSharing,
+                start: {PeerSharing, :start_link, [ps_client_opts]},
+                restart: :temporary,
+                significant: true
+              }
+            ]
+          else
+            []
+          end
 
         [
           %{
@@ -142,14 +168,8 @@ defmodule Network.N2N.InboundConnection do
             start: {KeepAlive, :start_link, [ka_client_opts]},
             restart: :temporary,
             significant: true
-          },
-          %{
-            id: PeerSharing,
-            start: {PeerSharing, :start_link, [ps_client_opts]},
-            restart: :temporary,
-            significant: true
           }
-        ]
+        ] ++ ps_client_children
       else
         []
       end
