@@ -188,12 +188,9 @@ defmodule Ledger.TxDecoder do
   end
 
   @spec bootstrap_address_root(binary(), binary(), binary()) :: <<_::224>>
-  def bootstrap_address_root(vkey, chain_code, attrs_raw) do
-    xpub = vkey <> chain_code
-
-    addr_root_cbor =
-      Cbor.encode({:array, [{:uint, 0}, {:array, [{:uint, 0}, {:bytes, xpub}]}, {:raw, attrs_raw}]})
-
+  def bootstrap_address_root(vkey, chain_code, attrs_raw)
+      when byte_size(vkey) == 32 and byte_size(chain_code) == 32 and is_binary(attrs_raw) do
+    addr_root_cbor = <<0x83, 0x00, 0x82, 0x00, 0x58, 0x40>> <> vkey <> chain_code <> attrs_raw
     Crypto.blake2b_224(Crypto.sha3_256(addr_root_cbor))
   end
 
@@ -274,11 +271,13 @@ defmodule Ledger.TxDecoder do
   defp extract_output_value_raw(_, _), do: <<0>>
 
   defp parse_byron_details(raw) do
-    with {:ok, %Annotated{term: {:array, [%Annotated{term: {:tag, 24, p_a}}, _crc_a]}}} <-
+    with {:ok, %Annotated{term: {:array, [%Annotated{term: {:tag, 24, p_a}}, crc_a]}}} <-
            Cbor.decode(raw),
          {:bytes, payload} <- p_a.term,
+         {:uint, crc} <- crc_a.term,
+         true <- :erlang.crc32(payload) == crc,
          {:ok, %Annotated{term: {:array, [root_a, attrs_a, _type_a]}}} <- Cbor.decode(payload),
-         {:bytes, root} <- root_a.term do
+         {:bytes, root} when byte_size(root) == 28 <- root_a.term do
       net_id = extract_byron_network_id(attrs_a)
       attrs_size = compute_byron_attrs_size(attrs_a)
       {root, attrs_size, net_id}

@@ -57,7 +57,8 @@ defmodule Ledger.PParams do
             drep_deposit: 500_000_000,
             drep_activity: 20,
             protocol_version: {10, 0},
-            cost_models: %{}
+            cost_models: %{},
+            unknown_cost_models: %{}
 
   @type t :: %__MODULE__{}
 
@@ -145,7 +146,7 @@ defmodule Ledger.PParams do
          {:uint, pv_min} <- u.(pv_min_a),
          {:uint, min_pool_cost} <- u.(Enum.at(fields, 13)),
          {:uint, coins_per_byte} <- u.(Enum.at(fields, 14)),
-         {:ok, cms} <- decode_cbor_cost_models(Enum.at(fields, 15)),
+         {:ok, {cms, unknown_cms}} <- decode_cbor_cost_models(Enum.at(fields, 15)),
          {:ok, {pm, ps}} <- decode_cbor_prices(Enum.at(fields, 16)),
          {:ok, max_tx_ex} <- decode_cbor_ex_units(Enum.at(fields, 17)),
          {:ok, max_blk_ex} <- decode_cbor_ex_units(Enum.at(fields, 18)),
@@ -179,6 +180,7 @@ defmodule Ledger.PParams do
          min_pool_cost: min_pool_cost,
          coins_per_utxo_byte: coins_per_byte,
          cost_models: cms,
+         unknown_cost_models: unknown_cms,
          price_mem: pm,
          price_step: ps,
          max_tx_ex_units: max_tx_ex,
@@ -222,10 +224,23 @@ defmodule Ledger.PParams do
         9 -> %{acc | a0: to_rat(v)}
         10 -> %{acc | rho: to_rat(v)}
         11 -> %{acc | tau: to_rat(v)}
-        16 -> %{acc | min_pool_cost: v}
-        17 -> %{acc | coins_per_utxo_byte: v}
-        18 -> %{acc | cost_models: Map.merge(acc.cost_models, normalize_update_cms(v))}
-        19 -> update_prices(acc, v)
+        16 ->
+          %{acc | min_pool_cost: v}
+
+        17 ->
+          %{acc | coins_per_utxo_byte: v}
+
+        18 ->
+          {known_cms, unknown_cms} = split_update_cms(v)
+
+          %{
+            acc
+            | cost_models: Map.merge(acc.cost_models, known_cms),
+              unknown_cost_models: Map.merge(acc.unknown_cost_models, unknown_cms)
+          }
+
+        19 ->
+          update_prices(acc, v)
         20 -> %{acc | max_tx_ex_units: normalize_ex_units(v)}
         21 -> %{acc | max_block_ex_units: normalize_ex_units(v)}
         22 -> %{acc | max_val_size: v}
@@ -254,15 +269,31 @@ defmodule Ledger.PParams do
   defp normalize_ex_units([mem, steps]), do: %{mem: mem, steps: steps}
   defp normalize_ex_units(%{mem: mem, steps: steps}), do: %{mem: mem, steps: steps}
 
-  defp normalize_update_cms(cm_entries) when is_list(cm_entries) or is_map(cm_entries) do
-    Enum.reduce(cm_entries, %{}, fn
-      {0, vals}, acc -> Map.put(acc, :v1, vals)
-      {1, vals}, acc -> Map.put(acc, :v2, vals)
-      {2, vals}, acc -> Map.put(acc, :v3, vals)
-      {:v1, vals}, acc -> Map.put(acc, :v1, vals)
-      {:v2, vals}, acc -> Map.put(acc, :v2, vals)
-      {:v3, vals}, acc -> Map.put(acc, :v3, vals)
-      _, acc -> acc
+  defp split_update_cms(cm_entries) when is_list(cm_entries) or is_map(cm_entries) do
+    Enum.reduce(cm_entries, {%{}, %{}}, fn
+      {0, vals}, {known, unknown} ->
+        {Map.put(known, :v1, vals), unknown}
+
+      {1, vals}, {known, unknown} ->
+        {Map.put(known, :v2, vals), unknown}
+
+      {2, vals}, {known, unknown} ->
+        {Map.put(known, :v3, vals), unknown}
+
+      {:v1, vals}, {known, unknown} ->
+        {Map.put(known, :v1, vals), unknown}
+
+      {:v2, vals}, {known, unknown} ->
+        {Map.put(known, :v2, vals), unknown}
+
+      {:v3, vals}, {known, unknown} ->
+        {Map.put(known, :v3, vals), unknown}
+
+      {k, vals}, {known, unknown} when is_integer(k) and k >= 3 and k <= 255 and is_list(vals) ->
+        {known, Map.put(unknown, k, vals)}
+
+      _, acc ->
+        acc
     end)
   end
 
@@ -398,16 +429,8 @@ defmodule Ledger.PParams do
         _ -> []
       end
 
-    cms =
-      Enum.reduce(pairs, %{}, fn {k_a, v_a}, acc ->
-        lang =
-          case unwrap(k_a) do
-            {:uint, 0} -> :v1
-            {:uint, 1} -> :v2
-            {:uint, 2} -> :v3
-            _ -> nil
-          end
-
+    {cms, unknown_cms} =
+      Enum.reduce(pairs, {%{}, %{}}, fn {k_a, v_a}, {known, unknown} ->
         vals =
           case unwrap(v_a) do
             {:array, items} -> Enum.map(items, &decode_int/1)
@@ -415,10 +438,25 @@ defmodule Ledger.PParams do
             _ -> nil
           end
 
-        if lang != nil and is_list(vals), do: Map.put(acc, lang, vals), else: acc
+        case {unwrap(k_a), vals} do
+          {{:uint, 0}, v} when is_list(v) ->
+            {Map.put(known, :v1, v), unknown}
+
+          {{:uint, 1}, v} when is_list(v) ->
+            {Map.put(known, :v2, v), unknown}
+
+          {{:uint, 2}, v} when is_list(v) ->
+            {Map.put(known, :v3, v), unknown}
+
+          {{:uint, k}, v} when k >= 3 and k <= 255 and is_list(v) ->
+            {known, Map.put(unknown, k, v)}
+
+          _ ->
+            {known, unknown}
+        end
       end)
 
-    {:ok, cms}
+    {:ok, {cms, unknown_cms}}
   end
 
   defp decode_cbor_pool_thresholds(ann) do

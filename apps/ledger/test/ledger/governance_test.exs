@@ -459,4 +459,25 @@ defmodule Ledger.GovernanceTest do
     assert MapSet.member?(drep_st2.dreps[d1].delegs, a1)
     assert MapSet.member?(drep_st2.dreps[d2].delegs, a1)
   end
+
+  test "PParams preserves unknown Word8 cost models across updates and bootstrap_address_root matches spec prefix" do
+    pp = PParams.apply_update(%PParams{}, %{18 => %{0 => [1, 2], 3 => [9, 8], 7 => [42]}})
+    assert pp.cost_models == %{v1: [1, 2]}
+    assert pp.unknown_cost_models == %{3 => [9, 8], 7 => [42]}
+
+    pp2 = PParams.apply_update(pp, %{18 => %{2 => [3, 4], 3 => [99]}})
+    assert pp2.cost_models == %{v1: [1, 2], v3: [3, 4]}
+    assert pp2.unknown_cost_models == %{3 => [99], 7 => [42]}
+
+    vkey = :binary.copy(<<0xAA>>, 32)
+    cc = :binary.copy(<<0xBB>>, 32)
+    attrs_raw = Cbor.encode({:map, [{{:uint, 2}, {:bytes, <<0x1A, 0, 0, 0, 2>>}}]})
+
+    expected =
+      <<0x83, 0x00, 0x82, 0x00, 0x58, 0x40>> <> vkey <> cc <> attrs_raw
+      |> Crypto.sha3_256()
+      |> Crypto.blake2b_224()
+
+    assert Ledger.TxDecoder.bootstrap_address_root(vkey, cc, attrs_raw) == expected
+  end
 end
