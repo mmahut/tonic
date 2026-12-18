@@ -225,4 +225,25 @@ defmodule Plutus.ScriptContextTest do
 
     assert {:list, [{:constr, 0, [_, {:constr, 0, [{:i, 2_000_000}]}]}]} = Enum.at(v3_pv10, 5)
   end
+
+  test "UpdateCommittee reduces unreduced rational quorum to lowest terms in V3 ScriptContext" do
+    tx = base_tx()
+    purpose = {:spending, {tx.id, 0}}
+
+    proposals = [
+      %{
+        deposit: 1_000_000,
+        return_addr: {:key_hash, :binary.copy(<<0x44>>, 28)},
+        gov_action: {:update_committee, nil, [], [], {2, 4}}
+      }
+    ]
+
+    {:ok, {:constr, 0, [{:constr, 0, v3_fields}, _, _]}} =
+      Plutus.build_script_context(:v3, %{tx | proposal_procedures: proposals}, purpose)
+
+    assert {:list,
+            [
+              {:constr, 0, [_, _, {:constr, 4, [_, _, _, {:constr, 0, [{:i, 1}, {:i, 2}]}]}]}
+            ]} = Enum.at(v3_fields, 13)
+  end
 end

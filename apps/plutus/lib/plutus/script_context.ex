@@ -712,13 +712,14 @@ defmodule Plutus.ScriptContext do
   defp encode_gov_action({:update_committee, prev, removed, added, {num, den}}) do
     rem_list = Enum.map(removed, &encode_credential/1)
     add_map = Enum.map(added, fn {cred, epoch} -> {encode_credential(cred), {:i, epoch}} end)
+    {r_num, r_den} = reduce_rational({num, den})
 
     {:constr, 4,
      [
        encode_prev_gov_action_id(prev),
        {:list, rem_list},
        {:map, add_map},
-       {:constr, 0, [{:i, num}, {:i, den}]}
+       {:constr, 0, [{:i, r_num}, {:i, r_den}]}
      ]}
   end
 
@@ -727,6 +728,14 @@ defmodule Plutus.ScriptContext do
   end
 
   defp encode_gov_action(:info_action), do: {:constr, 6, []}
+
+  defp reduce_rational({n, d}) when is_integer(n) and is_integer(d) and d != 0 do
+    {n, d} = if d < 0, do: {-n, -d}, else: {n, d}
+    g = Integer.gcd(abs(n), d)
+    {div(n, g), div(d, g)}
+  end
+
+  defp reduce_rational(other), do: other
 
   defp encode_prev_gov_action_id(nil), do: encode_maybe(nil)
 

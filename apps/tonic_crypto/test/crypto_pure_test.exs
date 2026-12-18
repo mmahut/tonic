@@ -189,4 +189,21 @@ defmodule CryptoPureTest do
     assert {:error, :dst_too_long} =
              Crypto.bls12_381_g1_hash_to_group("x", :binary.copy(<<1>>, 256))
   end
+
+  test "pure Elixir RIPEMD-160 matches standard vectors and :crypto" do
+    vectors = [
+      {"", "9c1185a5c5e9fc54612808977ee8f548b2258d31"},
+      {"a", "0bdc9d2d256b3ee9daae347be6f4dc835a467ffe"},
+      {"abc", "8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"},
+      {"message digest", "5d0689ef49d2fae572b881b123a85ffa21595f36"},
+      {"abcdefghijklmnopqrstuvwxyz", "f71c27109c692c1b56bbdceb5b9d2865b3708dbc"},
+      {"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+       "12a053384a9c0c88e405a06c27dcf49ada62eb2b"}
+    ]
+
+    for {input, expected_hex} <- vectors do
+      assert Base.encode16(Crypto.Pure.Ripemd160.hash(input), case: :lower) == expected_hex
+      assert Crypto.Pure.Ripemd160.hash(input) == Crypto.Pure.ripemd_160(input)
+    end
+  end
 end

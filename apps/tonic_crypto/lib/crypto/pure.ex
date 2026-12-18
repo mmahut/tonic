@@ -1,7 +1,7 @@
 defmodule Crypto.Pure do
   @behaviour Crypto
 
-  alias Crypto.Pure.{Blake2b, Ed25519, Keccak, Kes, Secp256k1, Vrf}
+  alias Crypto.Pure.{Blake2b, Ed25519, Keccak, Kes, Ripemd160, Secp256k1, Vrf}
   alias Crypto.Pure.Bls12381.{G1, G2, HashToCurve, Pairing}
 
   @impl Crypto
@@ -26,7 +26,13 @@ defmodule Crypto.Pure do
   def keccak_256(data) when is_binary(data), do: Keccak.keccak_256(data)
 
   @impl Crypto
-  def ripemd_160(data) when is_binary(data), do: :crypto.hash(:ripemd160, data)
+  def ripemd_160(data) when is_binary(data) do
+    :crypto.hash(:ripemd160, data)
+  rescue
+    _ -> Ripemd160.hash(data)
+  catch
+    _, _ -> Ripemd160.hash(data)
+  end
 
   @impl Crypto
   def ed25519_derive_public(skey), do: Ed25519.derive_public(skey)

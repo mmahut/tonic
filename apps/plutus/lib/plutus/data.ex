@@ -248,7 +248,7 @@ defmodule Plutus.Data do
   end
 
   defp to_cbor_term({:constr, tag, fields})
-       when is_integer(tag) and tag >= 0 and tag <= @max_uint64 and is_list(fields) do
+       when is_integer(tag) and is_list(fields) do
     encoded_fields =
       case fields do
         [] -> {:array, []}
@@ -256,14 +256,14 @@ defmodule Plutus.Data do
       end
 
     cond do
-      tag < 7 ->
+      tag >= 0 and tag < 7 ->
         {:tag, 121 + tag, encoded_fields}
 
-      tag <= 127 ->
+      tag >= 7 and tag <= 127 ->
         {:tag, 1280 + (tag - 7), encoded_fields}
 
       true ->
-        {:tag, 102, {:array, [{:uint, tag}, encoded_fields]}}
+        {:tag, 102, {:array, [to_cbor_term({:i, tag}), encoded_fields]}}
     end
   end
 
