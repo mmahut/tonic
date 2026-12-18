@@ -13,7 +13,9 @@ defmodule TonicNode.SyncManager do
   @max_backoff_ms 300_000
   @max_invalid_hashes 1_024
   @default_max_orphan_batches 8
-  @max_pending_per_peer 512
+  @pending_high_water 256
+  @pending_low_water 128
+  @max_pending_per_peer 2_048
   @max_discovered_peers 256
   @default_share_request_amount 10
 
@@ -133,6 +135,7 @@ defmodule TonicNode.SyncManager do
       timer_refs: %{},
       peer_backoff_ms: %{},
       peer_paused: MapSet.new(),
+      sync_throttled: MapSet.new(),
       peer_strikes: %{},
       max_peer_strikes: Keyword.get(opts, :max_peer_strikes, 5),
       peer_last_progress_ms: %{},
@@ -270,7 +273,10 @@ defmodule TonicNode.SyncManager do
               genesis: next_genesis
           }
 
-          {:noreply, maybe_dispatch_fetches(next, peer_pid)}
+          {:noreply,
+           next
+           |> maybe_dispatch_fetches(peer_pid)
+           |> maybe_throttle_peer(peer_pid)}
         end
 
       true ->
@@ -307,7 +313,7 @@ defmodule TonicNode.SyncManager do
         }
       end
 
-    {:noreply, next}
+    {:noreply, maybe_unthrottle_peer(next, peer_pid)}
   end
 
   def handle_info({:network_peer, peer_pid, {:connected, info}}, state) do
@@ -317,7 +323,12 @@ defmodule TonicNode.SyncManager do
     })
 
     now_ms = System.monotonic_time(:millisecond)
-    state = %{state | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms)}
+
+    state = %{
+      state
+      | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms),
+        sync_throttled: MapSet.delete(state.sync_throttled, peer_pid)
+    }
 
     next =
       case Map.get(state.peers, peer_pid) do
@@ -393,7 +404,7 @@ defmodule TonicNode.SyncManager do
 
     case Map.get(state.dynamic_peers, peer_pid) do
       nil ->
-        {:noreply, state}
+        {:noreply, %{state | sync_throttled: MapSet.delete(state.sync_throttled, peer_pid)}}
 
       dyn_info ->
         if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
@@ -422,6 +433,7 @@ defmodule TonicNode.SyncManager do
             fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid),
             timer_refs: Map.delete(state.timer_refs, peer_pid),
             peer_paused: MapSet.delete(state.peer_paused, peer_pid),
+            sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
             peer_strikes: Map.delete(state.peer_strikes, peer_pid),
             peer_last_progress_ms: Map.delete(state.peer_last_progress_ms, peer_pid),
             non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)
@@ -544,6 +556,7 @@ defmodule TonicNode.SyncManager do
               state
               | pending_by_peer: %{},
                 pending_counts: %{},
+                sync_throttled: MapSet.new(),
                 last_tip_advance_ms: now_ms,
                 peer_last_progress_ms: reset_progress
             }
@@ -619,6 +632,7 @@ defmodule TonicNode.SyncManager do
             fetch_inflight: MapSet.delete(state.fetch_inflight, pid),
             timer_refs: Map.delete(state.timer_refs, pid),
             peer_paused: MapSet.delete(state.peer_paused, pid),
+            sync_throttled: MapSet.delete(state.sync_throttled, pid),
             peer_strikes: Map.delete(state.peer_strikes, pid),
             peer_last_progress_ms: Map.delete(state.peer_last_progress_ms, pid),
             non_extending_batches: Map.delete(state.non_extending_batches, pid)
@@ -698,6 +712,7 @@ defmodule TonicNode.SyncManager do
       | pending_by_peer: Map.delete(state.pending_by_peer, peer_pid),
         pending_counts: Map.delete(state.pending_counts, peer_pid),
         timer_refs: Map.delete(state.timer_refs, peer_pid),
+        sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
         non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)
     }
   end
@@ -932,11 +947,13 @@ defmodule TonicNode.SyncManager do
           if is_integer(hdr_bno) and is_integer(tip_bno) and hdr_bno >= tip_bno do
             dispatch_batch(state, peer_pid, pending_rev)
           else
-            ensure_flush_timer(state, peer_pid)
+            state
+            |> ensure_flush_timer(peer_pid)
+            |> maybe_unthrottle_peer(peer_pid)
           end
 
         true ->
-          state
+          maybe_unthrottle_peer(state, peer_pid)
       end
     end
   end
@@ -990,6 +1007,7 @@ defmodule TonicNode.SyncManager do
         fetch_inflight: MapSet.put(state.fetch_inflight, peer_pid),
         timer_refs: Map.delete(state.timer_refs, peer_pid)
     }
+    |> maybe_unthrottle_peer(peer_pid)
   end
 
   defp ensure_flush_timer(state, peer_pid) do
@@ -1216,8 +1234,37 @@ defmodule TonicNode.SyncManager do
       | pending_by_peer: Map.delete(next.pending_by_peer, peer_pid),
         pending_counts: Map.delete(next.pending_counts, peer_pid),
         timer_refs: Map.delete(next.timer_refs, peer_pid),
+        sync_throttled: MapSet.delete(next.sync_throttled, peer_pid),
         peer_paused: MapSet.put(next.peer_paused, peer_pid)
     }
+  end
+
+  defp maybe_throttle_peer(state, peer_pid) do
+    count = Map.get(state.pending_counts, peer_pid, 0)
+
+    if count >= @pending_high_water and
+         not MapSet.member?(state.sync_throttled, peer_pid) and
+         Map.has_key?(state.peers, peer_pid) and
+         Process.alive?(peer_pid) do
+      Peer.pause_sync(peer_pid)
+      %{state | sync_throttled: MapSet.put(state.sync_throttled, peer_pid)}
+    else
+      state
+    end
+  end
+
+  defp maybe_unthrottle_peer(state, peer_pid) do
+    count = Map.get(state.pending_counts, peer_pid, 0)
+
+    if count <= @pending_low_water and MapSet.member?(state.sync_throttled, peer_pid) do
+      if Map.has_key?(state.peers, peer_pid) and Process.alive?(peer_pid) do
+        Peer.resume_sync(peer_pid)
+      end
+
+      %{state | sync_throttled: MapSet.delete(state.sync_throttled, peer_pid)}
+    else
+      state
+    end
   end
 
   defp bump_peer_backoff(state, peer_pid) do

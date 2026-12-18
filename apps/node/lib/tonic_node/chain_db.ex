@@ -1989,66 +1989,71 @@ defmodule TonicNode.ChainDB do
         if decoded_wrap.era_tag in [0, 1] do
           apply_byron_block(raw_wrapped, decoded_wrap, validate_hdr?, opts, state)
         else
-          with {:ok, prepared_state} <- maybe_byron_handoff(decoded_wrap.slot, state),
-               {:ok, consensus_hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
-               {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped) do
-            vol_meta = %{
-              slot: decoded_wrap.slot,
-              block_no: decoded_wrap.block_no,
-              hash: hash,
-              prev_hash: decoded_wrap.prev_hash || <<0::256>>,
-              bytes: raw_wrapped
-            }
+          vol_meta = %{
+            slot: decoded_wrap.slot,
+            block_no: decoded_wrap.block_no,
+            hash: hash,
+            prev_hash: decoded_wrap.prev_hash || <<0::256>>,
+            bytes: raw_wrapped
+          }
 
-            expected_prev = if prepared_state.tip == :origin, do: nil, else: prepared_state.tip.hash
+          expected_prev = if state.tip == :origin, do: nil, else: state.tip.hash
 
-            cond do
-              decoded_wrap.prev_hash == expected_prev ->
-                forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
+          cond do
+            decoded_wrap.prev_hash == expected_prev ->
+              forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
 
-                with {:ok, :adopted, next_state} <-
-                       apply_forward_block(
-                         decoded_wrap,
-                         consensus_hdr,
-                         body_parts,
-                         bbody_decoded,
-                         forward_opts,
-                         prepared_state
-                       ),
-                     {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
-                  {:ok, :adopted, final_state}
+              with {:ok, consensus_hdr, body_parts} <-
+                     Consensus.decode_block_header(raw_wrapped),
+                   {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
+                   {:ok, prepared_state} <- maybe_byron_handoff(decoded_wrap.slot, state),
+                   {:ok, :adopted, next_state} <-
+                     apply_forward_block(
+                       decoded_wrap,
+                       consensus_hdr,
+                       body_parts,
+                       bbody_decoded,
+                       forward_opts,
+                       prepared_state
+                     ),
+                   {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+                {:ok, :adopted, final_state}
+              end
+
+            state.byron_state != nil ->
+              with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+                   {:ok, vol2, _info} <-
+                     Volatile.put_block(state.vol, vol_meta)
+                     |> check_storage_write(:volatile_put_block, state.vol.dir) do
+                {:ok, :stored_non_extending, %{state | vol: vol2}}
+              end
+
+            true ->
+              with {:ok, consensus_hdr, body_parts} <-
+                     Consensus.decode_block_header(raw_wrapped),
+                   {:ok, _bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
+                   :ok <- check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
+                   :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
+                   :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+                   :ok <-
+                     prevalidate_non_extending_header(
+                       validate_hdr?,
+                       consensus_hdr,
+                       decoded_wrap,
+                       opts,
+                       state
+                     ),
+                   {:ok, vol2, _info} <-
+                     Volatile.put_block(state.vol, vol_meta)
+                     |> check_storage_write(:volatile_put_block, state.vol.dir) do
+                state_with_vol = %{state | vol: vol2}
+
+                if in_volatile_or_history?(state_with_vol, decoded_wrap.prev_hash) do
+                  try_ranked_fork_leaves(hash, opts, state_with_vol)
+                else
+                  {:ok, :stored_non_extending, state_with_vol}
                 end
-
-              true ->
-                with :ok <-
-                       check_forward_slot_bound(
-                         validate_hdr?,
-                         prepared_state.clock,
-                         decoded_wrap.slot,
-                         opts
-                       ),
-                     :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
-                     :ok <- check_volatile_capacity(prepared_state, decoded_wrap.prev_hash),
-                     :ok <-
-                       prevalidate_non_extending_header(
-                         validate_hdr?,
-                         consensus_hdr,
-                         decoded_wrap,
-                         opts,
-                         prepared_state
-                       ),
-                     {:ok, vol2, _info} <-
-                       Volatile.put_block(prepared_state.vol, vol_meta)
-                       |> check_storage_write(:volatile_put_block, prepared_state.vol.dir) do
-                  state_with_vol = %{prepared_state | vol: vol2}
-
-                  if in_volatile_or_history?(state_with_vol, decoded_wrap.prev_hash) do
-                    try_ranked_fork_leaves(hash, opts, state_with_vol)
-                  else
-                    {:ok, :stored_non_extending, state_with_vol}
-                  end
-                end
-            end
+              end
           end
         end
       end
@@ -2062,7 +2067,7 @@ defmodule TonicNode.ChainDB do
     {:error, :unexpected_byron_block}
   end
 
-  defp apply_byron_block(raw_wrapped, decoded_wrap, validate_hdr?, opts, state) do
+  defp apply_byron_block(raw_wrapped, decoded_wrap, _validate_hdr?, opts, state) do
     expected_prev =
       if state.tip == :origin, do: state.byron_pbft.last_hash, else: state.tip.hash
 
@@ -2077,18 +2082,42 @@ defmodule TonicNode.ChainDB do
     }
 
     if decoded_wrap.prev_hash == expected_prev do
-      with {:ok, byron_blk} <-
-             Codec.Byron.decode_wrapped_block(raw_wrapped,
-               epoch_slots: state.byron_state.epoch_slots
-             ),
-           {:ok, next_pbft} <-
-             (if validate_hdr? do
-                ByronPbft.validate_block(byron_blk, state.byron_pbft)
-              else
-                {:ok, state.byron_pbft}
-              end),
-           {:ok, next_bs} <- ByronRules.apply_block(byron_blk, state.byron_state),
-           {:ok, vol2} <- maybe_put_volatile(state.vol, vol_meta) do
+      forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
+
+      with {:ok, :adopted, next_state} <-
+             apply_byron_forward(raw_wrapped, decoded_wrap, forward_opts, state),
+           {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+        {:ok, :adopted, final_state}
+      end
+    else
+      with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+           {:ok, vol2, _info} <-
+             Volatile.put_block(state.vol, vol_meta)
+             |> check_storage_write(:volatile_put_block, state.vol.dir) do
+        {:ok, :stored_non_extending, %{state | vol: vol2}}
+      end
+    end
+  end
+
+  defp apply_byron_forward(_raw_wrapped, _decoded_wrap, _opts, %{byron_state: nil}) do
+    {:error, :unexpected_byron_block}
+  end
+
+  defp apply_byron_forward(raw_wrapped, decoded_wrap, opts, state) do
+    validate_hdr? = Keyword.get(opts, :validate_header, state.config.validate_headers)
+
+    with {:ok, byron_blk} <-
+           Codec.Byron.decode_wrapped_block(raw_wrapped,
+             epoch_slots: state.byron_state.epoch_slots
+           ),
+         {:ok, next_pbft} <-
+           (if validate_hdr? do
+              ByronPbft.validate_block(byron_blk, state.byron_pbft)
+            else
+              {:ok, state.byron_pbft}
+            end),
+         {:ok, next_bs} <- ByronRules.apply_block(byron_blk, state.byron_state),
+         {:ok, vol2} <- maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta)) do
         new_tip = %{
           slot: decoded_wrap.slot,
           block_no: decoded_wrap.block_no,
@@ -2193,14 +2222,6 @@ defmodule TonicNode.ChainDB do
           if promote_mode == :async, do: send(self(), :promote_immutable)
           {:ok, :adopted, next_state}
         end
-      end
-    else
-      with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
-           {:ok, vol2, _info} <-
-             Volatile.put_block(state.vol, vol_meta)
-             |> check_storage_write(:volatile_put_block, state.vol.dir) do
-        {:ok, :stored_non_extending, %{state | vol: vol2}}
-      end
     end
   end
 
@@ -2554,14 +2575,24 @@ defmodule TonicNode.ChainDB do
   defp apply_path_forward(path, opts, state) do
     path
     |> Enum.reduce_while({:ok, :unchanged, state}, fn info, {:ok, status, cur_state} ->
-      with {:ok, raw_wrapped, _} <- Volatile.get_block(cur_state.vol, info.hash),
-           {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
-           {:ok, hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
-           {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
-           {:ok, :adopted, next_state} <-
-             apply_forward_block(dw, hdr, body_parts, bbody, opts, cur_state) do
-        {:cont, {:ok, :adopted, next_state}}
-      else
+      res =
+        with {:ok, raw_wrapped, _} <- Volatile.get_block(cur_state.vol, info.hash),
+             {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped) do
+          if dw.era_tag in [0, 1] do
+            apply_byron_forward(raw_wrapped, dw, opts, cur_state)
+          else
+            with {:ok, hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
+                 {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
+                 {:ok, prepared_state} <- maybe_byron_handoff(dw.slot, cur_state) do
+              apply_forward_block(dw, hdr, body_parts, bbody, opts, prepared_state)
+            end
+          end
+        end
+
+      case res do
+        {:ok, :adopted, next_state} ->
+          {:cont, {:ok, :adopted, next_state}}
+
         {:error, {:storage_write_failed, _op, _reason} = err} ->
           {:halt, {:error, err}}
 

@@ -141,4 +141,63 @@ defmodule TonicNode.GenesisBootstrapTest do
       :ok = GenServer.stop(db3, :normal)
     end
   end
+
+  test "non-extending post-Byron block during Byron sync preserves byron_state until handoff" do
+    cfg_path = Path.join(@bundle_dir, "preprod/config.json")
+
+    if File.exists?(cfg_path) and File.exists?(Path.join(@preprod_imm_dir, "00004.chunk")) do
+      data_dir = tmp_dir("tonic_preprod_out_of_order")
+
+      on_exit(fn ->
+        File.rm_rf(data_dir)
+      end)
+
+      {:ok, cfg} =
+        Config.load(
+          network: :preprod,
+          config_path: cfg_path,
+          data_dir: data_dir,
+          validate_headers: true
+        )
+
+      {:ok, db} = ChainDB.start_link(config: cfg, checkpoint_interval: 16)
+
+      byron_blocks = Enum.flat_map(0..3, &read_chunk_blocks(@preprod_imm_dir, &1))
+      shelley_blocks = read_chunk_blocks(@preprod_imm_dir, 4)
+
+      {first_byron, remaining_byron} = Enum.split(byron_blocks, 31)
+      {first_shelley, next_shelley} = hd(shelley_blocks)
+
+      for {raw, expected_hash} <- first_byron do
+        assert {:ok, :adopted, tip} = ChainDB.add_block(db, raw, sync: false)
+        assert tip.hash == expected_hash
+      end
+
+      assert {:ok, :stored_non_extending, tip_before} =
+               ChainDB.add_block(db, first_shelley, sync: false)
+
+      assert tip_before.block_no == 30
+      assert ChainDB.ledger_state(db).era == :byron
+      assert :sys.get_state(db).byron_state != nil
+
+      for {raw, expected_hash} <- remaining_byron do
+        assert {:ok, :adopted, tip} = ChainDB.add_block(db, raw, sync: false)
+        assert tip.hash == expected_hash or tip.hash == next_shelley
+      end
+
+      if ChainDB.ledger_state(db).era == :byron do
+        assert {:ok, :adopted, _tip} =
+                 ChainDB.add_block(db, elem(Enum.at(shelley_blocks, 1), 0), sync: false)
+      else
+        assert {:ok, %{point: {86_400, tip_hash}}} = ChainDB.tip(db)
+        assert tip_hash == next_shelley
+      end
+
+      assert ChainDB.ledger_state(db).era == :shelley
+      assert ChainDB.ledger_state(db).epoch == 4
+      assert :sys.get_state(db).byron_state == nil
+
+      :ok = GenServer.stop(db, :normal)
+    end
+  end
 end

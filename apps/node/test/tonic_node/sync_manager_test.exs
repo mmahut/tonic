@@ -1155,6 +1155,93 @@ defmodule TonicNode.SyncManagerTest do
     GenServer.stop(db)
   end
 
+  test "ChainSync backpressure pauses and resumes peer without sync_reset", %{tmp: tmp} do
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TonicNode.TestChainHelper.base_ledger_state()
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        batch_size: 128,
+        watchdog_interval_ms: 60_000,
+        stall_threshold_ms: 60_000
+      )
+
+    test_pid = self()
+
+    fake_peer =
+      spawn(fn ->
+        loop = fn f ->
+          receive do
+            {:stop} ->
+              :ok
+
+            other ->
+              send(test_pid, {:peer_msg, other})
+              f.(f)
+          end
+        end
+
+        loop.(loop)
+      end)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{fake_peer => %{host: "127.0.0.1", port: 39_997}},
+          fetch_inflight: MapSet.new([fake_peer])
+      }
+    end)
+
+    for i <- 1..256 do
+      send(
+        mgr,
+        {:network_peer, fake_peer,
+         {:roll_forward, %{slot: i, hash: <<i::256>>, block_no: i}, %{block_no: 1000}}}
+      )
+    end
+
+    _ = :sys.get_state(mgr)
+
+    assert_receive {:peer_msg, {:"$gen_cast", :pause_sync}}, 500
+    refute_receive {:peer_msg, {:"$gen_cast", :reset_sync}}, 50
+
+    st_throttled = :sys.get_state(mgr)
+    assert MapSet.member?(st_throttled.sync_throttled, fake_peer)
+    refute MapSet.member?(st_throttled.peer_paused, fake_peer)
+    assert Map.get(st_throttled.pending_counts, fake_peer) == 256
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | fetch_inflight: MapSet.delete(s.fetch_inflight, fake_peer),
+          peers: %{fake_peer => %{host: "127.0.0.1", port: 39_997}}
+      }
+    end)
+
+    send(mgr, {:batch_applied, fake_peer, {:ok, true, true, false}})
+    _ = :sys.get_state(mgr)
+
+    assert_receive {:peer_msg, {:"$gen_cast", :resume_sync}}, 500
+    st_resumed = :sys.get_state(mgr)
+    refute MapSet.member?(st_resumed.sync_throttled, fake_peer)
+    assert Map.get(st_resumed.pending_counts, fake_peer) == 128
+
+    send(fake_peer, {:stop})
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
   defp wait_until(timeout_ms, fun) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(deadline, fun)

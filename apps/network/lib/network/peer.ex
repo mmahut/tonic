@@ -31,6 +31,14 @@ defmodule Network.Peer do
     GenServer.cast(peer, :reset_sync)
   end
 
+  def pause_sync(peer) do
+    GenServer.cast(peer, :pause_sync)
+  end
+
+  def resume_sync(peer) do
+    GenServer.cast(peer, :resume_sync)
+  end
+
   def share_request(peer, amount, timeout \\ 65_000)
       when is_integer(amount) and amount >= 0 and amount <= 255 do
     case GenServer.call(peer, :peer_sharing_pid) do
@@ -77,6 +85,7 @@ defmodule Network.Peer do
       recent_points: [],
       point_heights: %{},
       in_flight: 0,
+      sync_paused: false,
       headers_seen: 0,
       rollbacks_seen: 0,
       blocks_fetched: 0,
@@ -154,6 +163,14 @@ defmodule Network.Peer do
   @impl true
   def handle_cast(:reset_sync, state) do
     {:noreply, trigger_disconnect(%{state | backoff_ms: 100}, :sync_reset)}
+  end
+
+  def handle_cast(:pause_sync, state) do
+    {:noreply, %{state | sync_paused: true}}
+  end
+
+  def handle_cast(:resume_sync, state) do
+    {:noreply, maybe_drive_pipeline(%{state | sync_paused: false})}
   end
 
   @impl true
@@ -242,6 +259,7 @@ defmodule Network.Peer do
         connected_at_ms: System.monotonic_time(:millisecond),
         last_error: nil,
         in_flight: 0,
+        sync_paused: false,
         had_connected: true,
         status: conn_info.status
     }
@@ -494,6 +512,7 @@ defmodule Network.Peer do
   end
 
   defp maybe_drive_pipeline(%{chain_sync: nil} = state), do: state
+  defp maybe_drive_pipeline(%{sync_paused: true} = state), do: state
 
   defp maybe_drive_pipeline(state) do
     tip_bno =
@@ -666,6 +685,7 @@ defmodule Network.Peer do
         peer_sharing: nil,
         peer_sharing_enabled: false,
         in_flight: 0,
+        sync_paused: false,
         fetch_queue: :queue.new(),
         fetch_queue_len: 0,
         fetch_job_ref: nil,
