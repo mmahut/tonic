@@ -343,4 +343,27 @@ defmodule Ledger.MultiEraPreprodTest do
     assert {:ok, ^expected_conway} =
              Ledger.ScriptIntegrity.compute(<<0xA0>>, datums, [], %Ledger.PParams{protocol_version: {7, 0}})
   end
+
+  test "ScriptIntegrity ignores empty CBOR datum collections like cardano-ledger" do
+    redeemers = Base.decode16!("81840100d87980821a000e98121a0fd0e896", case: :lower)
+    pp = %Ledger.PParams{protocol_version: {7, 0}, cost_models: %{v2: List.duplicate(0, 175)}}
+
+    assert {:ok, nil_datums_hash} = Ledger.ScriptIntegrity.compute(redeemers, nil, [:v2], pp)
+
+    for empty_datums <- [
+          <<0x80>>,
+          <<0x9F, 0xFF>>,
+          <<0xD9, 0x01, 0x02, 0x80>>,
+          <<0xD9, 0x01, 0x02, 0x9F, 0xFF>>
+        ] do
+      assert {:ok, ^nil_datums_hash} =
+               Ledger.ScriptIntegrity.compute(redeemers, empty_datums, [:v2], pp)
+
+      assert {:ok, nil} =
+               Ledger.ScriptIntegrity.compute(<<0x80>>, empty_datums, [], pp)
+
+      assert {:ok, nil} =
+               Ledger.ScriptIntegrity.compute(<<0x9F, 0xFF>>, empty_datums, [], pp)
+    end
+  end
 end
