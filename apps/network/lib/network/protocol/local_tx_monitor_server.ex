@@ -3,6 +3,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
 
   alias Cbor.Annotated
   alias Network.Mux
+  alias Network.Protocol.HandshakeN2C
 
   @protocol_id 9
   @max_msg_size 1_048_576
@@ -131,6 +132,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
           mux: mux,
           provider_mod: provider_mod,
           provider_arg: provider_arg,
+          n2c_version: resolve_n2c_version(opts, mux),
           snap: nil,
           cursor: [],
           snap_sig: nil,
@@ -236,22 +238,26 @@ defmodule Network.Protocol.LocalTxMonitorServer do
             end
 
           {:get_measures, {:st_busy, :get_measures}} ->
-            measures = %{
-              tx_count: length(data.snap.entries),
-              measures: %{
-                "transaction_bytes" => {data.snap.used.bytes, data.snap.capacity.bytes},
-                "ex_units_memory" =>
-                  {data.snap.used.ex_units_mem, data.snap.capacity.ex_units_mem},
-                "ex_units_steps" =>
-                  {data.snap.used.ex_units_steps, data.snap.capacity.ex_units_steps},
-                "reference_scripts_bytes" =>
-                  {data.snap.used.ref_scripts_bytes, data.snap.capacity.ref_scripts_bytes}
+            if is_integer(data.n2c_version) and data.n2c_version < 20 do
+              {:error, {:unsupported_in_version, :get_measures, data.n2c_version}}
+            else
+              measures = %{
+                tx_count: length(data.snap.entries),
+                measures: %{
+                  "transaction_bytes" => {data.snap.used.bytes, data.snap.capacity.bytes},
+                  "ex_units_memory" =>
+                    {data.snap.used.ex_units_mem, data.snap.capacity.ex_units_mem},
+                  "ex_units_steps" =>
+                    {data.snap.used.ex_units_steps, data.snap.capacity.ex_units_steps},
+                  "reference_scripts_bytes" =>
+                    {data.snap.used.ref_scripts_bytes, data.snap.capacity.ref_scripts_bytes}
+                }
               }
-            }
 
-            with {:ok, :st_acquired} <- transition({:st_busy, :get_measures}, {:send, :reply}),
-                 :ok <- safe_send(data.mux, encode_reply_get_measures(measures)) do
-              {:ok, data}
+              with {:ok, :st_acquired} <- transition({:st_busy, :get_measures}, {:send, :reply}),
+                   :ok <- safe_send(data.mux, encode_reply_get_measures(measures)) do
+                {:ok, data}
+              end
             end
         end
       end
@@ -345,5 +351,22 @@ defmodule Network.Protocol.LocalTxMonitorServer do
     Mux.send_payload(mux, @protocol_id, :responder, payload)
   catch
     :exit, reason -> {:error, {:mux_exit, reason}}
+  end
+
+  defp resolve_n2c_version(opts, mux) do
+    case Keyword.get(opts, :n2c_version) do
+      v when is_integer(v) ->
+        HandshakeN2C.decode_version(v)
+
+      _ ->
+        try do
+          case Mux.negotiated(mux) do
+            {:ok, %{version: v}} when is_integer(v) -> HandshakeN2C.decode_version(v)
+            _ -> nil
+          end
+        catch
+          :exit, _ -> nil
+        end
+    end
   end
 end

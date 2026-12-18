@@ -1962,4 +1962,65 @@ defmodule TonicNode.ChainDBTest do
     assert history_hashes == [b4.hash, b3.hash, b2.hash]
     GenServer.stop(db2)
   end
+
+  test "ChainDB answers Conway GetPoolState, GetDRepStakeDistr, and GetSPOStakeDistr queries" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_cdb_conway_q_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    pool1 = :binary.copy(<<0x11>>, 28)
+    pool2 = :binary.copy(<<0x22>>, 28)
+    vrf1 = :binary.copy(<<0xA1>>, 32)
+    vrf2 = :binary.copy(<<0xA2>>, 32)
+    cred1 = {0, :binary.copy(<<0xB1>>, 28)}
+    cred2 = {0, :binary.copy(<<0xB2>>, 28)}
+    drep1 = {0, :binary.copy(<<0xC1>>, 28)}
+
+    ls = %{
+      TestChainHelper.base_ledger_state()
+      | pools: %{
+          pool1 => %{vrf: vrf1, pledge: 100, cost: 340, margin: {1, 20}, owners: [cred1]},
+          pool2 => %{vrf: vrf2, pledge: 200, cost: 340, margin: {0, 1}, owners: [cred2]}
+        },
+        future_pools: %{
+          pool2 => %{vrf: vrf2, pledge: 500, cost: 340, margin: {0, 1}, owners: [cred2]}
+        },
+        retiring: %{pool1 => 10},
+        stake_distr: %{cred1 => 1_000_000, cred2 => 2_500_000},
+        accounts: %{
+          cred1 => %{deposit: 2_000_000, rewards: 500_000, pool: pool1, drep: drep1},
+          cred2 => %{deposit: 2_000_000, rewards: 0, pool: pool2, drep: :always_abstain}
+        }
+    }
+
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+    {:ok, db} = ChainDB.start_link(config: cfg, initial_ledger_state: ls)
+    {:ok, acq} = ChainDB.acquire_state(db, :volatile_tip)
+
+    assert {:ok, %{pools: p_all, future_pools: fp_all, retiring: ret_all}} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_pool_state, nil}})
+
+    assert map_size(p_all) == 2
+    assert map_size(fp_all) == 1
+    assert ret_all == %{pool1 => 10}
+
+    assert {:ok, %{pools: p_sub, future_pools: %{}, retiring: %{^pool1 => 10}}} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_pool_state, [pool1]}})
+
+    assert Map.keys(p_sub) == [pool1]
+
+    assert {:ok, %{^drep1 => 1_500_000, :always_abstain => 2_500_000}} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_drep_stake_distr, []}})
+
+    assert {:ok, %{^drep1 => 1_500_000}} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_drep_stake_distr, [drep1]}})
+
+    assert {:ok, %{^pool1 => 1_500_000, ^pool2 => 2_500_000}} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_spo_stake_distr, []}})
+
+    assert {:ok, %{^pool2 => 2_500_000}} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_spo_stake_distr, [pool2]}})
+
+    :ok = ChainDB.release_state(db, acq)
+    GenServer.stop(db)
+  end
 end

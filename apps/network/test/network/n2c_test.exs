@@ -419,7 +419,7 @@ defmodule Network.N2CTest do
     end
   end
 
-  test "HandshakeN2C negotiates v16..v23, rejects wrong magic, and handles query" do
+  test "HandshakeN2C negotiates v16..v24, rejects wrong magic, and handles query" do
     sock_path = "/tmp/tonic-hs-n2c-#{System.unique_integer([:positive])}.sock"
     on_exit(fn -> File.rm(sock_path) end)
 
@@ -450,13 +450,13 @@ defmodule Network.N2CTest do
 
     {:ok, s1} = unix_connect(sock_path)
     assert {:ok, hs} = HandshakeN2C.execute(s1, network_magic: 1)
-    assert hs.version_number == 23
+    assert hs.version_number == 24
     :gen_tcp.close(s1)
 
     {:ok, s2} = unix_connect(sock_path)
     assert {:query_reply, table} = HandshakeN2C.execute(s2, network_magic: 1, query: true)
     assert Map.has_key?(table, 32_784)
-    assert Map.has_key?(table, 32_791)
+    assert Map.has_key?(table, 32_792)
     :gen_tcp.close(s2)
 
     {:ok, s3} = unix_connect(sock_path)
@@ -1262,5 +1262,186 @@ defmodule Network.N2CTest do
 
     :gen_tcp.close(sock)
     GenServer.stop(server)
+  end
+
+  test "HandshakeN2C closes silently on malformed propose, LocalTxMonitor gates GetMeasures by version, LocalStateQuery handles PoolState/DRepStakeDistr/SPOStakeDistr/FuturePParams, and LocalTxSubmission maps structured Conway failures" do
+    alias Network.Protocol.LocalStateQuery
+
+    sock_path = "/tmp/tonic-n2c-4c-#{System.unique_integer([:positive])}.sock"
+    on_exit(fn -> File.rm(sock_path) end)
+
+    blk = make_dummy_block(1, 10)
+    tip = %{point: {blk.slot, blk.hash}, block_no: blk.block_no}
+
+    state_cfg = %{
+      system_start_ms: 1_654_041_600_000,
+      tip: tip,
+      epoch: 42,
+      eras: preprod_eras(),
+      pparams: default_pparams(),
+      genesis: default_genesis(),
+      utxos: %{},
+      known_point: {blk.slot, blk.hash}
+    }
+
+    {:ok, mp} = MockN2CMempoolProvider.start_link()
+
+    {:ok, server} =
+      Network.N2C.Server.start_link(
+        socket_path: sock_path,
+        network_magic: 1,
+        chain_provider: {MockN2CChainProvider, %{tip: tip, block: blk}},
+        state_provider: {MockN2CStateProvider, state_cfg},
+        mempool_provider: {MockN2CMempoolProvider, mp}
+      )
+
+    {:ok, bad_sock} = unix_connect(sock_path)
+    :ok = send_msg(bad_sock, 0, Cbor.encode({:uint, 99}))
+    assert {:error, :closed} = :gen_tcp.recv(bad_sock, 0, 2_000)
+    :gen_tcp.close(bad_sock)
+
+    {:ok, v19_sock} = unix_connect(sock_path)
+    assert {:ok, hs19} = HandshakeN2C.execute(v19_sock, network_magic: 1, versions: [19])
+    assert hs19.version_number == 19
+    :ok = send_msg(v19_sock, 9, Cbor.encode({:array, [{:uint, 1}]}))
+    {:ok, %{term: {:array, [%{term: {:uint, 2}}, _]}}, _} = recv_msg(v19_sock, 9)
+    :ok = send_msg(v19_sock, 9, Cbor.encode({:array, [{:uint, 11}]}))
+    assert {:error, :closed} = :gen_tcp.recv(v19_sock, 0, 2_000)
+    :gen_tcp.close(v19_sock)
+
+    {:ok, v20_sock} = unix_connect(sock_path)
+    assert {:ok, hs20} = HandshakeN2C.execute(v20_sock, network_magic: 1, versions: [20])
+    assert hs20.version_number == 20
+    :ok = send_msg(v20_sock, 9, Cbor.encode({:array, [{:uint, 1}]}))
+    {:ok, %{term: {:array, [%{term: {:uint, 2}}, _]}}, _} = recv_msg(v20_sock, 9)
+    :ok = send_msg(v20_sock, 9, Cbor.encode({:array, [{:uint, 11}]}))
+    {:ok, %{term: {:array, [%{term: {:uint, 12}}, _, _]}}, _} = recv_msg(v20_sock, 9)
+    :gen_tcp.close(v20_sock)
+
+    GenServer.stop(server)
+
+    pool_a = :binary.copy(<<0x11>>, 28)
+    drep_kh = :binary.copy(<<0x22>>, 28)
+
+    {:ok, ps_ann} =
+      Cbor.decode(
+        Cbor.encode(
+          {:array, [{:uint, 19}, {:array, [{:tag, 258, {:array, [{:bytes, pool_a}]}}]}]}
+        )
+      )
+
+    assert {:ok, {:get_pool_state, [^pool_a]}} = LocalStateQuery.decode_shelley_query(ps_ann)
+
+    {:ok, drep_ann} =
+      Cbor.decode(
+        Cbor.encode(
+          {:array,
+           [{:uint, 26}, {:tag, 258, {:array, [{:array, [{:uint, 0}, {:bytes, drep_kh}]}]}}]}
+        )
+      )
+
+    assert {:ok, {:get_drep_stake_distr, [{0, ^drep_kh}]}} =
+             LocalStateQuery.decode_shelley_query(drep_ann)
+
+    {:ok, spo_ann} =
+      Cbor.decode(Cbor.encode({:array, [{:uint, 30}, {:tag, 258, {:array, [{:bytes, pool_a}]}}]}))
+
+    assert {:ok, {:get_spo_stake_distr, [^pool_a]}} =
+             LocalStateQuery.decode_shelley_query(spo_ann)
+
+    base_pp = default_pparams()
+    next_pp = %{base_pp | min_fee_a: 99}
+
+    gov_no_upd = %{
+      proposals_roots: %{},
+      proposals: [],
+      committee_present: false,
+      committee_members: %{},
+      committee_quorum: {1, 1},
+      constitution: %{anchor: nil, guardrails_script: nil},
+      cur_pparams: base_pp,
+      prev_pparams: base_pp,
+      drep_pulser_ratify: nil,
+      dreps: %{},
+      treasury: 0
+    }
+
+    gov_def_upd = %{
+      gov_no_upd
+      | drep_pulser_ratify: %{
+          snapshot: %{proposals: [], drep_distr: %{}, drep_state: %{}, pool_distr: %{}},
+          ratify_state: %{
+            enact_state: %{
+              committee_present: false,
+              committee_members: %{},
+              committee_quorum: {1, 1},
+              constitution: %{anchor: nil, guardrails_script: nil},
+              cur_pparams: next_pp,
+              prev_pparams: base_pp,
+              treasury: 0,
+              withdrawals: %{},
+              roots: %{}
+            },
+            enacted: [],
+            expired: MapSet.new(),
+            delayed: false
+          }
+        }
+    }
+
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 0}]}, _]} =
+             LocalStateQuery.encode_gov_state(gov_no_upd)
+
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 2}, _]}, _]} =
+             LocalStateQuery.encode_gov_state(gov_def_upd)
+
+    assert {:ok, rej_ann} =
+             LocalTxSubmissionServer.encode_reject_conway("BadInputsUTxO") |> Cbor.decode()
+
+    assert {:array,
+            [
+              %{term: {:uint, 2}},
+              %{
+                term:
+                  {:array,
+                   [
+                     %{
+                       term:
+                         {:array,
+                          [
+                            %{term: {:uint, 6}},
+                            %{
+                              term:
+                                {:array,
+                                 [
+                                   %{
+                                     term:
+                                       {:array,
+                                        [
+                                          %{term: {:uint, 0}},
+                                          %{
+                                            term:
+                                              {:array,
+                                               [
+                                                 %{term: {:uint, 0}},
+                                                 %{
+                                                   term:
+                                                     {:array,
+                                                      [
+                                                        %{term: {:uint, 0}},
+                                                        %{term: {:text, "BadInputsUTxO"}}
+                                                      ]}
+                                                 }
+                                               ]}
+                                          }
+                                        ]}
+                                   }
+                                 ]}
+                            }
+                          ]}
+                     }
+                   ]}
+              }
+            ]} = rej_ann.term
   end
 end

@@ -373,6 +373,18 @@ defmodule Network.Protocol.LocalStateQueryServer do
     {:array, Enum.map(props, &LocalStateQuery.encode_gov_action_state/1)}
   end
 
+  defp encode_shelley_result({:get_pool_state, _}, pool_state) do
+    LocalStateQuery.encode_pool_state(pool_state)
+  end
+
+  defp encode_shelley_result({:get_drep_stake_distr, _}, distr) do
+    LocalStateQuery.encode_drep_stake_distr(distr)
+  end
+
+  defp encode_shelley_result({:get_spo_stake_distr, _}, distr) do
+    LocalStateQuery.encode_spo_stake_distr(distr)
+  end
+
   defp encode_shelley_result(_query, raw_term), do: raw_term
 
   defp release_held(%{acquired: nil} = data), do: data

@@ -7,7 +7,7 @@ defmodule Network.Protocol.HandshakeN2C do
   @version_bit 0x8000
   @max_msg_size 5_760
   @default_timeout_ms 10_000
-  @supported_versions Enum.map(16..23, &(&1 ||| 0x8000))
+  @supported_versions Enum.map(16..24, &(&1 ||| 0x8000))
 
   def version_bit, do: @version_bit
   def max_msg_size, do: @max_msg_size
@@ -199,7 +199,6 @@ defmodule Network.Protocol.HandshakeN2C do
       handle_propose_table(socket, raw_table, versions, local_vd, rest_sdus, rest_tcp)
     else
       {:error, reason} ->
-        send_refuse_safely(socket, {:refused, encode_version(16), inspect(reason)})
         {:error, reason}
     end
   end
