@@ -259,11 +259,11 @@ defmodule Network.N2N.Server do
     :exit, _ -> {:reject, :server_down}
   end
 
-  defp handle_accepted_socket(socket, _ip, server_pid, conn_sup_pool, opts) do
+  defp handle_accepted_socket(socket, ip, server_pid, conn_sup_pool, opts) do
     receive do
       {:socket_transferred, token, delay_ms} ->
         if delay_ms > 0, do: Process.sleep(delay_ms)
-        do_handshake_and_start(socket, token, server_pid, conn_sup_pool, opts)
+        do_handshake_and_start(socket, ip, token, server_pid, conn_sup_pool, opts)
     after
       5_000 ->
         :gen_tcp.close(socket)
@@ -271,7 +271,7 @@ defmodule Network.N2N.Server do
     end
   end
 
-  defp do_handshake_and_start(socket, token, server_pid, conn_sup_pool, opts) do
+  defp do_handshake_and_start(socket, ip, token, server_pid, conn_sup_pool, opts) do
     hs_opts = [
       timeout_ms: Keyword.get(opts, :handshake_timeout_ms, 5_000),
       network_magic: Keyword.get(opts, :network_magic, 1),
@@ -290,6 +290,7 @@ defmodule Network.N2N.Server do
           |> Keyword.put(:socket, socket)
           |> Keyword.put(:handshake, hs)
           |> Keyword.put(:duplex, duplex)
+          |> Keyword.put(:remote_ip, ip)
 
         spec = %{
           id: make_ref(),

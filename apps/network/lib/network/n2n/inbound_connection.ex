@@ -8,6 +8,8 @@ defmodule Network.N2N.InboundConnection do
     ChainSyncServer,
     KeepAlive,
     KeepAliveServer,
+    PeerSharing,
+    PeerSharingServer,
     TxSubmission2
   }
 
@@ -22,6 +24,8 @@ defmodule Network.N2N.InboundConnection do
       mux: find_child(children, Mux),
       keep_alive_server: find_child(children, KeepAliveServer),
       keep_alive_client: find_child(children, KeepAlive),
+      peer_sharing_server: find_child(children, PeerSharingServer),
+      peer_sharing_client: find_child(children, PeerSharing),
       chain_sync_server: find_child(children, ChainSyncServer),
       block_fetch_server: find_child(children, BlockFetchServer),
       tx_submission_server: find_child(children, TxSubmission2.Server),
@@ -74,11 +78,33 @@ defmodule Network.N2N.InboundConnection do
       |> Keyword.put(:mux, mux_name)
       |> Keyword.put(:provider, chain_provider)
 
+    handshake_ps =
+      case Keyword.get(opts, :handshake) do
+        %{version_data: %{peer_sharing: ps}} -> ps
+        _ -> 0
+      end
+
+    agreed_peer_sharing = Keyword.get(opts, :peer_sharing, 0) == 1 and handshake_ps == 1
+
+    ps_srv_opts = [
+      mux: mux_name,
+      enabled: agreed_peer_sharing,
+      provider: Keyword.get(opts, :peer_sharing_provider),
+      remote_ip: Keyword.get(opts, :remote_ip),
+      on_peers_shared: Keyword.get(opts, :on_peers_shared)
+    ]
+
     base_children = [
       %{id: Mux, start: {Mux, :start_link, [mux_opts]}, restart: :temporary, significant: true},
       %{
         id: KeepAliveServer,
         start: {KeepAliveServer, :start_link, [ka_opts]},
+        restart: :temporary,
+        significant: true
+      },
+      %{
+        id: PeerSharingServer,
+        start: {PeerSharingServer, :start_link, [ps_srv_opts]},
         restart: :temporary,
         significant: true
       },
@@ -104,10 +130,22 @@ defmodule Network.N2N.InboundConnection do
           interval_ms: Keyword.get(opts, :keep_alive_interval_ms, 10_000)
         ]
 
+        ps_client_opts = [
+          mux: mux_name,
+          enabled: agreed_peer_sharing,
+          busy_timeout_ms: Keyword.get(opts, :peer_sharing_busy_timeout_ms, 60_000)
+        ]
+
         [
           %{
             id: KeepAlive,
             start: {KeepAlive, :start_link, [ka_client_opts]},
+            restart: :temporary,
+            significant: true
+          },
+          %{
+            id: PeerSharing,
+            start: {PeerSharing, :start_link, [ps_client_opts]},
             restart: :temporary,
             significant: true
           }

@@ -3,7 +3,7 @@ defmodule Network.Peer do
 
   alias Network.Mux
   alias Network.Peer.Connection
-  alias Network.Protocol.{BlockFetch, ChainSync, Handshake}
+  alias Network.Protocol.{BlockFetch, ChainSync, Handshake, PeerSharing}
   alias Network.Protocol.ChainSync.Pipeline
 
   @default_reconnect_min_ms 1_000
@@ -28,6 +28,17 @@ defmodule Network.Peer do
 
   def reset_sync(peer) do
     GenServer.cast(peer, :reset_sync)
+  end
+
+  def share_request(peer, amount, timeout \\ 65_000)
+      when is_integer(amount) and amount >= 0 and amount <= 255 do
+    case GenServer.call(peer, :peer_sharing_pid) do
+      {:ok, ps_pid} ->
+        safe_call(fn -> PeerSharing.share_request(ps_pid, amount, timeout) end)
+
+      {:error, _} = err ->
+        err
+    end
   end
 
   @impl true
@@ -55,6 +66,8 @@ defmodule Network.Peer do
       chain_sync: nil,
       block_fetch: nil,
       keep_alive: nil,
+      peer_sharing: nil,
+      peer_sharing_enabled: false,
       negotiated_version: nil,
       server_tip: nil,
       current_point: :origin,
@@ -87,6 +100,7 @@ defmodule Network.Peer do
       port: state.port,
       status: state.status,
       negotiated_version: state.negotiated_version,
+      peer_sharing_enabled: state.peer_sharing_enabled,
       tip: state.server_tip,
       current_point: state.current_point,
       current_block_no: state.current_block_no,
@@ -99,6 +113,18 @@ defmodule Network.Peer do
     }
 
     {:reply, reply, state}
+  end
+
+  def handle_call(:peer_sharing_pid, _from, %{peer_sharing: nil} = state) do
+    {:reply, {:error, :not_connected}, state}
+  end
+
+  def handle_call(:peer_sharing_pid, _from, %{peer_sharing_enabled: false} = state) do
+    {:reply, {:error, :peer_sharing_disabled}, state}
+  end
+
+  def handle_call(:peer_sharing_pid, _from, %{peer_sharing: ps_pid} = state) do
+    {:reply, {:ok, ps_pid}, state}
   end
 
   def handle_call({:fetch_block, _point, _timeout}, _from, %{block_fetch: nil} = state) do
@@ -199,6 +225,8 @@ defmodule Network.Peer do
         chain_sync: conn_info.pids.chain_sync,
         block_fetch: conn_info.pids.block_fetch,
         keep_alive: conn_info.pids.keep_alive,
+        peer_sharing: conn_info.pids.peer_sharing,
+        peer_sharing_enabled: conn_info.peer_sharing_enabled,
         negotiated_version: conn_info.version,
         server_tip: conn_info.tip,
         current_point: conn_info.found_point,
@@ -212,7 +240,15 @@ defmodule Network.Peer do
         status: conn_info.status
     }
 
-    notify_subscriber(next, {:connected, %{version: conn_info.version, tip: conn_info.tip}})
+    notify_subscriber(
+      next,
+      {:connected,
+       %{
+         version: conn_info.version,
+         tip: conn_info.tip,
+         peer_sharing_enabled: conn_info.peer_sharing_enabled
+       }}
+    )
 
     if was_reconnect do
       notify_subscriber(
@@ -396,7 +432,9 @@ defmodule Network.Peer do
              Map.merge(sync_info, %{
                conn_sup: conn_sup,
                pids: pids,
-               version: hs.version
+               version: hs.version,
+               peer_sharing_enabled:
+                 effective_peer_sharing == 1 and hs.version_data.peer_sharing == 1
              })}
           else
             {:error, reason} ->
@@ -615,6 +653,8 @@ defmodule Network.Peer do
         chain_sync: nil,
         block_fetch: nil,
         keep_alive: nil,
+        peer_sharing: nil,
+        peer_sharing_enabled: false,
         in_flight: 0,
         fetch_queue: :queue.new(),
         fetch_queue_len: 0,
