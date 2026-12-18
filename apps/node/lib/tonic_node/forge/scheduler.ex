@@ -40,6 +40,7 @@ defmodule TonicNode.Forge.Scheduler do
     producer_id = Keyword.get(opts, :producer_id, 0)
     cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
     allow_preview? = Keyword.get(opts, :allow_preview_forging, false) == true
+    allow_musashi? = Keyword.get(opts, :allow_musashi_forging, false) == true
     allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, false) == true
     shadow_forge? = Keyword.get(opts, :shadow_forge, false) == true
     print_schedule? = Keyword.get(opts, :print_leader_schedule, false) == true
@@ -49,6 +50,7 @@ defmodule TonicNode.Forge.Scheduler do
     with :ok <-
            Config.validate_forge_allowed(network, clock.network_magic, network_id, true,
              allow_preview_forging: allow_preview?,
+             allow_musashi_forging: allow_musashi?,
              allow_mainnet_forging: allow_mainnet?,
              shadow_forge: shadow_forge?
            ),
@@ -1250,6 +1252,7 @@ defmodule TonicNode.Forge.Scheduler do
           kes_path: Map.fetch!(forge, :kes_path),
           vrf_path: Map.fetch!(forge, :vrf_path),
           ocert_path: Map.fetch!(forge, :ocert_path),
+          bls_path: Map.get(forge, :bls_path),
           max_kes_evolutions: clock.max_kes_evolutions
         )
     end

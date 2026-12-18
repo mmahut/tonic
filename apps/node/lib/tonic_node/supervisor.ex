@@ -294,6 +294,7 @@ defmodule TonicNode.Supervisor do
             producer_id: config.producer_id,
             cip0203_payload: config.cip0203_payload || false,
             allow_preview_forging: config.allow_preview_forging == true,
+            allow_musashi_forging: config.allow_musashi_forging == true,
             allow_mainnet_forging: config.allow_mainnet_forging == true,
             shadow_forge: config.shadow_forge == true,
             data_dir: config.data_dir
@@ -308,6 +309,7 @@ defmodule TonicNode.Supervisor do
              network_magic: config.network_magic,
              network_id: config.network_id,
              allow_preview_forging: config.allow_preview_forging == true,
+             allow_musashi_forging: config.allow_musashi_forging == true,
              allow_mainnet_forging: config.allow_mainnet_forging == true,
              shadow_forge: config.shadow_forge == true
            ]},

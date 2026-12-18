@@ -52,6 +52,7 @@ defmodule TonicNode.CLI do
             shelley_kes_key: :string,
             shelley_vrf_key: :string,
             shelley_operational_certificate: :string,
+            shelley_bls_key: :string,
             producer_id: :integer,
             cip0203_payload: :boolean,
             allow_preview_forging: :boolean,
@@ -86,6 +87,7 @@ defmodule TonicNode.CLI do
             |> maybe_put(:kes_path, opts[:shelley_kes_key])
             |> maybe_put(:vrf_path, opts[:shelley_vrf_key])
             |> maybe_put(:ocert_path, opts[:shelley_operational_certificate])
+            |> maybe_put(:bls_path, opts[:shelley_bls_key])
             |> maybe_put(:producer_id, opts[:producer_id])
             |> maybe_put(:cip0203_payload, opts[:cip0203_payload])
             |> maybe_put(:allow_preview_forging, opts[:allow_preview_forging])
@@ -141,6 +143,7 @@ defmodule TonicNode.CLI do
             shelley_kes_key: :string,
             shelley_vrf_key: :string,
             shelley_operational_certificate: :string,
+            shelley_bls_key: :string,
             producer_id: :integer,
             cip0203_payload: :boolean,
             allow_preview_forging: :boolean,
@@ -168,6 +171,7 @@ defmodule TonicNode.CLI do
           |> maybe_put(:kes_path, opts[:shelley_kes_key])
           |> maybe_put(:vrf_path, opts[:shelley_vrf_key])
           |> maybe_put(:ocert_path, opts[:shelley_operational_certificate])
+          |> maybe_put(:bls_path, opts[:shelley_bls_key])
           |> maybe_put(:producer_id, opts[:producer_id])
           |> maybe_put(:cip0203_payload, opts[:cip0203_payload])
           |> maybe_put(:allow_preview_forging, opts[:allow_preview_forging])
@@ -189,6 +193,7 @@ defmodule TonicNode.CLI do
                  kes_path: Map.fetch!(config.forge, :kes_path),
                  vrf_path: Map.fetch!(config.forge, :vrf_path),
                  ocert_path: Map.fetch!(config.forge, :ocert_path),
+                 bls_path: Map.get(config.forge, :bls_path),
                  max_kes_evolutions: config.clock.max_kes_evolutions
                ),
              {:ok, db} <- ChainDB.start_link(config: config) do
@@ -308,6 +313,7 @@ defmodule TonicNode.CLI do
       --shelley-kes-key <path>
       --shelley-vrf-key <path>
       --shelley-operational-certificate <path>
+      --shelley-bls-key <path>
       --producer-id <int>
       --cip0203-payload / --no-cip0203-payload
       --allow-mainnet-forging
@@ -331,6 +337,7 @@ defmodule TonicNode.CLI do
       --shelley-kes-key <path>
       --shelley-vrf-key <path>
       --shelley-operational-certificate <path>
+      --shelley-bls-key <path>
       --producer-id <int>
       --allow-mainnet-forging
       --allow-preview-forging

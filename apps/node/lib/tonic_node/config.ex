@@ -387,9 +387,10 @@ defmodule TonicNode.Config do
         kes = Keyword.get(opts, :kes_path)
         vrf = Keyword.get(opts, :vrf_path)
         ocert = Keyword.get(opts, :ocert_path)
+        bls = Keyword.get(opts, :bls_path)
 
-        if is_binary(kes) or is_binary(vrf) or is_binary(ocert) do
-          %{kes_path: kes, vrf_path: vrf, ocert_path: ocert}
+        if is_binary(kes) or is_binary(vrf) or is_binary(ocert) or is_binary(bls) do
+          %{kes_path: kes, vrf_path: vrf, ocert_path: ocert, bls_path: bls}
         else
           nil
         end
