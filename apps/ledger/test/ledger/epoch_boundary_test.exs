@@ -545,4 +545,50 @@ defmodule Ledger.EpochBoundaryTest do
     assert st_conway.ptr_stake_distr == %{}
     assert st_conway.snapshots.mark.stake[cred] == 1_000_000
   end
+
+  test "Alonzo to Babbage transition translates prev_pparams d to 0 and computes zero rupd on empty blocks_cur" do
+    gkey = :binary.copy(<<0xBB>>, 28)
+    empty_snap = %{stake: %{}, delegations: %{}, pools: %{}}
+
+    alonzo_pp = %PParams{
+      protocol_version: {6, 0},
+      d: {1, 1},
+      rho: {3, 1000},
+      tau: {1, 5},
+      a0: {3, 10},
+      n_opt: 500,
+      max_tx_size: 16_384,
+      max_block_header_size: 1_100,
+      max_block_body_size: 65_536
+    }
+
+    st_alonzo = %State{
+      epoch: 1,
+      era: :alonzo,
+      update_quorum: 1,
+      active_slot_coeff: {1, 20},
+      slots_per_epoch: 86_400,
+      max_lovelace_supply: 45_000_000_000_000_000,
+      reserves: 15_000_000_000_000_000,
+      treasury: 0,
+      blocks_cur: %{},
+      blocks_prev: %{},
+      pparams: alonzo_pp,
+      prev_pparams: alonzo_pp,
+      ppup: %{proposals: %{gkey => %{12 => {0, 1}, 14 => {7, 0}}}, future_proposals: %{}},
+      snapshots: %{mark: empty_snap, set: empty_snap, go: empty_snap, fee: 0}
+    }
+
+    st_babbage = EpochBoundary.apply_new_epoch(st_alonzo, 2)
+    assert st_babbage.era == :babbage
+    assert st_babbage.pparams.d == {0, 1}
+    assert st_babbage.pparams.protocol_version == {7, 0}
+    assert st_babbage.prev_pparams.d == {0, 1}
+    assert st_babbage.prev_pparams.protocol_version == {6, 0}
+
+    rupd = EpochBoundary.compute_reward_update(st_babbage)
+    assert rupd.delta_r1 == 0
+    assert rupd.delta_t == 0
+    assert rupd.delta_r == 0
+  end
 end

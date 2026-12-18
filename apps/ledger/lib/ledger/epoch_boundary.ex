@@ -30,7 +30,8 @@ defmodule Ledger.EpochBoundary do
       raise ArgumentError, "expected_blocks must be positive, got #{expected_blocks}"
     end
 
-    {d_num, d_den} = pp.d || {0, 1}
+    {d_num, d_den} =
+      if PParams.major_version(state.pparams) >= 7, do: {0, 1}, else: pp.d || {0, 1}
     high_d? = d_num * 10 >= d_den * 8
     prev_pv_major = PParams.major_version(pp)
     forgo_prefilter? = prev_pv_major >= 7
@@ -294,7 +295,18 @@ defmodule Ledger.EpochBoundary do
         |> maybe_upgrade_babbage(old_maj, new_maj)
         |> maybe_upgrade_conway(old_maj, new_maj, state.conway_genesis)
 
-      base_state = %{state | pparams: upgraded_pp, era: State.era_for_pv_major(new_maj)}
+      upgraded_prev_pp =
+        prev_pp
+        |> maybe_upgrade_alonzo(old_maj, new_maj, state.alonzo_genesis)
+        |> maybe_upgrade_babbage(old_maj, new_maj)
+        |> maybe_upgrade_conway(old_maj, new_maj, state.conway_genesis)
+
+      base_state = %{
+        state
+        | pparams: upgraded_pp,
+          prev_pparams: upgraded_prev_pp,
+          era: State.era_for_pv_major(new_maj)
+      }
 
       if old_maj < 9 and new_maj >= 9 do
         base_state
