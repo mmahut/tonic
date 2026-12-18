@@ -217,4 +217,50 @@ defmodule Network.PeerAndTopologyTest do
     :ok = Network.stop_peer(peer)
     Task.await(server, 5_000)
   end
+
+  test "Topology.parse_detailed preserves valency, advertise, diffusionMode, useLedgerAfterSlot, and peerSnapshotFile" do
+    raw = %{
+      "localRoots" => [
+        %{
+          "accessPoints" => [%{"address" => "127.0.0.1", "port" => 3001}],
+          "advertise" => false,
+          "trustable" => true,
+          "valency" => 1,
+          "diffusionMode" => "InitiatorAndResponderDiffusionMode"
+        }
+      ],
+      "publicRoots" => [
+        %{
+          "accessPoints" => [%{"address" => "backbone.cardano.org", "port" => 3001}],
+          "advertise" => true,
+          "valency" => 2
+        }
+      ],
+      "useLedgerAfterSlot" => 123_456,
+      "peerSnapshotFile" => "peer-snapshot.json"
+    }
+
+    assert {:ok, detailed} = Topology.parse_detailed(raw)
+    assert length(detailed.peers) == 2
+    assert detailed.use_ledger_after_slot == 123_456
+    assert detailed.peer_snapshot_file == "peer-snapshot.json"
+
+    assert [
+             %{
+               advertise: false,
+               trustable: true,
+               valency: 1,
+               diffusion_mode: "InitiatorAndResponderDiffusionMode",
+               access_points: [%{host: "127.0.0.1", port: 3001}]
+             }
+           ] = detailed.local_roots
+
+    assert [
+             %{
+               advertise: true,
+               valency: 2,
+               access_points: [%{host: "backbone.cardano.org", port: 3001}]
+             }
+           ] = detailed.public_roots
+  end
 end

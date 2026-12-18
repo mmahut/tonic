@@ -428,6 +428,59 @@ defmodule Network.TxSubmission2Test do
     assert :ok = NullProvider.unsubscribe(nil, self())
   end
 
+  test "TxSubmission2.Server rejects duplicate tx_ids within ReplyTxIds or across unacked window" do
+    tx1 = make_dummy_raw_tx(88)
+    {:ok, body_ann} = Cbor.decode(tx1)
+    {:array, [body | _]} = body_ann.term
+    tx1_id = Crypto.blake2b_256(body.raw)
+    wire_size = TxSubmission2.tx_wire_size(tx1, 6)
+    {:ok, mp} = MockMempoolProvider.start_link([])
+
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    task1 =
+      Task.async(fn ->
+        {:ok, s} = :gen_tcp.accept(listen, 2_000)
+        {:ok, hs} = Network.Protocol.Handshake.accept(s, network_magic: 1, initiator_only: false)
+        {:ok, m} = Mux.start_link(socket: s, handshake: hs)
+        :ok = :gen_tcp.controlling_process(s, m)
+
+        {:ok, srv} =
+          TxSubmission2.Server.start_link(mux: m, provider: {MockMempoolProvider, mp})
+
+        :ok = Mux.activate(m)
+        {m, srv}
+      end)
+
+    {:ok, c_mux1} =
+      Mux.start_link(host: "127.0.0.1", port: port, network_magic: 1, initiator_only: false)
+
+    :ok = Mux.register(c_mux1, 4, self(), role: :initiator, max_msg_size: 2_500_000)
+    :ok = Mux.activate(c_mux1)
+    {_s_mux1, srv1} = Task.await(task1, 2_000)
+    ref1 = Process.monitor(srv1)
+
+    :ok = Mux.send_payload(c_mux1, 4, TxSubmission2.encode_init())
+    assert_receive {:mux_msg, 4, _req_ids}, 2_000
+
+    :ok =
+      Mux.send_payload(
+        c_mux1,
+        4,
+        TxSubmission2.encode_reply_tx_ids([
+          {6, tx1_id, wire_size},
+          {6, tx1_id, wire_size}
+        ])
+      )
+
+    assert_receive {:DOWN, ^ref1, :process, ^srv1, {:shutdown, :protocol_error_duplicate_tx_id}},
+                   1_000
+
+    Mux.close(c_mux1)
+    :gen_tcp.close(listen)
+  end
+
   defp wait_until(fun, attempts \\ 60) do
     if fun.() do
       :ok

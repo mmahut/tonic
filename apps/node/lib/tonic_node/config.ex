@@ -37,7 +37,8 @@ defmodule TonicNode.Config do
     :allow_preview_forging,
     :allow_mainnet_forging,
     :shadow_forge,
-    :peer_sharing
+    :peer_sharing,
+    :target_dynamic_peers
   ]
 
   @type t :: %__MODULE__{}
@@ -121,6 +122,13 @@ defmodule TonicNode.Config do
             end
           end
 
+        target_dynamic_peers =
+          if peer_sharing do
+            Keyword.get(opts, :target_dynamic_peers, Map.get(cfg_json, "TargetNumberOfActivePeers", 0))
+          else
+            0
+          end
+
         {:ok,
          %__MODULE__{
            network: network,
@@ -150,7 +158,8 @@ defmodule TonicNode.Config do
            allow_preview_forging: allow_preview_forging,
            allow_mainnet_forging: allow_mainnet_forging,
            shadow_forge: shadow_forge,
-           peer_sharing: peer_sharing
+           peer_sharing: peer_sharing,
+           target_dynamic_peers: target_dynamic_peers
          }}
       end
     end

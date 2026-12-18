@@ -184,7 +184,10 @@ defmodule TonicNode.Supervisor do
             :stall_threshold_ms,
             :allow_private_peers,
             :on_peers_shared,
-            :on_peers_discovered
+            :on_peers_discovered,
+            :target_dynamic_peers,
+            :governor_interval_ms,
+            :peer_sharing_refresh_ms
           ])
           |> Keyword.merge(
             name: sync_manager_name,
