@@ -32,7 +32,13 @@ defmodule TonicNode.Metrics do
     :tonic_peer_disconnects_total,
     :tonic_blocks_rejected_total,
     :tonic_mempool_rejected_total,
-    :tonic_txsub_dropped_total
+    :tonic_txsub_dropped_total,
+    :tonic_leios_announcements_total,
+    :tonic_leios_ebs_fetched_total,
+    :tonic_leios_eb_txs_fetched_total,
+    :tonic_leios_votes_received_total,
+    :tonic_leios_certs_verified_total,
+    :tonic_leios_ebs_applied_total
   ]
 
   @latency_buckets [1, 2, 5, 10, 20, 50, 100, 250, 1_000]

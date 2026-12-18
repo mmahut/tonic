@@ -2,11 +2,12 @@ defmodule TonicNode.ChainDB do
   use GenServer
 
   alias Consensus.{ChainSelection, SlotClock}
+  alias Consensus.Leios.{BlsCert, Committee}
   alias Consensus.Praos.State, as: PraosState
   alias Ledger.{EpochBoundary, MemPackTxOut, PParams, State, TxDecoder}
-  alias Ledger.Rules.Bbody
+  alias Ledger.Rules.{Bbody, LeiosEb}
   alias Network.Point
-  alias Storage.{FileLock, Immutable, LedgerStore, Snapshot, Volatile}
+  alias Storage.{FileLock, Immutable, LedgerStore, LeiosStore, Snapshot, Volatile}
   alias TonicNode.{DevnetGenesis, Log, Metrics, SnapshotUtil, StoreAccess}
 
   @extra_ledger_state "node:ledger_state"
@@ -107,6 +108,42 @@ defmodule TonicNode.ChainDB do
   def unsubscribe(db, pid \\ self()), do: GenServer.call(db, {:unsubscribe, pid}, 30_000)
   def sync_mempool(db), do: GenServer.call(db, :sync_mempool, 30_000)
 
+  def put_leios_eb(db, eb_hash, metadata) do
+    GenServer.call(db, {:put_leios_eb, eb_hash, metadata}, 30_000)
+  end
+
+  def put_leios_txs(db, pairs) do
+    GenServer.call(db, {:put_leios_txs, pairs}, 30_000)
+  end
+
+  def put_leios_announcement(db, rb_hash, announcement) do
+    GenServer.call(db, {:put_leios_announcement, rb_hash, announcement}, 30_000)
+  end
+
+  def has_leios_eb?(db, eb_hash) do
+    GenServer.call(db, {:has_leios_eb, eb_hash}, 30_000)
+  catch
+    :exit, _ -> false
+  end
+
+  def has_leios_tx?(db, tx_hash) do
+    GenServer.call(db, {:has_leios_tx, tx_hash}, 30_000)
+  catch
+    :exit, _ -> false
+  end
+
+  def get_leios_eb(db, eb_hash) do
+    GenServer.call(db, {:get_leios_eb, eb_hash}, 30_000)
+  catch
+    :exit, _ -> :not_found
+  end
+
+  def get_leios_announcement(db, rb_hash) do
+    GenServer.call(db, {:get_leios_announcement, rb_hash}, 30_000)
+  catch
+    :exit, _ -> :not_found
+  end
+
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
@@ -117,6 +154,7 @@ defmodule TonicNode.ChainDB do
     imm_dir = Path.join(data_dir, "immutable")
     vol_dir = Path.join(data_dir, "volatile")
     ledger_dir = Path.join(data_dir, "ledger")
+    leios_dir = Path.join(data_dir, "leios")
 
     File.mkdir_p!(data_dir)
     ledger_store_opts = Keyword.get(opts, :ledger_store_opts, [])
@@ -138,7 +176,12 @@ defmodule TonicNode.ChainDB do
                  {:ok, vol} <- Volatile.open(vol_dir),
                  {:ok, store} <- open_ledger_store(ledger_dir, config, ledger_store_opts),
                  {:ok, boot} <-
-                   bootstrap_state(store, imm, vol, config, opts, imm_by_slot, imm_by_hash) do
+                   bootstrap_state(store, imm, vol, config, opts, imm_by_slot, imm_by_hash),
+                 {:ok, leios_store} <-
+                   maybe_open_leios_store(leios_dir, config, boot.ledger_state) do
+              {leios_comm, leios_seats} =
+                build_leios_committee(boot.ledger_state.leios_set_seats, nil, nil)
+
               chain =
                 rebuild_chain_selection(
                   boot.clock,
@@ -187,6 +230,9 @@ defmodule TonicNode.ChainDB do
                 imm_by_hash: imm_by_hash,
                 imm_tip_entry: boot.imm_tip_entry,
                 imm_overlay: nil,
+                leios_store: leios_store,
+                leios_committee: leios_comm,
+                leios_committee_seats: leios_seats,
                 ledger_state: %{boot.ledger_state | utxo: %{}},
                 pool_distrs: prune_pool_distrs(boot.pool_distrs, boot.ledger_state.epoch),
                 volatile_ledgers: vol_ledgers,
@@ -258,6 +304,7 @@ defmodule TonicNode.ChainDB do
       )
     end
 
+    if Map.get(state, :leios_store), do: LeiosStore.close(state.leios_store)
     LedgerStore.close(state.store)
     FileLock.release(Map.get(state, :lock_port))
     :ok
@@ -386,6 +433,62 @@ defmodule TonicNode.ChainDB do
 
   def handle_call({:set_mempool, pid}, _from, state) do
     {:reply, :ok, %{state | mempool: pid}}
+  end
+
+  def handle_call({:put_leios_eb, _eb_hash, _metadata}, _from, %{leios_store: nil} = state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:put_leios_eb, eb_hash, metadata}, _from, state) do
+    {:reply, LeiosStore.put_eb(state.leios_store, eb_hash, metadata), state}
+  end
+
+  def handle_call({:put_leios_txs, _pairs}, _from, %{leios_store: nil} = state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:put_leios_txs, pairs}, _from, state) do
+    {:reply, LeiosStore.put_txs(state.leios_store, pairs), state}
+  end
+
+  def handle_call({:put_leios_announcement, _rb_hash, _ann}, _from, %{leios_store: nil} = state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:put_leios_announcement, rb_hash, ann}, _from, state) do
+    {:reply, LeiosStore.put_announcement(state.leios_store, rb_hash, ann), state}
+  end
+
+  def handle_call({:has_leios_eb, _eb_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, false, state}
+  end
+
+  def handle_call({:has_leios_eb, eb_hash}, _from, state) do
+    {:reply, LeiosStore.has_eb?(state.leios_store, eb_hash), state}
+  end
+
+  def handle_call({:has_leios_tx, _tx_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, false, state}
+  end
+
+  def handle_call({:has_leios_tx, tx_hash}, _from, state) do
+    {:reply, LeiosStore.has_tx?(state.leios_store, tx_hash), state}
+  end
+
+  def handle_call({:get_leios_eb, _eb_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, :not_found, state}
+  end
+
+  def handle_call({:get_leios_eb, eb_hash}, _from, state) do
+    {:reply, LeiosStore.get_eb(state.leios_store, eb_hash), state}
+  end
+
+  def handle_call({:get_leios_announcement, _rb_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, :not_found, state}
+  end
+
+  def handle_call({:get_leios_announcement, rb_hash}, _from, state) do
+    {:reply, LeiosStore.get_announcement(state.leios_store, rb_hash), state}
   end
 
   def handle_call({:get_utxo, tx_in}, _from, state) do
@@ -1527,7 +1630,7 @@ defmodule TonicNode.ChainDB do
         Keyword.has_key?(opts, :initial_tip) or
         Keyword.get(opts, :allow_empty_origin, false) == true
 
-    if config.network in [:mainnet, :preprod, :preview] and not has_initial_opt? do
+    if config.network in [:mainnet, :preprod, :preview, :musashi] and not has_initial_opt? do
       {:error, {:snapshot_required_for_public_network, config.network}}
     else
       do_bootstrap_from_opts_or_origin(store, config, opts)
@@ -1953,6 +2056,20 @@ defmodule TonicNode.ChainDB do
          {st1, pool_distrs1} =
            advance_epochs_and_distrs(state.ledger_state, state.pool_distrs, slot_epoch),
          st2 = maybe_compute_rupd(st1, state.clock, slot, state.config.rupd_offset),
+         {comm, comm_seats} =
+           build_leios_committee(
+             st2.leios_set_seats,
+             state.leios_committee,
+             state.leios_committee_seats
+           ),
+         :ok <-
+           verify_leios_cert(
+             validate_hdr?,
+             bbody_decoded,
+             decoded_wrap.prev_hash,
+             comm,
+             state.config
+           ),
          {:ok, chain2} <-
            validate_and_step_chain(
              state.chain,
@@ -1963,8 +2080,8 @@ defmodule TonicNode.ChainDB do
              validate_hdr?,
              opts
            ),
-         {:ok, clean_ledger, utxo_deletes, utxo_inserts, tip_undo} <-
-           apply_or_reuse_bbody(bbody_decoded, st2, slot, state, opts) do
+         {:ok, clean_ledger, utxo_deletes, utxo_inserts, tip_undo, eb_applied_ids, eb_applied?} <-
+           apply_or_reuse_bbody(bbody_decoded, decoded_wrap, st2, slot, state, opts) do
       new_tip = %{slot: slot, block_no: block_no, hash: hash}
       epoch_changed? = clean_ledger.epoch != state.ledger_state.epoch
 
@@ -2034,6 +2151,17 @@ defmodule TonicNode.ChainDB do
         pruned_vol_ledgers = Map.take(all_vol_ledgers, MapSet.to_list(chain2.history_hashes))
         pruned_pds = prune_pool_distrs(pool_distrs1, clean_ledger.epoch)
 
+        persist_leios_block_effects(
+          state.leios_store,
+          slot,
+          hash,
+          bbody_decoded,
+          eb_applied_ids
+        )
+
+        {next_comm, next_comm_seats} =
+          build_leios_committee(clean_ledger.leios_set_seats, comm, comm_seats)
+
         next_state = %{
           state
           | vol: vol3,
@@ -2044,6 +2172,8 @@ defmodule TonicNode.ChainDB do
             imm_overlay: next_imm_overlay,
             imm_blocks_since_persist: next_imm_since,
             imm_persisted_epoch: next_imm_ep,
+            leios_committee: next_comm,
+            leios_committee_seats: next_comm_seats,
             ledger_state: clean_ledger,
             pool_distrs: pruned_pds,
             volatile_ledgers: pruned_vol_ledgers,
@@ -2053,7 +2183,21 @@ defmodule TonicNode.ChainDB do
         }
 
         Metrics.inc_counter(state.metrics, :tonic_blocks_applied_total, 1)
-        Metrics.inc_counter(state.metrics, :tonic_txs_applied_total, length(bbody_decoded.txs))
+
+        Metrics.inc_counter(
+          state.metrics,
+          :tonic_txs_applied_total,
+          length(bbody_decoded.txs) + length(eb_applied_ids)
+        )
+
+        if validate_hdr? and Map.get(bbody_decoded, :leios_cert) != nil do
+          Metrics.inc_counter(state.metrics, :tonic_leios_certs_verified_total, 1)
+        end
+
+        if eb_applied? do
+          Metrics.inc_counter(state.metrics, :tonic_leios_ebs_applied_total, 1)
+        end
+
         update_tip_metrics(next_state)
         broadcast_chain_update(next_state)
         if Keyword.get(opts, :sync_mempool, true), do: do_sync_mempool(next_state)
@@ -2063,7 +2207,7 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp apply_or_reuse_bbody(bbody_decoded, st2, slot, state, opts) do
+  defp apply_or_reuse_bbody(bbody_decoded, decoded_wrap, st2, slot, state, opts) do
     case Keyword.get(opts, :prevalidated) do
       %{
         header_hash: hdr_hash,
@@ -2079,21 +2223,143 @@ defmodule TonicNode.ChainDB do
         undo = compute_utxo_undo(initial_fetched, final_utxo, hdr_hash)
 
         {:ok, %{next_ledger | utxo: %{}, snapshots: st2.snapshots}, utxo_deletes, utxo_inserts,
-         undo}
+         undo, [], false}
 
       _ ->
-        fetched_utxos = fetch_needed_utxos(state.store, bbody_decoded.txs)
+        with {:ok, eb_txs, eb_present?} <-
+               load_certified_eb_txs(state.leios_store, decoded_wrap.prev_hash, bbody_decoded) do
+          all_txs = eb_txs ++ bbody_decoded.txs
+          fetched_utxos = fetch_needed_utxos(state.store, all_txs)
 
-        ctx =
-          build_block_ctx(slot, state.tip, st2.epoch, state.config.network_id, state.era_history)
+          ctx =
+            build_block_ctx(slot, state.tip, st2.epoch, state.config.network_id, state.era_history)
 
-        with {:ok, next_ledger} <-
-               Bbody.apply_block(bbody_decoded, %{st2 | utxo: fetched_utxos}, ctx) do
-          {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
-          undo = compute_utxo_undo(fetched_utxos, next_ledger.utxo, bbody_decoded.header_hash)
-          {:ok, %{next_ledger | utxo: %{}}, utxo_deletes, utxo_inserts, undo}
+          seen_fn =
+            if state.leios_store != nil do
+              fn tx_id -> LeiosStore.seen_tx?(state.leios_store, tx_id) end
+            else
+              fn _ -> false end
+            end
+
+          with {:ok, st_after_eb, eb_applied_ids} <-
+                 apply_loaded_eb_txs(eb_txs, %{st2 | utxo: fetched_utxos}, ctx, seen_fn),
+               {:ok, next_ledger} <- Bbody.apply_block(bbody_decoded, st_after_eb, ctx) do
+            {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
+            undo = compute_utxo_undo(fetched_utxos, next_ledger.utxo, bbody_decoded.header_hash)
+            {:ok, %{next_ledger | utxo: %{}}, utxo_deletes, utxo_inserts, undo, eb_applied_ids, eb_present?}
+          end
         end
     end
+  end
+
+  defp maybe_open_leios_store(leios_dir, config, ledger_state) do
+    if config.network == :musashi or ledger_state.era == :dijkstra do
+      LeiosStore.open(leios_dir)
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp build_leios_committee(nil, cached_comm, cached_seats), do: {cached_comm, cached_seats}
+  defp build_leios_committee([], cached_comm, cached_seats), do: {cached_comm, cached_seats}
+
+  defp build_leios_committee(seats, cached_comm, cached_seats)
+       when is_list(seats) and seats == cached_seats and cached_comm != nil do
+    {cached_comm, cached_seats}
+  end
+
+  defp build_leios_committee(seats, cached_comm, cached_seats) when is_list(seats) do
+    case Committee.from_seats(seats) do
+      {:ok, comm} -> {comm, seats}
+      {:error, _} -> {cached_comm, cached_seats}
+    end
+  end
+
+  defp build_leios_committee(_, cached_comm, cached_seats), do: {cached_comm, cached_seats}
+
+  defp verify_leios_cert(false, _bbody, _prev_hash, _comm, _config), do: :ok
+  defp verify_leios_cert(true, %{leios_cert: nil}, _prev_hash, _comm, _config), do: :ok
+  defp verify_leios_cert(true, _bbody, _prev_hash, nil, _config), do: :ok
+
+  defp verify_leios_cert(true, %{leios_cert: cert}, prev_hash, %Committee{} = comm, config) do
+    BlsCert.verify(prev_hash, cert, comm, tau: leios_tau(config))
+  end
+
+  defp verify_leios_cert(true, _bbody, _prev_hash, _comm, _config), do: :ok
+
+  defp leios_tau(config) do
+    case get_in(config.leios_params || %{}, [:quorum_stake_threshold]) do
+      {n, d} when is_integer(n) and is_integer(d) and d > 0 -> {n, d}
+      v when is_float(v) and v > 0.0 and v <= 1.0 -> {round(v * 10_000), 10_000}
+      _ -> {3, 4}
+    end
+  end
+
+  defp load_certified_eb_txs(nil, _prev_hash, _bbody), do: {:ok, [], false}
+  defp load_certified_eb_txs(_leios_store, _prev_hash, %{leios_cert: nil}), do: {:ok, [], false}
+
+  defp load_certified_eb_txs(leios_store, prev_hash, %{leios_cert: _cert}) do
+    case LeiosStore.get_announcement(leios_store, prev_hash) do
+      :not_found ->
+        {:ok, [], false}
+
+      {:ok, %{eb_hash: eb_hash}} ->
+        with {:ok, %{refs: refs}} <- fetch_eb_from_store(leios_store, eb_hash),
+             {:ok, raw_txs} <- fetch_eb_raw_txs(leios_store, eb_hash, refs),
+             {:ok, decoded_txs} <- LeiosEb.decode_eb_txs(raw_txs) do
+          {:ok, decoded_txs, true}
+        end
+    end
+  end
+
+  defp load_certified_eb_txs(_leios_store, _prev_hash, _bbody), do: {:ok, [], false}
+
+  defp fetch_eb_from_store(leios_store, eb_hash) do
+    case LeiosStore.get_eb(leios_store, eb_hash) do
+      {:ok, _} = ok -> ok
+      :not_found -> {:error, {:missing_leios_eb, eb_hash}}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp fetch_eb_raw_txs(leios_store, eb_hash, refs) do
+    refs
+    |> Enum.reduce_while({:ok, []}, fn {tx_hash, _sz}, {:ok, acc} ->
+      case LeiosStore.get_tx(leios_store, tx_hash) do
+        {:ok, raw_tx} -> {:cont, {:ok, [raw_tx | acc]}}
+        :not_found -> {:halt, {:error, {:missing_leios_eb_tx, eb_hash, tx_hash}}}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, Enum.reverse(rev)}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp apply_loaded_eb_txs([], state, _ctx, _seen_fn), do: {:ok, state, []}
+
+  defp apply_loaded_eb_txs(eb_txs, state, ctx, seen_fn) do
+    LeiosEb.apply_eb(eb_txs, state, ctx, seen_fn: seen_fn)
+  end
+
+  defp persist_leios_block_effects(nil, _slot, _hash, _bbody, _eb_applied_ids), do: :ok
+
+  defp persist_leios_block_effects(leios_store, slot, hash, bbody, eb_applied_ids) do
+    case get_in(bbody, [:header, :body, :eb_announcement]) do
+      {eb_hash, eb_size} when is_binary(eb_hash) and is_integer(eb_size) ->
+        LeiosStore.put_announcement(leios_store, hash, %{
+          slot: slot,
+          eb_hash: eb_hash,
+          size: eb_size
+        })
+
+      _ ->
+        :ok
+    end
+
+    seen_ids = eb_applied_ids ++ Enum.map(bbody.txs, & &1.tx_id)
+    LeiosStore.mark_seen_txs(leios_store, slot, seen_ids)
   end
 
   defp compute_utxo_undo(initial_utxos, final_utxo, tip_hash) do
@@ -2223,6 +2489,11 @@ defmodule TonicNode.ChainDB do
           vl_praos,
           imm_anchor_praos(state.imm_tip_entry, state.imm, state.snapshot_tip)
         )
+
+      if state.leios_store != nil do
+        rb_slot = if rollback_tip == :origin, do: 0, else: rollback_tip.slot
+        LeiosStore.rollback_seen(state.leios_store, rb_slot)
+      end
 
       rolled_state = %{
         state

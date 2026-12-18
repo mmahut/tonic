@@ -148,10 +148,57 @@ defmodule Ledger.EpochBoundary do
           reward_update: nil
       }
 
-      pulser = compute_drep_pulser(st7, new_epoch, opts)
-      %{st7 | drep_pulser_ratify: pulser}
+      st8 = maybe_rotate_leios_seats(st7)
+      pulser = compute_drep_pulser(st8, new_epoch, opts)
+      %{st8 | drep_pulser_ratify: pulser}
     end
   end
+
+  defp maybe_rotate_leios_seats(%State{era: :dijkstra} = state) do
+    set_snap = Map.get(state.snapshots, :set, %{})
+    stake_map = Map.get(set_snap, :stake, %{})
+    delegs = Map.get(set_snap, :delegations, %{})
+    bls_keys = state.pool_bls_keys || %{}
+
+    pool_stakes =
+      Enum.reduce(delegs, %{}, fn {cred, pool_id}, acc ->
+        stk = Map.get(stake_map, cred, 0)
+        if stk > 0, do: Map.update(acc, pool_id, stk, &(&1 + stk)), else: acc
+      end)
+
+    eligible =
+      Enum.flat_map(pool_stakes, fn {pool_id, stake} ->
+        case Map.get(bls_keys, pool_id) do
+          vkey when is_binary(vkey) -> [{pool_id, stake, vkey}]
+          _ -> []
+        end
+      end)
+
+    total_stake = Enum.reduce(pool_stakes, 0, fn {_pid, stk}, acc -> acc + stk end)
+
+    if eligible == [] or total_stake <= 0 do
+      state
+    else
+      max_seats = get_in(state.pparams.leios || %{}, [:committee_size]) || 900
+
+      sorted =
+        eligible
+        |> Enum.sort(fn {id_a, stk_a, _}, {id_b, stk_b, _} ->
+          if stk_a != stk_b, do: stk_a > stk_b, else: id_a <= id_b
+        end)
+        |> Enum.take(max_seats)
+
+      seats =
+        Enum.map(sorted, fn {_pid, stk, vkey} ->
+          g = Integer.gcd(stk, total_stake)
+          %{bls_vkey: vkey, weight: {div(stk, g), div(total_stake, g)}}
+        end)
+
+      %{state | leios_set_seats: seats}
+    end
+  end
+
+  defp maybe_rotate_leios_seats(%State{} = state), do: state
 
   @spec apply_reward_update_filtered(State.t()) :: State.t()
   def apply_reward_update_filtered(%State{reward_update: nil} = state), do: state

@@ -1,0 +1,150 @@
+defmodule Ledger.LeiosEbTest do
+  use ExUnit.Case, async: true
+
+  alias Ledger.State
+  alias Ledger.Rules.{Certs, LeiosEb, Utxow}
+
+  defp base_state do
+    st =
+      State.new(
+        network_id: 0,
+        slots_per_epoch: 21_600,
+        active_slot_coeff: {1, 20},
+        max_lovelace_supply: 45_000_000_000_000_000
+      )
+
+    %{st | era: :dijkstra, epoch: 50, pparams: %{st.pparams | protocol_version: {12, 0}}}
+  end
+
+  defp make_utxo_out(addr, coin) do
+    {:ok, out} =
+      Ledger.TxDecoder.decode_utxo_output(Cbor.encode({:array, [{:bytes, addr}, {:uint, coin}]}))
+
+    out
+  end
+
+  defp encode_dijkstra_tx(body_entries, signers, valid?) do
+    body_raw = Cbor.encode({:map, body_entries})
+    tx_id = Crypto.blake2b_256(body_raw)
+
+    vkeys =
+      Enum.map(signers, fn {sk, pk} ->
+        sig = :crypto.sign(:eddsa, :none, tx_id, [sk, :ed25519])
+        {:array, [{:bytes, pk}, {:bytes, sig}]}
+      end)
+
+    wits_raw = Cbor.encode({:map, [{{:uint, 0}, {:array, vkeys}}]})
+    raw_tx = Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, {:simple, 22}, valid?]})
+    {:ok, tx} = LeiosEb.decode_eb_tx(raw_tx)
+    tx
+  end
+
+  test "apply_eb skips invalid txs, already-seen txs, and failing txs while applying valid txs" do
+    tx_in1 = {:crypto.strong_rand_bytes(32), 0}
+    tx_in2 = {:crypto.strong_rand_bytes(32), 0}
+    tx_in_bad = {:crypto.strong_rand_bytes(32), 9}
+
+    {pk, sk} = :crypto.generate_key(:eddsa, :ed25519)
+    kh = Crypto.blake2b_224(pk)
+    addr = <<0x60>> <> kh
+
+    out1 = make_utxo_out(addr, 10_000_000)
+    out2 = make_utxo_out(addr, 10_000_000)
+
+    build_tx = fn {h, ix}, fee, amount_out, valid? ->
+      entries = [
+        {{:uint, 0}, {:array, [{:array, [{:bytes, h}, {:uint, ix}]}]}},
+        {{:uint, 1}, {:array, [{:array, [{:bytes, addr}, {:uint, amount_out}]}]}},
+        {{:uint, 2}, {:uint, fee}}
+      ]
+
+      encode_dijkstra_tx(entries, [{sk, pk}], valid?)
+    end
+
+    tx_valid = build_tx.(tx_in1, 200_000, 9_800_000, true)
+    tx_seen = build_tx.(tx_in2, 200_000, 9_800_000, true)
+    tx_invalid_tag = build_tx.(tx_in2, 200_000, 9_800_000, false)
+    tx_missing_input = build_tx.(tx_in_bad, 200_000, 9_800_000, true)
+
+    st = %{
+      base_state()
+      | utxo: %{tx_in1 => out1, tx_in2 => out2},
+        leios_seen_txs: MapSet.new([tx_seen.tx_id])
+    }
+
+    ctx = %{slot: 1_084_400, epoch: 50, network_id: 0, era_history: nil}
+
+    assert {:ok, next_st, applied_ids} =
+             LeiosEb.apply_eb([tx_invalid_tag, tx_seen, tx_missing_input, tx_valid], st, ctx)
+
+    assert applied_ids == [tx_valid.tx_id]
+    assert MapSet.member?(next_st.leios_seen_txs, tx_valid.tx_id)
+    assert not Map.has_key?(next_st.utxo, tx_in1)
+    assert Map.has_key?(next_st.utxo, tx_in2)
+    assert Map.has_key?(next_st.utxo, {tx_valid.tx_id, 0})
+  end
+
+  test "pool_reg_dijkstra updates pool_bls_keys and exempts owners on BLS-only re-registration" do
+    {pool_pk, pool_sk} = :crypto.generate_key(:eddsa, :ed25519)
+    {owner_pk, _owner_sk} = :crypto.generate_key(:eddsa, :ed25519)
+    pool_id = Crypto.blake2b_224(pool_pk)
+    owner_kh = Crypto.blake2b_224(owner_pk)
+    vrf = :crypto.strong_rand_bytes(32)
+    bls_key = :crypto.strong_rand_bytes(192)
+    bls_pop = :crypto.strong_rand_bytes(48)
+    leios_key = {bls_key, bls_pop}
+    reward_acct = <<0xE0>> <> owner_kh
+    tx_in = {:crypto.strong_rand_bytes(32), 0}
+
+    {sp_pk, sp_sk} = :crypto.generate_key(:eddsa, :ed25519)
+    sp_kh = Crypto.blake2b_224(sp_pk)
+    sp_addr = <<0x60>> <> sp_kh
+
+    sp_out = make_utxo_out(sp_addr, 10_000_000)
+
+    pool_params = %{
+      id: pool_id,
+      vrf: vrf,
+      pledge: 1_000_000,
+      cost: 340_000_000,
+      margin: {1, 20},
+      reward_account: reward_acct,
+      reward_cred: {0, owner_kh},
+      owners: [owner_kh],
+      relays: [],
+      metadata: nil,
+      deposit: 500_000_000
+    }
+
+    st = %{
+      base_state()
+      | pools: %{pool_id => pool_params},
+        vrf_key_hashes: %{vrf => 1},
+        utxo: %{tx_in => sp_out}
+    }
+
+    cert =
+      {:pool_reg_dijkstra, pool_id, vrf, leios_key, 1_000_000, 340_000_000, {1, 20}, reward_acct,
+       {true, [owner_kh]}, [], nil}
+
+    assert {:ok, st_after_cert, []} = Certs.apply_certs(st, [cert])
+    assert Map.get(st_after_cert.pool_bls_keys, pool_id) == bls_key
+
+    dijkstra_cert_cbor = Codec.Conway.Certificates.encode_certificate(cert)
+
+    tx =
+      encode_dijkstra_tx(
+        [
+          {{:uint, 0}, {:array, [{:array, [{:bytes, elem(tx_in, 0)}, {:uint, 0}]}]}},
+          {{:uint, 1}, {:array, [{:array, [{:bytes, sp_addr}, {:uint, 9_800_000}]}]}},
+          {{:uint, 2}, {:uint, 200_000}},
+          {{:uint, 4}, {:array, [dijkstra_cert_cbor]}}
+        ],
+        [{sp_sk, sp_pk}, {pool_sk, pool_pk}],
+        true
+      )
+
+    ctx = %{slot: 1_084_400, epoch: 50, network_id: 0, era_history: nil}
+    assert {:ok, _} = Utxow.validate_and_apply(tx, st, ctx, %{initial_state: st})
+  end
+end

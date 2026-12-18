@@ -10,6 +10,8 @@ defmodule Network.Peer.Connection do
     ChainSyncServer,
     KeepAlive,
     KeepAliveServer,
+    LeiosFetch,
+    LeiosNotify,
     TxSubmission2
   }
 
@@ -28,6 +30,8 @@ defmodule Network.Peer.Connection do
       chain_sync_server: find_child(children, ChainSyncServer),
       block_fetch: find_child(children, BlockFetch),
       block_fetch_server: find_child(children, BlockFetchServer),
+      leios_notify: find_child(children, LeiosNotify),
+      leios_fetch: find_child(children, LeiosFetch),
       tx_submission_client: find_child(children, TxSubmission2.Client),
       tx_submission_server: find_child(children, TxSubmission2.Server)
     }
@@ -198,7 +202,41 @@ defmodule Network.Peer.Connection do
         []
       end
 
-    Supervisor.init(children ++ chain_server_children ++ tx_children,
+    handshake_ver =
+      case Keyword.get(opts, :handshake) do
+        %{version: v} when is_integer(v) -> v
+        _ -> 0
+      end
+
+    leios_children =
+      if Keyword.get(opts, :leios, false) == true and handshake_ver >= 17 do
+        ln_opts = [
+          mux: mux_name,
+          subscriber: Keyword.get(opts, :leios_subscriber),
+          auto_request: true
+        ]
+
+        lf_opts = [mux: mux_name]
+
+        [
+          %{
+            id: LeiosNotify,
+            start: {LeiosNotify, :start_link, [ln_opts]},
+            restart: :temporary,
+            significant: true
+          },
+          %{
+            id: LeiosFetch,
+            start: {LeiosFetch, :start_link, [lf_opts]},
+            restart: :temporary,
+            significant: true
+          }
+        ]
+      else
+        []
+      end
+
+    Supervisor.init(children ++ leios_children ++ chain_server_children ++ tx_children,
       strategy: :rest_for_one,
       max_restarts: 0,
       auto_shutdown: :any_significant

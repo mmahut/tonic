@@ -86,6 +86,18 @@ defmodule Ledger.Rules.Certs do
               }
             end
 
+          {:pool_reg_dijkstra, pool_id, _, _, _, _, _, _, _, _, _} ->
+            if Map.has_key?(initial_state.pools, pool_id) or
+                 MapSet.member?(acc.new_pools, pool_id) do
+              acc
+            else
+              %{
+                acc
+                | deposits: acc.deposits + pool_dep,
+                  new_pools: MapSet.put(acc.new_pools, pool_id)
+              }
+            end
+
           {:reg_drep, _cred, _coin, _anchor} ->
             %{acc | deposits: acc.deposits + drep_dep}
 
@@ -252,6 +264,27 @@ defmodule Ledger.Rules.Certs do
           next_dreps = update_drep_delegs_on_deleg(st, cred, nil, drep)
           {:ok, %{st | accounts: Map.put(st.accounts, cred, acct), dreps: next_dreps}, nil}
         end
+    end
+  end
+
+  defp apply_cert(
+         st,
+         {:pool_reg_dijkstra, pool_id, vrf, leios_key, pledge, cost, margin, reward_acct, owners,
+          relays, meta}
+       ) do
+    next_bls =
+      case leios_key do
+        nil -> Map.delete(st.pool_bls_keys, pool_id)
+        {pk, _pop} when is_binary(pk) -> Map.put(st.pool_bls_keys, pool_id, pk)
+        key when is_binary(key) -> Map.put(st.pool_bls_keys, pool_id, key)
+      end
+
+    with {:ok, next_st, refund} <-
+           apply_cert(
+             %{st | pool_bls_keys: next_bls},
+             {:pool_reg, pool_id, vrf, pledge, cost, margin, reward_acct, owners, relays, meta}
+           ) do
+      {:ok, next_st, refund}
     end
   end
 

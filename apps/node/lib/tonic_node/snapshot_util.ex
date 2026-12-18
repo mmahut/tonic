@@ -2,7 +2,7 @@ defmodule TonicNode.SnapshotUtil do
   alias Consensus.Praos.State, as: PraosState
   alias Ledger.State, as: LedgerState
 
-  @conway_telescope_len 7
+  @supported_telescope_lens [7, 8]
 
   @spec extract_praos_and_bounds(String.t()) ::
           {:ok, %{praos_state: PraosState.t(), era_bounds: [map()]}} | {:error, term()}
@@ -12,7 +12,7 @@ defmodule TonicNode.SnapshotUtil do
          {:array, [ver_a, ext_a]} <- unwrap(root),
          {:uint, version} when version in [1, 2] <- unwrap(ver_a),
          {:array, [ls_a, hs_a | _]} <- unwrap(ext_a),
-         {:array, telescope} when length(telescope) == @conway_telescope_len <- unwrap(ls_a),
+         {:array, telescope} when length(telescope) in @supported_telescope_lens <- unwrap(ls_a),
          {:ok, era_bounds} <- parse_telescope_bounds(telescope),
          {:ok, praos_state} <- parse_header_state(hs_a) do
       {:ok, %{praos_state: praos_state, era_bounds: era_bounds}}
@@ -26,7 +26,7 @@ defmodule TonicNode.SnapshotUtil do
   def pool_distrs_from_ledger_state(%LedgerState{} = st) do
     %{
       st.epoch => pool_distr_from_snapshot(st.snapshots.set),
-      st.epoch + 1 => pool_distr_from_snapshot(st.snapshots.mark)
+      (st.epoch + 1) => pool_distr_from_snapshot(st.snapshots.mark)
     }
   end
 
@@ -107,7 +107,7 @@ defmodule TonicNode.SnapshotUtil do
   end
 
   defp decode_bound(bound_a) do
-    with {:array, [time_a, slot_a, epoch_a]} <- unwrap(bound_a),
+    with {:array, [time_a, slot_a, epoch_a | _]} <- unwrap(bound_a),
          {:ok, time_ps} <- decode_non_neg_int(time_a),
          {:uint, slot} <- unwrap(slot_a),
          {:uint, epoch} <- unwrap(epoch_a) do
@@ -135,10 +135,11 @@ defmodule TonicNode.SnapshotUtil do
 
   defp parse_header_state(hs_a) do
     with {:array, [_tip_a, cds_tele_a]} <- unwrap(hs_a),
-         {:array, cds_tele} when length(cds_tele) == @conway_telescope_len <- unwrap(cds_tele_a),
+         {:array, cds_tele} when length(cds_tele) in @supported_telescope_lens <-
+           unwrap(cds_tele_a),
          {:array, [_bound_a, era_cds_a]} <- unwrap(List.last(cds_tele)),
          {:ok, ps_fields} <- unwrap_praos_state_fields(era_cds_a),
-         {:ok, last_slot} <- decode_with_origin_slot(Enum.at(ps_fields, 0)),
+         {:ok, last_slot} <- decode_with_origin_slot(Enum.at(ps_fields, 0), length(cds_tele)),
          {:ok, ocert_counters} <- decode_ocert_counters(Enum.at(ps_fields, 1)),
          {:ok, evolving_nonce} <- decode_nonce(Enum.at(ps_fields, 2)),
          {:ok, candidate_nonce} <- decode_nonce(Enum.at(ps_fields, 3)),
@@ -185,14 +186,16 @@ defmodule TonicNode.SnapshotUtil do
     end
   end
 
-  defp decode_with_origin_slot(slot_a) do
+  defp decode_with_origin_slot(slot_a, cds_len) do
     case unwrap(slot_a) do
       {:array, []} ->
         {:ok, :origin}
 
       {:array, [tag_a]} ->
         case unwrap(tag_a) do
+          {:uint, slot} when cds_len == 8 -> {:ok, {:at, slot}}
           {:uint, 0} -> {:ok, :origin}
+          {:uint, slot} when slot > 0 -> {:ok, {:at, slot}}
           _ -> {:error, :invalid_last_slot}
         end
 

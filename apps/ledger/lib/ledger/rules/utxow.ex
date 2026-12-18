@@ -18,7 +18,12 @@ defmodule Ledger.Rules.Utxow do
          {:ok, ref_scripts} <- collect_input_reference_scripts(inputs_list, ref_inputs_list, state),
          scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
          {script_purposes, needed_vkeys, needed_byron} <-
-           collect_needed_witnesses(tx, state, inputs_list),
+           collect_needed_witnesses(
+             tx,
+             state,
+             inputs_list,
+             Map.get(utxo_opts, :initial_state, state)
+           ),
          :ok <- check_missing_vkeys(tx, needed_vkeys, needed_byron),
          :ok <- check_script_sets(script_purposes, witness_scripts, ref_scripts, scripts_by_hash),
          :ok <- check_native_scripts(tx, script_purposes, scripts_by_hash),
@@ -182,7 +187,7 @@ defmodule Ledger.Rules.Utxow do
   defp unwrap_script_ref({script, _bytes}), do: script
   defp unwrap_script_ref(script), do: script
 
-  defp collect_needed_witnesses(tx, state, inputs_list) do
+  defp collect_needed_witnesses(tx, state, inputs_list, initial_state) do
     sorted_inputs = Enum.sort(inputs_list)
 
     {spend_purposes, spend_vkeys, spend_byron} =
@@ -211,7 +216,7 @@ defmodule Ledger.Rules.Utxow do
       |> TxDecoder.unwrap_set()
       |> Enum.with_index()
       |> Enum.reduce({[], MapSet.new()}, fn {cert, ix}, {sp, vk} ->
-        case cert_witness_requirement(cert) do
+        case cert_witness_requirement(cert, initial_state) do
           :none ->
             {sp, vk}
 
@@ -573,6 +578,44 @@ defmodule Ledger.Rules.Utxow do
     end
   end
 
+  defp cert_witness_requirement(cert, initial_state) do
+    case cert do
+      {:pool_reg_dijkstra, op, vrf, _leios_key, pledge, cost, margin, reward_acct, owners,
+       relays, meta} ->
+        owners_list = TxDecoder.unwrap_set(owners)
+
+        existing =
+          Map.get(initial_state.future_pools, op) || Map.get(initial_state.pools, op)
+
+        bls_only_update? =
+          case existing do
+            %{
+              vrf: ^vrf,
+              pledge: ^pledge,
+              cost: ^cost,
+              margin: ^margin,
+              reward_account: ^reward_acct,
+              owners: ex_owners,
+              relays: ^relays,
+              metadata: ^meta
+            } ->
+              MapSet.new(ex_owners) == MapSet.new(owners_list)
+
+            _ ->
+              false
+          end
+
+        if bls_only_update? do
+          {:vkeys, [op]}
+        else
+          {:vkeys, [op | owners_list]}
+        end
+
+      other ->
+        cert_witness_requirement(other)
+    end
+  end
+
   defp cert_witness_requirement({:reg_cert, _cred}), do: :none
   defp cert_witness_requirement({:reg_deposit, cred, _dep}), do: {:cred, cred}
   defp cert_witness_requirement({:unreg_cert, cred}), do: {:cred, cred}
@@ -608,4 +651,5 @@ defmodule Ledger.Rules.Utxow do
   defp lang_atom(:plutus_v1), do: :v1
   defp lang_atom(:plutus_v2), do: :v2
   defp lang_atom(:plutus_v3), do: :v3
+  defp lang_atom(:plutus_v4), do: :v4
 end
