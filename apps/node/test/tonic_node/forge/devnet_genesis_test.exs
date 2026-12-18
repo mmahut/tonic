@@ -438,6 +438,8 @@ defmodule TonicNode.Forge.DevnetGenesisTest do
     )
 
     assert {:error, :mainnet_forging_forbidden} = DevnetGenesis.load(tmp)
+    assert {:ok, gen_ro} = DevnetGenesis.load(tmp, forging?: false)
+    assert gen_ro.clock.network_magic == 764_824_073
     File.rm(conway_path)
   end
 
