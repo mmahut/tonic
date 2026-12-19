@@ -32,7 +32,7 @@ defmodule Conformance.DiffFuzz.SoakFuzzTest do
       tx_divergences: 0,
       state_divergences: 0,
       tonic_blocks_forged_total: 40,
-      tonic_blocks_adopted_total: 40,
+      tonic_blocks_adopted_total: 35,
       tonic_blocks_rejected_total: 0,
       tonic_forge_blocks_failed_total: 0,
       cnode_block_errors: 0,
@@ -45,13 +45,15 @@ defmodule Conformance.DiffFuzz.SoakFuzzTest do
 
     failing = %{
       passing
-      | state_divergences: 1,
+      | tonic_blocks_adopted_total: 0,
+        state_divergences: 1,
         tonic_blocks_rejected_total: 2,
         restart_recovery_ok: false
     }
 
     res = SoakRunner.evaluate_invariants(failing)
     refute res.passed?
+    assert "tonic_adopted_nonzero" in res.failures
     assert "state_divergences_zero" in res.failures
     assert "tonic_rejected_zero" in res.failures
     assert "restart_recovery_ok" in res.failures

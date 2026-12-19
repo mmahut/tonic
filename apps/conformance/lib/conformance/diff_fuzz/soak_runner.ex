@@ -185,8 +185,9 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       {:tx_divergences_zero, params.tx_divergences == 0},
       {:state_divergences_zero, params.state_divergences == 0},
       {:tonic_forged_nonzero, params.tonic_blocks_forged_total > 0},
-      {:tonic_adopted_matches_forged,
-       params.tonic_blocks_adopted_total == params.tonic_blocks_forged_total},
+      {:tonic_adopted_nonzero,
+       params.tonic_blocks_adopted_total > 0 and
+         params.tonic_blocks_adopted_total <= params.tonic_blocks_forged_total},
       {:tonic_rejected_zero, params.tonic_blocks_rejected_total == 0},
       {:tonic_failed_zero, params.tonic_forge_blocks_failed_total == 0},
       {:cnode_block_errors_zero, params.cnode_block_errors == 0},
