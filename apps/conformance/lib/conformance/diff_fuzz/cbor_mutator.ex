@@ -184,6 +184,14 @@ defmodule Conformance.DiffFuzz.CborMutator do
     %{ast | wits: put_map_entry(ast.wits, k, fun.(cur))}
   end
 
+  def put_body_uint(ast, key, val) when is_integer(key) do
+    %{ast | body: put_map_entry(ast.body, {:uint, key}, val)}
+  end
+
+  def put_wits_uint(ast, key, val) when is_integer(key) do
+    %{ast | wits: put_map_entry(ast.wits, {:uint, key}, val)}
+  end
+
   def get_body_uint(ast, key) when is_integer(key) do
     find_map_entry(ast.body, {:uint, key})
   end

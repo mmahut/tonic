@@ -49,6 +49,8 @@ defmodule Conformance.DiffFuzz.Devnet do
     spec_path = Path.join(work_dir, "shelley.spec.json")
     write_shelley_spec!(spec_path, opts)
     generate_devnet_genesis!(cli_bin, spec_path, start_iso, genesis_dir)
+    maybe_patch_constitution_script!(genesis_dir, Keyword.get(opts, :constitution_script_hash))
+    normalize_alonzo_ex_units!(genesis_dir)
 
     pool1_kes = Path.join([genesis_dir, "pools-keys", "pool1", "kes.skey"])
     pool1_vrf = Path.join([genesis_dir, "pools-keys", "pool1", "vrf.skey"])
@@ -2251,6 +2253,8 @@ defmodule Conformance.DiffFuzz.Devnet do
   defp pparams_from_cli_json(json) do
     cms = json["costModels"] || %{}
     pv = json["protocolVersion"] || %{}
+    tx_ex = json["maxTxExecutionUnits"] || %{}
+    blk_ex = json["maxBlockExecutionUnits"] || %{}
 
     %PParams{
       protocol_version: {Map.get(pv, "major", 10), Map.get(pv, "minor", 0)},
@@ -2265,6 +2269,14 @@ defmodule Conformance.DiffFuzz.Devnet do
       gov_action_deposit: Map.get(json, "govActionDeposit", 1_000_000),
       collateral_percentage: Map.get(json, "collateralPercentage", 150),
       max_collateral_inputs: Map.get(json, "maxCollateralInputs", 3),
+      max_tx_ex_units: %{
+        mem: Map.get(tx_ex, "memory", 14_000_000),
+        steps: Map.get(tx_ex, "steps", 10_000_000_000)
+      },
+      max_block_ex_units: %{
+        mem: Map.get(blk_ex, "memory", 62_000_000),
+        steps: Map.get(blk_ex, "steps", 20_000_000_000)
+      },
       cost_models: %{
         v1: Map.get(cms, "PlutusV1", []),
         v2: Map.get(cms, "PlutusV2", []),
@@ -2421,6 +2433,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     active_slots = Keyword.get(opts, :active_slots_coeff, 0.5)
     security_param = Keyword.get(opts, :security_param, @security_param)
     slots_per_kes_period = Keyword.get(opts, :slots_per_kes_period, @slots_per_kes_period)
+    pv_major = Keyword.get(opts, :protocol_version_major, 10)
 
     spec = %{
       "activeSlotsCoeff" => active_slots,
@@ -2446,7 +2459,7 @@ defmodule Conformance.DiffFuzz.Devnet do
         "minUTxOValue" => 0,
         "nOpt" => 100,
         "poolDeposit" => 500_000_000,
-        "protocolVersion" => %{"major" => 10, "minor" => 0},
+        "protocolVersion" => %{"major" => pv_major, "minor" => 0},
         "rho" => 0.003,
         "tau" => 0.2
       },
@@ -2494,6 +2507,27 @@ defmodule Conformance.DiffFuzz.Devnet do
 
     {out, status} = System.cmd(cli_bin, args, stderr_to_stdout: true)
     if status != 0, do: Mix.raise("create-testnet-data failed (#{status}): #{out}")
+  end
+
+  defp maybe_patch_constitution_script!(_genesis_dir, nil), do: :ok
+
+  defp maybe_patch_constitution_script!(genesis_dir, hash_hex) when is_binary(hash_hex) do
+    path = Path.join(genesis_dir, "conway-genesis.json")
+    cj = path |> File.read!() |> JSON.decode!()
+    const = cj |> Map.get("constitution", %{}) |> Map.put("script", hash_hex)
+    File.write!(path, JSON.encode!(Map.put(cj, "constitution", const)))
+  end
+
+  defp normalize_alonzo_ex_units!(genesis_dir) do
+    path = Path.join(genesis_dir, "alonzo-genesis.json")
+    aj = path |> File.read!() |> JSON.decode!()
+    tx_mem = get_in(aj, ["maxTxExUnits", "memory"])
+    blk_mem = get_in(aj, ["maxBlockExUnits", "memory"])
+
+    if is_integer(tx_mem) and is_integer(blk_mem) and tx_mem > blk_mem do
+      updated = put_in(aj, ["maxTxExUnits", "memory"], 14_000_000)
+      File.write!(path, JSON.encode!(updated))
+    end
   end
 
   def write_cnode_config!(config_dir, genesis_dir, out_path) do

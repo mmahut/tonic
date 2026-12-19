@@ -56,4 +56,104 @@ defmodule Plutus.BigIntTest do
                []
              )
   end
+
+  test "exp_mod_integer handles positive, zero, inverse, negative, error, and bignum cases" do
+    costs = CostModel.default_for(:v3, 11)
+    budget = 10_000_000_000
+
+    assert {:error, :non_positive_modulus} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 2}, {:con, :integer, 3}, {:con, :integer, 0}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+
+    assert {:error, :non_positive_modulus} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 2}, {:con, :integer, 3}, {:con, :integer, -5}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+
+    assert {:error, :not_invertible} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 6}, {:con, :integer, -1}, {:con, :integer, 9}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+
+    assert {:ok, {:con, :integer, 4}, _cpu, _mem, _logs} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 3}, {:con, :integer, -1}, {:con, :integer, 11}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+
+    assert {:ok, {:con, :integer, 5}, _cpu, _mem, _logs} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 3}, {:con, :integer, -2}, {:con, :integer, 11}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+
+    assert {:ok, {:con, :integer, 0}, _cpu, _mem, _logs} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 5}, {:con, :integer, 0}, {:con, :integer, 1}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+
+    assert {:ok, {:con, :integer, 1}, _cpu, _mem, _logs} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 5}, {:con, :integer, 0}, {:con, :integer, 7}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+
+    assert {:ok, {:con, :integer, 2}, _cpu, _mem, _logs} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, -2}, {:con, :integer, 3}, {:con, :integer, 5}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+
+    p = Bitwise.bsl(1, 127) - 1
+
+    expected =
+      Enum.reduce(1..1000, 1, fn _, acc -> rem(acc * 2, p) end)
+
+    assert {:ok, {:con, :integer, ^expected}, _cpu, _mem, _logs} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 2}, {:con, :integer, 1000}, {:con, :integer, p}],
+               budget,
+               budget,
+               costs,
+               []
+             )
+  end
 end

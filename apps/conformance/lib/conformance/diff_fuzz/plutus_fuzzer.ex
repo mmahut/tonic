@@ -1,5 +1,13 @@
 defmodule Conformance.DiffFuzz.PlutusFuzzer do
-  alias Conformance.DiffFuzz.{CborMutator, Devnet, N2CClient, PlutusProbes, Runner}
+  alias Conformance.DiffFuzz.{
+    CborMutator,
+    Devnet,
+    N2CClient,
+    PlutusProbes,
+    PlutusPurposeCases,
+    Runner
+  }
+
   alias Plutus.{Flat, Syntax}
 
   def run(opts \\ []) do
@@ -18,7 +26,13 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
       "Booting Plutus CEK/builtins differential fuzzing devnet in #{work_dir} (seed=#{seed}, iterations=#{iterations}, tight_budget=#{not skip_tight?})..."
     )
 
-    devnet = Devnet.setup!(work_dir, lane_count: 140)
+    guardrails = PlutusProbes.compile_script_bytes(:v3, :non_spend)
+
+    devnet =
+      Devnet.setup!(work_dir,
+        lane_count: 140,
+        constitution_script_hash: guardrails.script_hash_hex
+      )
 
     try do
       {devnet, frozen_tip} = Devnet.freeze!(devnet)
@@ -44,10 +58,14 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
         accepted_since_reset: 0,
         mempool_resets: 0,
         stats: %{counts: %{}, reason_pairs: %{}, divergences: []},
+        purpose_cases: 0,
         corpus_count: 0,
         random_count: 0,
         budget_probes: 0
       }
+
+      IO.puts("Running Plutus 6-purpose ScriptContext & redeemer matrix...")
+      st0 = PlutusPurposeCases.run(st0)
 
       corpus = deterministic_corpus()
       IO.puts("Running Plutus deterministic corpus: #{length(corpus)} cases...")
@@ -84,6 +102,7 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
         iterations: iterations,
         skip_tight_budget: skip_tight?,
         frozen_tip: frozen_tip,
+        purpose_cases: st2.purpose_cases,
         corpus_cases: st2.corpus_count,
         random_cases: st2.random_count,
         budget_edge_probes: st2.budget_probes,
@@ -142,7 +161,7 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
         spec.plutus_v,
         compiled.script_bytes,
         lane,
-        {2_000_000, 1_000_000_000}
+        {4_000_000, 2_000_000_000}
       )
 
     tonic_eval =
@@ -349,6 +368,10 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
     end
   end
 
+  def compile_spec(%{raw_flat: raw_flat}) when is_binary(raw_flat) do
+    {:ok, %{program: nil, flat: raw_flat, script_bytes: Cbor.encode({:bytes, raw_flat})}}
+  end
+
   def compile_spec(spec) do
     parse_opts = [
       plutus_version: spec.plutus_v,
@@ -517,6 +540,7 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
       plutus_v: plutus_v,
       expect: expect,
       src: src,
+      raw_flat: Keyword.get(opts, :raw_flat, nil),
       compile_pv: Keyword.get(opts, :compile_pv, 10),
       check_builtins: Keyword.get(opts, :check_builtins, true),
       check_program_version: Keyword.get(opts, :check_program_version, true)
@@ -528,10 +552,53 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
     {:ok, ed_pk} = Crypto.ed25519_derive_public(ed_seed)
     ed_msg = "tonic-plutus-differential-msg"
     {:ok, ed_sig} = Crypto.ed25519_sign(ed_seed, ed_msg)
+    {:ok, ed_empty_sig} = Crypto.ed25519_sign(ed_seed, <<>>)
     ed_pk_hex = "#" <> Base.encode16(ed_pk, case: :lower)
     ed_msg_hex = "#" <> Base.encode16(ed_msg, case: :lower)
     ed_sig_hex = "#" <> Base.encode16(ed_sig, case: :lower)
+    ed_empty_sig_hex = "#" <> Base.encode16(ed_empty_sig, case: :lower)
     bad_sig_hex = "#" <> Base.encode16(:binary.copy(<<0x00>>, 64), case: :lower)
+
+    ecdsa_pk_hex = "#0392d7b94bc6a11c335a043ee1ff326b6eacee6230d3685861cd62bce350a172e0"
+    ecdsa_msg_hex = "#16e0bf1f85594a11e75030981c0b670370b3ad83a43f49ae58a2fd6f6513cde9"
+
+    ecdsa_sig_raw =
+      Base.decode16!(
+        "5fb12954b28be6456feb080cfb8467b6f5677f62eb9ad231de7a575f4b6857512754fb5ef7e0e60e270832e7bb0e2f0dc271012fa9c46c02504aa0e798be6295",
+        case: :lower
+      )
+
+    ecdsa_sig_hex = "#" <> Base.encode16(ecdsa_sig_raw, case: :lower)
+    <<ec_r::binary-size(32), ec_s::big-unsigned-size(256)>> = ecdsa_sig_raw
+    secp_n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+    ecdsa_high_s_raw = ec_r <> <<secp_n - ec_s::big-unsigned-size(256)>>
+    ecdsa_high_s_hex = "#" <> Base.encode16(ecdsa_high_s_raw, case: :lower)
+
+    schnorr_pk_hex = "#599de3e582e2a3779208a210dfeae8f330b9af00a47a7fb22e9bb8ef596f301b"
+    schnorr_msg_hex = "#" <> String.duplicate("30", 32)
+
+    schnorr_sig_hex =
+      "#5a56da88e6fd8419181dec4d3dd6997bab953d2fc71ab65e23cfc9e7e3d1a310613454a60f6703819a39fdac2a410a094442afd1fc083354443e8d8bb4461a9b"
+
+    off_curve_g1_hex =
+      Enum.find_value(1..50, fn i ->
+        cand = <<0x80>> <> :binary.copy(<<0>>, 46) <> <<i>>
+
+        case Crypto.bls12_381_g1_uncompress(cand) do
+          {:error, _} -> "#" <> Base.encode16(cand, case: :lower)
+          _ -> nil
+        end
+      end)
+
+    off_curve_g2_hex =
+      Enum.find_value(1..50, fn i ->
+        cand = <<0x80>> <> :binary.copy(<<0>>, 94) <> <<i>>
+
+        case Crypto.bls12_381_g2_uncompress(cand) do
+          {:error, _} -> "#" <> Base.encode16(cand, case: :lower)
+          _ -> nil
+        end
+      end)
 
     big_a = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
     big_b = "340282366920938463463374607431768211455"
@@ -1281,7 +1348,300 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
         ),
         check_builtins: false,
         compile_pv: 11
-      )
+      ),
+      v3_unit.(
+        "v3_bls_g1_infinity_roundtrip",
+        "[ (lam inf [ [ (builtin bls12_381_G1_equal) inf ] [ (builtin bls12_381_G1_neg) [ [ (builtin bls12_381_G1_add) inf ] [ [ (builtin bls12_381_G1_scalarMul) (con integer 0) ] inf ] ] ] ]) [ (builtin bls12_381_G1_uncompress) (con bytestring #c0" <>
+          String.duplicate("00", 47) <>
+          ") ] ]"
+      ),
+      v3_unit.(
+        "v3_bls_g2_infinity_roundtrip",
+        "[ (lam inf [ [ (builtin bls12_381_G2_equal) inf ] [ (builtin bls12_381_G2_neg) [ [ (builtin bls12_381_G2_add) inf ] [ [ (builtin bls12_381_G2_scalarMul) (con integer 0) ] inf ] ] ] ]) [ (builtin bls12_381_G2_uncompress) (con bytestring #c0" <>
+          String.duplicate("00", 95) <>
+          ") ] ]"
+      ),
+      spec(
+        "v3_bls_g1_off_curve_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ (builtin bls12_381_G1_equal) [ (builtin bls12_381_G1_uncompress) (con bytestring #{off_curve_g1_hex}) ] ] [ (builtin bls12_381_G1_uncompress) (con bytestring #{off_curve_g1_hex}) ] ]"
+          )
+        )
+      ),
+      spec(
+        "v3_bls_g2_off_curve_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ (builtin bls12_381_G2_equal) [ (builtin bls12_381_G2_uncompress) (con bytestring #{off_curve_g2_hex}) ] ] [ (builtin bls12_381_G2_uncompress) (con bytestring #{off_curve_g2_hex}) ] ]"
+          )
+        )
+      ),
+      spec(
+        "v3_bls_g1_bad_flags_nonzero_inf_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ (builtin bls12_381_G1_equal) [ (builtin bls12_381_G1_uncompress) (con bytestring #c0" <>
+              String.duplicate("00", 46) <>
+              "01) ] ] [ (builtin bls12_381_G1_uncompress) (con bytestring #c0" <>
+              String.duplicate("00", 47) <>
+              ") ] ]"
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_bls_final_verify_false_pair",
+        "[ (lam g1 [ (lam g2 [ [ [ (force (builtin ifThenElse)) [ [ (builtin bls12_381_finalVerify) [ [ (builtin bls12_381_millerLoop) g1 ] g2 ] ] [ [ (builtin bls12_381_millerLoop) [ [ (builtin bls12_381_G1_scalarMul) (con integer 2) ] g1 ] ] g2 ] ] ] (con bool False) ] (con bool True) ]) [ [ (builtin bls12_381_G2_hashToGroup) (con bytestring #02) ] (con bytestring #03) ] ]) [ [ (builtin bls12_381_G1_hashToGroup) (con bytestring #01) ] (con bytestring #03) ] ]"
+      ),
+      v3_unit.(
+        "v3_bls_hash_to_group_dst_255_and_empty",
+        "[ (lam g1 [ (lam g0 [ [ [ (force (builtin ifThenElse)) [ [ (builtin bls12_381_G1_equal) g1 ] g1 ] ] [ [ (builtin bls12_381_G1_equal) g0 ] g0 ] ] (con bool False) ]) [ [ (builtin bls12_381_G1_hashToGroup) (con bytestring #) ] (con bytestring #) ] ]) [ [ (builtin bls12_381_G1_hashToGroup) (con bytestring #6d) ] (con bytestring #" <>
+          String.duplicate("aa", 255) <>
+          ") ] ]"
+      ),
+      spec(
+        "v3_bls_hash_to_group_dst_256_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ (lam g [ [ (builtin bls12_381_G1_equal) g ] g ]) [ [ (builtin bls12_381_G1_hashToGroup) (con bytestring #6d) ] (con bytestring #" <>
+              String.duplicate("aa", 256) <>
+              ") ] ]"
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_bls_scalar_mul_neg_and_large",
+        "[ (lam g1 [ [ (builtin bls12_381_G1_equal) [ [ (builtin bls12_381_G1_add) [ [ (builtin bls12_381_G1_scalarMul) (con integer 340282366920938463463374607431768211456) ] g1 ] ] [ [ (builtin bls12_381_G1_scalarMul) (con integer -1) ] g1 ] ] ] [ [ (builtin bls12_381_G1_scalarMul) (con integer 340282366920938463463374607431768211455) ] g1 ] ]) [ [ (builtin bls12_381_G1_hashToGroup) (con bytestring #62) ] (con bytestring #64) ] ]"
+      ),
+      v3_unit.(
+        "v3_ecdsa_valid_low_s",
+        "[ [ [ (builtin verifyEcdsaSecp256k1Signature) (con bytestring #{ecdsa_pk_hex}) ] (con bytestring #{ecdsa_msg_hex}) ] (con bytestring #{ecdsa_sig_hex}) ]"
+      ),
+      v3_unit.(
+        "v3_ecdsa_high_s_malleable_false",
+        "[ [ [ (force (builtin ifThenElse)) [ [ [ (builtin verifyEcdsaSecp256k1Signature) (con bytestring #{ecdsa_pk_hex}) ] (con bytestring #{ecdsa_msg_hex}) ] (con bytestring #{ecdsa_high_s_hex}) ] ] (con bool False) ] (con bool True) ]"
+      ),
+      spec(
+        "v3_ecdsa_31b_msg_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ [ (builtin verifyEcdsaSecp256k1Signature) (con bytestring #{ecdsa_pk_hex}) ] (con bytestring #" <>
+              String.duplicate("11", 31) <>
+              ") ] (con bytestring #{ecdsa_sig_hex}) ]"
+          )
+        )
+      ),
+      spec(
+        "v3_ecdsa_33b_msg_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ [ (builtin verifyEcdsaSecp256k1Signature) (con bytestring #{ecdsa_pk_hex}) ] (con bytestring #" <>
+              String.duplicate("11", 33) <>
+              ") ] (con bytestring #{ecdsa_sig_hex}) ]"
+          )
+        )
+      ),
+      spec(
+        "v3_ecdsa_63b_sig_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ [ (builtin verifyEcdsaSecp256k1Signature) (con bytestring #{ecdsa_pk_hex}) ] (con bytestring #{ecdsa_msg_hex}) ] (con bytestring #" <>
+              String.duplicate("11", 63) <>
+              ") ]"
+          )
+        )
+      ),
+      spec(
+        "v3_ecdsa_65b_sig_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ [ (builtin verifyEcdsaSecp256k1Signature) (con bytestring #{ecdsa_pk_hex}) ] (con bytestring #{ecdsa_msg_hex}) ] (con bytestring #" <>
+              String.duplicate("11", 65) <>
+              ") ]"
+          )
+        )
+      ),
+      spec(
+        "v3_ecdsa_uncompressed_04_pk_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ [ (builtin verifyEcdsaSecp256k1Signature) (con bytestring #04" <>
+              String.duplicate("11", 64) <>
+              ") ] (con bytestring #{ecdsa_msg_hex}) ] (con bytestring #{ecdsa_sig_hex}) ]"
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_schnorr_valid",
+        "[ [ [ (builtin verifySchnorrSecp256k1Signature) (con bytestring #{schnorr_pk_hex}) ] (con bytestring #{schnorr_msg_hex}) ] (con bytestring #{schnorr_sig_hex}) ]"
+      ),
+      v3_unit.(
+        "v3_schnorr_wrong_empty_and_100b_msg_false",
+        "[ [ [ (force (builtin ifThenElse)) [ [ [ (builtin verifySchnorrSecp256k1Signature) (con bytestring #{schnorr_pk_hex}) ] (con bytestring #) ] (con bytestring #{schnorr_sig_hex}) ] ] (con bool False) ] [ [ [ (force (builtin ifThenElse)) [ [ [ (builtin verifySchnorrSecp256k1Signature) (con bytestring #{schnorr_pk_hex}) ] (con bytestring #" <>
+          String.duplicate("42", 100) <>
+          ") ] (con bytestring #{schnorr_sig_hex}) ] ] (con bool False) ] (con bool True) ] ]"
+      ),
+      spec(
+        "v3_schnorr_63b_sig_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ [ (builtin verifySchnorrSecp256k1Signature) (con bytestring #{schnorr_pk_hex}) ] (con bytestring #{schnorr_msg_hex}) ] (con bytestring #" <>
+              String.duplicate("11", 63) <>
+              ") ]"
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_ed25519_empty_msg_valid",
+        "[ [ [ (builtin verifyEd25519Signature) (con bytestring #{ed_pk_hex}) ] (con bytestring #) ] (con bytestring #{ed_empty_sig_hex}) ]"
+      ),
+      spec(
+        "v3_ed25519_63b_sig_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ [ (builtin verifyEd25519Signature) (con bytestring #{ed_pk_hex}) ] (con bytestring #{ed_msg_hex}) ] (con bytestring #" <>
+              String.duplicate("11", 63) <>
+              ") ]"
+          )
+        )
+      ),
+      spec(
+        "v3_ed25519_33b_pk_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ [ [ (builtin verifyEd25519Signature) (con bytestring #" <>
+              String.duplicate("11", 33) <>
+              ") ] (con bytestring #{ed_msg_hex}) ] (con bytestring #{ed_sig_hex}) ]"
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_i2bs_width_8192",
+        int_eq(
+          "[ (builtin lengthOfByteString) [ [ [ (builtin integerToByteString) (con bool True) ] (con integer 8192) ] (con integer 0) ] ]",
+          "(con integer 8192)"
+        )
+      ),
+      v3_unit.(
+        "v3_bitwise_empty_and_large_shifts",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ [ [ (builtin andByteString) (con bool False) ] (con bytestring #) ] (con bytestring #ff) ] ] (con bytestring #) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ [ [ (builtin orByteString) (con bool True) ] (con bytestring #) ] (con bytestring #ff) ] ] (con bytestring #ff) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ [ (builtin shiftByteString) (con bytestring #) ] (con integer 1000) ] ] (con bytestring #) ] ] [ [ (builtin equalsByteString) [ [ (builtin rotateByteString) (con bytestring #abcd) ] (con integer -1000) ] ] [ [ (builtin rotateByteString) (con bytestring #abcd) ] (con integer -8) ] ] ] (con bool False) ] ] (con bool False) ] ] (con bool False) ]"
+      ),
+      v3_unit.(
+        "v3_replicate_byte_0_and_8192",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ [ (builtin replicateByte) (con integer 0) ] (con integer 42) ] ] (con bytestring #) ] ] [ [ (builtin equalsInteger) [ (builtin lengthOfByteString) [ [ (builtin replicateByte) (con integer 8192) ] (con integer 255) ] ] ] (con integer 8192) ] ] (con bool False) ]"
+      ),
+      spec(
+        "v3_replicate_byte_8193_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            bs_eq(
+              "[ [ (builtin replicateByte) (con integer 8193) ] (con integer 1) ]",
+              "(con bytestring #)"
+            )
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_quot_rem_neg_neg_and_bignums",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsInteger) [ [ (builtin quotientInteger) (con integer -7) ] (con integer -3) ] ] (con integer 2) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsInteger) [ [ (builtin remainderInteger) (con integer -7) ] (con integer -3) ] ] (con integer -1) ] ] [ [ (builtin equalsInteger) [ [ (builtin divideInteger) (con integer -#{big_a}) ] (con integer #{big_b}) ] ] (con integer #{Integer.floor_div(-String.to_integer(big_a), String.to_integer(big_b))}) ] ] (con bool False) ] ] (con bool False) ]"
+      ),
+      v3_unit.(
+        "v3_decode_utf8_multibyte_exact",
+        str_eq(
+          "[ (builtin decodeUtf8) (con bytestring #c3a9e282acf09f9880) ]",
+          "(con string \"é€😀\")"
+        )
+      ),
+      spec(
+        "v3_decode_utf8_surrogate_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            str_eq("[ (builtin decodeUtf8) (con bytestring #eda080) ]", "(con string \"\")")
+          )
+        )
+      ),
+      spec(
+        "v3_decode_utf8_out_of_range_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            str_eq("[ (builtin decodeUtf8) (con bytestring #f4908080) ]", "(con string \"\")")
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_serialise_data_bignum_edges",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (I 18446744073709551615)) ] ] (con bytestring #1bffffffffffffffff) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (I 18446744073709551616)) ] ] (con bytestring #c249010000000000000000) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (I 340282366920938463463374607431768211456)) ] ] (con bytestring #c2510100000000000000000000000000000000) ] ] [ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (I -340282366920938463463374607431768211456)) ] ] (con bytestring #c350" <>
+          String.duplicate("ff", 16) <>
+          ") ] ] (con bool False) ] ] (con bool False) ] ] (con bool False) ]"
+      ),
+      v3_unit.(
+        "v3_serialise_data_64b_vs_65b_chunks",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (B #" <>
+          String.duplicate("ab", 64) <>
+          ")) ] ] (con bytestring #5840" <>
+          String.duplicate("ab", 64) <>
+          ") ] ] [ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (B #" <>
+          String.duplicate("ab", 65) <>
+          ")) ] ] (con bytestring #5f5840" <>
+          String.duplicate("ab", 64) <>
+          "41abff) ] ] (con bool False) ]"
+      ),
+      v3_unit.(
+        "v3_serialise_data_constr_tags_and_dup_map",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (List [Constr 0 [], Constr 6 [], Constr 7 [], Constr 127 [], Constr 128 [], Constr 1000 [], Map [(I 1, I 1), (I 1, I 2)]])) ] ] (con bytestring #9fd87980d87f80d9050080d9057880d86682188080d866821903e880a201010102ff) ] ] (con bool True) ] (con bool False) ]"
+      ),
+      spec("v3_raw_flat_empty_fail", :v3, :fail, "", raw_flat: <<>>),
+      spec("v3_raw_flat_invalid_version_fail", :v3, :fail, "", raw_flat: <<9, 9, 9, 0x61>>),
+      spec("v3_raw_flat_truncated_padding_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x60>>),
+      spec("v3_raw_flat_nonzero_padding_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x68>>),
+      spec("v3_raw_flat_debruijn_0_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x00, 0x01>>),
+      spec("v3_raw_flat_trailing_bytes_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x61, 0xAA>>),
+      spec("v3_raw_flat_unknown_builtin_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x77, 0xF1>>)
     ]
   end
 
@@ -1315,7 +1675,7 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
   end
 
   defp gen_v2_expr(rng) do
-    {choice, rng} = :rand.uniform_s(4, rng)
+    {choice, rng} = :rand.uniform_s(6, rng)
 
     case choice do
       1 ->
@@ -1359,41 +1719,69 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
         else
           q = Integer.floor_div(n, d)
           r = n - q * d
+          qt = div(n, d)
+          rt = rem(n, d)
 
           expr =
-            int_eq(
-              "[ [ (builtin addInteger) [ [ (builtin multiplyInteger) [ [ (builtin divideInteger) (con integer #{n}) ] (con integer #{d}) ] ] (con integer #{d}) ] ] [ [ (builtin modInteger) (con integer #{n}) ] (con integer #{d}) ] ]",
-              "(con integer #{q * d + r})"
-            )
+            "[ [ [ (force (builtin ifThenElse)) " <>
+              int_eq(
+                "[ [ (builtin addInteger) [ [ (builtin multiplyInteger) [ [ (builtin divideInteger) (con integer #{n}) ] (con integer #{d}) ] ] (con integer #{d}) ] ] [ [ (builtin modInteger) (con integer #{n}) ] (con integer #{d}) ] ]",
+                "(con integer #{q * d + r})"
+              ) <>
+              " ] " <>
+              int_eq(
+                "[ [ (builtin addInteger) [ [ (builtin multiplyInteger) [ [ (builtin quotientInteger) (con integer #{n}) ] (con integer #{d}) ] ] (con integer #{d}) ] ] [ [ (builtin remainderInteger) (con integer #{n}) ] (con integer #{d}) ] ]",
+                "(con integer #{qt * d + rt})"
+              ) <> " ] (con bool False) ]"
 
           {expr, true, rng}
         end
 
-      _ ->
+      4 ->
         {a, rng} = rand_int_range(-500, 500, rng)
         {b, rng} = rand_int_range(-500, 500, rng)
-
-        expr =
-          data_eq(
-            "[ (builtin serialiseData) (con data (Constr 0 [I #{a}, I #{b}])) ] |> error",
-            "(con data (I 0))"
-          )
 
         real_expr =
           "[ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (Constr 0 [I #{a}, I #{b}])) ] ] [ (builtin serialiseData) [ [ (builtin constrData) (con integer 0) ] [ [ (force (builtin mkCons)) [ (builtin iData) (con integer #{a}) ] ] [ [ (force (builtin mkCons)) [ (builtin iData) (con integer #{b}) ] ] [ (builtin mkNilData) (con unit ()) ] ] ] ] ] ]"
 
-        _ = expr
         {real_expr, true, rng}
+
+      5 ->
+        {len, rng} = rand_int_range(0, 8, rng)
+        {bytes, rng} = if len == 0, do: {<<>>, rng}, else: rand_bytes(len, rng)
+        hex = "#" <> Base.encode16(bytes, case: :lower)
+
+        expr =
+          int_eq(
+            "[ (builtin lengthOfByteString) [ (builtin sha2_256) (con bytestring #{hex}) ] ]",
+            "(con integer 32)"
+          )
+
+        {expr, true, rng}
+
+      _ ->
+        {n, rng} = rand_int_range(1, 200, rng)
+        ok_txt = String.duplicate("λ", rem(n, 5) + 1)
+        hex = "#" <> Base.encode16(ok_txt, case: :lower)
+
+        expr =
+          str_eq(
+            "[ (builtin decodeUtf8) (con bytestring #{hex}) ]",
+            "(con string \"#{ok_txt}\")"
+          )
+
+        {expr, true, rng}
     end
   end
 
   defp gen_v3_expr(rng) do
-    {choice, rng} = :rand.uniform_s(7, rng)
+    {choice, rng} = :rand.uniform_s(10, rng)
 
     case choice do
       1 ->
         {a, rng} = rand_int_range(-1_000_000, 1_000_000, rng)
         {b, rng} = rand_int_range(-500, 500, rng)
+        {use_div?, rng} = rand_bool(rng)
 
         if b == 0 do
           {assert_bool_unit(
@@ -1403,14 +1791,24 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
              )
            ), false, rng}
         else
-          q = div(a, b)
-          rem_v = rem(a, b)
+          {expr, _rng2} =
+            if use_div? do
+              q = Integer.floor_div(a, b)
+              rem_v = a - q * b
 
-          expr =
-            int_eq(
-              "[ [ (builtin addInteger) [ [ (builtin multiplyInteger) [ [ (builtin quotientInteger) (con integer #{a}) ] (con integer #{b}) ] ] (con integer #{b}) ] ] [ [ (builtin remainderInteger) (con integer #{a}) ] (con integer #{b}) ] ]",
-              "(con integer #{q * b + rem_v})"
-            )
+              {int_eq(
+                 "[ [ (builtin addInteger) [ [ (builtin multiplyInteger) [ [ (builtin divideInteger) (con integer #{a}) ] (con integer #{b}) ] ] (con integer #{b}) ] ] [ [ (builtin modInteger) (con integer #{a}) ] (con integer #{b}) ] ]",
+                 "(con integer #{q * b + rem_v})"
+               ), rng}
+            else
+              q = div(a, b)
+              rem_v = rem(a, b)
+
+              {int_eq(
+                 "[ [ (builtin addInteger) [ [ (builtin multiplyInteger) [ [ (builtin quotientInteger) (con integer #{a}) ] (con integer #{b}) ] ] (con integer #{b}) ] ] [ [ (builtin remainderInteger) (con integer #{a}) ] (con integer #{b}) ] ]",
+                 "(con integer #{q * b + rem_v})"
+               ), rng}
+            end
 
           {assert_bool_unit(expr), true, rng}
         end
@@ -1499,6 +1897,62 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
 
         {assert_bool_unit(cond_expr), true, rng}
 
+      7 ->
+        {seed_b, rng} = rand_bytes(32, rng)
+        {:ok, pk} = Crypto.ed25519_derive_public(seed_b)
+        {msg_len, rng} = rand_int_range(0, 24, rng)
+        {msg, rng} = if msg_len == 0, do: {<<>>, rng}, else: rand_bytes(msg_len, rng)
+        {:ok, sig} = Crypto.ed25519_sign(seed_b, msg)
+        {flip?, rng} = rand_bool(rng)
+        sig_use = if flip?, do: :binary.copy(<<0>>, 64), else: sig
+        pk_h = "#" <> Base.encode16(pk, case: :lower)
+        msg_h = "#" <> Base.encode16(msg, case: :lower)
+        sig_h = "#" <> Base.encode16(sig_use, case: :lower)
+
+        verify_expr =
+          "[ [ [ (builtin verifyEd25519Signature) (con bytestring #{pk_h}) ] (con bytestring #{msg_h}) ] (con bytestring #{sig_h}) ]"
+
+        cond_expr =
+          if flip? do
+            "[ [ [ (force (builtin ifThenElse)) #{verify_expr} ] (con bool False) ] (con bool True) ]"
+          else
+            verify_expr
+          end
+
+        {assert_bool_unit(cond_expr), true, rng}
+
+      8 ->
+        {valid?, rng} = rand_bool(rng)
+
+        if valid? do
+          {n, rng} = rand_int_range(1, 6, rng)
+          txt = String.duplicate("é€", n)
+          hex = "#" <> Base.encode16(txt, case: :lower)
+
+          {assert_bool_unit(
+             str_eq("[ (builtin decodeUtf8) (con bytestring #{hex}) ]", "(con string \"#{txt}\")")
+           ), true, rng}
+        else
+          {bad_hex, rng} = pick_one(["#ff", "#eda080", "#f4908080", "#c0af"], rng)
+
+          {assert_bool_unit(
+             str_eq("[ (builtin decodeUtf8) (con bytestring #{bad_hex}) ]", "(con string \"\")")
+           ), false, rng}
+        end
+
+      9 ->
+        {bs_len, rng} = rand_int_range(50, 80, rng)
+        {bs, rng} = rand_bytes(bs_len, rng)
+        {exp, rng} = rand_int_range(64, 130, rng)
+        {neg?, rng} = rand_bool(rng)
+        big_i = Bitwise.bsl(1, exp) * if(neg?, do: -1, else: 1)
+        bs_h = "#" <> Base.encode16(bs, case: :lower)
+
+        expr =
+          "[ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (Constr 128 [I #{big_i}, B #{bs_h}])) ] ] [ (builtin serialiseData) [ [ (builtin constrData) (con integer 128) ] [ [ (force (builtin mkCons)) [ (builtin iData) (con integer #{big_i}) ] ] [ [ (force (builtin mkCons)) [ (builtin bData) (con bytestring #{bs_h}) ] ] [ (builtin mkNilData) (con unit ()) ] ] ] ] ] ]"
+
+        {assert_bool_unit(expr), true, rng}
+
       _ ->
         {tag, rng} = rand_int_range(0, 2, rng)
         {branch_v, rng} = rand_int_range(1, 50, rng)
@@ -1554,7 +2008,7 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
     IO.puts("\n=== PLUTUS CEK & BUILTINS DIFFERENTIAL FUZZ SCOREBOARD ===")
 
     IO.puts(
-      "Seed: #{report.seed} | Corpus: #{report.corpus_cases} | Random: #{report.random_cases} | Budget edges: #{report.budget_edge_probes} | Resets: #{report.mempool_resets}"
+      "Seed: #{report.seed} | Purposes: #{report.purpose_cases} | Corpus: #{report.corpus_cases} | Random: #{report.random_cases} | Budget edges: #{report.budget_edge_probes} | Resets: #{report.mempool_resets}"
     )
 
     IO.puts("Counts: #{inspect(report.summary.counts)}")

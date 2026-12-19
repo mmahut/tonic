@@ -5,12 +5,12 @@ defmodule Conformance.DiffFuzz.PlutusProbes do
   alias Plutus.{Data, Flat, Syntax}
 
   def write_v1_ctx_parity_file!(path) do
-    src = build_v1_v2_source(:v1)
+    src = build_v1_v2_program_source(:v1, true)
     compile_and_write!(src, :v1, "PlutusScriptV1", path)
   end
 
   def write_v2_ctx_parity_file!(path) do
-    src = build_v1_v2_source(:v2)
+    src = build_v1_v2_program_source(:v2, true)
     compile_and_write!(src, :v2, "PlutusScriptV2", path)
   end
 
@@ -19,11 +19,38 @@ defmodule Conformance.DiffFuzz.PlutusProbes do
     compile_and_write!(src, :v3, "PlutusScriptV3", path)
   end
 
-  def compile_parity_program(version) when version in [:v1, :v2, :v3] do
+  def compile_script_bytes(version, role \\ :spend) when version in [:v1, :v2, :v3] do
     src =
       case version do
         :v3 -> build_v3_source()
-        _ -> build_v1_v2_source(version)
+        _ -> build_v1_v2_program_source(version, role == :spend)
+      end
+
+    {:ok, prog} = Syntax.parse(src, plutus_version: version, protocol_version: 10)
+    {:ok, flat} = Flat.encode(prog)
+    cbor_bytes = Cbor.encode({:bytes, flat})
+
+    tag =
+      case version do
+        :v1 -> 1
+        :v2 -> 2
+        :v3 -> 3
+      end
+
+    hash = Crypto.blake2b_224(<<tag>> <> cbor_bytes)
+
+    %{
+      script_bytes: cbor_bytes,
+      script_hash: hash,
+      script_hash_hex: Base.encode16(hash, case: :lower)
+    }
+  end
+
+  def compile_parity_program(version, role \\ :spend) when version in [:v1, :v2, :v3] do
+    src =
+      case version do
+        :v3 -> build_v3_source()
+        _ -> build_v1_v2_program_source(version, role == :spend)
       end
 
     {:ok, prog} = Syntax.parse(src, plutus_version: version, protocol_version: 10)
@@ -104,6 +131,55 @@ defmodule Conformance.DiffFuzz.PlutusProbes do
     {final_raw, final_ast, final_txid, %{mem: spent_mem, steps: spent_steps}}
   end
 
+  def finalize_all_ctx_parity!(
+        raw_tx,
+        skey_seeds,
+        used_langs,
+        pparams,
+        ledger_state,
+        clock,
+        era_history,
+        tip_slot
+      ) do
+    results0 = inspect_raw_tx!(raw_tx, ledger_state, clock, era_history, tip_slot)
+    {:ok, ast0} = CborMutator.decode_tx_ast(raw_tx)
+
+    ast1 =
+      Enum.reduce(results0, ast0, fn r, cur_ast ->
+        expected_r = expected_redeemer_cbor(r.plutus_v, r.context_data)
+        update_redeemer_entry(cur_ast, r.redeemer_key, expected_r, {10_000_000, 3_000_000_000})
+      end)
+
+    {mid_raw, _} =
+      CborMutator.encode_and_resign(ast1, skey_seeds,
+        recompute_sdh: true,
+        used_langs: used_langs,
+        pparams: pparams
+      )
+
+    results1 = inspect_raw_tx!(mid_raw, ledger_state, clock, era_history, tip_slot)
+    {:ok, ast2} = CborMutator.decode_tx_ast(mid_raw)
+
+    ast3 =
+      Enum.reduce(results1, ast2, fn r, cur_ast ->
+        true = r.passed?
+        expected_r = expected_redeemer_cbor(r.plutus_v, r.context_data)
+        update_redeemer_entry(cur_ast, r.redeemer_key, expected_r, {r.spent_mem, r.spent_steps})
+      end)
+
+    {final_raw, final_txid} =
+      CborMutator.encode_and_resign(ast3, skey_seeds,
+        recompute_sdh: true,
+        used_langs: used_langs,
+        pparams: pparams
+      )
+
+    final_results = inspect_raw_tx!(final_raw, ledger_state, clock, era_history, tip_slot)
+    true = Enum.all?(final_results, & &1.passed?)
+    {:ok, final_ast} = CborMutator.decode_tx_ast(final_raw)
+    {final_raw, final_ast, final_txid, final_results}
+  end
+
   def measure_seed_ex_units!(raw_tx, ledger_state, clock, era_history, tip_slot) do
     [%{passed?: true, spent_mem: mem, spent_steps: steps} | _] =
       inspect_raw_tx!(raw_tx, ledger_state, clock, era_history, tip_slot)
@@ -159,7 +235,7 @@ defmodule Conformance.DiffFuzz.PlutusProbes do
     File.write!(path, JSON.encode!(env))
   end
 
-  defp build_v1_v2_source(version) do
+  defp build_v1_v2_program_source(version, with_datum?) do
     tx_id_idx = if version == :v1, do: 9, else: 11
 
     tx_id_bytes =
@@ -188,35 +264,35 @@ defmodule Conformance.DiffFuzz.PlutusProbes do
 
     cond_expr = uplc_and(tx_id_ok, match_ok)
 
-    """
-    (program 1.0.0
-      (lam d
-        (lam r
-          (lam ctx
-            [ (lam ctx_fields
-                [ (lam ti_fields
-                    (force
-                      [ [ [ (force (builtin ifThenElse))
-                            #{cond_expr}
-                          ]
-                          (delay (con unit ()))
+    inner =
+      """
+      (lam r
+        (lam ctx
+          [ (lam ctx_fields
+              [ (lam ti_fields
+                  (force
+                    [ [ [ (force (builtin ifThenElse))
+                          #{cond_expr}
                         ]
-                        (delay (error))
+                        (delay (con unit ()))
                       ]
-                    )
+                      (delay (error))
+                    ]
                   )
-                  [ (force (force (builtin sndPair)))
-                    [ (builtin unConstrData) #{uplc_nth("ctx_fields", 0)} ]
-                  ]
+                )
+                [ (force (force (builtin sndPair)))
+                  [ (builtin unConstrData) #{uplc_nth("ctx_fields", 0)} ]
                 ]
-              )
-              [ (force (force (builtin sndPair))) [ (builtin unConstrData) ctx ] ]
-            ]
-          )
+              ]
+            )
+            [ (force (force (builtin sndPair))) [ (builtin unConstrData) ctx ] ]
+          ]
         )
       )
-    )
-    """
+      """
+
+    body = if with_datum?, do: "(lam d #{inner})", else: inner
+    "(program 1.0.0 #{body})"
   end
 
   defp build_v3_source do
