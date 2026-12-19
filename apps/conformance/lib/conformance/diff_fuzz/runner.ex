@@ -152,7 +152,6 @@ defmodule Conformance.DiffFuzz.Runner do
     case seeds_state.spare_lanes do
       [{lane1_str, lane1_coin}, {lane2_str, lane2_coin}, {lane3_str, lane3_coin} | rest_lanes] ->
         plain_seed = Map.fetch!(seeds_state.by_name, :plain_ada)
-        v3_seed = Map.fetch!(seeds_state.by_name, :plutus_v3_spend)
         addr1_bytes = output_addr_bytes!(plain_seed.ast, 1)
         addr2_bytes = output_addr_bytes!(plain_seed.ast, 0)
         utxo1_seed = devnet.keys.utxo1_seed
@@ -269,35 +268,15 @@ defmodule Conformance.DiffFuzz.Runner do
             %{}
           )
 
-        v3_utxo0_tuple = CborMutator.parse_txin_tuple(Enum.at(devnet.utxos.v3_utxos, 0))
-
-        v3_addr_bytes =
-          Codec.Conway.Address.raw_bytes(
-            Map.fetch!(devnet.frozen_ledger_state.utxo, v3_utxo0_tuple).address
+        {raw_p1, _txid_p1, raw_p2} =
+          build_chain_plutus_pair(
+            devnet,
+            seeds_state,
+            {lane2_str, lane2_coin},
+            {lane3_str, lane3_coin},
+            3
           )
 
-        lane2_t = CborMutator.parse_txin_tuple(lane2_str)
-
-        p1_outs = [
-          {:map,
-           [
-             {{:uint, 0}, {:bytes, v3_addr_bytes}},
-             {{:uint, 1}, {:uint, 5_000_000}},
-             {{:uint, 2}, {:array, [{:uint, 1}, {:tag, 24, {:bytes, Cbor.encode({:uint, 42})}}]}}
-           ]},
-          {:map,
-           [{{:uint, 0}, {:bytes, addr1_bytes}}, {{:uint, 1}, {:uint, lane2_coin - 5_300_000}}]}
-        ]
-
-        ast_p1 =
-          plain_seed.ast
-          |> CborMutator.update_body_uint(0, fn _ ->
-            {:tag, 258, {:array, [CborMutator.txin_cbor(lane2_t)]}}
-          end)
-          |> CborMutator.update_body_uint(1, fn _ -> {:array, p1_outs} end)
-          |> CborMutator.update_body_uint(2, fn _ -> {:uint, 300_000} end)
-
-        {raw_p1, txid_p1} = CborMutator.encode_and_resign(ast_p1, [utxo1_seed])
         {res_p1, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_p1, 15_000)
 
         acc =
@@ -309,50 +288,6 @@ defmodule Conformance.DiffFuzz.Runner do
             res_p1,
             devnet.repros_dir,
             %{}
-          )
-
-        lane3_t = CborMutator.parse_txin_tuple(lane3_str)
-        coll3_t = CborMutator.parse_txin_tuple(Enum.at(devnet.utxos.coll_utxos, 3))
-        script_in_t = {txid_p1, 0}
-        sorted_ins = Enum.sort([script_in_t, lane3_t])
-        script_ix = Enum.find_index(sorted_ins, &(&1 == script_in_t))
-
-        ast_p2 =
-          v3_seed.ast
-          |> CborMutator.update_body_uint(0, fn _ ->
-            {:tag, 258, {:array, Enum.map(sorted_ins, &CborMutator.txin_cbor/1)}}
-          end)
-          |> CborMutator.update_body_uint(13, fn _ ->
-            {:tag, 258, {:array, [CborMutator.txin_cbor(coll3_t)]}}
-          end)
-          |> CborMutator.update_wits_uint(5, fn
-            {:map, entries} ->
-              {:map,
-               Enum.map(entries, fn
-                 {{:array, [{:uint, 0}, _old_ix]}, val} ->
-                   {{:array, [{:uint, 0}, {:uint, script_ix}]}, val}
-
-                 other ->
-                   other
-               end)}
-
-            {:array, entries} ->
-              {:array,
-               Enum.map(entries, fn
-                 {:array, [{:uint, 0}, _old_ix, d, ex]} ->
-                   {:array, [{:uint, 0}, {:uint, script_ix}, d, ex]}
-
-                 other ->
-                   other
-               end)}
-          end)
-          |> CborMutator.adjust_last_output_lovelace(lane3_coin - elem(v3_seed.primary_lane, 1))
-
-        {raw_p2, _} =
-          CborMutator.encode_and_resign(ast_p2, v3_seed.skey_seeds,
-            recompute_sdh: true,
-            used_langs: [:v3],
-            pparams: devnet.pparams
           )
 
         {res_p2, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_p2, 15_000)
@@ -375,7 +310,89 @@ defmodule Conformance.DiffFuzz.Runner do
     end
   end
 
-  defp output_addr_bytes!(ast, idx) do
+  def build_chain_plutus_pair(
+        devnet,
+        seeds_state,
+        {lane_create_str, lane_create_coin},
+        {lane_spend_str, lane_spend_coin},
+        coll_idx \\ 3
+      ) do
+    plain_seed = Map.fetch!(seeds_state.by_name, :plain_ada)
+    v3_seed = Map.fetch!(seeds_state.by_name, :plutus_v3_spend)
+    addr1_bytes = output_addr_bytes!(plain_seed.ast, 1)
+    v3_addr_bytes = devnet.addrs.v3_addr_bytes
+    utxo1_seed = devnet.keys.utxo1_seed
+    lane_create_t = CborMutator.parse_txin_tuple(lane_create_str)
+
+    p1_outs = [
+      {:map,
+       [
+         {{:uint, 0}, {:bytes, v3_addr_bytes}},
+         {{:uint, 1}, {:uint, 5_000_000}},
+         {{:uint, 2}, {:array, [{:uint, 1}, {:tag, 24, {:bytes, Cbor.encode({:uint, 42})}}]}}
+       ]},
+      {:map,
+       [{{:uint, 0}, {:bytes, addr1_bytes}}, {{:uint, 1}, {:uint, lane_create_coin - 5_300_000}}]}
+    ]
+
+    ast_p1 =
+      plain_seed.ast
+      |> CborMutator.update_body_uint(0, fn _ ->
+        {:tag, 258, {:array, [CborMutator.txin_cbor(lane_create_t)]}}
+      end)
+      |> CborMutator.update_body_uint(1, fn _ -> {:array, p1_outs} end)
+      |> CborMutator.update_body_uint(2, fn _ -> {:uint, 300_000} end)
+
+    {raw_p1, txid_p1} = CborMutator.encode_and_resign(ast_p1, [utxo1_seed])
+
+    lane_spend_t = CborMutator.parse_txin_tuple(lane_spend_str)
+    coll_t = CborMutator.parse_txin_tuple(Enum.at(devnet.utxos.coll_utxos, coll_idx))
+    script_in_t = {txid_p1, 0}
+    sorted_ins = Enum.sort([script_in_t, lane_spend_t])
+    script_ix = Enum.find_index(sorted_ins, &(&1 == script_in_t))
+
+    ast_p2 =
+      v3_seed.ast
+      |> CborMutator.update_body_uint(0, fn _ ->
+        {:tag, 258, {:array, Enum.map(sorted_ins, &CborMutator.txin_cbor/1)}}
+      end)
+      |> CborMutator.update_body_uint(13, fn _ ->
+        {:tag, 258, {:array, [CborMutator.txin_cbor(coll_t)]}}
+      end)
+      |> CborMutator.update_wits_uint(5, fn
+        {:map, entries} ->
+          {:map,
+           Enum.map(entries, fn
+             {{:array, [{:uint, 0}, _old_ix]}, val} ->
+               {{:array, [{:uint, 0}, {:uint, script_ix}]}, val}
+
+             other ->
+               other
+           end)}
+
+        {:array, entries} ->
+          {:array,
+           Enum.map(entries, fn
+             {:array, [{:uint, 0}, _old_ix, d, ex]} ->
+               {:array, [{:uint, 0}, {:uint, script_ix}, d, ex]}
+
+             other ->
+               other
+           end)}
+      end)
+      |> CborMutator.adjust_last_output_lovelace(lane_spend_coin - elem(v3_seed.primary_lane, 1))
+
+    {raw_p2, _} =
+      CborMutator.encode_and_resign(ast_p2, v3_seed.skey_seeds,
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: devnet.pparams
+      )
+
+    {raw_p1, txid_p1, raw_p2}
+  end
+
+  def output_addr_bytes!(ast, idx) do
     {:array, outs} = CborMutator.get_body_uint(ast, 1)
 
     case Enum.at(outs, idx) do
@@ -388,7 +405,7 @@ defmodule Conformance.DiffFuzz.Runner do
     end
   end
 
-  defp build_simple_chain_tx(template_ast, txin_tuple, out_addr_bytes, out_coin, fee) do
+  def build_simple_chain_tx(template_ast, txin_tuple, out_addr_bytes, out_coin, fee) do
     template_ast
     |> CborMutator.update_body_uint(0, fn _ ->
       {:tag, 258, {:array, [CborMutator.txin_cbor(txin_tuple)]}}
@@ -684,7 +701,7 @@ defmodule Conformance.DiffFuzz.Runner do
     {stats, devnet}
   end
 
-  defp swap_to_lane(seed_map, new_txin_str, new_lovelace) do
+  def swap_to_lane(seed_map, new_txin_str, new_lovelace) do
     {old_txin_str, old_lovelace} = seed_map.primary_lane
     old_t = CborMutator.parse_txin_tuple(old_txin_str)
     new_t = CborMutator.parse_txin_tuple(new_txin_str)
@@ -718,7 +735,7 @@ defmodule Conformance.DiffFuzz.Runner do
 
   defp maybe_rotate_seed_lane(ss, _seed_key, _o, _t), do: {ss, false}
 
-  defp record_result(acc, name, seed_key, raw_tx, res, repros_dir, extra) do
+  def record_result(acc, name, seed_key, raw_tx, res, repros_dir, extra) do
     status_str = Atom.to_string(res.status)
     counts = Map.update(acc.counts, status_str, 1, &(&1 + 1))
 
@@ -773,7 +790,7 @@ defmodule Conformance.DiffFuzz.Runner do
     File.write!(Path.join(dir, "meta.json"), JSON.encode!(entry))
   end
 
-  defp finalize_stats(stats) do
+  def finalize_stats(stats) do
     top =
       stats.reason_pairs
       |> Map.values()
@@ -785,7 +802,7 @@ defmodule Conformance.DiffFuzz.Runner do
     |> Map.delete(:reason_pairs)
   end
 
-  defp wait_for_equal_tip!(devnet, timeout_ms) do
+  def wait_for_equal_tip!(devnet, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_equal_tip(devnet, deadline)
   end

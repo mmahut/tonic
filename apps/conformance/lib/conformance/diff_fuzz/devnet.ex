@@ -679,7 +679,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     end
   end
 
-  defp stop_proc!({p, pid}) do
+  def stop_proc!({p, pid}) do
     System.cmd("kill", ["-TERM", Integer.to_string(pid)], stderr_to_stdout: true)
     wait_os_pid_gone!(pid, 8_000)
     catch_port_close(p)
@@ -940,12 +940,15 @@ defmodule Conformance.DiffFuzz.Devnet do
     native_addr = build_script_addr!(cli_bin, scripts.native_path)
     fresh_stake_addr = build_stake_addr!(cli_bin, keys.fresh_stake.vkey_path)
     active_stake_addr = build_stake_addr!(cli_bin, keys.active_stake.vkey_path)
+    stake2_addr = build_stake_addr!(cli_bin, keys.stake2_vkey)
+    v3_addr_bytes = address_base16!(cli_bin, v3_addr)
 
     %{
       addr1: addr1,
       addr2: addr2,
       extra_addr: extra_addr,
       v3_addr: v3_addr,
+      v3_addr_bytes: v3_addr_bytes,
       v2_addr: v2_addr,
       v1_addr: v1_addr,
       v3_ctx_addr: v3_ctx_addr,
@@ -953,11 +956,20 @@ defmodule Conformance.DiffFuzz.Devnet do
       v1_ctx_addr: v1_ctx_addr,
       native_addr: native_addr,
       fresh_stake_addr: fresh_stake_addr,
-      active_stake_addr: active_stake_addr
+      active_stake_addr: active_stake_addr,
+      stake2_addr: stake2_addr
     }
   end
 
-  defp build_stake_addr!(cli_bin, vkey_path) do
+  defp address_base16!(cli_bin, bech32_addr) do
+    {out, 0} =
+      System.cmd(cli_bin, ["address", "info", "--address", bech32_addr], stderr_to_stdout: true)
+
+    info = JSON.decode!(out)
+    Base.decode16!(info["base16"], case: :mixed)
+  end
+
+  def build_stake_addr!(cli_bin, vkey_path) do
     {out, 0} =
       System.cmd(
         cli_bin,
@@ -2016,7 +2028,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     )
   end
 
-  defp build_and_sign_cli_tx!(cli_bin, sock_path, tx_args, skey_paths, raw_path, signed_path) do
+  def build_and_sign_cli_tx!(cli_bin, sock_path, tx_args, skey_paths, raw_path, signed_path) do
     base_args = [
       "conway",
       "transaction",

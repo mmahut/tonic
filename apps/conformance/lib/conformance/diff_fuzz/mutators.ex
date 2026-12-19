@@ -1165,7 +1165,7 @@ defmodule Conformance.DiffFuzz.Mutators do
     end)
   end
 
-  defp update_first_vote(ast, fun) do
+  def update_first_vote(ast, fun) do
     CborMutator.update_body_uint(ast, 19, fn {:map,
                                               [
                                                 {voter, {:map, [{gaid, proc} | r_votes]}}
