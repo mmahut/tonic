@@ -135,16 +135,23 @@ defmodule Storage.LedgerStore do
 
   @spec commit_import(t(), map()) :: :ok | {:error, term()}
   def commit_import(%__MODULE__{engine: engine, db: db}, meta) when is_map(meta) do
-    ops =
-      [{:delete, @meta_import_in_progress}, {:put, @meta_undo_seq, <<0::64-big>>}]
-      |> maybe_put_tip(Map.get(meta, :tip))
-      |> maybe_put_hwm(Map.get(meta, :tip))
-      |> maybe_put_floor(Map.get(meta, :immutable_floor))
-      |> maybe_put_u64(@meta_epoch, Map.get(meta, :epoch))
-      |> maybe_put_account(Map.get(meta, :account))
-      |> maybe_put_bin(@meta_state, Map.get(meta, :state_cbor))
+    extra_puts = Map.get(meta, :extra_puts, [])
 
-    engine.atomic_batch(db, ops, sync: true)
+    with :ok <- validate_extra_keys(extra_puts, []) do
+      extra_ops = Enum.map(extra_puts, fn {k, v} -> {:put, k, v} end)
+
+      ops =
+        [{:delete, @meta_import_in_progress}, {:put, @meta_undo_seq, <<0::64-big>>}]
+        |> maybe_put_tip(Map.get(meta, :tip))
+        |> maybe_put_hwm(Map.get(meta, :tip))
+        |> maybe_put_floor(Map.get(meta, :immutable_floor))
+        |> maybe_put_u64(@meta_epoch, Map.get(meta, :epoch))
+        |> maybe_put_account(Map.get(meta, :account))
+        |> maybe_put_bin(@meta_state, Map.get(meta, :state_cbor))
+        |> Kernel.++(extra_ops)
+
+      engine.atomic_batch(db, ops, sync: true)
+    end
   end
 
   @spec get_utxo(t(), binary()) :: {:ok, binary()} | :not_found | {:error, term()}
@@ -393,6 +400,36 @@ defmodule Storage.LedgerStore do
     end
   end
 
+  @spec rollback_to_origin(t(), keyword()) :: {:ok, :origin} | {:error, term()}
+  def rollback_to_origin(%__MODULE__{engine: engine, db: db, k: k} = store, opts \\ []) do
+    sync = Keyword.get(opts, :sync, true)
+
+    with {:ok, current_tip} <- tip(store) do
+      case current_tip do
+        :origin ->
+          {:ok, :origin}
+
+        _ ->
+          with {:ok, seq} <- read_u64(engine, db, @meta_undo_seq, 0),
+               {:ok, {_hwm_slot, hwm_bno}} <- read_hwm(engine, db),
+               {:ok, {_floor_slot, floor_bno}} <- read_floor(engine, db),
+               {:ok, plan} <-
+                 plan_rollback_to_origin(
+                   engine,
+                   db,
+                   seq,
+                   current_tip,
+                   hwm_bno,
+                   floor_bno,
+                   k,
+                   []
+                 ) do
+            execute_rollback_plan(engine, db, plan, sync)
+          end
+      end
+    end
+  end
+
   @spec checkpoint(t(), String.t()) :: :ok | {:error, term()}
   def checkpoint(%__MODULE__{engine: engine, db: db}, dest_path) when is_binary(dest_path) do
     engine.checkpoint(db, dest_path)
@@ -585,6 +622,38 @@ defmodule Storage.LedgerStore do
       end
     else
       :not_found -> {:error, :target_not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp plan_rollback_to_origin(_engine, _db, 0, _cur_tip, _hwm, _floor, _k, _acc) do
+    {:error, :no_undo_history}
+  end
+
+  defp plan_rollback_to_origin(engine, db, seq, cur_tip, hwm_bno, floor_bno, k, acc) do
+    with {:ok, undo} <- load_full_undo(engine, db, seq),
+         :ok <- verify_undo_tip_matches(cur_tip, undo.cur_tip),
+         :ok <- check_rollback_bounds(undo.prev_tip, hwm_bno, floor_bno, k) do
+      next_acc = [{seq, undo} | acc]
+
+      case undo.prev_tip do
+        :origin ->
+          {:ok, Enum.reverse(next_acc)}
+
+        prev ->
+          plan_rollback_to_origin(
+            engine,
+            db,
+            seq - 1,
+            prev,
+            hwm_bno,
+            floor_bno,
+            k,
+            next_acc
+          )
+      end
+    else
+      :not_found -> {:error, :rollback_exceeds_k}
       {:error, reason} -> {:error, reason}
     end
   end

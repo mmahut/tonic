@@ -80,6 +80,7 @@ defmodule Storage.Snapshot do
     verify_meta? = Keyword.get(opts, :verify_meta, true)
     wipe? = Keyword.get(opts, :wipe, false)
     sync = Keyword.get(opts, :sync, false)
+    defer_commit? = Keyword.get(opts, :defer_commit, false)
 
     cond do
       is_integer(max_utxos) and not allow_partial? ->
@@ -119,27 +120,40 @@ defmodule Storage.Snapshot do
           with {:ok, %{count: utxo_count, hash: utxo_hash, tables_crc: tables_crc}} <-
                  stream_import_tables(store, tables_path, batch_size, max_utxos, sync),
                :ok <- verify_meta_checksum(meta, summary_meta.state_crc, tables_crc, max_utxos),
+               commit_meta = %{
+                 tip: summary_meta.tip,
+                 immutable_floor: summary_meta.tip,
+                 epoch: summary_meta.epoch,
+                 account: summary_meta.account,
+                 state_cbor: summary_meta.raw_state
+               },
                :ok <-
-                 LedgerStore.commit_import(store, %{
-                   tip: summary_meta.tip,
-                   immutable_floor: summary_meta.tip,
-                   epoch: summary_meta.epoch,
-                   account: summary_meta.account,
-                   state_cbor: summary_meta.raw_state
-                 }) do
-            {:ok,
-             %{
-               tip: summary_meta.tip,
-               epoch: summary_meta.epoch,
-               account: summary_meta.account,
-               utxo_count: utxo_count,
-               pool_count: summary_meta.pool_count,
-               drep_count: summary_meta.drep_count,
-               account_count: summary_meta.account_count,
-               stake_counts: summary_meta.stake_counts,
-               utxo_hash: utxo_hash,
-               meta_checksum: meta && meta.checksum
-             }}
+                 (if defer_commit? do
+                    :ok
+                  else
+                    LedgerStore.commit_import(store, commit_meta)
+                  end) do
+            base_stats = %{
+              tip: summary_meta.tip,
+              epoch: summary_meta.epoch,
+              account: summary_meta.account,
+              utxo_count: utxo_count,
+              pool_count: summary_meta.pool_count,
+              drep_count: summary_meta.drep_count,
+              account_count: summary_meta.account_count,
+              stake_counts: summary_meta.stake_counts,
+              utxo_hash: utxo_hash,
+              meta_checksum: meta && meta.checksum
+            }
+
+            stats =
+              if defer_commit? do
+                Map.put(base_stats, :commit_meta, commit_meta)
+              else
+                base_stats
+              end
+
+            {:ok, stats}
           end
         end
     end

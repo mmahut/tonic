@@ -450,4 +450,117 @@ defmodule Storage.LedgerAndSnapshotTest do
     assert {:ok, "u0"} = LedgerStore.get_utxo(store, tx0)
     :ok = LedgerStore.close(store)
   end
+
+  test "LedgerStore.rollback_to_origin rolls back multiple blocks atomically and commit_import writes extra_puts atomically",
+       %{dir: dir} do
+    db_path = Path.join(dir, "rb_origin")
+    {:ok, store} = LedgerStore.open(db_path, k: 10)
+    tx0 = <<30::256, 0::16-big>>
+    tx1 = <<31::256, 0::16-big>>
+    tx2 = <<32::256, 0::16-big>>
+    h1 = Crypto.blake2b_256("rbo-1")
+    h2 = Crypto.blake2b_256("rbo-2")
+
+    :ok = LedgerStore.bulk_put_utxos(store, [{tx0, "u0"}], sync: true)
+    :ok = LedgerStore.set_metadata(store, %{epoch: 0})
+
+    :ok =
+      LedgerStore.apply_block(
+        store,
+        %{slot: 10, block_no: 1, hash: h1},
+        %{utxo_deletes: [tx0], utxo_inserts: [{tx1, "u1"}], epoch: 1}
+      )
+
+    :ok =
+      LedgerStore.apply_block(
+        store,
+        %{slot: 20, block_no: 2, hash: h2},
+        %{utxo_deletes: [tx1], utxo_inserts: [{tx2, "u2"}], epoch: 2}
+      )
+
+    assert {:ok, :origin} = LedgerStore.rollback_to_origin(store)
+    assert {:ok, :origin} = LedgerStore.tip(store)
+    assert {:ok, 0} = LedgerStore.epoch(store)
+    assert {:ok, "u0"} = LedgerStore.get_utxo(store, tx0)
+    assert :not_found = LedgerStore.get_utxo(store, tx1)
+    assert :not_found = LedgerStore.get_utxo(store, tx2)
+    assert {:ok, :origin} = LedgerStore.rollback_to_origin(store)
+    :ok = LedgerStore.close(store)
+
+    imp_path = Path.join(dir, "atomic_import")
+    {:ok, imp_store} = LedgerStore.open(imp_path)
+    :ok = LedgerStore.begin_import(imp_store)
+    :ok = LedgerStore.bulk_put_utxos(imp_store, [{tx0, "u0"}], sync: true)
+    :ok = LedgerStore.close(imp_store)
+
+    assert {:error, :incomplete_snapshot_import} = LedgerStore.open(imp_path)
+
+    {:ok, imp_store2} = LedgerStore.open(imp_path, allow_incomplete_import: true)
+    t1 = %{slot: 10, block_no: 1, hash: h1}
+
+    assert :ok =
+             LedgerStore.commit_import(imp_store2, %{
+               tip: t1,
+               epoch: 1,
+               extra_puts: [{"node:extra", "val-1"}]
+             })
+
+    :ok = LedgerStore.close(imp_store2)
+
+    {:ok, reopened} = LedgerStore.open(imp_path)
+    assert {:ok, ^t1} = LedgerStore.tip(reopened)
+    assert {:ok, "val-1"} = reopened.engine.get(reopened.db, "node:extra")
+    :ok = LedgerStore.close(reopened)
+  end
+
+  test "Snapshot.import_snapshot with defer_commit keeps incomplete marker until commit_import",
+       %{dir: dir} do
+    oracle_ledger = Path.expand("../../../../oracle/data/preprod/db/ledger", __DIR__)
+
+    if File.dir?(oracle_ledger) do
+      snap_dirs =
+        oracle_ledger
+        |> File.ls!()
+        |> Enum.flat_map(fn name ->
+          case Integer.parse(name) do
+            {slot, ""} -> [{slot, Path.join(oracle_ledger, name)}]
+            _ -> []
+          end
+        end)
+        |> Enum.filter(fn {_slot, p} -> File.regular?(Path.join(p, "meta")) end)
+        |> Enum.sort_by(&elem(&1, 0))
+
+      if snap_dirs != [] do
+        {_slot, snap_dir} = List.first(snap_dirs)
+        db_path = Path.join(dir, "defer_snap")
+        {:ok, store} = LedgerStore.open(db_path)
+
+        {:ok, stats} =
+          Snapshot.import_snapshot(store, snap_dir,
+            max_utxos: 100,
+            allow_partial: true,
+            defer_commit: true
+          )
+
+        assert is_map(stats.commit_meta)
+        :ok = LedgerStore.close(store)
+
+        assert {:error, :incomplete_snapshot_import} = LedgerStore.open(db_path)
+
+        {:ok, store2} = LedgerStore.open(db_path, allow_incomplete_import: true)
+
+        assert :ok =
+                 LedgerStore.commit_import(
+                   store2,
+                   Map.put(stats.commit_meta, :extra_puts, [{"node:snap_done", "1"}])
+                 )
+
+        :ok = LedgerStore.close(store2)
+
+        {:ok, reopened} = LedgerStore.open(db_path)
+        assert {:ok, "1"} = reopened.engine.get(reopened.db, "node:snap_done")
+        :ok = LedgerStore.close(reopened)
+      end
+    end
+  end
 end

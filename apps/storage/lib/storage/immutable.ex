@@ -305,7 +305,8 @@ defmodule Storage.Immutable do
       end
     end)
 
-    sync_dir(dir)
+    _ = sync_dir(dir)
+    :ok
   end
 
   defp remove_chunk_files(dir, chunk_no) do
@@ -730,7 +731,6 @@ defmodule Storage.Immutable do
             end),
          :ok <- File.rename(tmp, path) do
       sync_dir(Path.dirname(path))
-      :ok
     end
   end
 
@@ -762,19 +762,7 @@ defmodule Storage.Immutable do
   end
 
   defp sync_dir(dir) do
-    case :file.open(String.to_charlist(dir), [:read, :raw]) do
-      {:ok, fd} ->
-        try do
-          :file.sync(fd)
-        after
-          :file.close(fd)
-        end
-
-        :ok
-
-      _ ->
-        :ok
-    end
+    Storage.Fs.sync_dir(dir)
   end
 
   defp file_size(path) do
