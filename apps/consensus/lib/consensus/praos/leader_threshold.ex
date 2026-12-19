@@ -38,8 +38,13 @@ defmodule Consensus.Praos.LeaderThreshold do
   def active_slot_log({1, 20}), do: @active_slot_log_1_20
 
   def active_slot_log({num, den})
+      when is_integer(num) and is_integer(den) and num > 0 and den > 0 and num >= den do
+    0
+  end
+
+  def active_slot_log({num, den})
       when is_integer(num) and is_integer(den) and num > 0 and num < den do
-    one_minus_f = fp_from_rational(den - num, den)
+    one_minus_f = @scale - fp_from_rational(num, den)
     ln_fp(one_minus_f)
   end
 
