@@ -85,7 +85,7 @@ defmodule Ledger.SnapshotLoader do
          {:array, utxo_fields} when length(utxo_fields) >= 6 <- unwrap(utxo_st_a),
          {:uint, deposited} <- unwrap(Enum.at(utxo_fields, 1)),
          {:uint, fees} <- unwrap(Enum.at(utxo_fields, 2)),
-         {:ok, gov} <- parse_gov_state(Enum.at(utxo_fields, 3)),
+         {:ok, gov} <- parse_gov_state(Enum.at(utxo_fields, 3), era),
          stake_distr = parse_stake_distr(Enum.at(utxo_fields, 4)),
          {:uint, donation} <- unwrap(Enum.at(utxo_fields, 5)),
          {:ok, snaps, set_seats} <- parse_snapshots(Enum.at(es_fields, 2), era) do
@@ -454,19 +454,19 @@ defmodule Ledger.SnapshotLoader do
   defp unwrap_array_any(%Annotated{term: {:array, xs}}), do: xs
   defp unwrap_array_any(%Annotated{term: {:array_indef, xs}}), do: xs
 
-  defp parse_gov_state(gov_a) do
+  defp parse_gov_state(gov_a, era) do
     {:array, gov_fields} = unwrap(gov_a)
     [props_a, comm_a, const_a, cur_pp_a, prev_pp_a | rest] = gov_fields
 
     with {:ok, cur_pp} <- PParams.from_cbor_list(array_items(cur_pp_a)),
          {:ok, prev_pp} <- PParams.from_cbor_list(array_items(prev_pp_a)) do
-      {roots, proposals} = parse_proposals(props_a)
+      {roots, proposals} = parse_proposals(props_a, era)
       {comm_present, comm_members, comm_quorum} = parse_committee(comm_a)
       constitution = parse_constitution(const_a)
 
       pulser =
         case rest do
-          [_future_pp_a, pulser_a | _] -> parse_drep_pulsing_state(pulser_a)
+          [_future_pp_a, pulser_a | _] -> parse_drep_pulsing_state(pulser_a, era)
           _ -> nil
         end
 
@@ -507,12 +507,12 @@ defmodule Ledger.SnapshotLoader do
     end
   end
 
-  defp parse_drep_pulsing_state(pulser_a) do
+  defp parse_drep_pulsing_state(pulser_a, era) do
     {:array, [psnap_a, rstate_a]} = unwrap(pulser_a)
     {:array, [ps_props_a, ps_drep_distr_a, ps_drep_state_a, ps_pool_distr_a]} = unwrap(psnap_a)
     {:array, [enact_a, enacted_a, expired_a, delayed_a]} = unwrap(rstate_a)
 
-    ps_proposals = array_items(ps_props_a) |> Enum.map(&parse_proposal_state/1)
+    ps_proposals = array_items(ps_props_a) |> Enum.map(&parse_proposal_state(&1, era))
 
     ps_drep_distr =
       map_entries(ps_drep_distr_a)
@@ -535,7 +535,7 @@ defmodule Ledger.SnapshotLoader do
       end)
 
     enact_state = parse_enact_state(enact_a)
-    enacted = array_items(enacted_a) |> Enum.map(&parse_proposal_state/1)
+    enacted = array_items(enacted_a) |> Enum.map(&parse_proposal_state(&1, era))
 
     expired =
       expired_a
@@ -604,7 +604,7 @@ defmodule Ledger.SnapshotLoader do
     }
   end
 
-  defp parse_proposals(props_a) do
+  defp parse_proposals(props_a, era) do
     {:array, [roots_a, list_a]} = unwrap(props_a)
     [r_pp, r_hf, r_cc, r_co] = array_items(roots_a)
 
@@ -617,15 +617,15 @@ defmodule Ledger.SnapshotLoader do
 
     proposals =
       array_items(list_a)
-      |> Enum.map(&parse_proposal_state/1)
+      |> Enum.map(&parse_proposal_state(&1, era))
 
     {roots, proposals}
   end
 
-  defp parse_proposal_state(p_a) do
+  defp parse_proposal_state(p_a, era) do
     {:array, [id_a, cc_v_a, drep_v_a, spo_v_a, proc_a, prop_in_a, exp_a]} = unwrap(p_a)
     {:ok, gaid} = Governance.decode_gov_action_id(id_a)
-    {:ok, {deposit, return_acct, action, anchor}} = Governance.decode_proposal_procedure(proc_a)
+    {:ok, {deposit, return_acct, action, anchor}} = Governance.decode_proposal_procedure(proc_a, era)
     {:uint, proposed_in} = unwrap(prop_in_a)
     {:uint, expires_after} = unwrap(exp_a)
 

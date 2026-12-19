@@ -3636,7 +3636,9 @@ defmodule TonicNode.ChainDB do
 
       next_st =
         if raw_next_st.era != cur_st.era and raw_next_st.era == :dijkstra do
-          ensure_dijkstra_v4_cost_model(raw_next_st, dijkstra_gen)
+          raw_next_st
+          |> ensure_dijkstra_v4_cost_model(dijkstra_gen)
+          |> ensure_dijkstra_min_pool_margin(dijkstra_gen)
         else
           raw_next_st
         end
@@ -5601,29 +5603,13 @@ defmodule TonicNode.ChainDB do
   defp ensure_dijkstra_v4_cost_model(%State{era: :dijkstra} = st, dijkstra_gen) do
     case Map.get(dijkstra_gen || %{}, "plutusV4CostModel") do
       v4_cm when is_list(v4_cm) ->
-        st_pp =
-          if Map.has_key?(st.pparams.cost_models, :v4) do
-            st
+        update_dijkstra_pparams(st, fn pp ->
+          if Map.has_key?(pp.cost_models, :v4) do
+            pp
           else
-            next_cms = Map.put(st.pparams.cost_models, :v4, v4_cm)
-            %{st | pparams: %{st.pparams | cost_models: next_cms}}
+            %{pp | cost_models: Map.put(pp.cost_models, :v4, v4_cm)}
           end
-
-        case st_pp.drep_pulser_ratify do
-          %{ratify_state: %{enact_state: %{cur_pparams: cur_pp} = es} = rs} = dp ->
-            if Map.has_key?(cur_pp.cost_models, :v4) do
-              st_pp
-            else
-              next_cur_cms = Map.put(cur_pp.cost_models, :v4, v4_cm)
-              next_cur_pp = %{cur_pp | cost_models: next_cur_cms}
-              next_es = %{es | cur_pparams: next_cur_pp}
-              next_rs = %{rs | enact_state: next_es}
-              %{st_pp | drep_pulser_ratify: %{dp | ratify_state: next_rs}}
-            end
-
-          _ ->
-            st_pp
-        end
+        end)
 
       _ ->
         st
@@ -5631,6 +5617,44 @@ defmodule TonicNode.ChainDB do
   end
 
   defp ensure_dijkstra_v4_cost_model(%State{} = st, _dijkstra_gen), do: st
+
+  defp ensure_dijkstra_min_pool_margin(%State{era: :dijkstra} = st, dijkstra_gen) do
+    case PParams.min_pool_margin_from_genesis(dijkstra_gen) do
+      nil ->
+        st
+
+      margin ->
+        update_dijkstra_pparams(st, fn pp ->
+          if pp.min_pool_margin == {0, 1} do
+            %{pp | min_pool_margin: margin}
+          else
+            pp
+          end
+        end)
+    end
+  end
+
+  defp ensure_dijkstra_min_pool_margin(%State{} = st, _dijkstra_gen), do: st
+
+  defp update_dijkstra_pparams(%State{} = st, fun) do
+    st_pp = %{st | pparams: fun.(st.pparams)}
+
+    case st_pp.drep_pulser_ratify do
+      %{ratify_state: %{enact_state: %{cur_pparams: cur_pp} = es} = rs} = dp ->
+        next_cur_pp = fun.(cur_pp)
+
+        if next_cur_pp == cur_pp do
+          st_pp
+        else
+          next_es = %{es | cur_pparams: next_cur_pp}
+          next_rs = %{rs | enact_state: next_es}
+          %{st_pp | drep_pulser_ratify: %{dp | ratify_state: next_rs}}
+        end
+
+      _ ->
+        st_pp
+    end
+  end
 
   defp tip_map_key(:origin), do: :origin
   defp tip_map_key(%{hash: h}), do: h

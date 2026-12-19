@@ -39,6 +39,7 @@ defmodule Ledger.PParams do
             pool_retire_max_epoch: 18,
             a0: {3, 10},
             min_pool_cost: 340_000_000,
+            min_pool_margin: {0, 1},
             n_opt: 500,
             rho: {3, 1_000},
             tau: {2, 10},
@@ -90,6 +91,7 @@ defmodule Ledger.PParams do
       pool_retire_max_epoch: Map.get(m, "stake_pool_retirement_epoch_bound", 18),
       a0: parse_rat(Map.get(m, "stake_pool_pledge_influence"), {3, 10}),
       min_pool_cost: Map.get(m, "min_stake_pool_cost", 340_000_000),
+      min_pool_margin: parse_rat(Map.get(m, "min_pool_margin"), {0, 1}),
       n_opt: Map.get(m, "desired_number_of_stake_pools", 500),
       rho: parse_rat(Map.get(m, "monetary_expansion"), {3, 1_000}),
       tau: parse_rat(Map.get(m, "treasury_expansion"), {2, 10}),
@@ -187,6 +189,18 @@ defmodule Ledger.PParams do
             end
         end
 
+      min_pool_margin =
+        case Enum.at(fields, 36) do
+          nil ->
+            {0, 1}
+
+          ann ->
+            case decode_cbor_rat(ann) do
+              {:ok, r} -> r
+              _ -> {0, 1}
+            end
+        end
+
       leios_pp =
         if length(fields) >= 44 do
           with {:uint, ann_ms} <- u.(Enum.at(fields, 37)),
@@ -194,15 +208,27 @@ defmodule Ledger.PParams do
                {:uint, diff_ms} <- u.(Enum.at(fields, 39)),
                {:uint, comm_sz} <- u.(Enum.at(fields, 40)),
                {:ok, quorum} <- decode_cbor_rat(Enum.at(fields, 41)),
-               {:uint, max_eb_txs} <- u.(Enum.at(fields, 42)) do
-            %{
+               {:uint, max_eb_refs} <- u.(Enum.at(fields, 42)),
+               {:uint, max_eb_txs} <- u.(Enum.at(fields, 43)) do
+            base_leios = %{
               announcement_period_ms: ann_ms,
               vote_period_ms: vote_ms,
               diffusion_period_ms: diff_ms,
               committee_size: comm_sz,
               quorum_threshold: quorum,
+              max_eb_refs_size: max_eb_refs,
               max_eb_txs_size: max_eb_txs
             }
+
+            with {:ok, max_eb_ex} <- decode_cbor_ex_units(Enum.at(fields, 44)),
+                 {:uint, max_ref_eb} <- u.(Enum.at(fields, 45)) do
+              Map.merge(base_leios, %{
+                max_eb_ex_units: max_eb_ex,
+                max_ref_script_size_per_eb: max_ref_eb
+              })
+            else
+              _ -> base_leios
+            end
           else
             _ -> nil
           end
@@ -226,6 +252,7 @@ defmodule Ledger.PParams do
          tau: tau,
          protocol_version: {pv_maj, pv_min},
          min_pool_cost: min_pool_cost,
+         min_pool_margin: min_pool_margin,
          coins_per_utxo_byte: coins_per_byte,
          cost_models: cms,
          unknown_cost_models: unknown_cms,
@@ -310,6 +337,7 @@ defmodule Ledger.PParams do
         35 -> %{acc | max_ref_scripts_size_per_tx: v}
         36 -> %{acc | ref_script_range: v}
         37 -> %{acc | ref_script_multiplier: to_rat(v)}
+        39 -> %{acc | min_pool_margin: to_rat(v)}
         40 -> %{acc | leios: Map.put(acc.leios || %{}, :announcement_period_ms, v)}
         41 -> %{acc | leios: Map.put(acc.leios || %{}, :vote_period_ms, v)}
         42 -> %{acc | leios: Map.put(acc.leios || %{}, :diffusion_period_ms, v)}
@@ -583,6 +611,42 @@ defmodule Ledger.PParams do
       {:uint, n} -> n
       {:nint, n} -> n
       _ -> 0
+    end
+  end
+
+  @spec min_pool_margin_from_genesis(map() | nil) :: Rational.t() | nil
+  def min_pool_margin_from_genesis(nil), do: nil
+
+  def min_pool_margin_from_genesis(gen) when is_map(gen) do
+    case Map.get(gen, "minPoolMargin") do
+      n when is_integer(n) -> Rational.new(n, 1)
+      {n, d} when is_integer(n) and is_integer(d) and d > 0 -> Rational.new(n, d)
+      %{"numerator" => n, "denominator" => d} -> Rational.new(n, d)
+      f when is_float(f) -> parse_decimal_rat(Float.to_string(f))
+      _ -> nil
+    end
+  end
+
+  defp parse_decimal_rat(str) do
+    {mantissa, exp10} =
+      case String.split(str, ["e", "E"]) do
+        [m] -> {m, 0}
+        [m, e] -> {m, String.to_integer(e)}
+      end
+
+    {int_part, frac_part} =
+      case String.split(mantissa, ".") do
+        [i] -> {i, ""}
+        [i, f] -> {i, f}
+      end
+
+    num = String.to_integer(int_part <> frac_part)
+    scale = exp10 - String.length(frac_part)
+
+    if scale >= 0 do
+      Rational.new(num * Integer.pow(10, scale), 1)
+    else
+      Rational.new(num, Integer.pow(10, -scale))
     end
   end
 

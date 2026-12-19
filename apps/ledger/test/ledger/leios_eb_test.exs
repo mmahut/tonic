@@ -192,5 +192,41 @@ defmodule Ledger.LeiosEbTest do
       assert length(rotated.leios_set_seats) == 146
       assert rotated.leios_set_seats == expected
     end
+
+    ep56_dir = Path.expand("../../../../data/musashi/db/ledger/1231151", __DIR__)
+    ep57_dir = Path.expand("../../../../data/musashi/db/ledger/1235506", __DIR__)
+
+    if File.exists?(Path.join(ep56_dir, "state")) and File.exists?(Path.join(ep57_dir, "state")) do
+      {:ok, %{state: s56}} =
+        Ledger.SnapshotLoader.load(ep56_dir, slots_per_epoch: 21_600, active_slot_coeff: {1, 20})
+
+      {:ok, %{state: s57}} =
+        Ledger.SnapshotLoader.load(ep57_dir, slots_per_epoch: 21_600, active_slot_coeff: {1, 20})
+
+      assert s56.pparams.min_pool_margin == {3, 200}
+      assert s56.pparams.leios.max_eb_refs_size == 308_000
+      assert s56.pparams.leios.max_eb_txs_size == 2_000_000
+      assert length(s56.proposals) == 1
+
+      ru_calc = Ledger.EpochBoundary.compute_reward_update(s56)
+      assert ru_calc.delta_t == s56.reward_update.delta_t
+      assert ru_calc.delta_r == s56.reward_update.delta_r
+      assert ru_calc.delta_f == s56.reward_update.delta_f
+      sum_rs = fn rs ->
+        rs
+        |> Enum.map(fn {k, v} -> {k, Enum.reduce(v, 0, fn {_, _, c}, a -> a + c end)} end)
+        |> Enum.filter(fn {_k, amt} -> amt > 0 end)
+        |> Map.new()
+      end
+
+      assert sum_rs.(ru_calc.rs) == sum_rs.(s56.reward_update.rs)
+
+      s57_calc = Ledger.EpochBoundary.apply_new_epoch(s56, 57)
+      assert s57_calc.treasury == s57.treasury
+      assert s57_calc.reserves == s57.reserves
+      assert s57_calc.deposited == s57.deposited
+      assert s57_calc.pparams.leios == s57.pparams.leios
+      assert s57_calc.proposals_roots == s57.proposals_roots
+    end
   end
 end

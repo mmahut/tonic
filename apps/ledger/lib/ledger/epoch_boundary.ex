@@ -137,7 +137,8 @@ defmodule Ledger.EpochBoundary do
                 pool_stake,
                 owner_stake,
                 delegators,
-                owners_set
+                owners_set,
+                Map.get(pp, :min_pool_margin) || {0, 1}
               )
             end
           end
@@ -1280,10 +1281,11 @@ defmodule Ledger.EpochBoundary do
          pool_stake,
          owner_stake,
          delegators,
-         owners_set
+         owners_set,
+         min_margin
        ) do
     cost = Map.get(pool_params, :cost, 0)
-    margin = Map.get(pool_params, :margin, {0, 1})
+    margin = max_rat(Map.get(pool_params, :margin, {0, 1}), min_margin)
     reward_cred = pool_reward_cred(pool_params)
 
     {leader_r, member_entries} =
