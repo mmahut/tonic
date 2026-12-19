@@ -1633,6 +1633,7 @@ defmodule TonicNode.ChainDB do
              store_tip
            ),
          {:ok, ^ckpt_tip} <- rollback_store_to(store, tip_hash_or_origin(ckpt_tip)),
+         :ok <- rollback_leios_seen(leios_store, ckpt_tip),
          {:ok, {final_tip, final_ls, final_ps, final_pds, vol_ledgers, praos_map}} <-
            replay_tail_blocks(
              store,
@@ -1794,15 +1795,23 @@ defmodule TonicNode.ChainDB do
 
           ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh)
 
+          seen_fn =
+            if leios_store != nil do
+              fn tx_id -> LeiosStore.seen_tx?(leios_store, tx_id) end
+            else
+              fn _ -> false end
+            end
+
           case apply_replay_block(
                  bbody,
                  dw,
                  st2,
                  ctx,
                  leios_store,
-                 &fetch_needed_utxos(store, &1)
+                 &fetch_needed_utxos(store, &1),
+                 seen_fn
                ) do
-            {:ok, next_ls, fetched} ->
+            {:ok, next_ls, fetched, eb_ids} ->
               clean_ls = %{next_ls | utxo: %{}}
               {dels, ins} = compute_utxo_delta(fetched, next_ls.utxo)
               next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
@@ -1836,6 +1845,14 @@ defmodule TonicNode.ChainDB do
                    )
                    |> check_storage_write(:apply_block, store.path) do
                 :ok ->
+                  persist_leios_block_effects(
+                    leios_store,
+                    dw.slot,
+                    dw.hash,
+                    bbody,
+                    eb_ids
+                  )
+
                   next_vl =
                     Map.put(acc_vl, dw.hash, %{
                       tip: next_tip,
@@ -3089,7 +3106,7 @@ defmodule TonicNode.ChainDB do
          undo, [], false}
 
       _ ->
-        with {:ok, eb_txs, eb_present?} <-
+        with {:ok, eb_txs, eb_present?, eb_slot} <-
                load_certified_eb_txs(state.leios_store, decoded_wrap.prev_hash, bbody_decoded) do
           all_txs = eb_txs ++ bbody_decoded.txs
           fetched_utxos = fetch_needed_utxos(state.store, all_txs)
@@ -3112,7 +3129,12 @@ defmodule TonicNode.ChainDB do
             end
 
           with {:ok, st_after_eb, eb_applied_ids} <-
-                 apply_loaded_eb_txs(eb_txs, %{st2 | utxo: fetched_utxos}, ctx, seen_fn),
+                 apply_loaded_eb_txs(
+                   eb_txs,
+                   %{st2 | utxo: fetched_utxos},
+                   eb_block_ctx(ctx, eb_slot),
+                   seen_fn
+                 ),
                {:ok, next_ledger} <- Bbody.apply_block(bbody_decoded, st_after_eb, ctx) do
             {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
             undo = compute_utxo_undo(fetched_utxos, next_ledger.utxo, bbody_decoded.header_hash)
@@ -3146,16 +3168,29 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp apply_replay_block(bbody, dw, st2, ctx, leios_store, fetch_fn) do
-    with {:ok, eb_txs, _eb_present?} <-
+  defp apply_replay_block(bbody, dw, st2, ctx, leios_store, fetch_fn, seen_fn \\ fn _ -> false end) do
+    with {:ok, eb_txs, _eb_present?, eb_slot} <-
            load_certified_eb_txs(leios_store, dw.prev_hash, bbody),
          fetched = fetch_fn.(eb_txs ++ bbody.txs),
-         {:ok, st_after_eb, _eb_ids} <-
-           apply_loaded_eb_txs(eb_txs, %{st2 | utxo: fetched}, ctx, fn _ -> false end),
+         {:ok, st_after_eb, eb_ids} <-
+           apply_loaded_eb_txs(eb_txs, %{st2 | utxo: fetched}, eb_block_ctx(ctx, eb_slot), seen_fn),
          {:ok, next_ls} <- Bbody.apply_block(bbody, st_after_eb, ctx) do
-      {:ok, next_ls, fetched}
+      {:ok, next_ls, fetched, eb_ids}
     end
   end
+
+  defp rollback_leios_seen(nil, _ckpt_tip), do: :ok
+
+  defp rollback_leios_seen(leios_store, ckpt_tip) do
+    rb_slot = if ckpt_tip == :origin, do: 0, else: ckpt_tip.slot
+    LeiosStore.rollback_seen(leios_store, rb_slot)
+  end
+
+  defp eb_block_ctx(ctx, eb_slot) when is_integer(eb_slot) and eb_slot >= 0 do
+    %{ctx | slot: eb_slot}
+  end
+
+  defp eb_block_ctx(ctx, _eb_slot), do: ctx
 
   defp build_leios_committee(nil, cached_comm, cached_seats), do: {cached_comm, cached_seats}
   defp build_leios_committee([], cached_comm, cached_seats), do: {cached_comm, cached_seats}
@@ -3192,24 +3227,25 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp load_certified_eb_txs(nil, _prev_hash, _bbody), do: {:ok, [], false}
-  defp load_certified_eb_txs(_leios_store, _prev_hash, %{leios_cert: nil}), do: {:ok, [], false}
+  defp load_certified_eb_txs(nil, _prev_hash, _bbody), do: {:ok, [], false, nil}
+  defp load_certified_eb_txs(_leios_store, _prev_hash, %{leios_cert: nil}), do: {:ok, [], false, nil}
 
   defp load_certified_eb_txs(leios_store, prev_hash, %{leios_cert: _cert}) do
     case LeiosStore.get_announcement(leios_store, prev_hash) do
       :not_found ->
-        {:ok, [], false}
+        {:ok, [], false, nil}
 
-      {:ok, %{eb_hash: eb_hash}} ->
-        with {:ok, %{refs: refs}} <- fetch_eb_from_store(leios_store, eb_hash),
+      {:ok, %{eb_hash: eb_hash} = ann} ->
+        with {:ok, %{refs: refs} = eb_meta} <- fetch_eb_from_store(leios_store, eb_hash),
              {:ok, raw_txs} <- fetch_eb_raw_txs(leios_store, eb_hash, refs),
              {:ok, decoded_txs} <- LeiosEb.decode_eb_txs(raw_txs) do
-          {:ok, decoded_txs, true}
+          eb_slot = Map.get(ann, :slot) || Map.get(eb_meta, :slot)
+          {:ok, decoded_txs, true, eb_slot}
         end
     end
   end
 
-  defp load_certified_eb_txs(_leios_store, _prev_hash, _bbody), do: {:ok, [], false}
+  defp load_certified_eb_txs(_leios_store, _prev_hash, _bbody), do: {:ok, [], false, nil}
 
   defp fetch_eb_from_store(leios_store, eb_hash) do
     case LeiosStore.get_eb(leios_store, eb_hash) do
@@ -4402,7 +4438,7 @@ defmodule TonicNode.ChainDB do
              st2 = maybe_compute_rupd(st1, next_clock, dw.slot, config.rupd_offset),
              next_ps = if(cur_ps != nil, do: step_praos_state(cur_ps, hdr, next_clock), else: nil),
              ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh),
-             {:ok, next_ls, fetched} <-
+             {:ok, next_ls, fetched, _eb_ids} <-
                apply_replay_block(
                  bbody,
                  dw,

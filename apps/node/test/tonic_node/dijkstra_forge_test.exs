@@ -394,4 +394,200 @@ defmodule TonicNode.DijkstraForgeTest do
     assert {:ok, cert} = VotePool.cert_for(vp, rb_hash)
     assert :ok = BlsCert.verify(rb_hash, cert, comm)
   end
+
+  test "ChainDB validates certified Leios EB transactions against announcing EB slot rather than certifying RB slot" do
+    mat = make_creds_material()
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: mat.kes_sk,
+          vrf_skey: mat.vrf_sk,
+          operational_cert: mat.ocert,
+          cold_vkey: mat.cold_vk
+        },
+        max_kes_evolutions: 64
+      )
+
+    clock =
+      SlotClock.devnet(
+        epoch_size: 400,
+        slot_length_ms: 1_000,
+        active_slot_coeff: {1, 2},
+        slots_per_kes_period: 100,
+        system_start_ms: System.system_time(:millisecond) - 120_000
+      )
+
+    clock = %{clock | max_major_pv: 12}
+    era_history = Config.build_era_history(clock)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("dijkstra-eb-slot-test")}
+
+    raw_praos_state = %PraosState{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: epoch_nonce,
+      candidate_nonce: epoch_nonce,
+      epoch_nonce: epoch_nonce,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    pool_distr = %{
+      creds.pool_id => %{
+        stake: 100_000_000_000,
+        total_stake: 100_000_000_000,
+        vrf_hash: creds.vrf_vkey_hash
+      }
+    }
+
+    pool_distrs = %{0 => pool_distr, 1 => pool_distr}
+
+    seed1 = :binary.copy(<<31>>, 32)
+    seed2 = :binary.copy(<<32>>, 32)
+    {_pk1, _pkh1, addr1} = TestChainHelper.key_addr(seed1, 0)
+    {_pk2, _pkh2, addr2} = TestChainHelper.key_addr(seed2, 0)
+    in_valid = {:binary.copy(<<61>>, 32), 0}
+    in_expired = {:binary.copy(<<62>>, 32), 0}
+
+    initial_utxos = %{
+      in_valid => TestChainHelper.make_utxo_out(addr1, 10_000_000),
+      in_expired => TestChainHelper.make_utxo_out(addr2, 10_000_000)
+    }
+
+    ledger_state =
+      State.new(
+        era: :dijkstra,
+        epoch: 0,
+        network_id: 0,
+        pools: %{creds.pool_id => %{id: creds.pool_id, vrf: creds.vrf_vkey_hash}},
+        vrf_key_hashes: %{creds.vrf_vkey_hash => 1},
+        pparams: %PParams{protocol_version: {12, 0}},
+        prev_pparams: %PParams{protocol_version: {12, 0}},
+        reserves: 1_000_000_000_000,
+        active_slot_coeff: clock.active_slot_coeff,
+        slots_per_epoch: 400
+      )
+
+    tmp = Path.join(System.tmp_dir!(), "tonic_eb_slot_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} =
+      Config.load(
+        network: :devnet,
+        network_magic: 42,
+        data_dir: tmp,
+        peers: []
+      )
+
+    cfg = %{cfg | clock: clock, era_history: era_history}
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_tip: :origin,
+        initial_ledger_state: ledger_state,
+        initial_praos_state: raw_praos_state,
+        initial_pool_distrs: pool_distrs,
+        initial_utxos: initial_utxos
+      )
+
+    build_dijkstra_tx = fn {h, ix}, recipient, fee, out_amt, ttl, sign_seed ->
+      body_raw =
+        Cbor.encode(
+          {:map,
+           [
+             {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, h}, {:uint, ix}]}]}}},
+             {{:uint, 1},
+              {:array, [{:map, [{{:uint, 0}, {:bytes, recipient}}, {{:uint, 1}, {:uint, out_amt}}]}]}},
+             {{:uint, 2}, {:uint, fee}},
+             {{:uint, 3}, {:uint, ttl}}
+           ]}
+        )
+
+      tx_id = Crypto.blake2b_256(body_raw)
+      {:ok, pub} = Crypto.ed25519_derive_public(sign_seed)
+      {:ok, sig} = Crypto.ed25519_sign(sign_seed, tx_id)
+      wits_raw = Cbor.encode({:map, [{{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}}]})
+      raw_tx = Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, {:simple, 22}, true]})
+      {tx_id, Crypto.blake2b_256(raw_tx), raw_tx}
+    end
+
+    {slot1, vrf1} = find_winning_slot(creds, epoch_nonce, {1, 1}, clock.active_slot_coeff, 10)
+    {tx1_id, tx1_eb_hash, tx1_raw} = build_dijkstra_tx.(in_valid, addr2, 500_000, 9_500_000, slot1 + 5, seed1)
+    {tx2_id, tx2_eb_hash, tx2_raw} = build_dijkstra_tx.(in_expired, addr1, 500_000, 9_500_000, slot1, seed2)
+
+    eb_refs = [{tx1_eb_hash, byte_size(tx1_raw)}, {tx2_eb_hash, byte_size(tx2_raw)}]
+    raw_eb = Network.Protocol.LeiosFetch.canonical_eb_encode(eb_refs)
+    eb_hash = Crypto.blake2b_256(raw_eb)
+
+    :ok = ChainDB.put_leios_txs(db, [{tx1_eb_hash, tx1_raw}, {tx2_eb_hash, tx2_raw}])
+    :ok = ChainDB.put_leios_eb(db, eb_hash, %{slot: slot1, eb_hash: eb_hash, refs: eb_refs, raw_eb: raw_eb})
+
+    {:ok, built1, creds2} =
+      BlockBuilder.build_block(%{
+        credentials: creds,
+        slot: slot1,
+        tip: :origin,
+        vrf_result: vrf1,
+        raw_praos_state: raw_praos_state,
+        ledger_state: ledger_state,
+        pool_distrs: pool_distrs,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: ChainDB.utxo_lookup_fn(db),
+        mempool_entries: [],
+        eb_announcement: {eb_hash, byte_size(raw_eb)},
+        verify_bbody: true
+      })
+
+    assert {:ok, :adopted, tip1} =
+             ChainDB.add_block(db, built1.raw_wrapped, validate_header: false)
+
+    {:ok, decoded_hdr, _} = Consensus.decode_block_header(built1.raw_wrapped)
+
+    {:ok, ps_after_1, _} =
+      Consensus.validate_header(
+        decoded_hdr,
+        raw_praos_state,
+        pool_distrs,
+        clock: clock,
+        expected_prev: :origin,
+        ledger_view: Consensus.Praos.HeaderValidator.default_ledger_view(clock),
+        max_major_pv: clock.max_major_pv
+      )
+
+    {slot2, vrf2} = find_winning_slot(creds2, epoch_nonce, {1, 1}, clock.active_slot_coeff, slot1 + 12)
+    cert = %{bitmap: <<0x80>>, agg_sig: <<0x80>> <> :binary.copy(<<1>>, 47)}
+
+    {:ok, built2, _creds3} =
+      BlockBuilder.build_block(%{
+        credentials: creds2,
+        slot: slot2,
+        tip: tip1,
+        vrf_result: vrf2,
+        raw_praos_state: ps_after_1,
+        ledger_state: ChainDB.ledger_state(db),
+        pool_distrs: pool_distrs,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: ChainDB.utxo_lookup_fn(db),
+        mempool_entries: [],
+        leios_cert: cert,
+        verify_bbody: false
+      })
+
+    assert {:ok, :adopted, _tip2} =
+             ChainDB.add_block(db, built2.raw_wrapped, validate_header: false)
+
+    lookup = ChainDB.utxo_lookup_fn(db)
+    assert :not_found = lookup.(in_valid)
+    assert {:ok, _} = lookup.(tx1_id |> then(&{&1, 0}))
+    assert {:ok, _} = lookup.(in_expired)
+    assert :not_found = lookup.({tx2_id, 0})
+
+    GenServer.stop(db)
+  end
 end
