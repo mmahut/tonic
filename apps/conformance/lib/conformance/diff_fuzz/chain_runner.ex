@@ -373,14 +373,14 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   end
 
   defp scenario_k_boundary(env, acc, anchor_chain, anchor_state) do
-    {ext_10, _} = ChainForge.forge_chain(anchor_state, 10)
+    {ext_10, _} = ChainForge.forge_chain(anchor_state, 10, pool: :pool1)
     chain_10 = anchor_chain ++ ext_10
     MockPeer.set_chain(env.peer_a, chain_10)
     MockPeer.set_chain(env.peer_b, chain_10)
     wait_both_at_hash!(env, List.last(chain_10).hash, 15_000)
 
-    {ext_11, st_11} =
-      ChainForge.forge_chain(anchor_state, 11, min_slot: anchor_state.tip.slot + 2)
+    {ext_11, st_11} = ChainForge.forge_chain(anchor_state, 11, pool: :pool2)
+    true = hd(ext_10).hash != hd(ext_11).hash
 
     chain_11 = anchor_chain ++ ext_11
     MockPeer.set_chain(env.peer_b, chain_11)
@@ -398,14 +398,15 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       )
 
     base2 = anchor_chain ++ ext_11
-    {deep_12, deep_state_12} = ChainForge.forge_chain(st_11, 12)
+    {deep_12, deep_state_12} = ChainForge.forge_chain(st_11, 12, pool: :pool1)
     chain_deep = base2 ++ deep_12
     MockPeer.set_chain(env.peer_a, chain_deep)
     MockPeer.set_chain(env.peer_b, chain_deep)
     deep_hash = List.last(chain_deep).hash
     wait_both_at_hash!(env, deep_hash, 15_000)
 
-    {illegal_14, _} = ChainForge.forge_chain(st_11, 14, min_slot: st_11.tip.slot + 2)
+    {illegal_14, _} = ChainForge.forge_chain(st_11, 14, pool: :pool2)
+    true = hd(deep_12).hash != hd(illegal_14).hash
     MockPeer.set_chain(env.peer_b, base2 ++ illegal_14)
     {ot_gt, tt_gt} = settle_and_read_tips(env, 3_500)
     MockPeer.set_chain(env.peer_b, chain_deep)
