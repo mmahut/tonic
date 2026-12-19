@@ -36,50 +36,59 @@ defmodule Codec.Dijkstra.Block do
   end
 
   def decode_header_body(%Annotated{} = ann) do
-    with {:ok,
-          [
-            bn_a,
-            slot_a,
-            prev_a,
-            ivk_a,
-            vvk_a,
-            vrf_a,
-            bsize_a,
-            bhash_a,
-            ocert_a,
-            pv_a,
-            has_cert_a,
-            eb_ann_a
-          ]} <- Helpers.decode_definite_array(ann),
-         {:ok, bn} <- Helpers.decode_uint(bn_a),
-         {:ok, slot} <- Helpers.decode_uint(slot_a),
-         {:ok, prev} <- Helpers.decode_nullable(prev_a, &Helpers.decode_fixed_bytes(&1, 32)),
-         {:ok, ivk} <- Helpers.decode_fixed_bytes(ivk_a, 32),
-         {:ok, vvk} <- Helpers.decode_fixed_bytes(vvk_a, 32),
-         {:ok, vrf} <- Block.decode_vrf_cert(vrf_a),
-         {:ok, bsize} <- Helpers.decode_uint_range(bsize_a, 0, Helpers.max_uint32()),
-         {:ok, bhash} <- Helpers.decode_fixed_bytes(bhash_a, 32),
-         {:ok, ocert} <- Block.decode_operational_cert(ocert_a),
-         {:ok, pv} <- Codec.Conway.Governance.decode_protocol_version(pv_a),
-         {:ok, has_leios_cert} <- Helpers.decode_bool(has_cert_a),
-         {:ok, eb_announcement} <- Helpers.decode_nullable(eb_ann_a, &decode_eb_announcement/1) do
+    case Helpers.decode_definite_array(ann) do
+      {:ok, [_, _, _, _, _, _, _, _, _, _]} ->
+        Block.decode_header_body(ann)
+
       {:ok,
-       %{
-         block_number: bn,
-         slot: slot,
-         prev_hash: prev,
-         issuer_vkey: ivk,
-         vrf_vkey: vvk,
-         vrf_result: vrf,
-         block_body_size: bsize,
-         block_body_hash: bhash,
-         operational_cert: ocert,
-         protocol_version: pv,
-         has_leios_cert: has_leios_cert,
-         eb_announcement: eb_announcement
-       }}
-    else
-      _ -> {:error, :invalid_dijkstra_header_body}
+       [
+         bn_a,
+         slot_a,
+         prev_a,
+         ivk_a,
+         vvk_a,
+         vrf_a,
+         bsize_a,
+         bhash_a,
+         ocert_a,
+         pv_a,
+         has_cert_a,
+         eb_ann_a
+       ]} ->
+        with {:ok, bn} <- Helpers.decode_uint(bn_a),
+             {:ok, slot} <- Helpers.decode_uint(slot_a),
+             {:ok, prev} <- Helpers.decode_nullable(prev_a, &Helpers.decode_fixed_bytes(&1, 32)),
+             {:ok, ivk} <- Helpers.decode_fixed_bytes(ivk_a, 32),
+             {:ok, vvk} <- Helpers.decode_fixed_bytes(vvk_a, 32),
+             {:ok, vrf} <- Block.decode_vrf_cert(vrf_a),
+             {:ok, bsize} <- Helpers.decode_uint_range(bsize_a, 0, Helpers.max_uint32()),
+             {:ok, bhash} <- Helpers.decode_fixed_bytes(bhash_a, 32),
+             {:ok, ocert} <- Block.decode_operational_cert(ocert_a),
+             {:ok, pv} <- Codec.Conway.Governance.decode_protocol_version(pv_a),
+             {:ok, has_leios_cert} <- Helpers.decode_bool(has_cert_a),
+             {:ok, eb_announcement} <-
+               Helpers.decode_nullable(eb_ann_a, &decode_eb_announcement/1) do
+          {:ok,
+           %{
+             block_number: bn,
+             slot: slot,
+             prev_hash: prev,
+             issuer_vkey: ivk,
+             vrf_vkey: vvk,
+             vrf_result: vrf,
+             block_body_size: bsize,
+             block_body_hash: bhash,
+             operational_cert: ocert,
+             protocol_version: pv,
+             has_leios_cert: has_leios_cert,
+             eb_announcement: eb_announcement
+           }}
+        else
+          _ -> {:error, :invalid_dijkstra_header_body}
+        end
+
+      _ ->
+        {:error, :invalid_dijkstra_header_body}
     end
   end
 

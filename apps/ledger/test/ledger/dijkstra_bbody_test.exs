@@ -32,4 +32,46 @@ defmodule Ledger.DijkstraBbodyTest do
     corrupted = <<head::binary, Bitwise.bxor(last_byte, 1)>>
     assert {:error, {:block_body_hash_mismatch, _, _}} = Point.verify_block_body(corrupted)
   end
+
+  test "Bbody and HeaderValidator verify 10-field header inside era-8 Dijkstra block" do
+    body_bytes = Cbor.encode({:array, [{:array, []}, {:simple, 22}, {:simple, 22}]})
+    body_hash = Crypto.blake2b_256(body_bytes)
+
+    hb_bytes =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 64_739},
+           {:uint, 1_296_023},
+           {:bytes, :binary.copy(<<1>>, 32)},
+           {:bytes, :binary.copy(<<2>>, 32)},
+           {:bytes, :binary.copy(<<3>>, 32)},
+           {:array, [{:bytes, :binary.copy(<<4>>, 64)}, {:bytes, :binary.copy(<<5>>, 80)}]},
+           {:uint, byte_size(body_bytes)},
+           {:bytes, body_hash},
+           {:array,
+            [{:bytes, :binary.copy(<<6>>, 32)}, {:uint, 0}, {:uint, 0}, {:bytes, :binary.copy(<<7>>, 64)}]},
+           {:array, [{:uint, 12}, {:uint, 0}]}
+         ]}
+      )
+
+    hdr_bytes = Cbor.encode({:array, [{:raw, hb_bytes}, {:bytes, :binary.copy(<<8>>, 448)}]})
+    block_bytes = Cbor.encode({:array, [{:raw, hdr_bytes}, {:raw, body_bytes}]})
+    wrapped_raw = Cbor.encode({:array, [{:uint, 8}, {:raw, block_bytes}]})
+
+    expected_hdr_hash = Crypto.blake2b_256(hdr_bytes)
+    assert {:ok, wb} = Point.decode_wrapped_block(wrapped_raw, verify_body: true)
+    assert wb.era == :dijkstra
+    assert wb.hash == expected_hdr_hash
+
+    assert {:ok, hdr, [body_ann]} = HeaderValidator.decode_block_header(wrapped_raw)
+    assert :ok = HeaderValidator.validate_block_body(hdr, [body_ann])
+    assert HeaderValidator.header_hash(hdr) == expected_hdr_hash
+
+    assert {:ok, blk} = Bbody.decode_block_raw(wrapped_raw)
+    assert blk.era == :dijkstra
+    assert blk.has_leios_cert == false
+    assert blk.eb_announcement == nil
+    assert blk.header_hash == expected_hdr_hash
+  end
 end

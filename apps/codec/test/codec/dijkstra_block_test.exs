@@ -224,4 +224,44 @@ defmodule Codec.DijkstraBlockTest do
     assert {:error, {:unknown_map_key, 2}} =
              Transaction.decode_transaction_body(sub_fee_ann, :dijkstra_sub)
   end
+
+  test "decodes 10-field standard Praos header inside era-8 Dijkstra block" do
+    body_bytes = Cbor.encode({:array, [{:array, []}, {:simple, 22}, {:simple, 22}]})
+    body_hash = Crypto.blake2b_256(body_bytes)
+
+    hb_bytes =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 64_739},
+           {:uint, 1_296_023},
+           {:bytes, :binary.copy(<<1>>, 32)},
+           {:bytes, :binary.copy(<<2>>, 32)},
+           {:bytes, :binary.copy(<<3>>, 32)},
+           {:array, [{:bytes, :binary.copy(<<4>>, 64)}, {:bytes, :binary.copy(<<5>>, 80)}]},
+           {:uint, byte_size(body_bytes)},
+           {:bytes, body_hash},
+           {:array,
+            [
+              {:bytes, :binary.copy(<<6>>, 32)},
+              {:uint, 0},
+              {:uint, 0},
+              {:bytes, :binary.copy(<<7>>, 64)}
+            ]},
+           {:array, [{:uint, 12}, {:uint, 0}]}
+         ]}
+      )
+
+    hdr_bytes = Cbor.encode({:array, [{:raw, hb_bytes}, {:bytes, :binary.copy(<<8>>, 448)}]})
+    block_bytes = Cbor.encode({:array, [{:raw, hdr_bytes}, {:raw, body_bytes}]})
+    {:ok, block_ann} = Cbor.decode(block_bytes, max_depth: Cbor.block_max_depth())
+
+    assert {:ok, blk} = DijkstraBlock.decode_block(block_ann)
+    assert blk.header.body.block_number == 64_739
+    assert blk.header.body.protocol_version == {12, 0}
+    refute Map.has_key?(blk.header.body, :has_leios_cert)
+    refute Map.has_key?(blk.header.body, :eb_announcement)
+    assert blk.leios_cert == nil
+    assert blk.peras_cert == nil
+  end
 end

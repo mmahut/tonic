@@ -1591,7 +1591,7 @@ defmodule TonicNode.SyncManager do
       case decode_dijkstra_batch_item(raw_wrapped) do
         {:ok, dw, bbody} ->
           next_anns =
-            case bbody.header.body.eb_announcement do
+            case Map.get(bbody.header.body, :eb_announcement) do
               {eb_hash, eb_size} when is_binary(eb_hash) ->
                 ann = %{slot: dw.slot, eb_hash: eb_hash, size: eb_size}
                 ChainDB.put_leios_announcement(chain_db, dw.hash, ann)

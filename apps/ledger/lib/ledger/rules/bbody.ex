@@ -39,16 +39,25 @@ defmodule Ledger.Rules.Bbody do
           )
         end)
 
+      leios_hdr? = Map.has_key?(block.header.body, :has_leios_cert)
+
+      header_hash =
+        if leios_hdr? do
+          Crypto.blake2b_256(block.header.body_raw <> block.header.body_signature)
+        else
+          Crypto.blake2b_256(block.header.raw)
+        end
+
       {:ok,
        %{
          era: :dijkstra,
          header: block.header,
-         header_hash: Crypto.blake2b_256(block.header.body_raw <> block.header.body_signature),
+         header_hash: header_hash,
          txs: txs,
          leios_cert: block.leios_cert,
          peras_cert: block.peras_cert,
-         has_leios_cert: block.header.body.has_leios_cert,
-         eb_announcement: block.header.body.eb_announcement,
+         has_leios_cert: Map.get(block.header.body, :has_leios_cert, false),
+         eb_announcement: Map.get(block.header.body, :eb_announcement),
          computed_body_size: block.computed_body_size,
          computed_body_hash: Crypto.blake2b_256(block.body_raw)
        }}
