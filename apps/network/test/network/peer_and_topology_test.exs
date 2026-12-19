@@ -303,4 +303,69 @@ defmodule Network.PeerAndTopologyTest do
 
     assert {:error, :invalid_peer_snapshot} = Topology.parse_peer_snapshot(%{})
   end
+
+  test "Network.Peer terminates Connection and closes socket cleanly on Process.exit(:shutdown)" do
+    vd = Handshake.version_data(network_magic: 1)
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+    parent = self()
+
+    server =
+      Task.async(fn ->
+        {:ok, s} = :gen_tcp.accept(listen, 5_000)
+        {:initiator, 0, _} = recv_one_sdu(s)
+        send_sdu(s, 0, :responder, Handshake.encode_accept_version(15, vd))
+        {:initiator, 2, _fi} = recv_one_sdu(s)
+
+        send_sdu(
+          s,
+          2,
+          :responder,
+          Cbor.encode(
+            {:array,
+             [
+               {:uint, 5},
+               Point.encode_point(:origin),
+               Point.encode_tip(%{point: :origin, block_no: 0})
+             ]}
+          )
+        )
+
+        {:initiator, 2, _rn} = recv_one_sdu(s)
+        send(parent, :handshake_done)
+
+        res = :gen_tcp.recv(s, 0, 5_000)
+        :gen_tcp.close(s)
+        :gen_tcp.close(listen)
+        res
+      end)
+
+    before_count = DynamicSupervisor.count_children(Network.ConnectionDynamicSupervisor).active
+
+    {:ok, peer} =
+      Network.Peer.start_link(
+        host: "127.0.0.1",
+        port: port,
+        network_magic: 1,
+        start_from: :origin,
+        start_points: [:origin]
+      )
+
+    Process.unlink(peer)
+
+    assert_receive :handshake_done, 5_000
+    ref = Process.monitor(peer)
+
+    assert DynamicSupervisor.count_children(Network.ConnectionDynamicSupervisor).active >
+             before_count
+
+    Process.exit(peer, :shutdown)
+    assert_receive {:DOWN, ^ref, :process, ^peer, :shutdown}, 5_000
+    assert {:error, :closed} = Task.await(server, 5_000)
+
+    Process.sleep(50)
+
+    assert DynamicSupervisor.count_children(Network.ConnectionDynamicSupervisor).active <=
+             before_count
+  end
 end

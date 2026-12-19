@@ -66,6 +66,8 @@ defmodule Network.Peer do
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
+
     state = %{
       peer_id: make_ref(),
       host: Keyword.fetch!(opts, :host),
@@ -426,6 +428,9 @@ defmodule Network.Peer do
   def handle_info({:DOWN, _ref, :process, _pid, _reason}, state) do
     {:noreply, state}
   end
+
+  def handle_info({:EXIT, _pid, :normal}, state), do: {:noreply, state}
+  def handle_info({:EXIT, _pid, reason}, state), do: {:stop, reason, state}
 
   @impl true
   def terminate(_reason, state) do
