@@ -97,16 +97,19 @@ defmodule Conformance.DiffFuzz.Devnet do
     cnode_port = reserve_ephemeral_port!()
     tonic_port = reserve_ephemeral_port!()
     tonic_metrics_port = reserve_ephemeral_port!()
+    dead_port = reserve_ephemeral_port!()
 
     cnode_cfg_path = Path.join(work_dir, "cnode-config.json")
     cnode_topo_path = Path.join(work_dir, "cnode-topology.json")
     tonic_topo_path = Path.join(work_dir, "tonic-topology.json")
     offline_topo_path = Path.join(work_dir, "offline-topology.json")
+    tonic_offline_topo_path = Path.join(work_dir, "tonic-offline-topology.json")
 
     write_cnode_config!(config_dir, genesis_dir, cnode_cfg_path)
     write_peer_topology!(tonic_port, cnode_topo_path)
     write_peer_topology!(cnode_port, tonic_topo_path)
     write_offline_topology!(offline_topo_path)
+    write_peer_topology!(dead_port, tonic_offline_topo_path)
 
     env_base = %{
       node_bin: node_bin,
@@ -129,6 +132,7 @@ defmodule Conformance.DiffFuzz.Devnet do
       cnode_topo_path: cnode_topo_path,
       tonic_topo_path: tonic_topo_path,
       offline_topo_path: offline_topo_path,
+      tonic_offline_topo_path: tonic_offline_topo_path,
       cnode_port: cnode_port,
       tonic_port: tonic_port,
       tonic_metrics_port: tonic_metrics_port,
@@ -189,23 +193,29 @@ defmodule Conformance.DiffFuzz.Devnet do
     File.rm(env.cnode_sock)
     File.rm(env.tonic_sock)
 
-    cnode_proc =
-      start_cnode_process!(
-        env,
-        env.offline_topo_path,
-        nil
-      )
+    cnode_proc = start_cnode_process!(env, env.offline_topo_path, nil)
+    wait_cnode_ready!(env.cli_bin, env.cnode_sock, 45_000)
 
-    tonic_proc =
-      start_tonic_process!(
-        env,
-        env.offline_topo_path,
-        nil,
-        append_log?: true
-      )
+    sync_tonic = start_tonic_process!(env, env.tonic_topo_path, nil, append_log?: true)
+    next_env = %{env | cnode_proc: cnode_proc, tonic_proc: sync_tonic}
 
-    next_env = %{env | cnode_proc: cnode_proc, tonic_proc: tonic_proc}
-    wait_cnode_ready!(next_env.cli_bin, next_env.cnode_sock, 45_000)
+    wait_tonic_ready!(
+      next_env.cli_bin,
+      next_env.tonic_sock,
+      next_env.tonic_metrics_port,
+      next_env.tonic_log,
+      45_000
+    )
+
+    wait_tips_equal!(next_env.cli_bin, next_env.cnode_sock, next_env.tonic_sock, 30_000)
+
+    stop_proc!(sync_tonic)
+    File.rm(env.tonic_sock)
+
+    isolated_tonic =
+      start_tonic_process!(env, env.tonic_offline_topo_path, nil, append_log?: true)
+
+    next_env = %{next_env | tonic_proc: isolated_tonic}
 
     wait_tonic_ready!(
       next_env.cli_bin,
@@ -406,6 +416,38 @@ defmodule Conformance.DiffFuzz.Devnet do
       System.cmd("kill", ["-TERM" | os_pids], stderr_to_stdout: true)
       Enum.each(procs, fn {_p, pid} -> wait_os_pid_gone!(pid, 8_000) end)
       Enum.each(procs, fn {p, _pid} -> catch_port_close(p) end)
+    end
+  end
+
+  defp stop_proc!(nil), do: :ok
+
+  defp stop_proc!({p, pid}) do
+    System.cmd("kill", ["-TERM", Integer.to_string(pid)], stderr_to_stdout: true)
+    wait_os_pid_gone!(pid, 8_000)
+    catch_port_close(p)
+  end
+
+  defp wait_tips_equal!(cli_bin, cnode_sock, tonic_sock, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_tips_equal(cli_bin, cnode_sock, tonic_sock, deadline)
+  end
+
+  defp do_wait_tips_equal(cli_bin, cnode_sock, tonic_sock, deadline) do
+    ctip = query_tip!(cli_bin, cnode_sock)
+    ttip = query_tip!(cli_bin, tonic_sock)
+
+    if ctip["block"] == ttip["block"] and ctip["slot"] == ttip["slot"] and
+         ctip["hash"] == ttip["hash"] do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        Mix.raise(
+          "Timed out syncing tips before freeze: oracle=#{inspect(ctip)} tonic=#{inspect(ttip)}"
+        )
+      else
+        Process.sleep(250)
+        do_wait_tips_equal(cli_bin, cnode_sock, tonic_sock, deadline)
+      end
     end
   end
 
