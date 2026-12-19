@@ -25,6 +25,7 @@ defmodule TonicNode.SyncManager do
   end
 
   def peer_pids(manager), do: GenServer.call(manager, :peer_pids)
+  def dynamic_peer_pids(manager), do: GenServer.call(manager, :dynamic_peer_pids)
 
   def share_peers(manager, amount, opts \\ []) do
     GenServer.call(manager, {:share_peers, amount, opts})
@@ -77,6 +78,12 @@ defmodule TonicNode.SyncManager do
 
     now_ms = System.monotonic_time(:millisecond)
 
+    target_dynamic_peers =
+      max(Keyword.get(opts, :target_dynamic_peers, Map.get(config, :target_dynamic_peers, 0) || 0), 0)
+
+    governor_interval_ms = Keyword.get(opts, :governor_interval_ms, 30_000)
+    peer_sharing_refresh_ms = Keyword.get(opts, :peer_sharing_refresh_ms, 300_000)
+
     base_state = %{
       config: config,
       chain_db: chain_db,
@@ -94,8 +101,16 @@ defmodule TonicNode.SyncManager do
       on_peers_shared: Keyword.get(opts, :on_peers_shared),
       on_peers_discovered: Keyword.get(opts, :on_peers_discovered),
       allow_private_peers: Keyword.get(opts, :allow_private_peers, false) == true,
+      target_dynamic_peers: target_dynamic_peers,
+      governor_interval_ms: governor_interval_ms,
+      peer_sharing_refresh_ms: peer_sharing_refresh_ms,
       points_fn: points_fn,
       peers: %{},
+      dynamic_peers: %{},
+      dynamic_peer_failures: %{},
+      dynamic_peer_cooldown_until: %{},
+      peer_sharing_capable: MapSet.new(),
+      last_peer_sharing_refresh_ms: now_ms,
       connected_peer_addrs: %{},
       discovered_peers: MapSet.new(),
       pending_by_peer: %{},
@@ -134,6 +149,10 @@ defmodule TonicNode.SyncManager do
     Metrics.set_gauge(metrics, :tonic_peers_outbound, map_size(peers))
     schedule_watchdog(watchdog_interval_ms)
 
+    if peer_sharing_enabled?(base_state) and target_dynamic_peers > 0 do
+      schedule_governor(governor_interval_ms)
+    end
+
     {:ok, %{base_state | peers: peers, peer_last_progress_ms: peer_progress}}
   end
 
@@ -157,6 +176,10 @@ defmodule TonicNode.SyncManager do
   @impl true
   def handle_call(:peer_pids, _from, state) do
     {:reply, Map.keys(state.peers), state}
+  end
+
+  def handle_call(:dynamic_peer_pids, _from, state) do
+    {:reply, Map.keys(state.dynamic_peers), state}
   end
 
   def handle_call({:share_peers, amount, opts}, _from, state) do
@@ -286,15 +309,30 @@ defmodule TonicNode.SyncManager do
       end
 
     if peer_sharing_enabled?(next) and Map.get(info, :peer_sharing_enabled, false) do
-      mgr = self()
-
-      Task.start(fn ->
-        case Peer.share_request(peer_pid, @default_share_request_amount, 15_000) do
-          {:ok, peers} -> send(mgr, {:peer_sharing_discovered, peer_pid, peers})
-          _ -> :ok
-        end
-      end)
+      request_peer_sharing_sample(self(), peer_pid)
     end
+
+    next =
+      if Map.get(info, :peer_sharing_enabled, false) do
+        %{next | peer_sharing_capable: MapSet.put(next.peer_sharing_capable, peer_pid)}
+      else
+        next
+      end
+
+    next =
+      case Map.get(next.dynamic_peers, peer_pid) do
+        %{ip: ip, port: port} ->
+          addr_key = {ip, port}
+
+          %{
+            next
+            | dynamic_peer_failures: Map.delete(next.dynamic_peer_failures, addr_key),
+              dynamic_peer_cooldown_until: Map.delete(next.dynamic_peer_cooldown_until, addr_key)
+          }
+
+        _ ->
+          next
+      end
 
     {:noreply, next}
   end
@@ -331,10 +369,11 @@ defmodule TonicNode.SyncManager do
       end
     end
 
-    {:noreply, %{state | discovered_peers: discovered}}
+    next = reconcile_dynamic_peers(%{state | discovered_peers: discovered})
+    {:noreply, next}
   end
 
-  def handle_info({:network_peer, _peer_pid, {:disconnected, reason}}, state) do
+  def handle_info({:network_peer, peer_pid, {:disconnected, reason}}, state) do
     Metrics.inc_counter(state.metrics, :tonic_peer_disconnects_total, 1)
 
     Metrics.inc_labeled_counter(state.metrics, :tonic_peer_disconnects_by_reason_total, %{
@@ -343,7 +382,46 @@ defmodule TonicNode.SyncManager do
     })
 
     Log.warning("sync_manager", "peer_disconnected", %{reason: inspect(reason)})
-    {:noreply, state}
+
+    case Map.get(state.dynamic_peers, peer_pid) do
+      nil ->
+        {:noreply, state}
+
+      dyn_info ->
+        if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
+
+        Task.start(fn ->
+          if Process.alive?(peer_pid) do
+            try do
+              GenServer.stop(peer_pid, :shutdown, 1_000)
+            catch
+              :exit, _ -> :ok
+            end
+          end
+        end)
+
+        rest_peers = Map.delete(state.peers, peer_pid)
+        rest_dynamic = Map.delete(state.dynamic_peers, peer_pid)
+
+        next = %{
+          state
+          | peers: rest_peers,
+            dynamic_peers: rest_dynamic,
+            peer_sharing_capable: MapSet.delete(state.peer_sharing_capable, peer_pid),
+            connected_peer_addrs: Map.delete(state.connected_peer_addrs, peer_pid),
+            pending_by_peer: Map.delete(state.pending_by_peer, peer_pid),
+            pending_counts: Map.delete(state.pending_counts, peer_pid),
+            fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid),
+            timer_refs: Map.delete(state.timer_refs, peer_pid),
+            peer_paused: MapSet.delete(state.peer_paused, peer_pid),
+            peer_strikes: Map.delete(state.peer_strikes, peer_pid),
+            peer_last_progress_ms: Map.delete(state.peer_last_progress_ms, peer_pid),
+            non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)
+        }
+
+        Metrics.set_gauge(state.metrics, :tonic_peers_outbound, map_size(rest_peers))
+        {:noreply, handle_dynamic_peer_down(dyn_info, next)}
+    end
   end
 
   def handle_info({:network_peer, peer_pid, {:at_tip, _tip}}, state) do
@@ -476,6 +554,27 @@ defmodule TonicNode.SyncManager do
     {:noreply, state}
   end
 
+  def handle_info(:governor_tick, state) do
+    schedule_governor(state.governor_interval_ms)
+    now_ms = System.monotonic_time(:millisecond)
+
+    next =
+      if peer_sharing_enabled?(state) and
+           now_ms - state.last_peer_sharing_refresh_ms >= state.peer_sharing_refresh_ms do
+        state.peer_sharing_capable
+        |> MapSet.to_list()
+        |> Enum.filter(&Map.has_key?(state.peers, &1))
+        |> Enum.take_random(2)
+        |> Enum.each(&request_peer_sharing_sample(self(), &1))
+
+        %{state | last_peer_sharing_refresh_ms: now_ms}
+      else
+        state
+      end
+
+    {:noreply, reconcile_dynamic_peers(next)}
+  end
+
   def handle_info({:EXIT, pid, reason}, state) do
     handle_peer_down(pid, reason, state)
   end
@@ -492,10 +591,13 @@ defmodule TonicNode.SyncManager do
       {peer_info, rest_peers} ->
         Log.warning("sync_manager", "peer_down", %{reason: inspect(reason)})
         if ref = Map.get(state.timer_refs, pid), do: Process.cancel_timer(ref)
+        {dyn_info, rest_dynamic} = Map.pop(state.dynamic_peers, pid)
 
         next = %{
           state
           | peers: rest_peers,
+            dynamic_peers: rest_dynamic,
+            peer_sharing_capable: MapSet.delete(state.peer_sharing_capable, pid),
             connected_peer_addrs: Map.delete(state.connected_peer_addrs, pid),
             pending_by_peer: Map.delete(state.pending_by_peer, pid),
             pending_counts: Map.delete(state.pending_counts, pid),
@@ -509,14 +611,18 @@ defmodule TonicNode.SyncManager do
 
         Metrics.set_gauge(state.metrics, :tonic_peers_outbound, map_size(rest_peers))
 
-        wait_ms =
-          max(
-            Map.get(next.peer_backoff_ms, peer_info, next.initial_backoff_ms),
-            next.initial_backoff_ms
-          )
+        if dyn_info != nil do
+          {:noreply, handle_dynamic_peer_down(dyn_info, next)}
+        else
+          wait_ms =
+            max(
+              Map.get(next.peer_backoff_ms, peer_info, next.initial_backoff_ms),
+              next.initial_backoff_ms
+            )
 
-        Process.send_after(self(), {:restart_peer, peer_info}, wait_ms)
-        {:noreply, next}
+          Process.send_after(self(), {:restart_peer, peer_info}, wait_ms)
+          {:noreply, next}
+        end
     end
   end
 
@@ -597,6 +703,138 @@ defmodule TonicNode.SyncManager do
 
   defp schedule_watchdog(interval_ms) when is_integer(interval_ms) and interval_ms > 0 do
     Process.send_after(self(), :tip_watchdog, interval_ms)
+  end
+
+  defp schedule_governor(interval_ms) when is_integer(interval_ms) and interval_ms > 0 do
+    Process.send_after(self(), :governor_tick, interval_ms)
+  end
+
+  defp request_peer_sharing_sample(mgr, peer_pid) do
+    Task.start(fn ->
+      case Peer.share_request(peer_pid, @default_share_request_amount, 15_000) do
+        {:ok, peers} -> send(mgr, {:peer_sharing_discovered, peer_pid, peers})
+        _ -> :ok
+      end
+    end)
+  end
+
+  defp reconcile_dynamic_peers(state) do
+    if peer_sharing_enabled?(state) and state.target_dynamic_peers > 0 do
+      needed = state.target_dynamic_peers - map_size(state.dynamic_peers)
+
+      if needed > 0 do
+        now_ms = System.monotonic_time(:millisecond)
+        active_addrs = active_peer_addrs(state)
+        self_listen = own_listen_addr(state)
+
+        candidates =
+          state.discovered_peers
+          |> MapSet.to_list()
+          |> Enum.reject(fn entry ->
+            MapSet.member?(active_addrs, entry) or
+              (self_listen != nil and same_listen_target?(entry, self_listen)) or
+              in_cooldown?(state, entry, now_ms) or
+              not shareable_peer?(entry, nil, state)
+          end)
+          |> Enum.take_random(needed)
+
+        Enum.reduce(candidates, state, fn {ip, port}, acc ->
+          host_str = ip |> :inet.ntoa() |> List.to_string()
+          peer_info = %{host: host_str, port: port, source: :dynamic, trusted: false, ip: ip}
+
+          case start_linked_peer(peer_info, acc) do
+            {:ok, pid} ->
+              next_peers = Map.put(acc.peers, pid, peer_info)
+              next_dyn = Map.put(acc.dynamic_peers, pid, peer_info)
+              Metrics.set_gauge(acc.metrics, :tonic_peers_outbound, map_size(next_peers))
+
+              %{
+                acc
+                | peers: next_peers,
+                  dynamic_peers: next_dyn,
+                  peer_last_progress_ms: Map.put(acc.peer_last_progress_ms, pid, now_ms)
+              }
+
+            {:error, _reason} ->
+              handle_dynamic_peer_down(peer_info, acc)
+          end
+        end)
+      else
+        state
+      end
+    else
+      state
+    end
+  end
+
+  defp handle_dynamic_peer_down(%{ip: ip, port: port}, state) do
+    key = {ip, port}
+    failures = Map.get(state.dynamic_peer_failures, key, 0) + 1
+    now_ms = System.monotonic_time(:millisecond)
+
+    next =
+      if failures >= 3 do
+        %{
+          state
+          | discovered_peers: MapSet.delete(state.discovered_peers, key),
+            dynamic_peer_failures: Map.delete(state.dynamic_peer_failures, key),
+            dynamic_peer_cooldown_until: Map.delete(state.dynamic_peer_cooldown_until, key)
+        }
+      else
+        wait_ms = min(state.initial_backoff_ms * trunc(:math.pow(2, failures - 1)), state.max_backoff_ms)
+
+        %{
+          state
+          | dynamic_peer_failures: Map.put(state.dynamic_peer_failures, key, failures),
+            dynamic_peer_cooldown_until:
+              Map.put(state.dynamic_peer_cooldown_until, key, now_ms + wait_ms)
+        }
+      end
+
+    reconcile_dynamic_peers(next)
+  end
+
+  defp handle_dynamic_peer_down(_other, state), do: state
+
+  defp active_peer_addrs(state) do
+    from_connected = Map.values(state.connected_peer_addrs)
+
+    from_peers =
+      Enum.flat_map(state.peers, fn {_pid, p} ->
+        case {Map.get(p, :ip), Map.get(p, :host), Map.get(p, :port)} do
+          {ip, _h, port} when is_tuple(ip) and is_integer(port) ->
+            [{ip, port}]
+
+          {nil, host, port} ->
+            case resolve_peer_addr(host, port) do
+              {:ok, addr} -> [addr]
+              :error -> []
+            end
+
+          _ ->
+            []
+        end
+      end)
+
+    MapSet.new(from_connected ++ from_peers)
+  end
+
+  defp own_listen_addr(state) do
+    case {Map.get(state.config, :listen_host), Map.get(state.config, :listen_port)} do
+      {ip, port} when is_tuple(ip) and is_integer(port) -> {ip, port}
+      _ -> nil
+    end
+  end
+
+  defp same_listen_target?({_ip, port}, {{0, 0, 0, 0}, port}), do: true
+  defp same_listen_target?({ip, port}, {ip, port}), do: true
+  defp same_listen_target?(_, _), do: false
+
+  defp in_cooldown?(state, entry, now_ms) do
+    case Map.get(state.dynamic_peer_cooldown_until, entry) do
+      nil -> false
+      until_ms -> until_ms > now_ms
+    end
   end
 
   defp maybe_dispatch_fetches(state, peer_pid) do

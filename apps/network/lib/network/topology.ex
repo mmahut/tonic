@@ -6,6 +6,28 @@ defmodule Network.Topology do
     end
   end
 
+  def load_file_detailed(path) when is_binary(path) do
+    with {:ok, raw} <- File.read(path),
+         {:ok, decoded} <- decode_json(raw) do
+      parse_detailed(decoded)
+    end
+  end
+
+  def parse_detailed(map) when is_map(map) do
+    with {:ok, peers} <- parse(map) do
+      {:ok,
+       %{
+         peers: peers,
+         local_roots: parse_local_root_groups(map),
+         public_roots: parse_public_root_groups(map),
+         use_ledger_after_slot: Map.get(map, "useLedgerAfterSlot"),
+         peer_snapshot_file: Map.get(map, "peerSnapshotFile")
+       }}
+    end
+  end
+
+  def parse_detailed(_), do: {:error, :invalid_topology}
+
   def parse(map) when is_map(map) do
     peers =
       extract_local_roots(map) ++
@@ -37,7 +59,8 @@ defmodule Network.Topology do
     Enum.flat_map(roots, fn
       %{"accessPoints" => aps} = root when is_list(aps) ->
         trusted = Map.get(root, "trustable", false) == true
-        Enum.map(aps, &access_point_to_peer(&1, :local_root, trusted))
+        meta = root_metadata(root)
+        Enum.map(aps, &access_point_to_peer(&1, :local_root, trusted, meta))
 
       _ ->
         []
@@ -48,8 +71,9 @@ defmodule Network.Topology do
 
   defp extract_public_roots(%{"publicRoots" => roots}) when is_list(roots) do
     Enum.flat_map(roots, fn
-      %{"accessPoints" => aps} when is_list(aps) ->
-        Enum.map(aps, &access_point_to_peer(&1, :public_root, false))
+      %{"accessPoints" => aps} = root when is_list(aps) ->
+        meta = root_metadata(root)
+        Enum.map(aps, &access_point_to_peer(&1, :public_root, false, meta))
 
       _ ->
         []
@@ -57,6 +81,52 @@ defmodule Network.Topology do
   end
 
   defp extract_public_roots(_), do: []
+
+  defp parse_local_root_groups(%{"localRoots" => roots}) when is_list(roots) do
+    Enum.flat_map(roots, fn
+      %{"accessPoints" => aps} = root when is_list(aps) ->
+        [
+          %{
+            access_points: Enum.map(aps, &access_point_to_peer(&1, :local_root, false, %{})),
+            advertise: Map.get(root, "advertise", false) == true,
+            trustable: Map.get(root, "trustable", false) == true,
+            valency: Map.get(root, "valency"),
+            diffusion_mode: Map.get(root, "diffusionMode")
+          }
+        ]
+
+      _ ->
+        []
+    end)
+  end
+
+  defp parse_local_root_groups(_), do: []
+
+  defp parse_public_root_groups(%{"publicRoots" => roots}) when is_list(roots) do
+    Enum.flat_map(roots, fn
+      %{"accessPoints" => aps} = root when is_list(aps) ->
+        [
+          %{
+            access_points: Enum.map(aps, &access_point_to_peer(&1, :public_root, false, %{})),
+            advertise: Map.get(root, "advertise", false) == true,
+            valency: Map.get(root, "valency")
+          }
+        ]
+
+      _ ->
+        []
+    end)
+  end
+
+  defp parse_public_root_groups(_), do: []
+
+  defp root_metadata(root) do
+    %{
+      valency: Map.get(root, "valency"),
+      advertise: Map.get(root, "advertise", false) == true,
+      diffusion_mode: Map.get(root, "diffusionMode")
+    }
+  end
 
   defp extract_bootstrap_peers(%{"bootstrapPeers" => peers}) when is_list(peers) do
     Enum.map(peers, &access_point_to_peer(&1, :bootstrap, false))
@@ -85,11 +155,14 @@ defmodule Network.Topology do
 
   defp extract_simple_peers(_), do: []
 
-  defp access_point_to_peer(ap, source, trusted) when is_map(ap) do
+  defp access_point_to_peer(ap, source, trusted, meta \\ %{})
+
+  defp access_point_to_peer(ap, source, trusted, meta) when is_map(ap) do
     %{host: Map.get(ap, "address"), port: Map.get(ap, "port"), source: source, trusted: trusted}
+    |> Map.merge(meta)
   end
 
-  defp access_point_to_peer(_, source, trusted) do
+  defp access_point_to_peer(_, source, trusted, _meta) do
     %{host: nil, port: nil, source: source, trusted: trusted}
   end
 

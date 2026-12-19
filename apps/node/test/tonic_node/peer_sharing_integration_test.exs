@@ -172,6 +172,131 @@ defmodule TonicNode.PeerSharingIntegrationTest do
     TonicNode.stop(sup_c)
   end
 
+  test "SyncManager Dynamic P2P Governor promotes discovered cold peers, cools down failures, and fails over" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-ps-gov-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(Path.join(tmp, "a"))
+    File.mkdir_p!(Path.join(tmp, "b"))
+    File.mkdir_p!(Path.join(tmp, "c"))
+    File.mkdir_p!(Path.join(tmp, "d"))
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg_c} =
+      Config.load(
+        network: :preprod,
+        data_dir: Path.join(tmp, "c"),
+        listen_host: {127, 0, 0, 2},
+        listen_port: 0,
+        metrics_port: 0,
+        validate_headers: false,
+        peer_sharing: true
+      )
+
+    {:ok, sup_c} =
+      TonicNode.start_link(
+        config: cfg_c,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        allow_private_peers: true
+      )
+
+    port_c = Network.N2N.Server.port(TonicNode.pids(sup_c).n2n_server)
+
+    {:ok, cfg_d} =
+      Config.load(
+        network: :preprod,
+        data_dir: Path.join(tmp, "d"),
+        listen_host: {127, 0, 0, 3},
+        listen_port: 0,
+        metrics_port: 0,
+        validate_headers: false,
+        peer_sharing: true
+      )
+
+    {:ok, sup_d} =
+      TonicNode.start_link(
+        config: cfg_d,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        allow_private_peers: true
+      )
+
+    port_d = Network.N2N.Server.port(TonicNode.pids(sup_d).n2n_server)
+
+    {:ok, cfg_a} =
+      Config.load(
+        network: :preprod,
+        data_dir: Path.join(tmp, "a"),
+        listen_host: {127, 0, 0, 1},
+        listen_port: 0,
+        metrics_port: 0,
+        peers: [
+          %{host: "127.0.0.2", port: port_c, trusted: true},
+          %{host: "127.0.0.3", port: port_d, trusted: true}
+        ],
+        validate_headers: false,
+        peer_sharing: true
+      )
+
+    {:ok, sup_a} =
+      TonicNode.start_link(
+        config: cfg_a,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        allow_private_peers: true
+      )
+
+    pids_a = TonicNode.pids(sup_a)
+    port_a = Network.N2N.Server.port(pids_a.n2n_server)
+
+    wait_until(fn ->
+      length(SyncManager.share_peers(pids_a.sync_manager, 10, remote_ip: {198, 51, 100, 99})) >= 2
+    end)
+
+    {:ok, cfg_b} =
+      Config.load(
+        network: :preprod,
+        data_dir: Path.join(tmp, "b"),
+        listen_host: {127, 0, 0, 1},
+        listen_port: 0,
+        metrics_port: 0,
+        peers: [%{host: "127.0.0.1", port: port_a, trusted: true}],
+        validate_headers: false,
+        peer_sharing: true,
+        target_dynamic_peers: 1
+      )
+
+    {:ok, sup_b} =
+      TonicNode.start_link(
+        config: cfg_b,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        allow_private_peers: true,
+        governor_interval_ms: 50
+      )
+
+    pids_b = TonicNode.pids(sup_b)
+
+    wait_until(fn ->
+      length(SyncManager.dynamic_peer_pids(pids_b.sync_manager)) == 1
+    end)
+
+    [dyn_pid] = SyncManager.dynamic_peer_pids(pids_b.sync_manager)
+    dyn_status = Network.Peer.status(dyn_pid)
+
+    if dyn_status.port == port_c do
+      TonicNode.stop(sup_c)
+    else
+      TonicNode.stop(sup_d)
+    end
+
+    wait_until(fn ->
+      case SyncManager.dynamic_peer_pids(pids_b.sync_manager) do
+        [new_pid] -> new_pid != dyn_pid
+        _ -> false
+      end
+    end)
+
+    TonicNode.stop(sup_b)
+    TonicNode.stop(sup_a)
+    if dyn_status.port == port_c, do: TonicNode.stop(sup_d), else: TonicNode.stop(sup_c)
+  end
+
   defp wait_until(fun, attempts \\ 80)
 
   defp wait_until(fun, attempts) when attempts > 0 do

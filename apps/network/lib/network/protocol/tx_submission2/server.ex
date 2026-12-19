@@ -250,8 +250,16 @@ defmodule Network.Protocol.TxSubmission2.Server do
 
         {{:reply_tx_ids, pairs}, :st_idle} ->
           new_total = length(data.unacked) + length(pairs)
+          existing_ids = MapSet.new(data.unacked, & &1.tx_id)
+
+          has_duplicate_id? =
+            length(Enum.uniq_by(pairs, fn {_era, tx_id, _sz} -> tx_id end)) != length(pairs) or
+              Enum.any?(pairs, fn {_era, tx_id, _sz} -> MapSet.member?(existing_ids, tx_id) end)
 
           cond do
+            has_duplicate_id? ->
+              {:stop, {:shutdown, :protocol_error_duplicate_tx_id}, data}
+
             length(pairs) > data.pending_req_count ->
               {:stop,
                {:shutdown,
@@ -329,21 +337,25 @@ defmodule Network.Protocol.TxSubmission2.Server do
           {:error, reason} -> {:stop, {:shutdown, reason}, data}
         end
       else
-        with {:ok, :st_tx_ids_nonblocking} <-
-               TxSubmission2.transition(
-                 :st_idle,
-                 {:request_tx_ids, false, ack_count, req_count}
-               ),
-             :ok <-
-               safe_send(
-                 data.mux,
-                 TxSubmission2.encode_request_tx_ids(false, ack_count, req_count)
-               ) do
-          {:next_state, :st_tx_ids_nonblocking,
-           %{data | unacked: remaining_unacked, pending_req_count: req_count},
-           [{:state_timeout, data.short_wait_ms, :short_wait}]}
+        if ack_count == 0 and req_count == 0 do
+          {:stop, {:shutdown, :protocol_error_stalled_unacked_window}, data}
         else
-          {:error, reason} -> {:stop, {:shutdown, reason}, data}
+          with {:ok, :st_tx_ids_nonblocking} <-
+                 TxSubmission2.transition(
+                   :st_idle,
+                   {:request_tx_ids, false, ack_count, req_count}
+                 ),
+               :ok <-
+                 safe_send(
+                   data.mux,
+                   TxSubmission2.encode_request_tx_ids(false, ack_count, req_count)
+                 ) do
+            {:next_state, :st_tx_ids_nonblocking,
+             %{data | unacked: remaining_unacked, pending_req_count: req_count},
+             [{:state_timeout, data.short_wait_ms, :short_wait}]}
+          else
+            {:error, reason} -> {:stop, {:shutdown, reason}, data}
+          end
         end
       end
     end
