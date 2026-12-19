@@ -137,11 +137,7 @@ defmodule Consensus.Genesis do
         }
 
       [last_entry | _] ->
-        next_chain = %{
-          entries_rev: kept_rev,
-          hashes: MapSet.new(kept_rev, & &1.hash),
-          count: length(kept_rev)
-        }
+        next_chain = build_chain(kept_rev)
 
         %{
           g
@@ -153,7 +149,23 @@ defmodule Consensus.Genesis do
 
   @spec diverged?(t()) :: boolean()
   def diverged?(%__MODULE__{} = g) do
-    match?({:fork, _, _}, analyze_peer_forks(g))
+    match?({:fork, _, _, _}, analyze_peer_forks(g))
+  end
+
+  @spec reset_peers(t()) :: t()
+  def reset_peers(%__MODULE__{} = g) do
+    %{g | peer_tips: %{}, peer_chains: %{}, peer_buckets: %{}}
+  end
+
+  @spec pause_peer_lop(t(), term(), integer()) :: t()
+  def pause_peer_lop(%__MODULE__{} = g, peer_id, now_ms) do
+    case Map.get(g.peer_buckets, peer_id) do
+      nil ->
+        g
+
+      bucket ->
+        %{g | peer_buckets: Map.put(g.peer_buckets, peer_id, %{bucket | last_ms: now_ms})}
+    end
   end
 
   @spec remove_peer(t(), term()) :: t()
@@ -175,7 +187,7 @@ defmodule Consensus.Genesis do
 
   def loe_anchor_slot(%__MODULE__{gsm_state: :catching_up, peer_tips: tips} = g) do
     case analyze_peer_forks(g) do
-      {:fork, fork_slot, _chains} ->
+      {:fork, fork_slot, _chains, _boundary_peers} ->
         fork_slot
 
       :aligned ->
@@ -193,14 +205,19 @@ defmodule Consensus.Genesis do
 
   def evaluate_gdd(%__MODULE__{} = g) do
     case analyze_peer_forks(g) do
-      {:fork, fork_slot, chains} ->
+      {:fork, fork_slot, chains, boundary_peers} ->
         window_end = fork_slot + g.sgen_window_slots
 
         ready_chains =
-          Enum.filter(chains, fn {_peer, %{entries_rev: rev}} ->
+          Enum.filter(chains, fn {peer, %{entries_rev: rev, min_slot: min_slot}} ->
             case rev do
-              [%{slot: tip_slot} | _] -> tip_slot >= window_end
-              _ -> false
+              [%{slot: tip_slot} | _] ->
+                tip_slot >= window_end and
+                  ((is_integer(min_slot) and min_slot <= fork_slot) or
+                     MapSet.member?(boundary_peers, peer))
+
+              _ ->
+                false
             end
           end)
 
@@ -277,22 +294,81 @@ defmodule Consensus.Genesis do
     drain_bucket(%{tokens_milli: tokens * 1_000, last_ms: last_ms}, g, now_ms)
   end
 
-  defp empty_chain, do: %{entries_rev: [], hashes: MapSet.new(), count: 0}
+  defp empty_chain do
+    %{
+      entries_rev: [],
+      hashes: MapSet.new(),
+      by_prev: %{},
+      oldest: nil,
+      min_slot: nil,
+      count: 0
+    }
+  end
 
   defp append_bounded_header(%{entries_rev: [%{hash: h} | _]} = chain, %{hash: h}, _max_len) do
     chain
   end
 
-  defp append_bounded_header(%{entries_rev: rev, hashes: hashes, count: count}, entry, max_len) do
+  defp append_bounded_header(
+         %{
+           entries_rev: rev,
+           hashes: hashes,
+           by_prev: by_prev,
+           oldest: oldest,
+           min_slot: min_slot,
+           count: count
+         },
+         entry,
+         max_len
+       ) do
     next_rev = [entry | rev]
     next_count = count + 1
 
     if next_count > max_len do
-      trimmed_rev = Enum.take(next_rev, max_len)
-      %{entries_rev: trimmed_rev, hashes: MapSet.new(trimmed_rev, & &1.hash), count: max_len}
+      next_rev
+      |> Enum.take(max_len)
+      |> build_chain()
     else
-      %{entries_rev: next_rev, hashes: MapSet.put(hashes, entry.hash), count: next_count}
+      next_by_prev =
+        if is_binary(entry.prev_hash) do
+          Map.put(by_prev, entry.prev_hash, {entry.hash, entry.slot})
+        else
+          by_prev
+        end
+
+      %{
+        entries_rev: next_rev,
+        hashes: MapSet.put(hashes, entry.hash),
+        by_prev: next_by_prev,
+        oldest: oldest || entry,
+        min_slot: min_slot || entry.slot,
+        count: next_count
+      }
     end
+  end
+
+  defp build_chain([]), do: empty_chain()
+
+  defp build_chain(entries_rev) do
+    oldest = List.last(entries_rev)
+
+    by_prev =
+      Enum.reduce(entries_rev, %{}, fn entry, acc ->
+        if is_binary(entry.prev_hash) do
+          Map.put(acc, entry.prev_hash, {entry.hash, entry.slot})
+        else
+          acc
+        end
+      end)
+
+    %{
+      entries_rev: entries_rev,
+      hashes: MapSet.new(entries_rev, & &1.hash),
+      by_prev: by_prev,
+      oldest: oldest,
+      min_slot: oldest.slot,
+      count: length(entries_rev)
+    }
   end
 
   defp analyze_peer_forks(%__MODULE__{peer_chains: chains}) when map_size(chains) < 2, do: :aligned
@@ -300,14 +376,23 @@ defmodule Consensus.Genesis do
   defp analyze_peer_forks(%__MODULE__{peer_chains: chains}) do
     non_empty = Enum.filter(chains, fn {_p, %{count: count}} -> count > 0 end)
 
-    if length(non_empty) < 2 do
+    if length(non_empty) < 2 or single_header_per_peer_without_prev?(non_empty) do
       :aligned
     else
-      if not single_header_per_peer_without_prev?(non_empty) and peers_diverged?(non_empty) do
-        fork_slot = common_fork_slot(non_empty)
-        {:fork, fork_slot, non_empty}
-      else
-        :aligned
+      case diverging_pairs(non_empty) do
+        [] ->
+          :aligned
+
+        pairs ->
+          fork_infos = Enum.map(pairs, fn {pair_a, pair_b} -> pair_fork_info(pair_a, pair_b) end)
+          min_fork_slot = fork_infos |> Enum.map(&elem(&1, 0)) |> Enum.min()
+
+          boundary_peers =
+            fork_infos
+            |> Enum.filter(fn {slot, _peers} -> slot == min_fork_slot end)
+            |> Enum.reduce(MapSet.new(), fn {_slot, peers}, acc -> MapSet.union(acc, peers) end)
+
+          {:fork, min_fork_slot, non_empty, boundary_peers}
       end
     end
   end
@@ -319,31 +404,63 @@ defmodule Consensus.Genesis do
     end)
   end
 
-  defp peers_diverged?(peer_chains) do
-    Enum.any?(peer_chains, fn {p_a, %{entries_rev: [tip_a | _]}} ->
-      Enum.any?(peer_chains, fn {p_b, %{entries_rev: [tip_b | _], hashes: hashes_b}} ->
-        p_a != p_b and tip_b.slot >= tip_a.slot and not MapSet.member?(hashes_b, tip_a.hash)
-      end)
-    end)
+  defp diverging_pairs([]), do: []
+
+  defp diverging_pairs([{p_a, c_a} | rest]) do
+    found =
+      for {p_b, c_b} <- rest, pair_diverged?(c_a, c_b) do
+        {{p_a, c_a}, {p_b, c_b}}
+      end
+
+    found ++ diverging_pairs(rest)
   end
 
-  defp common_fork_slot(peer_chains) do
-    [{_, %{entries_rev: first_rev}} | rest] = peer_chains
-    other_sets = Enum.map(rest, fn {_p, %{hashes: hashes}} -> hashes end)
+  defp pair_diverged?(c_a, c_b) do
+    {earlier, tip_e, later} = order_chains_by_tip(c_a, c_b)
 
-    first_rev
-    |> Enum.find(fn e -> Enum.all?(other_sets, &MapSet.member?(&1, e.hash)) end)
-    |> case do
-      nil ->
-        first_rev
-        |> List.last()
-        |> hd_slot_base()
+    cond do
+      tip_e.slot >= later.min_slot ->
+        not MapSet.member?(later.hashes, tip_e.hash)
 
-      common ->
-        common.slot
+      is_binary(later.oldest.prev_hash) ->
+        case Map.get(earlier.by_prev, later.oldest.prev_hash) do
+          {h_e, _slot_e} when h_e != later.oldest.hash -> true
+          _ -> false
+        end
+
+      true ->
+        false
     end
   end
 
-  defp hd_slot_base(%{slot: s}) when s > 0, do: s - 1
-  defp hd_slot_base(_), do: 0
+  defp order_chains_by_tip(%{entries_rev: [tip_a | _]} = c_a, %{entries_rev: [tip_b | _]} = c_b) do
+    if tip_a.slot <= tip_b.slot do
+      {c_a, tip_a, c_b}
+    else
+      {c_b, tip_b, c_a}
+    end
+  end
+
+  defp pair_fork_info({p_a, c_a}, {p_b, c_b}) do
+    case Enum.find(c_a.entries_rev, fn e -> MapSet.member?(c_b.hashes, e.hash) end) do
+      %{slot: slot} ->
+        {slot, MapSet.new()}
+
+      nil ->
+        {{p_e, earlier}, {p_l, later}} =
+          if hd(c_a.entries_rev).slot <= hd(c_b.entries_rev).slot do
+            {{p_a, c_a}, {p_b, c_b}}
+          else
+            {{p_b, c_b}, {p_a, c_a}}
+          end
+
+        case is_binary(later.oldest.prev_hash) and Map.get(earlier.by_prev, later.oldest.prev_hash) do
+          {_h_e, slot_e} ->
+            {max(min(slot_e, later.oldest.slot) - 1, 0), MapSet.new([p_e, p_l])}
+
+          _ ->
+            {max(min(c_a.min_slot, c_b.min_slot) - 1, 0), MapSet.new([p_a, p_b])}
+        end
+    end
+  end
 end

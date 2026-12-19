@@ -488,7 +488,8 @@ defmodule TonicNode.SyncManager do
         }
 
         Metrics.set_gauge(state.metrics, :tonic_peers_outbound, map_size(rest_peers))
-        {:noreply, handle_dynamic_peer_down(dyn_info, next)}
+        next = handle_dynamic_peer_down(dyn_info, next)
+        {:noreply, if(next.genesis != nil, do: dispatch_all_ready_peers(next), else: next)}
     end
   end
 
@@ -609,6 +610,7 @@ defmodule TonicNode.SyncManager do
               | pending_by_peer: %{},
                 pending_counts: %{},
                 sync_throttled: MapSet.new(),
+                genesis: if(state.genesis != nil, do: Genesis.reset_peers(state.genesis), else: nil),
                 last_tip_advance_ms: now_ms,
                 peer_last_progress_ms: reset_progress
             }
@@ -790,14 +792,20 @@ defmodule TonicNode.SyncManager do
 
     if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
 
-    %{
+    next_genesis =
+      if state.genesis != nil, do: Genesis.remove_peer(state.genesis, peer_pid), else: nil
+
+    next = %{
       state
-      | pending_by_peer: Map.delete(state.pending_by_peer, peer_pid),
+      | genesis: next_genesis,
+        pending_by_peer: Map.delete(state.pending_by_peer, peer_pid),
         pending_counts: Map.delete(state.pending_counts, peer_pid),
         timer_refs: Map.delete(state.timer_refs, peer_pid),
         sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
         non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)
     }
+
+    if next.genesis != nil, do: dispatch_all_ready_peers(next), else: next
   end
 
   defp schedule_watchdog(interval_ms) when is_integer(interval_ms) and interval_ms > 0 do
@@ -1347,14 +1355,20 @@ defmodule TonicNode.SyncManager do
     {wait_ms, next} = bump_peer_backoff(state, peer_pid)
     Process.send_after(self(), {:delayed_resync, peer_pid}, wait_ms)
 
-    %{
+    next_genesis =
+      if next.genesis != nil, do: Genesis.remove_peer(next.genesis, peer_pid), else: nil
+
+    updated = %{
       next
-      | pending_by_peer: Map.delete(next.pending_by_peer, peer_pid),
+      | genesis: next_genesis,
+        pending_by_peer: Map.delete(next.pending_by_peer, peer_pid),
         pending_counts: Map.delete(next.pending_counts, peer_pid),
         timer_refs: Map.delete(next.timer_refs, peer_pid),
         sync_throttled: MapSet.delete(next.sync_throttled, peer_pid),
         peer_paused: MapSet.put(next.peer_paused, peer_pid)
     }
+
+    if updated.genesis != nil, do: dispatch_all_ready_peers(updated), else: updated
   end
 
   defp maybe_throttle_peer(state, peer_pid) do
@@ -1563,7 +1577,15 @@ defmodule TonicNode.SyncManager do
         :ok
     end
 
-    {g2, stalled_pids} = Genesis.evaluate_lop(g1, now_ms)
+    paused_pids = MapSet.union(state.sync_throttled, state.peer_paused)
+
+    g1 =
+      Enum.reduce(paused_pids, g1, fn pid, acc ->
+        Genesis.pause_peer_lop(acc, pid, now_ms)
+      end)
+
+    {g2, raw_stalled_pids} = Genesis.evaluate_lop(g1, now_ms)
+    stalled_pids = Enum.reject(raw_stalled_pids, &MapSet.member?(paused_pids, &1))
 
     next = %{state | genesis: g2}
 

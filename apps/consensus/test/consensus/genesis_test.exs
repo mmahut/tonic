@@ -115,4 +115,104 @@ defmodule Consensus.GenesisTest do
     assert Genesis.loe_anchor_slot(g_rb) == 20
     assert Genesis.evaluate_gdd(g_rb) == :ok
   end
+
+  test "honest peers with staggered or disjoint windows do not trigger false fork or GDD" do
+    clock = SlotClock.preprod()
+    g0 = Genesis.new(clock, sgen_window_slots: 100)
+
+    h1 = <<11::256>>
+    h2 = <<12::256>>
+    h3 = <<13::256>>
+    h4 = <<14::256>>
+    h5 = <<15::256>>
+    h6 = <<16::256>>
+
+    g1 =
+      g0
+      |> Genesis.record_peer_header(:p_old, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, 1_000)
+      |> Genesis.record_peer_header(:p_old, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, 1_100)
+      |> Genesis.record_peer_header(:p_new, %{slot: 40, block_no: 4, hash: h4, prev_hash: h3}, 1_200)
+      |> Genesis.record_peer_header(:p_new, %{slot: 150, block_no: 5, hash: h5, prev_hash: h4}, 1_300)
+
+    refute Genesis.diverged?(g1)
+    assert Genesis.loe_anchor_slot(g1) == 20
+    assert Genesis.evaluate_gdd(g1) == :ok
+
+    g2 =
+      g1
+      |> Genesis.record_peer_header(:p_mid, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, 1_400)
+      |> Genesis.record_peer_header(:p_mid, %{slot: 30, block_no: 3, hash: h3, prev_hash: h2}, 1_450)
+      |> Genesis.record_peer_header(:p_mid, %{slot: 40, block_no: 4, hash: h4, prev_hash: h3}, 1_500)
+      |> Genesis.record_peer_header(:p_mid, %{slot: 150, block_no: 5, hash: h5, prev_hash: h4}, 1_550)
+      |> Genesis.record_peer_header(:p_mid, %{slot: 160, block_no: 6, hash: h6, prev_hash: h5}, 1_600)
+
+    refute Genesis.diverged?(g2)
+    assert Genesis.loe_anchor_slot(g2) == 20
+    assert Genesis.evaluate_gdd(g2) == :ok
+  end
+
+  test "fast honest peer trimming old headers does not falsely diverge from slower peer" do
+    clock = SlotClock.preprod()
+    g0 = Genesis.new(clock, sgen_window_slots: 10)
+
+    g1 =
+      g0
+      |> Genesis.record_peer_header(:slow, %{slot: 10, block_no: 1, hash: <<1::256>>, prev_hash: nil}, 1_000)
+      |> Genesis.record_peer_header(:slow, %{slot: 20, block_no: 2, hash: <<2::256>>, prev_hash: <<1::256>>}, 1_100)
+
+    g2 =
+      Enum.reduce(1..16_390, g1, fn i, acc ->
+        hash = <<i::256>>
+        prev = if i == 1, do: nil, else: <<i - 1::256>>
+        Genesis.record_peer_header(acc, :fast, %{slot: i * 10, block_no: i, hash: hash, prev_hash: prev}, 2_000 + i)
+      end)
+
+    refute Genesis.diverged?(g2)
+    assert Genesis.evaluate_gdd(g2) == :ok
+  end
+
+  test "genuine fork immediately after shared prev_hash and late third honest peer avoid false eviction" do
+    clock = SlotClock.preprod()
+    g0 = Genesis.new(clock, sgen_window_slots: 100)
+
+    h2 = <<22::256>>
+    ha3 = <<123::256>>
+    hb3 = <<223::256>>
+
+    g1 =
+      g0
+      |> Genesis.record_peer_header(:honest, %{slot: 30, block_no: 3, hash: ha3, prev_hash: h2}, 1_000)
+      |> Genesis.record_peer_header(:honest, %{slot: 60, block_no: 4, hash: <<124::256>>, prev_hash: ha3}, 1_100)
+      |> Genesis.record_peer_header(:honest, %{slot: 90, block_no: 5, hash: <<125::256>>, prev_hash: <<124::256>>}, 1_200)
+      |> Genesis.record_peer_header(:honest, %{slot: 140, block_no: 6, hash: <<126::256>>, prev_hash: <<125::256>>}, 1_300)
+      |> Genesis.record_peer_header(:adv, %{slot: 50, block_no: 3, hash: hb3, prev_hash: h2}, 1_400)
+      |> Genesis.record_peer_header(:adv, %{slot: 140, block_no: 4, hash: <<224::256>>, prev_hash: hb3}, 1_500)
+
+    assert Genesis.diverged?(g1)
+    assert Genesis.loe_anchor_slot(g1) == 29
+    assert Genesis.evaluate_gdd(g1) == {:disconnect, [:adv]}
+
+    g2 =
+      g1
+      |> Genesis.record_peer_header(:late_honest, %{slot: 90, block_no: 5, hash: <<125::256>>, prev_hash: <<124::256>>}, 1_600)
+      |> Genesis.record_peer_header(:late_honest, %{slot: 140, block_no: 6, hash: <<126::256>>, prev_hash: <<125::256>>}, 1_700)
+
+    assert Genesis.diverged?(g2)
+    assert Genesis.evaluate_gdd(g2) == {:disconnect, [:adv]}
+  end
+
+  test "pause_peer_lop preserves tokens while paused and reset_peers clears Genesis peer tracking" do
+    clock = SlotClock.preprod()
+    g0 = Genesis.new(clock, lop_max_tokens: 100, lop_drain_per_sec: 10, lop_token_per_header: 20)
+    g1 = Genesis.record_peer_header(g0, :paused, %{slot: 10, block_no: 1, hash: <<1::256>>}, 1_000)
+
+    g2 = Genesis.pause_peer_lop(g1, :paused, 20_000)
+    assert {g3, []} = Genesis.evaluate_lop(g2, 20_000)
+    assert g3.peer_buckets.paused.tokens == 100
+
+    g4 = Genesis.reset_peers(g3)
+    assert g4.peer_tips == %{}
+    assert g4.peer_chains == %{}
+    assert g4.peer_buckets == %{}
+  end
 end
