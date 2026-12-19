@@ -90,7 +90,7 @@ defmodule Ledger.SnapshotLoader do
          {:uint, donation} <- unwrap(Enum.at(utxo_fields, 5)),
          {:ok, snaps, set_seats} <- parse_snapshots(Enum.at(es_fields, 2), era) do
       {dreps, committee_state, dormant} = parse_vstate(vstate_a)
-      {vrf_key_hashes, pools, future_pools, retiring, pool_bls_keys} = parse_pstate(pstate_a)
+      {vrf_key_hashes, pools, future_pools, retiring, pool_bls_keys} = parse_pstate(pstate_a, era)
       accounts = parse_dstate_accounts(dstate_a)
       ru = parse_reward_update(Enum.at(nes_fields, ru_idx))
 
@@ -183,7 +183,7 @@ defmodule Ledger.SnapshotLoader do
     {dreps, committee_state, dormant}
   end
 
-  defp parse_pstate(pstate_a) do
+  defp parse_pstate(pstate_a, era) do
     {:array, [vrfs_a, pools_a, future_a, retiring_a | _]} = unwrap(pstate_a)
 
     vrf_key_hashes =
@@ -198,7 +198,7 @@ defmodule Ledger.SnapshotLoader do
       map_entries(pools_a)
       |> Enum.reduce({%{}, %{}}, fn {pid_a, ps_a}, {p_acc, b_acc} ->
         {:bytes, pid} = unwrap(pid_a)
-        {pool, bls} = parse_pool_state(pid, ps_a)
+        {pool, bls} = parse_pool_state(pid, ps_a, era)
         b_acc = if bls != nil, do: Map.put(b_acc, pid, bls), else: b_acc
         {Map.put(p_acc, pid, pool), b_acc}
       end)
@@ -221,11 +221,15 @@ defmodule Ledger.SnapshotLoader do
     {vrf_key_hashes, pools, future_pools, retiring, bls_keys}
   end
 
-  defp parse_pool_state(pid, ps_a) do
+  defp parse_pool_state(pid, ps_a, era) do
     {:array, fields} = unwrap(ps_a)
     {:bytes, vrf} = unwrap(Enum.at(fields, 0))
 
-    if length(fields) >= 10 do
+    has_bls? =
+      era == :dijkstra and length(fields) >= 10 and
+        not match?({:uint, _}, unwrap(Enum.at(fields, 1)))
+
+    if has_bls? do
       bls = parse_pool_bls_opt(Enum.at(fields, 1))
       {:uint, pledge} = unwrap(Enum.at(fields, 2))
       {:uint, cost} = unwrap(Enum.at(fields, 3))
@@ -625,7 +629,10 @@ defmodule Ledger.SnapshotLoader do
   defp parse_proposal_state(p_a, era) do
     {:array, [id_a, cc_v_a, drep_v_a, spo_v_a, proc_a, prop_in_a, exp_a]} = unwrap(p_a)
     {:ok, gaid} = Governance.decode_gov_action_id(id_a)
-    {:ok, {deposit, return_acct, action, anchor}} = Governance.decode_proposal_procedure(proc_a, era)
+
+    {:ok, {deposit, return_acct, action, anchor}} =
+      Governance.decode_proposal_procedure(proc_a, era)
+
     {:uint, proposed_in} = unwrap(prop_in_a)
     {:uint, expires_after} = unwrap(exp_a)
 
