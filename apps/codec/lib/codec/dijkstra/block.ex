@@ -115,9 +115,10 @@ defmodule Codec.Dijkstra.Block do
 
   def decode_tx(%Annotated{raw: raw} = ann) do
     with {:ok, [body_a, wits_a, aux_a, valid_a]} <- Helpers.decode_array(ann),
-         {:ok, body} <- Transaction.decode_transaction_body(body_a),
-         {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a),
-         {:ok, aux} <- Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data/1),
+         {:ok, body} <- Transaction.decode_transaction_body(body_a, :dijkstra),
+         {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a, :dijkstra),
+         {:ok, aux} <-
+           Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, :dijkstra)),
          {:ok, is_valid} <- Helpers.decode_bool(valid_a) do
       aux_raw = if aux == nil, do: nil, else: aux_a.raw
 

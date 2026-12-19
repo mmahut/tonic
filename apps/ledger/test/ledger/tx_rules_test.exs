@@ -2,7 +2,7 @@ defmodule Ledger.TxRulesTest do
   use ExUnit.Case, async: true
 
   alias Codec.Conway.Plutus, as: CodecPlutus
-  alias Ledger.{PParams, PlutusEval, State, TxDecoder}
+  alias Ledger.{MemPackTxOut, NativeScript, PParams, PlutusEval, State, TxDecoder}
   alias Ledger.Rules.{Certs, Gov, Ledger, Utxo}
   alias Plutus.Flat
 
@@ -611,5 +611,65 @@ defmodule Ledger.TxRulesTest do
     assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
     assert :ets.info(:ledger_plutus_program_cache, :owner) == cache_owner_before
     assert :ok == PlutusEval.check_well_formed(:v3, cbor_script, 10)
+  end
+
+  test "Dijkstra RequireGuard native scripts validate against guards and round-trip through MemPackTxOut" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    guard_kh = Crypto.blake2b_224(pub)
+    guard_cred = {0, guard_kh}
+    require_guard_raw = Cbor.encode({:array, [{:uint, 6}, {:array, [{:uint, 0}, {:bytes, guard_kh}]}]})
+    native_script = %{script: {:require_guard, guard_cred}, raw: require_guard_raw}
+    guard_sh = Crypto.blake2b_224(<<0>> <> require_guard_raw)
+
+    assert NativeScript.evaluate(native_script, MapSet.new(), {nil, nil}, MapSet.new([guard_cred]))
+    refute NativeScript.evaluate(native_script, MapSet.new([guard_kh]), {nil, nil}, MapSet.new())
+
+    script_cbor = Cbor.encode({:array, [{:uint, 0}, {:raw, require_guard_raw}]})
+    guard_addr = key_addr(0, guard_kh)
+
+    out_with_guard_ref =
+      mk_out(guard_addr, 3_000_000, %{
+        address_raw: guard_addr.raw,
+        script_ref: {{:native, native_script}, script_cbor}
+      })
+    encoded = MemPackTxOut.encode(out_with_guard_ref)
+    assert {:ok, decoded} = MemPackTxOut.decode(encoded)
+    assert {{:native, %{script: {:require_guard, ^guard_cred}}}, ^script_cbor} = decoded.script_ref
+
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    ref_in = {:binary.copy(<<2>>, 32), 0}
+    in_ref = {:binary.copy(<<1>>, 32), 0}
+
+    ref_out =
+      mk_out(key_addr(0, guard_kh), 2_000_000, %{script_ref: {{:native, native_script}, script_cbor}})
+
+    tx =
+      mk_signed_tx(%{
+        guards: {true, [{0, pkh}, {1, guard_sh}]},
+        required_signers: {true, [pkh]},
+        reference_inputs: [ref_in]
+      })
+
+    state = %State{
+      utxo: %{
+        in_ref => mk_out(key_addr(0, pkh), 5_000_000),
+        ref_in => ref_out
+      },
+      pparams: base_pparams(%{protocol_version: {12, 0}})
+    }
+
+    assert {:ok, _next_state} = Ledger.apply_tx(tx, state, %{slot: 0, epoch: 10, network_id: 0})
+
+    tx_missing_guard_cred =
+      mk_signed_tx(%{
+        guards: {true, [{1, guard_sh}]},
+        required_signers: {true, []}
+      }, %{native_scripts: [native_script]})
+
+    assert {:error, "ScriptWitnessNotValidatingUTXOW"} =
+             Ledger.apply_tx(tx_missing_guard_cred, state, %{slot: 0, epoch: 10, network_id: 0})
   end
 end

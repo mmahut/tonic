@@ -1,7 +1,7 @@
 defmodule Codec.DijkstraBlockTest do
   use ExUnit.Case, async: true
 
-  alias Codec.Conway.Certificates
+  alias Codec.Conway.{Certificates, Helpers, Transaction}
   alias Codec.Dijkstra.Block, as: DijkstraBlock
 
   @real_dijkstra_rb_hex "820882828c19ca861a001090145820e699dfed599143c0cb605755d56591f58013c1a033fbd5ac9c3d7026a1ed733858204b57e7323144c3b30f96e2b733ef63a2074a538801fdd2dac4feda0698544c5b5820a3ca676ccd1d80cf096cc1facc2e63e7fb3f8b9f2d09ab58ab18fffdd13ac4fb8258406b7d05db27a7de66988d736d8d1f490e11994da31e444f35b601ddbce8dbf5571f9fd6698b6aee420c422d26a38c13849b568f2070ea8725bfa128ad50c262e95850f2fa5b4616f0bc0f8862fc1d5d423cd1c30313f38de2d15a00918555cfb6c836efe22252ebd7506b454382625fa0056941076a3bb5dd3c0ecb69d075de7eab38a09b512bc2f1093e972db9dc5b03560c184a58205ab6dac536b576663fbac8f8c8ebb906b6ba4dc3e5582439d15a69280f46ea9f845820f5a97a0e15698f5af8b809dcf8ae26078514c319b3ed98a960e3c94370d1813500015840b0121a4b1d654e9092cb738b4949961f8d4a59c117e74ade342a34dd68dfd3e29a75668130280854a2670ae2942c074e695c5ed0457214981bb6054382c09700820c00f58258202238e4daba3f58bb88b4dcf49030866e273095344eb6b04094cf912932702a2f1954215901c0b26f85009c93817788545233ef36676ea652fb4d867e492af13e2ff012479755719a0d1794c618284e465768198fa5ac55e5e87beee0bc327c7efd9a56610a0efea51e928da17d358a70a9ed11f63fa643b1c0d6e66b80aa8c310fee4b87bb0604a3415a9023a7dcf56c92fd40938ca3d4e713c8e115a942eb59a0b8406665458036308443a7e708188cd7018aff86ef1a8a96b4dbb279cbc9b2badf9ad14c74db92a88028c954e730d76c4b26d79e05fee0c66042a51f05998fbd0ea7200794abe818b8f20f292ec6a5fc88c77d26c951ca7bae8482fc21cb10b091128acdd8d2c15d0d592096e4045bf7e1be6d29d9b70a16671bf4aa78846ca419f8d846320e773b76a30f5636f6a0dabc16d6379bc755e7ee879418b69333b5240dcc3c75a4d139b0cb6ee22b6ee3995677006d5acc0b4114f57af15426b094d7650acf0f395fb08e887ed757d85a33bf2da8531a887f6c9fbf5ebfa5f28ac8ae64b568684707cd47ac2ebd8d2370ed99ee608cdcc2721fc47114dafecf3fb8d1ae9999ae5162a93c4d054bfcc01fc2155391769d1b5a64575c558e45a13d438739bfe698edba48d2b19e1baaae72562f2c9255b96e4deebb1742d6325e1c117de747fbf583808253f3a277ccf987dbffd72ff7ddfffa9a6464eac058308cb90ea81592df537cfd0e395fb14f970f7ea4c3e4e4f04a628cc991bd6e1d254d88db42226b29f0b5cbaa118572a0e7f6"
@@ -48,5 +48,106 @@ defmodule Codec.DijkstraBlockTest do
     bin_nil = Cbor.encode(Certificates.encode_certificate(cert_nil_key))
     {:ok, ann_nil} = Cbor.decode(bin_nil)
     assert {:ok, ^cert_nil_key} = Certificates.decode_certificate(ann_nil)
+  end
+
+  test "decodes Dijkstra guards (credentials & legacy keyhashes) and RequireGuard native scripts while Conway rejects them" do
+    kh = :binary.copy(<<0xAA>>, 28)
+    sh = :binary.copy(<<0xBB>>, 28)
+    txin_id = :binary.copy(<<0x11>>, 32)
+    addr = <<0x60>> <> kh
+    require_guard_term = {:array, [{:uint, 6}, {:array, [{:uint, 0}, {:bytes, kh}]}]}
+    script_ref_inner = Cbor.encode({:array, [{:uint, 0}, require_guard_term]})
+
+    out_with_ref =
+      {:map,
+       [
+         {{:uint, 0}, {:bytes, addr}},
+         {{:uint, 1}, {:uint, 2_000_000}},
+         {{:uint, 3}, {:tag, 24, {:bytes, script_ref_inner}}}
+       ]}
+
+    body_creds =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, txin_id}, {:uint, 0}]}]}}},
+         {{:uint, 1}, {:array, [out_with_ref]}},
+         {{:uint, 2}, {:uint, 200_000}},
+         {{:uint, 14},
+          {:tag, 258,
+           {:array,
+            [
+              {:array, [{:uint, 0}, {:bytes, kh}]},
+              {:array, [{:uint, 1}, {:bytes, sh}]}
+            ]}}}
+       ]}
+
+    wits_term =
+      {:map,
+       [
+         {{:uint, 1}, {:tag, 258, {:array, [require_guard_term]}}}
+       ]}
+
+    dijkstra_tx_bin = Cbor.encode({:array, [body_creds, wits_term, {:simple, 22}, {:simple, 21}]})
+    {:ok, tx_ann} = Cbor.decode(dijkstra_tx_bin)
+
+    assert {:ok, dtx} = DijkstraBlock.decode_tx(tx_ann)
+    assert dtx.is_valid == true
+    assert dtx.body.guards == {true, [{0, kh}, {1, sh}]}
+    assert dtx.body.required_signers == {true, [kh]}
+
+    assert [{:babbage, %{script_ref: {{:native, %{script: {:require_guard, {0, ^kh}}}}, _}}}] =
+             dtx.body.outputs
+
+    assert {true, [%{script: {:require_guard, {0, ^kh}}}]} = dtx.witness_set.native_scripts
+
+    conway_tx_bin = Cbor.encode({:array, [body_creds, wits_term, {:simple, 21}, {:simple, 22}]})
+    {:ok, conway_ann} = Cbor.decode(conway_tx_bin)
+    assert {:error, :invalid_transaction} = Transaction.decode_transaction(conway_ann)
+
+    {:ok, body_ann} = Cbor.decode(Cbor.encode(body_creds))
+    assert {:error, :invalid_script_ref} = Transaction.decode_transaction_body(body_ann, :conway)
+
+    {:ok, wits_ann} = Cbor.decode(Cbor.encode(wits_term))
+
+    assert {:error, :invalid_native_script} =
+             Transaction.decode_transaction_witness_set(wits_ann, :conway)
+
+    body_legacy_14 =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, txin_id}, {:uint, 0}]}]}}},
+         {{:uint, 1},
+          {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 2_000_000}}]}]}},
+         {{:uint, 2}, {:uint, 200_000}},
+         {{:uint, 14}, {:tag, 258, {:array, [{:bytes, kh}]}}}
+       ]}
+
+    {:ok, legacy_tx_ann} =
+      Cbor.decode(
+        Cbor.encode({:array, [body_legacy_14, {:map, []}, {:simple, 22}, {:simple, 21}]})
+      )
+
+    assert {:ok, dtx_legacy} = DijkstraBlock.decode_tx(legacy_tx_ann)
+    assert dtx_legacy.body.guards == {true, [{0, kh}]}
+    assert dtx_legacy.body.required_signers == {true, [kh]}
+
+    body_mixed_14 =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, txin_id}, {:uint, 0}]}]}}},
+         {{:uint, 1},
+          {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 2_000_000}}]}]}},
+         {{:uint, 2}, {:uint, 200_000}},
+         {{:uint, 14},
+          {:tag, 258, {:array, [{:array, [{:uint, 0}, {:bytes, kh}]}, {:bytes, sh}]}}}
+       ]}
+
+    {:ok, mixed_tx_ann} =
+      Cbor.decode(
+        Cbor.encode({:array, [body_mixed_14, {:map, []}, {:simple, 22}, {:simple, 21}]})
+      )
+
+    assert {:error, :invalid_dijkstra_tx} = DijkstraBlock.decode_tx(mixed_tx_ann)
+    assert is_function(&Helpers.decode_fixed_bytes(&1, 28), 1)
   end
 end

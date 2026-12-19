@@ -291,13 +291,24 @@ defmodule Ledger.Rules.Utxow do
         end
       end)
 
+    guard_purposes =
+      tx.body
+      |> Map.get(:guards)
+      |> TxDecoder.unwrap_set()
+      |> Enum.with_index()
+      |> Enum.flat_map(fn
+        {{1, sh}, ix} -> [{{6, ix}, sh, {:guarding, sh}}]
+        _ -> []
+      end)
+
     all_purposes =
       Enum.reverse(spend_purposes) ++
         mint_purposes ++
         Enum.reverse(cert_purposes) ++
         Enum.reverse(wdrl_purposes) ++
         Enum.reverse(vote_purposes) ++
-        prop_purposes
+        prop_purposes ++
+        guard_purposes
 
     all_vkeys =
       spend_vkeys
@@ -355,13 +366,19 @@ defmodule Ledger.Rules.Utxow do
       |> TxDecoder.unwrap_set()
       |> MapSet.new(fn {vk, _sig} -> Crypto.blake2b_224(vk) end)
 
+    guards_set =
+      case Map.get(tx.body, :guards) do
+        nil -> MapSet.new(TxDecoder.unwrap_set(tx.body.required_signers), &{0, &1})
+        guards -> MapSet.new(TxDecoder.unwrap_set(guards))
+      end
+
     validity = {tx.body.validity_start, tx.body.ttl}
 
     all_valid =
       Enum.all?(script_purposes, fn {_rk, sh, _info} ->
         case Map.get(scripts_by_hash, sh) do
           {:native, native_script} ->
-            NativeScript.evaluate(native_script, provided_vkeys, validity)
+            NativeScript.evaluate(native_script, provided_vkeys, validity, guards_set)
 
           _ ->
             true

@@ -63,10 +63,10 @@ defmodule Codec.Conway.Metadata do
     {:map, Enum.map(pairs, fn {k, v} -> {{:uint, k}, encode_metadatum(v)} end)}
   end
 
-  def decode_auxiliary_data_array(%Annotated{} = ann) do
+  def decode_auxiliary_data_array(%Annotated{} = ann, era \\ :conway) do
     with {:ok, [meta_ann, scripts_ann]} <- Helpers.decode_array(ann),
          {:ok, meta} <- decode_metadata(meta_ann),
-         {:ok, scripts} <- Plutus.decode_auxiliary_scripts(scripts_ann) do
+         {:ok, scripts} <- Plutus.decode_auxiliary_scripts(scripts_ann, era) do
       {:ok, %{metadata: meta, scripts: scripts}}
     else
       _ -> {:error, :invalid_auxiliary_data_array}
@@ -77,10 +77,12 @@ defmodule Codec.Conway.Metadata do
     {:array, [encode_metadata(meta), Plutus.encode_auxiliary_scripts(scripts)]}
   end
 
-  def decode_auxiliary_data_map(%Annotated{term: {:tag, 259, inner}}) do
+  def decode_auxiliary_data_map(ann, era \\ :conway)
+
+  def decode_auxiliary_data_map(%Annotated{term: {:tag, 259, inner}}, era) do
     with {:ok, fields} <- Helpers.decode_uint_map(inner, @aux_map_keys),
          {:ok, meta} <- decode_opt(fields, 0, &decode_metadata/1),
-         {:ok, native} <- decode_opt(fields, 1, &Plutus.decode_auxiliary_scripts/1),
+         {:ok, native} <- decode_opt(fields, 1, &Plutus.decode_auxiliary_scripts(&1, era)),
          {:ok, pv1} <-
            decode_opt(fields, 2, fn a ->
              Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
@@ -104,7 +106,7 @@ defmodule Codec.Conway.Metadata do
     end
   end
 
-  def decode_auxiliary_data_map(_), do: {:error, :expected_tag_259_aux_data}
+  def decode_auxiliary_data_map(_, _era), do: {:error, :expected_tag_259_aux_data}
 
   def encode_auxiliary_data_map(map) do
     entries =
@@ -119,27 +121,29 @@ defmodule Codec.Conway.Metadata do
     {:tag, 259, {:map, entries}}
   end
 
-  def decode_auxiliary_data(%Annotated{term: {:tag, 259, _}, raw: raw} = ann) do
-    with {:ok, val} <- decode_auxiliary_data_map(ann) do
+  def decode_auxiliary_data(ann, era \\ :conway)
+
+  def decode_auxiliary_data(%Annotated{term: {:tag, 259, _}, raw: raw} = ann, era) do
+    with {:ok, val} <- decode_auxiliary_data_map(ann, era) do
       {:ok, %{format: :map, value: val, raw: raw}}
     end
   end
 
-  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann)
+  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann, era)
       when k in [:array, :array_indef] do
-    with {:ok, val} <- decode_auxiliary_data_array(ann) do
+    with {:ok, val} <- decode_auxiliary_data_array(ann, era) do
       {:ok, %{format: :array, value: val, raw: raw}}
     end
   end
 
-  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann)
+  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann, _era)
       when k in [:map, :map_indef] do
     with {:ok, val} <- decode_metadata(ann) do
       {:ok, %{format: :metadata, value: val, raw: raw}}
     end
   end
 
-  def decode_auxiliary_data(_), do: {:error, :invalid_auxiliary_data}
+  def decode_auxiliary_data(_, _era), do: {:error, :invalid_auxiliary_data}
 
   def encode_auxiliary_data(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 

@@ -96,7 +96,7 @@ defmodule Ledger.TxDecoder do
   @spec decode_utxo_output(binary()) :: {:ok, map()} | {:error, term()}
   def decode_utxo_output(raw) when is_binary(raw) do
     with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
-         {:ok, out} <- Transaction.decode_transaction_output(ann) do
+         {:ok, out} <- Transaction.decode_transaction_output(ann, :dijkstra) do
       {:ok, normalize_output(out, ann)}
     end
   end

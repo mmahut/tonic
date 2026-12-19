@@ -148,17 +148,19 @@ defmodule Codec.Conway.Transaction do
   def encode_datum_option({:hash, h}), do: {:array, [{:uint, 0}, {:bytes, h}]}
   def encode_datum_option({:inline, d}), do: {:array, [{:uint, 1}, Plutus.encode_data(d)]}
 
-  def decode_script_ref(%Annotated{term: {:tag, 24, inner}}) do
+  def decode_script_ref(ann, era \\ :conway)
+
+  def decode_script_ref(%Annotated{term: {:tag, 24, inner}}, era) do
     with {:ok, bytes} <- Helpers.decode_bytes(inner),
          {:ok, inner_ann} <- Cbor.decode(bytes, max_depth: Cbor.block_max_depth()),
-         {:ok, script} <- Plutus.decode_script(inner_ann) do
+         {:ok, script} <- Plutus.decode_script(inner_ann, era) do
       {:ok, {script, bytes}}
     else
       _ -> {:error, :invalid_script_ref}
     end
   end
 
-  def decode_script_ref(_), do: {:error, :expected_tag_24_script_ref}
+  def decode_script_ref(_, _era), do: {:error, :expected_tag_24_script_ref}
 
   def encode_script_ref({script, _bytes}),
     do: {:tag, 24, {:bytes, Cbor.encode(Plutus.encode_script(script))}}
@@ -193,17 +195,19 @@ defmodule Codec.Conway.Transaction do
     {:array, [Address.encode_compact_address(addr), encode_value(val), {:bytes, dh}]}
   end
 
-  def decode_babbage_transaction_output(%Annotated{raw: <<0xBB, _::binary>>}),
+  def decode_babbage_transaction_output(ann, era \\ :conway)
+
+  def decode_babbage_transaction_output(%Annotated{raw: <<0xBB, _::binary>>}, _era),
     do: {:error, :widest_map_head}
 
-  def decode_babbage_transaction_output(%Annotated{} = ann) do
+  def decode_babbage_transaction_output(%Annotated{} = ann, era) do
     with {:ok, fields} <- Helpers.decode_uint_map(ann, @babbage_out_keys),
          {:ok, addr_a} <- fetch_req(fields, 0),
          {:ok, val_a} <- fetch_req(fields, 1),
          {:ok, addr} <- Address.decode_address(addr_a),
          {:ok, val} <- decode_value(val_a),
          {:ok, datum} <- decode_opt(fields, 2, &decode_datum_option/1),
-         {:ok, sref} <- decode_opt(fields, 3, &decode_script_ref/1) do
+         {:ok, sref} <- decode_opt(fields, 3, &decode_script_ref(&1, era)) do
       {:ok, %{address: addr, value: val, datum: datum, script_ref: sref}}
     end
   end
@@ -235,16 +239,19 @@ defmodule Codec.Conway.Transaction do
 
   defp decode_or_encode_datum(d), do: encode_datum_option(d)
 
-  def decode_transaction_output(%Annotated{term: {k, _}} = ann)
+  def decode_transaction_output(ann, era \\ :conway)
+
+  def decode_transaction_output(%Annotated{term: {k, _}} = ann, _era)
       when k in [:array, :array_indef] do
     with {:ok, out} <- decode_alonzo_transaction_output(ann), do: {:ok, {:alonzo, out}}
   end
 
-  def decode_transaction_output(%Annotated{term: {k, _}} = ann) when k in [:map, :map_indef] do
-    with {:ok, out} <- decode_babbage_transaction_output(ann), do: {:ok, {:babbage, out}}
+  def decode_transaction_output(%Annotated{term: {k, _}} = ann, era)
+      when k in [:map, :map_indef] do
+    with {:ok, out} <- decode_babbage_transaction_output(ann, era), do: {:ok, {:babbage, out}}
   end
 
-  def decode_transaction_output(_), do: {:error, :invalid_transaction_output}
+  def decode_transaction_output(_, _era), do: {:error, :invalid_transaction_output}
 
   def encode_transaction_output({:alonzo, out}), do: encode_alonzo_transaction_output(out)
   def encode_transaction_output({:babbage, out}), do: encode_babbage_transaction_output(out)
@@ -277,7 +284,7 @@ defmodule Codec.Conway.Transaction do
     {:array, [{:bytes, vk}, {:bytes, sig}, {:bytes, cc}, {:bytes, attr}]}
   end
 
-  def decode_transaction_witness_set(%Annotated{raw: raw} = ann) do
+  def decode_transaction_witness_set(%Annotated{raw: raw} = ann, era \\ :conway) do
     with {:ok, fields} <- Helpers.decode_uint_map(ann, @tx_wits_keys),
          {:ok, vkeys} <-
            decode_opt(fields, 0, fn a ->
@@ -285,7 +292,7 @@ defmodule Codec.Conway.Transaction do
            end),
          {:ok, native} <-
            decode_opt(fields, 1, fn a ->
-             Helpers.decode_nonempty_list_or_set(a, &Plutus.decode_native_script/1)
+             Helpers.decode_nonempty_list_or_set(a, &Plutus.decode_native_script(&1, era))
            end),
          {:ok, boots} <-
            decode_opt(fields, 2, fn a ->
@@ -299,7 +306,7 @@ defmodule Codec.Conway.Transaction do
            decode_opt(fields, 4, fn a ->
              Helpers.decode_nonempty_list_or_set(a, &Plutus.decode_plutus_data/1)
            end),
-         {:ok, redeemers} <- decode_opt(fields, 5, &Plutus.decode_redeemers/1),
+         {:ok, redeemers} <- decode_opt(fields, 5, &Plutus.decode_redeemers(&1, era)),
          {:ok, pv2} <-
            decode_opt(fields, 6, fn a ->
              Helpers.decode_set(a, &Plutus.decode_plutus_script/1, nonempty: true)
@@ -325,14 +332,14 @@ defmodule Codec.Conway.Transaction do
 
   def encode_transaction_witness_set(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 
-  def decode_transaction_body(%Annotated{raw: raw} = ann) do
+  def decode_transaction_body(%Annotated{raw: raw} = ann, era \\ :conway) do
     with {:ok, fields} <- Helpers.decode_uint_map(ann, @tx_body_keys),
          {:ok, inputs_a} <- fetch_req(fields, 0),
          {:ok, outputs_a} <- fetch_req(fields, 1),
          {:ok, fee_a} <- fetch_req(fields, 2),
          {:ok, inputs} <-
            Helpers.decode_set(inputs_a, &decode_transaction_input/1, nonempty: false),
-         {:ok, outputs} <- Helpers.decode_list(outputs_a, &decode_transaction_output/1),
+         {:ok, outputs} <- Helpers.decode_list(outputs_a, &decode_transaction_output(&1, era)),
          {:ok, fee} <- Helpers.decode_uint(fee_a),
          {:ok, ttl} <- decode_opt(fields, 3, &Helpers.decode_uint/1),
          {:ok, certs} <- decode_opt(fields, 4, &Certificates.decode_certificates/1),
@@ -345,12 +352,9 @@ defmodule Codec.Conway.Transaction do
            decode_opt(fields, 13, fn a ->
              Helpers.decode_set(a, &decode_transaction_input/1, nonempty: true)
            end),
-         {:ok, req_signers} <-
-           decode_opt(fields, 14, fn a ->
-             Helpers.decode_set(a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: true)
-           end),
+         {:ok, {guards, req_signers}} <- decode_opt_guards_or_signers(fields, era),
          {:ok, network_id} <- decode_opt(fields, 15, &Helpers.decode_uint_range(&1, 0, 1)),
-         {:ok, coll_return} <- decode_opt(fields, 16, &decode_transaction_output/1),
+         {:ok, coll_return} <- decode_opt(fields, 16, &decode_transaction_output(&1, era)),
          {:ok, total_coll} <- decode_opt(fields, 17, &Helpers.decode_uint/1),
          {:ok, ref_inputs} <-
            decode_opt(fields, 18, fn a ->
@@ -374,6 +378,7 @@ defmodule Codec.Conway.Transaction do
          mint: mint,
          script_data_hash: script_data_hash,
          collateral: collateral,
+         guards: guards,
          required_signers: req_signers,
          network_id: network_id,
          collateral_return: coll_return,
@@ -385,6 +390,59 @@ defmodule Codec.Conway.Transaction do
          donation: donation,
          raw: raw
        }}
+    end
+  end
+
+  defp decode_opt_guards_or_signers(fields, :dijkstra) do
+    case Map.fetch(fields, 14) do
+      :error ->
+        {:ok, {nil, nil}}
+
+      {:ok, ann} ->
+        with {:ok, {tagged, creds}} <- decode_dijkstra_guards(ann) do
+          key_hashes = for {0, kh} <- creds, do: kh
+          {:ok, {{tagged, creds}, {tagged, key_hashes}}}
+        end
+    end
+  end
+
+  defp decode_opt_guards_or_signers(fields, _era) do
+    with {:ok, req_signers} <-
+           decode_opt(fields, 14, fn a ->
+             Helpers.decode_set(a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: true)
+           end) do
+      {:ok, {nil, req_signers}}
+    end
+  end
+
+  defp decode_dijkstra_guards(%Annotated{term: {:tag, 258, inner}}) do
+    decode_dijkstra_guards_items(inner, true)
+  end
+
+  defp decode_dijkstra_guards(%Annotated{} = ann) do
+    decode_dijkstra_guards_items(ann, false)
+  end
+
+  defp decode_dijkstra_guards_items(ann, tagged) do
+    with {:ok, items} <- Helpers.decode_array(ann),
+         :ok <- Helpers.check_nonempty(items, true) do
+      [first | _] = items
+
+      elem_decoder =
+        case first.term do
+          {k, _} when k in [:array, :array_indef] ->
+            &Certificates.decode_credential/1
+
+          _ ->
+            fn a ->
+              with {:ok, kh} <- Helpers.decode_fixed_bytes(a, 28), do: {:ok, {0, kh}}
+            end
+        end
+
+      with {:ok, creds} <- Helpers.map_ok(items, elem_decoder),
+           :ok <- Helpers.check_unique(creds, & &1) do
+        {:ok, {tagged, creds}}
+      end
     end
   end
 
