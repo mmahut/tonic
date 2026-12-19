@@ -1,6 +1,7 @@
 defmodule TonicNode.Forge.Scheduler do
   use GenServer
 
+  alias Consensus.Leios.CertTiming
   alias Consensus.SlotClock
   alias TonicNode.{ChainDB, Config, Log, Metrics}
   alias TonicNode.Forge.{BlockBuilder, Cip0203, Credentials, DoubleSignGuard, SchedulePrinter}
@@ -71,6 +72,7 @@ defmodule TonicNode.Forge.Scheduler do
         clock: clock,
         network: network,
         data_dir: data_dir,
+        leios_params: Keyword.get(opts, :leios_params),
         producer_id: producer_id,
         cip0203_payload: cip0203_payload,
         header_minor_version: header_minor_version,
@@ -596,7 +598,7 @@ defmodule TonicNode.Forge.Scheduler do
         nil
       end
 
-    leios_cert = resolve_forged_leios_cert(state, ctx)
+    leios_cert = resolve_forged_leios_cert(state, ctx, slot)
 
     build_params = %{
       credentials: state.creds,
@@ -745,20 +747,51 @@ defmodule TonicNode.Forge.Scheduler do
     end
   end
 
-  defp resolve_forged_leios_cert(%{vote_pool: nil}, _ctx), do: nil
+  defp resolve_forged_leios_cert(%{vote_pool: nil}, _ctx, _slot), do: nil
 
-  defp resolve_forged_leios_cert(state, %{ledger_state: %{era: :dijkstra}, tip: %{hash: prev_hash}})
-       when is_binary(prev_hash) do
-    with {:ok, cert} <- VotePool.cert_for(state.vote_pool, prev_hash),
-         {:ok, %{eb_hash: eb_hash}} <- ChainDB.get_leios_announcement(state.chain_db, prev_hash),
+  defp resolve_forged_leios_cert(
+         state,
+         %{
+           ledger_state: %{era: :dijkstra} = ls,
+           tip: %{hash: prev_hash, slot: prev_slot},
+           clock: clock
+         },
+         slot
+       )
+       when is_binary(prev_hash) and is_integer(prev_slot) and is_integer(slot) do
+    leios_params = CertTiming.merge_params(Map.get(state, :leios_params), ls.pparams.leios)
+
+    with {:ok, %{eb_hash: eb_hash} = ann} <-
+           ChainDB.get_leios_announcement(state.chain_db, prev_hash),
+         announcing_slot = Map.get(ann, :slot) || prev_slot,
+         :ok <- CertTiming.check_certifiable(clock, leios_params, announcing_slot, slot),
+         {:ok, cert} <- VotePool.cert_for(state.vote_pool, prev_hash),
          true <- eb_ready_for_certification?(state.chain_db, eb_hash) do
       cert
     else
-      _ -> nil
+      {:error, {:leios_cert_too_young, ann_slot, cur_slot, earliest}} ->
+        Log.info("forge", "leios_cert_skipped_too_young", %{
+          announcing_slot: ann_slot,
+          slot: cur_slot,
+          earliest_slot: earliest
+        })
+
+        nil
+
+      {:error, {:leios_cert_across_epoch_boundary, ann_slot, cur_slot}} ->
+        Log.info("forge", "leios_cert_skipped_epoch_boundary", %{
+          announcing_slot: ann_slot,
+          slot: cur_slot
+        })
+
+        nil
+
+      _ ->
+        nil
     end
   end
 
-  defp resolve_forged_leios_cert(_state, _ctx), do: nil
+  defp resolve_forged_leios_cert(_state, _ctx, _slot), do: nil
 
   defp eb_ready_for_certification?(chain_db, eb_hash) do
     case ChainDB.get_leios_eb(chain_db, eb_hash) do

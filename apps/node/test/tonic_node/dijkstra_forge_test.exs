@@ -10,7 +10,7 @@ defmodule TonicNode.DijkstraForgeTest do
   alias Ledger.{PParams, State, TxDecoder}
   alias Network.Point
   alias TonicNode.{ChainDB, Config, TestChainHelper}
-  alias TonicNode.Forge.{BlockBuilder, Credentials}
+  alias TonicNode.Forge.{BlockBuilder, Credentials, DoubleSignGuard, Scheduler}
   alias TonicNode.Leios.VotePool
 
   defp make_creds_material do
@@ -130,6 +130,7 @@ defmodule TonicNode.DijkstraForgeTest do
              )
 
     {:ok, expected_vk2} = BlsCert.derive_vkey(sk2_bytes)
+
     assert [%{skey: 424_242, vkey: ^expected_vk1}, %{skey: 535_353, vkey: ^expected_vk2}] =
              c2.bls_keys
   end
@@ -279,7 +280,10 @@ defmodule TonicNode.DijkstraForgeTest do
              ChainDB.add_block(db, built1.raw_wrapped, prevalidated: built1.prevalidated)
 
     assert tip1.hash == built1.header_hash
-    assert {:roll_forward, %{era_tag: 7, raw: served_hdr}, _, _} = ChainDB.next_after(db, :origin, :headers)
+
+    assert {:roll_forward, %{era_tag: 7, raw: served_hdr}, _, _} =
+             ChainDB.next_after(db, :origin, :headers)
+
     assert served_hdr == built1.raw_header
 
     cert = %{bitmap: <<0x80>>, agg_sig: <<0x80>> <> :binary.copy(<<1>>, 47)}
@@ -296,7 +300,8 @@ defmodule TonicNode.DijkstraForgeTest do
         max_major_pv: clock.max_major_pv
       )
 
-    {slot2, vrf2} = find_winning_slot(creds2, epoch_nonce, {1, 1}, clock.active_slot_coeff, slot1 + 1)
+    {slot2, vrf2} =
+      find_winning_slot(creds2, epoch_nonce, {1, 1}, clock.active_slot_coeff, slot1 + 1)
 
     {:ok, built2, _creds3} =
       BlockBuilder.build_block(%{
@@ -499,7 +504,8 @@ defmodule TonicNode.DijkstraForgeTest do
            [
              {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, h}, {:uint, ix}]}]}}},
              {{:uint, 1},
-              {:array, [{:map, [{{:uint, 0}, {:bytes, recipient}}, {{:uint, 1}, {:uint, out_amt}}]}]}},
+              {:array,
+               [{:map, [{{:uint, 0}, {:bytes, recipient}}, {{:uint, 1}, {:uint, out_amt}}]}]}},
              {{:uint, 2}, {:uint, fee}},
              {{:uint, 3}, {:uint, ttl}}
            ]}
@@ -508,21 +514,35 @@ defmodule TonicNode.DijkstraForgeTest do
       tx_id = Crypto.blake2b_256(body_raw)
       {:ok, pub} = Crypto.ed25519_derive_public(sign_seed)
       {:ok, sig} = Crypto.ed25519_sign(sign_seed, tx_id)
-      wits_raw = Cbor.encode({:map, [{{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}}]})
+
+      wits_raw =
+        Cbor.encode({:map, [{{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}}]})
+
       raw_tx = Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, {:simple, 22}, true]})
       {tx_id, Crypto.blake2b_256(raw_tx), raw_tx}
     end
 
     {slot1, vrf1} = find_winning_slot(creds, epoch_nonce, {1, 1}, clock.active_slot_coeff, 10)
-    {tx1_id, tx1_eb_hash, tx1_raw} = build_dijkstra_tx.(in_valid, addr2, 500_000, 9_500_000, slot1 + 5, seed1)
-    {tx2_id, tx2_eb_hash, tx2_raw} = build_dijkstra_tx.(in_expired, addr1, 500_000, 9_500_000, slot1, seed2)
+
+    {tx1_id, tx1_eb_hash, tx1_raw} =
+      build_dijkstra_tx.(in_valid, addr2, 500_000, 9_500_000, slot1 + 5, seed1)
+
+    {tx2_id, tx2_eb_hash, tx2_raw} =
+      build_dijkstra_tx.(in_expired, addr1, 500_000, 9_500_000, slot1, seed2)
 
     eb_refs = [{tx1_eb_hash, byte_size(tx1_raw)}, {tx2_eb_hash, byte_size(tx2_raw)}]
     raw_eb = Network.Protocol.LeiosFetch.canonical_eb_encode(eb_refs)
     eb_hash = Crypto.blake2b_256(raw_eb)
 
     :ok = ChainDB.put_leios_txs(db, [{tx1_eb_hash, tx1_raw}, {tx2_eb_hash, tx2_raw}])
-    :ok = ChainDB.put_leios_eb(db, eb_hash, %{slot: slot1, eb_hash: eb_hash, refs: eb_refs, raw_eb: raw_eb})
+
+    :ok =
+      ChainDB.put_leios_eb(db, eb_hash, %{
+        slot: slot1,
+        eb_hash: eb_hash,
+        refs: eb_refs,
+        raw_eb: raw_eb
+      })
 
     {:ok, built1, creds2} =
       BlockBuilder.build_block(%{
@@ -558,7 +578,9 @@ defmodule TonicNode.DijkstraForgeTest do
         max_major_pv: clock.max_major_pv
       )
 
-    {slot2, vrf2} = find_winning_slot(creds2, epoch_nonce, {1, 1}, clock.active_slot_coeff, slot1 + 12)
+    {slot2, vrf2} =
+      find_winning_slot(creds2, epoch_nonce, {1, 1}, clock.active_slot_coeff, slot1 + 12)
+
     cert = %{bitmap: <<0x80>>, agg_sig: <<0x80>> <> :binary.copy(<<1>>, 47)}
 
     {:ok, built2, _creds3} =
@@ -588,6 +610,403 @@ defmodule TonicNode.DijkstraForgeTest do
     assert {:ok, _} = lookup.(in_expired)
     assert :not_found = lookup.({tx2_id, 0})
 
+    GenServer.stop(db)
+  end
+
+  test "ChainDB rejects Leios cert that is too young or crosses epoch boundary and accepts valid age" do
+    mat = make_creds_material()
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: mat.kes_sk,
+          vrf_skey: mat.vrf_sk,
+          operational_cert: mat.ocert,
+          cold_vkey: mat.cold_vk
+        },
+        max_kes_evolutions: 64
+      )
+
+    clock =
+      SlotClock.devnet(
+        epoch_size: 50,
+        slot_length_ms: 1_000,
+        active_slot_coeff: {1, 1},
+        slots_per_kes_period: 100,
+        system_start_ms: System.system_time(:millisecond) - 120_000
+      )
+
+    clock = %{clock | max_major_pv: 12}
+    era_history = Config.build_era_history(clock)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("dijkstra-cert-timing-chaindb")}
+
+    raw_praos_state = %PraosState{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: epoch_nonce,
+      candidate_nonce: epoch_nonce,
+      epoch_nonce: epoch_nonce,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    pool_distr = %{
+      creds.pool_id => %{
+        stake: 100_000_000_000,
+        total_stake: 100_000_000_000,
+        vrf_hash: creds.vrf_vkey_hash
+      }
+    }
+
+    pool_distrs = %{0 => pool_distr, 1 => pool_distr, 2 => pool_distr}
+
+    sk_bls = 777
+    {:ok, pk_bls} = BlsCert.derive_vkey(sk_bls)
+
+    ledger_state =
+      State.new(
+        era: :dijkstra,
+        epoch: 0,
+        network_id: 0,
+        pools: %{creds.pool_id => %{id: creds.pool_id, vrf: creds.vrf_vkey_hash}},
+        vrf_key_hashes: %{creds.vrf_vkey_hash => 1},
+        pparams: %PParams{
+          protocol_version: {12, 0},
+          leios: %{
+            announcement_period_ms: 1_000,
+            vote_period_ms: 4_000,
+            diffusion_period_ms: 7_000,
+            quorum_threshold: {3, 4}
+          }
+        },
+        prev_pparams: %PParams{protocol_version: {12, 0}},
+        reserves: 1_000_000_000_000,
+        active_slot_coeff: clock.active_slot_coeff,
+        slots_per_epoch: 50
+      )
+
+    ledger_state = %{ledger_state | leios_set_seats: [%{bls_vkey: pk_bls, weight: {1, 1}}]}
+
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_cert_timing_db_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} =
+      Config.load(
+        network: :devnet,
+        network_magic: 42,
+        data_dir: tmp,
+        peers: []
+      )
+
+    cfg = %{cfg | clock: clock, era_history: era_history}
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_tip: :origin,
+        initial_ledger_state: ledger_state,
+        initial_praos_state: raw_praos_state,
+        initial_pool_distrs: pool_distrs,
+        initial_utxos: %{}
+      )
+
+    slot1 = 20
+
+    {:ok, :leader, vrf1} =
+      Consensus.check_leader(creds.vrf_skey, slot1, epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, built1, creds2} =
+      BlockBuilder.build_block(%{
+        credentials: creds,
+        slot: slot1,
+        tip: :origin,
+        vrf_result: vrf1,
+        raw_praos_state: raw_praos_state,
+        ledger_state: ledger_state,
+        pool_distrs: pool_distrs,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: ChainDB.utxo_lookup_fn(db),
+        mempool_entries: [],
+        verify_bbody: true
+      })
+
+    assert {:ok, :adopted, tip1} =
+             ChainDB.add_block(db, built1.raw_wrapped, validate_header: true)
+
+    {:ok, sig} = BlsCert.sign_vote(tip1.hash, sk_bls)
+    {:ok, comm} = Committee.from_seats(ledger_state.leios_set_seats)
+    {:ok, cert} = BlsCert.aggregate_cert(%{0 => sig}, comm, tau: {3, 4})
+
+    {:ok, hdr1, _} = Consensus.decode_block_header(built1.raw_wrapped)
+
+    {:ok, ps_after_1, _} =
+      Consensus.validate_header(
+        hdr1,
+        raw_praos_state,
+        pool_distrs,
+        clock: clock,
+        expected_prev: :origin,
+        ledger_view: HeaderValidator.default_ledger_view(clock),
+        max_major_pv: clock.max_major_pv
+      )
+
+    slot_young = slot1 + 13
+
+    {:ok, :leader, vrf_young} =
+      Consensus.check_leader(creds2.vrf_skey, slot_young, epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, built_young, _} =
+      BlockBuilder.build_block(%{
+        credentials: creds2,
+        slot: slot_young,
+        tip: tip1,
+        vrf_result: vrf_young,
+        raw_praos_state: ps_after_1,
+        ledger_state: ChainDB.ledger_state(db),
+        pool_distrs: pool_distrs,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: ChainDB.utxo_lookup_fn(db),
+        mempool_entries: [],
+        leios_cert: cert,
+        verify_bbody: false
+      })
+
+    assert {:error, {:leios_cert_too_young, ^slot1, ^slot_young, 34}} =
+             ChainDB.add_block(db, built_young.raw_wrapped, validate_header: true)
+
+    slot_cross_epoch = 55
+    ticked_ep = PraosState.tick(ps_after_1, slot_cross_epoch, clock)
+
+    {:ok, :leader, vrf_ep} =
+      Consensus.check_leader(
+        creds2.vrf_skey,
+        slot_cross_epoch,
+        ticked_ep.epoch_nonce,
+        {1, 1},
+        {1, 1}
+      )
+
+    {:ok, built_ep, _} =
+      BlockBuilder.build_block(%{
+        credentials: creds2,
+        slot: slot_cross_epoch,
+        tip: tip1,
+        vrf_result: vrf_ep,
+        raw_praos_state: ps_after_1,
+        ledger_state: ChainDB.ledger_state(db),
+        pool_distrs: pool_distrs,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: ChainDB.utxo_lookup_fn(db),
+        mempool_entries: [],
+        leios_cert: cert,
+        verify_bbody: false
+      })
+
+    assert {:error, {:leios_cert_across_epoch_boundary, ^slot1, ^slot_cross_epoch}} =
+             ChainDB.add_block(db, built_ep.raw_wrapped, validate_header: true)
+
+    slot_valid = slot1 + 14
+
+    {:ok, :leader, vrf_valid} =
+      Consensus.check_leader(creds2.vrf_skey, slot_valid, epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, built_valid, _} =
+      BlockBuilder.build_block(%{
+        credentials: creds2,
+        slot: slot_valid,
+        tip: tip1,
+        vrf_result: vrf_valid,
+        raw_praos_state: ps_after_1,
+        ledger_state: ChainDB.ledger_state(db),
+        pool_distrs: pool_distrs,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: ChainDB.utxo_lookup_fn(db),
+        mempool_entries: [],
+        leios_cert: cert,
+        verify_bbody: true
+      })
+
+    assert {:ok, :adopted, _tip2} =
+             ChainDB.add_block(db, built_valid.raw_wrapped, validate_header: true)
+
+    GenServer.stop(db)
+  end
+
+  test "Forge.Scheduler skips leios_cert before minCertificationSlot and includes it once eligible" do
+    mat = make_creds_material()
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: mat.kes_sk,
+          vrf_skey: mat.vrf_sk,
+          operational_cert: mat.ocert,
+          cold_vkey: mat.cold_vk
+        },
+        max_kes_evolutions: 64
+      )
+
+    clock =
+      SlotClock.devnet(
+        epoch_size: 200,
+        slot_length_ms: 1_000,
+        active_slot_coeff: {1, 1},
+        slots_per_kes_period: 100,
+        system_start_ms: System.system_time(:millisecond) - 120_000
+      )
+
+    clock = %{clock | max_major_pv: 12}
+    era_history = Config.build_era_history(clock)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("dijkstra-sched-cert-timing")}
+
+    raw_praos_state = %PraosState{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: epoch_nonce,
+      candidate_nonce: epoch_nonce,
+      epoch_nonce: epoch_nonce,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    pool_distr = %{
+      creds.pool_id => %{
+        stake: 100_000_000_000,
+        total_stake: 100_000_000_000,
+        vrf_hash: creds.vrf_vkey_hash
+      }
+    }
+
+    pool_distrs = %{0 => pool_distr, 1 => pool_distr}
+
+    sk_bls = 888
+    {:ok, pk_bls} = BlsCert.derive_vkey(sk_bls)
+
+    leios_params = %{
+      announcement_period_ms: 1_000,
+      vote_period_ms: 4_000,
+      diffusion_period_ms: 7_000,
+      quorum_threshold: {3, 4}
+    }
+
+    ledger_state =
+      State.new(
+        era: :dijkstra,
+        epoch: 0,
+        network_id: 0,
+        pools: %{creds.pool_id => %{id: creds.pool_id, vrf: creds.vrf_vkey_hash}},
+        vrf_key_hashes: %{creds.vrf_vkey_hash => 1},
+        pparams: %PParams{protocol_version: {12, 0}, leios: leios_params},
+        prev_pparams: %PParams{protocol_version: {12, 0}, leios: leios_params},
+        reserves: 1_000_000_000_000,
+        active_slot_coeff: clock.active_slot_coeff,
+        slots_per_epoch: 200
+      )
+
+    ledger_state = %{ledger_state | leios_set_seats: [%{bls_vkey: pk_bls, weight: {1, 1}}]}
+
+    tmp =
+      Path.join(
+        System.tmp_dir!(),
+        "tonic_sched_cert_timing_#{System.unique_integer([:positive])}"
+      )
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} =
+      Config.load(
+        network: :devnet,
+        network_magic: 42,
+        data_dir: tmp,
+        peers: []
+      )
+
+    cfg = %{cfg | clock: clock, era_history: era_history, leios_params: leios_params}
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_tip: :origin,
+        initial_ledger_state: ledger_state,
+        initial_praos_state: raw_praos_state,
+        initial_pool_distrs: pool_distrs,
+        initial_utxos: %{}
+      )
+
+    {:ok, vp} = VotePool.start_link(chain_db: db, leios_params: leios_params)
+    guard_dir = Path.join(tmp, "guard")
+    {:ok, guard} = DoubleSignGuard.start_link(data_dir: guard_dir)
+
+    {:ok, sched} =
+      Scheduler.start_link(
+        clock: clock,
+        network: :devnet,
+        network_id: 0,
+        credentials: creds,
+        guard: guard,
+        chain_db: db,
+        vote_pool: vp,
+        leios_params: leios_params,
+        data_dir: tmp,
+        auto_tick: false,
+        shadow_forge: false
+      )
+
+    slot1 = 10
+    assert {:ok, {:forged, f1}} = Scheduler.check_slot(sched, slot1)
+
+    eb_raw = Network.Protocol.LeiosFetch.canonical_eb_encode([])
+    eb_hash = Crypto.blake2b_256(eb_raw)
+
+    :ok =
+      ChainDB.put_leios_eb(db, eb_hash, %{slot: slot1, eb_hash: eb_hash, refs: [], raw_eb: eb_raw})
+
+    :ok =
+      ChainDB.put_leios_announcement(db, f1.header_hash, %{
+        slot: slot1,
+        eb_hash: eb_hash,
+        size: byte_size(eb_raw)
+      })
+
+    {:ok, vote_sig} = BlsCert.sign_vote(f1.header_hash, sk_bls)
+    :ok = VotePool.record_votes(vp, [%{rb_hash: f1.header_hash, voter_id: 0, signature: vote_sig}])
+    assert {:ok, _cert} = VotePool.cert_for(vp, f1.header_hash)
+
+    assert {:ok, {:forged, f_young}} = Scheduler.check_slot(sched, slot1 + 5)
+    assert f_young.has_leios_cert == false
+
+    :ok =
+      ChainDB.put_leios_announcement(db, f_young.header_hash, %{
+        slot: slot1 + 5,
+        eb_hash: eb_hash,
+        size: byte_size(eb_raw)
+      })
+
+    {:ok, vote_sig2} = BlsCert.sign_vote(f_young.header_hash, sk_bls)
+
+    :ok =
+      VotePool.record_votes(vp, [%{rb_hash: f_young.header_hash, voter_id: 0, signature: vote_sig2}])
+
+    assert {:ok, _cert2} = VotePool.cert_for(vp, f_young.header_hash)
+
+    assert {:ok, {:forged, f_eligible}} = Scheduler.check_slot(sched, slot1 + 5 + 14)
+    assert f_eligible.has_leios_cert == true
+
+    GenServer.stop(sched)
+    GenServer.stop(guard)
+    GenServer.stop(vp)
     GenServer.stop(db)
   end
 end

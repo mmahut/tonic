@@ -3,7 +3,7 @@ defmodule TonicNode.ChainDB do
 
   alias Consensus.{ChainSelection, SlotClock}
   alias Consensus.Byron.Pbft, as: ByronPbft
-  alias Consensus.Leios.{BlsCert, Committee}
+  alias Consensus.Leios.{BlsCert, CertTiming, Committee}
   alias Consensus.Praos.HeaderValidator
   alias Consensus.Praos.State, as: PraosState
   alias Consensus.Tpraos.Overlay
@@ -1765,7 +1765,8 @@ defmodule TonicNode.ChainDB do
     tail_raws
     |> Enum.with_index()
     |> Enum.reduce_while(
-      {:ok, {base_tip, clean_base, praos_state, pool_distrs, init_vl, init_praos, clock, era_history}},
+      {:ok,
+       {base_tip, clean_base, praos_state, pool_distrs, init_vl, init_praos, clock, era_history}},
       fn {raw_wrapped, idx},
          {:ok, {cur_tip, cur_ls, cur_ps, cur_pds, acc_vl, acc_ps, cur_clock, cur_eh}} ->
         with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
@@ -2310,7 +2311,8 @@ defmodule TonicNode.ChainDB do
               with {:ok, consensus_hdr, body_parts} <-
                      Consensus.decode_block_header(raw_wrapped),
                    {:ok, _bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
-                   :ok <- check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
+                   :ok <-
+                     check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
                    :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
                    :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
                    :ok <-
@@ -2395,114 +2397,115 @@ defmodule TonicNode.ChainDB do
               {:ok, state.byron_pbft}
             end),
          {:ok, next_bs} <- ByronRules.apply_block(byron_blk, state.byron_state) do
-        new_tip = %{
-          slot: decoded_wrap.slot,
-          block_no: decoded_wrap.block_no,
-          hash: decoded_wrap.hash
+      new_tip = %{
+        slot: decoded_wrap.slot,
+        block_no: decoded_wrap.block_no,
+        hash: decoded_wrap.hash
+      }
+
+      next_ls = %{state.ledger_state | epoch: next_bs.epoch}
+      epoch_changed? = next_ls.epoch != state.ledger_state.epoch
+
+      checkpoint? =
+        epoch_changed? or Keyword.get(opts, :checkpoint, false) or
+          state.blocks_since_ckpt + 1 >= state.checkpoint_interval
+
+      sync_write? = Keyword.get(opts, :sync, checkpoint?) or checkpoint?
+
+      extra_puts =
+        if checkpoint? do
+          byron_checkpoint_puts(next_ls, new_tip, next_bs, next_pbft)
+        else
+          []
+        end
+
+      next_entry = %{tip: new_tip, praos_state: state.chain.praos_state}
+
+      next_history =
+        Enum.take([next_entry | state.chain.history], state.chain.clock.security_param + 1)
+
+      next_hashes = MapSet.new(next_history, &tip_map_key(&1.tip))
+      chain2 = %{state.chain | tip: new_tip, history: next_history, history_hashes: next_hashes}
+
+      all_vol_ledgers =
+        Map.put(state.volatile_ledgers, new_tip.hash, %{
+          tip: new_tip,
+          ledger_state: next_ls,
+          praos_state: chain2.praos_state,
+          pool_distrs: state.pool_distrs
+        })
+
+      promote_mode = Keyword.get(opts, :promote_immutable, true)
+      imm_persist = imm_persist_opts(state)
+
+      with {:ok, vol2} <-
+             maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta), sync_write?),
+           :ok <-
+             LedgerStore.apply_block(
+               state.store,
+               new_tip,
+               %{
+                 utxo_deletes: [],
+                 utxo_inserts: [],
+                 extra_puts: extra_puts,
+                 epoch: next_ls.epoch
+               },
+               sync: sync_write?
+             )
+             |> check_storage_write(:apply_block, state.store.path),
+           {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} <-
+             (if promote_mode == true do
+                maybe_promote_immutable(
+                  vol2,
+                  state.imm,
+                  state.imm_by_slot,
+                  state.imm_by_hash,
+                  new_tip.hash,
+                  state.snapshot_tip,
+                  state.config.k,
+                  state.store,
+                  all_vol_ledgers,
+                  state.imm_tip_entry,
+                  state.clock,
+                  state.era_history,
+                  state.config,
+                  imm_persist,
+                  new_tip,
+                  state.imm_overlay,
+                  state.leios_store
+                )
+              else
+                {:ok, vol2, state.imm, state.imm_tip_entry, state.imm_blocks_since_persist,
+                 state.imm_persisted_epoch, state.imm_overlay}
+              end) do
+        pruned_vol_ledgers = Map.take(all_vol_ledgers, MapSet.to_list(chain2.history_hashes))
+        tx_count = length(Map.get(byron_blk, :txs, []))
+
+        next_state = %{
+          state
+          | vol: vol3,
+            imm: imm2,
+            chain: chain2,
+            tip: new_tip,
+            imm_tip_entry: next_imm_tip_entry,
+            imm_overlay: next_imm_overlay,
+            imm_blocks_since_persist: next_imm_since,
+            imm_persisted_epoch: next_imm_ep,
+            ledger_state: next_ls,
+            byron_state: next_bs,
+            byron_pbft: next_pbft,
+            volatile_ledgers: pruned_vol_ledgers,
+            forge_ctx_cache: %{},
+            blocks_since_ckpt: if(checkpoint?, do: 0, else: state.blocks_since_ckpt + 1)
         }
 
-        next_ls = %{state.ledger_state | epoch: next_bs.epoch}
-        epoch_changed? = next_ls.epoch != state.ledger_state.epoch
-
-        checkpoint? =
-          epoch_changed? or Keyword.get(opts, :checkpoint, false) or
-            state.blocks_since_ckpt + 1 >= state.checkpoint_interval
-
-        sync_write? = Keyword.get(opts, :sync, checkpoint?) or checkpoint?
-
-        extra_puts =
-          if checkpoint? do
-            byron_checkpoint_puts(next_ls, new_tip, next_bs, next_pbft)
-          else
-            []
-          end
-
-        next_entry = %{tip: new_tip, praos_state: state.chain.praos_state}
-
-        next_history =
-          Enum.take([next_entry | state.chain.history], state.chain.clock.security_param + 1)
-
-        next_hashes = MapSet.new(next_history, &tip_map_key(&1.tip))
-        chain2 = %{state.chain | tip: new_tip, history: next_history, history_hashes: next_hashes}
-
-        all_vol_ledgers =
-          Map.put(state.volatile_ledgers, new_tip.hash, %{
-            tip: new_tip,
-            ledger_state: next_ls,
-            praos_state: chain2.praos_state,
-            pool_distrs: state.pool_distrs
-          })
-
-        promote_mode = Keyword.get(opts, :promote_immutable, true)
-        imm_persist = imm_persist_opts(state)
-
-        with {:ok, vol2} <- maybe_put_volatile(state.vol, Keyword.get(opts, :vol_meta), sync_write?),
-             :ok <-
-               LedgerStore.apply_block(
-                 state.store,
-                 new_tip,
-                 %{
-                   utxo_deletes: [],
-                   utxo_inserts: [],
-                   extra_puts: extra_puts,
-                   epoch: next_ls.epoch
-                 },
-                 sync: sync_write?
-               )
-               |> check_storage_write(:apply_block, state.store.path),
-             {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} <-
-               (if promote_mode == true do
-                  maybe_promote_immutable(
-                    vol2,
-                    state.imm,
-                    state.imm_by_slot,
-                    state.imm_by_hash,
-                    new_tip.hash,
-                    state.snapshot_tip,
-                    state.config.k,
-                    state.store,
-                    all_vol_ledgers,
-                    state.imm_tip_entry,
-                    state.clock,
-                    state.era_history,
-                    state.config,
-                    imm_persist,
-                    new_tip,
-                    state.imm_overlay,
-                    state.leios_store
-                  )
-                else
-                  {:ok, vol2, state.imm, state.imm_tip_entry, state.imm_blocks_since_persist,
-                   state.imm_persisted_epoch, state.imm_overlay}
-                end) do
-          pruned_vol_ledgers = Map.take(all_vol_ledgers, MapSet.to_list(chain2.history_hashes))
-          tx_count = length(Map.get(byron_blk, :txs, []))
-
-          next_state = %{
-            state
-            | vol: vol3,
-              imm: imm2,
-              chain: chain2,
-              tip: new_tip,
-              imm_tip_entry: next_imm_tip_entry,
-              imm_overlay: next_imm_overlay,
-              imm_blocks_since_persist: next_imm_since,
-              imm_persisted_epoch: next_imm_ep,
-              ledger_state: next_ls,
-              byron_state: next_bs,
-              byron_pbft: next_pbft,
-              volatile_ledgers: pruned_vol_ledgers,
-              forge_ctx_cache: %{},
-              blocks_since_ckpt: if(checkpoint?, do: 0, else: state.blocks_since_ckpt + 1)
-          }
-
-          Metrics.inc_counter(state.metrics, :tonic_blocks_applied_total, 1)
-          Metrics.inc_counter(state.metrics, :tonic_txs_applied_total, tx_count)
-          update_tip_metrics(next_state)
-          broadcast_chain_update(next_state)
-          if promote_mode == :async, do: send(self(), :promote_immutable)
-          {:ok, :adopted, next_state}
-        end
+        Metrics.inc_counter(state.metrics, :tonic_blocks_applied_total, 1)
+        Metrics.inc_counter(state.metrics, :tonic_txs_applied_total, tx_count)
+        update_tip_metrics(next_state)
+        broadcast_chain_update(next_state)
+        if promote_mode == :async, do: send(self(), :promote_immutable)
+        {:ok, :adopted, next_state}
+      end
     end
   end
 
@@ -2598,7 +2601,12 @@ defmodule TonicNode.ChainDB do
   end
 
   defp count_volatile_orphans(state) do
-    roots = Enum.map(state.chain.history_hashes, fn :origin -> <<0::256>>; h -> h end)
+    roots =
+      Enum.map(state.chain.history_hashes, fn
+        :origin -> <<0::256>>
+        h -> h
+      end)
+
     initial_vol = Enum.filter(roots, &Map.has_key?(state.vol.by_hash, &1))
     visited_vol = traverse_vol_reachable(roots, state.vol, MapSet.new(initial_vol))
     max(Volatile.count(state.vol) - MapSet.size(visited_vol), 0)
@@ -2932,6 +2940,10 @@ defmodule TonicNode.ChainDB do
              validate_hdr?,
              bbody_decoded,
              decoded_wrap.prev_hash,
+             state.chain.tip,
+             slot,
+             clock1,
+             st2.pparams.leios,
              comm,
              state.config
            ),
@@ -3138,7 +3150,9 @@ defmodule TonicNode.ChainDB do
                {:ok, next_ledger} <- Bbody.apply_block(bbody_decoded, st_after_eb, ctx) do
             {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
             undo = compute_utxo_undo(fetched_utxos, next_ledger.utxo, bbody_decoded.header_hash)
-            {:ok, %{next_ledger | utxo: %{}}, utxo_deletes, utxo_inserts, undo, eb_applied_ids, eb_present?}
+
+            {:ok, %{next_ledger | utxo: %{}}, utxo_deletes, utxo_inserts, undo, eb_applied_ids,
+             eb_present?}
           end
         end
     end
@@ -3168,12 +3182,25 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp apply_replay_block(bbody, dw, st2, ctx, leios_store, fetch_fn, seen_fn \\ fn _ -> false end) do
+  defp apply_replay_block(
+         bbody,
+         dw,
+         st2,
+         ctx,
+         leios_store,
+         fetch_fn,
+         seen_fn \\ fn _ -> false end
+       ) do
     with {:ok, eb_txs, _eb_present?, eb_slot} <-
            load_certified_eb_txs(leios_store, dw.prev_hash, bbody),
          fetched = fetch_fn.(eb_txs ++ bbody.txs),
          {:ok, st_after_eb, eb_ids} <-
-           apply_loaded_eb_txs(eb_txs, %{st2 | utxo: fetched}, eb_block_ctx(ctx, eb_slot), seen_fn),
+           apply_loaded_eb_txs(
+             eb_txs,
+             %{st2 | utxo: fetched},
+             eb_block_ctx(ctx, eb_slot),
+             seen_fn
+           ),
          {:ok, next_ls} <- Bbody.apply_block(bbody, st_after_eb, ctx) do
       {:ok, next_ls, fetched, eb_ids}
     end
@@ -3209,18 +3236,71 @@ defmodule TonicNode.ChainDB do
 
   defp build_leios_committee(_, cached_comm, cached_seats), do: {cached_comm, cached_seats}
 
-  defp verify_leios_cert(false, _bbody, _prev_hash, _comm, _config), do: :ok
-  defp verify_leios_cert(true, %{leios_cert: nil}, _prev_hash, _comm, _config), do: :ok
-  defp verify_leios_cert(true, _bbody, _prev_hash, nil, _config), do: :ok
+  defp verify_leios_cert(
+         false,
+         _bbody,
+         _prev_hash,
+         _tip,
+         _slot,
+         _clock,
+         _pp_leios,
+         _comm,
+         _config
+       ),
+       do: :ok
 
-  defp verify_leios_cert(true, %{leios_cert: cert}, prev_hash, %Committee{} = comm, config) do
-    BlsCert.verify(prev_hash, cert, comm, tau: leios_tau(config))
+  defp verify_leios_cert(
+         true,
+         %{leios_cert: nil},
+         _prev_hash,
+         _tip,
+         _slot,
+         _clock,
+         _pp_leios,
+         _comm,
+         _config
+       ),
+       do: :ok
+
+  defp verify_leios_cert(
+         true,
+         %{leios_cert: cert},
+         prev_hash,
+         tip,
+         slot,
+         clock,
+         pp_leios,
+         comm,
+         config
+       )
+       when cert != nil do
+    announcing_slot = if tip == :origin, do: :origin, else: tip.slot
+    leios_params = CertTiming.merge_params(config.leios_params, pp_leios)
+
+    with :ok <- CertTiming.check_certifiable(clock, leios_params, announcing_slot, slot) do
+      case comm do
+        %Committee{} -> BlsCert.verify(prev_hash, cert, comm, tau: leios_tau(leios_params))
+        _ -> :ok
+      end
+    end
   end
 
-  defp verify_leios_cert(true, _bbody, _prev_hash, _comm, _config), do: :ok
+  defp verify_leios_cert(
+         true,
+         _bbody,
+         _prev_hash,
+         _tip,
+         _slot,
+         _clock,
+         _pp_leios,
+         _comm,
+         _config
+       ),
+       do: :ok
 
-  defp leios_tau(config) do
-    case get_in(config.leios_params || %{}, [:quorum_stake_threshold]) do
+  defp leios_tau(leios_params) do
+    case Map.get(leios_params || %{}, :quorum_threshold) ||
+           Map.get(leios_params || %{}, :quorum_stake_threshold) do
       {n, d} when is_integer(n) and is_integer(d) and d > 0 -> {n, d}
       v when is_float(v) and v > 0.0 and v <= 1.0 -> {round(v * 10_000), 10_000}
       _ -> {3, 4}
@@ -3228,7 +3308,9 @@ defmodule TonicNode.ChainDB do
   end
 
   defp load_certified_eb_txs(nil, _prev_hash, _bbody), do: {:ok, [], false, nil}
-  defp load_certified_eb_txs(_leios_store, _prev_hash, %{leios_cert: nil}), do: {:ok, [], false, nil}
+
+  defp load_certified_eb_txs(_leios_store, _prev_hash, %{leios_cert: nil}),
+    do: {:ok, [], false, nil}
 
   defp load_certified_eb_txs(leios_store, prev_hash, %{leios_cert: _cert}) do
     case LeiosStore.get_announcement(leios_store, prev_hash) do
@@ -4169,7 +4251,10 @@ defmodule TonicNode.ChainDB do
                 {:cont,
                  {:ok,
                   {next_imm,
-                   [%{slot: info.slot, block_no: info.block_no, hash: info.hash, is_ebb: is_ebb} | acc]}}}
+                   [
+                     %{slot: info.slot, block_no: info.block_no, hash: info.hash, is_ebb: is_ebb}
+                     | acc
+                   ]}}}
               else
                 {:error, _} = err -> {:halt, err}
                 other -> {:halt, check_storage_write(other, :immutable_append, cur_imm.dir)}
@@ -4436,7 +4521,8 @@ defmodule TonicNode.ChainDB do
                  else: TonicNode.Config.build_era_history(next_clock)
                ),
              st2 = maybe_compute_rupd(st1, next_clock, dw.slot, config.rupd_offset),
-             next_ps = if(cur_ps != nil, do: step_praos_state(cur_ps, hdr, next_clock), else: nil),
+             next_ps =
+               if(cur_ps != nil, do: step_praos_state(cur_ps, hdr, next_clock), else: nil),
              ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh),
              {:ok, next_ls, fetched, _eb_ids} <-
                apply_replay_block(

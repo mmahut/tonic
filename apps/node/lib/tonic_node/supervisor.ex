@@ -346,7 +346,8 @@ defmodule TonicNode.Supervisor do
             allow_musashi_forging: config.allow_musashi_forging == true,
             allow_mainnet_forging: config.allow_mainnet_forging == true,
             shadow_forge: config.shadow_forge == true,
-            data_dir: config.data_dir
+            data_dir: config.data_dir,
+            leios_params: config.leios_params
           )
 
         forge_workers = [
