@@ -1041,4 +1041,101 @@ defmodule Ledger.TxRulesTest do
     assert {:error, "BalancesOutsideAccountBalanceIntervals"} =
              Ledger.apply_tx(interval_bad_tx, interval_state, %{slot: 0, epoch: 10, network_id: 0})
   end
+
+  test "Dijkstra Plutus V4 minting and guarding transaction validates UPLC 1.2.0 case-on-data" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    coll1 = {:binary.copy(<<2>>, 32), 0}
+
+    mint_prog =
+      {:program, {1, 2, 0},
+       {:lam,
+        {:case,
+         {:apply, {:apply, {:builtin, :constr_data}, {:con, :integer, 0}},
+          {:con, {:list, :data}, []}}, {{:lam, {:con, :unit, :unit}}}}}}
+
+    guard_prog = {:program, {1, 2, 0}, {:lam, {:con, :unit, :unit}}}
+
+    {:ok, mint_flat} = Flat.encode(mint_prog)
+    {:ok, guard_flat} = Flat.encode(guard_prog)
+    mint_cbor = Cbor.encode({:bytes, mint_flat})
+    guard_cbor = Cbor.encode({:bytes, guard_flat})
+
+    policy_id = Crypto.blake2b_224(<<4>> <> mint_cbor)
+    guard_sh = Crypto.blake2b_224(<<4>> <> guard_cbor)
+
+    redeemer_data = %{value: %{constr: {0, []}, raw: <<0xD8, 0x79, 0x80>>}, raw: <<0xD8, 0x79, 0x80>>}
+
+    redeemers = %{
+      format: :map,
+      entries: [
+        {{1, 0}, {redeemer_data, {10_000_000, 100_000_000}}},
+        {{6, 0}, {redeemer_data, {10_000_000, 100_000_000}}}
+      ]
+    }
+
+    redeemers_cbor =
+      Cbor.encode(
+        {:map,
+         [
+           {{:array, [{:uint, 1}, {:uint, 0}]},
+            {:array, [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}},
+           {{:array, [{:uint, 6}, {:uint, 0}]},
+            {:array, [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}}
+         ]}
+      )
+
+    v4_cm = List.duplicate(1, 251)
+
+    cm_cbor =
+      Cbor.encode({:map, [{{:uint, 3}, {:array, Enum.map(v4_cm, &{:uint, &1})}}]})
+
+    sdh = Crypto.blake2b_256(redeemers_cbor <> cm_cbor)
+
+    token_out =
+      mk_out(key_addr(0, pkh), 3_000_000, %{
+        value: %{coin: 3_000_000, multiasset: %{policy_id => %{"v4tok" => 1}}}
+      })
+
+    tx =
+      mk_signed_tx(
+        %{
+          inputs: [in1],
+          collateral: [coll1],
+          outputs_norm: [token_out],
+          fee: 2_000_000,
+          mint: [{policy_id, [{"v4tok", 1}]}],
+          guards: {true, [{1, guard_sh}]},
+          script_data_hash: sdh
+        },
+        %{
+          plutus_v4: [mint_cbor, guard_cbor],
+          redeemers: redeemers,
+          redeemers_raw: redeemers_cbor
+        }
+      )
+
+    pp =
+      base_pparams(%{
+        protocol_version: {12, 0},
+        cost_models: %{v4: v4_cm},
+        max_tx_ex_units: %{mem: 50_000_000, steps: 50_000_000_000}
+      })
+
+    state = %State{
+      era: :dijkstra,
+      epoch: 10,
+      network_id: 0,
+      utxo: %{
+        in1 => mk_out(key_addr(0, pkh), 5_000_000),
+        coll1 => mk_out(key_addr(0, pkh), 5_000_000)
+      },
+      pparams: pp
+    }
+
+    assert {:ok, next_state} = Ledger.apply_tx(tx, state, %{slot: 0, epoch: 10, network_id: 0})
+    assert next_state.utxo[{tx.tx_id, 0}].value.multiasset == %{policy_id => %{"v4tok" => 1}}
+  end
 end

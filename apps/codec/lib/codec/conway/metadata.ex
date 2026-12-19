@@ -3,6 +3,7 @@ defmodule Codec.Conway.Metadata do
   alias Codec.Conway.{Helpers, Plutus}
 
   @aux_map_keys MapSet.new(0..4)
+  @dijkstra_aux_map_keys MapSet.new(0..5)
 
   def decode_metadatum(%Annotated{term: {:uint, n}}), do: {:ok, {:int, n}}
   def decode_metadatum(%Annotated{term: {:nint, n}}), do: {:ok, {:int, n}}
@@ -80,7 +81,9 @@ defmodule Codec.Conway.Metadata do
   def decode_auxiliary_data_map(ann, era \\ :conway)
 
   def decode_auxiliary_data_map(%Annotated{term: {:tag, 259, inner}}, era) do
-    with {:ok, fields} <- Helpers.decode_uint_map(inner, @aux_map_keys),
+    allowed_keys = if era == :dijkstra, do: @dijkstra_aux_map_keys, else: @aux_map_keys
+
+    with {:ok, fields} <- Helpers.decode_uint_map(inner, allowed_keys),
          {:ok, meta} <- decode_opt(fields, 0, &decode_metadata/1),
          {:ok, native} <- decode_opt(fields, 1, &Plutus.decode_auxiliary_scripts(&1, era)),
          {:ok, pv1} <-
@@ -94,6 +97,10 @@ defmodule Codec.Conway.Metadata do
          {:ok, pv3} <-
            decode_opt(fields, 4, fn a ->
              Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
+           end),
+         {:ok, pv4} <-
+           decode_opt(fields, 5, fn a ->
+             Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
            end) do
       {:ok,
        %{
@@ -101,7 +108,8 @@ defmodule Codec.Conway.Metadata do
          native_scripts: native,
          plutus_v1: pv1,
          plutus_v2: pv2,
-         plutus_v3: pv3
+         plutus_v3: pv3,
+         plutus_v4: pv4
        }}
     end
   end
@@ -116,6 +124,7 @@ defmodule Codec.Conway.Metadata do
       |> maybe_add(2, map.plutus_v1, fn l -> {:array, Enum.map(l, &{:bytes, &1})} end)
       |> maybe_add(3, map.plutus_v2, fn l -> {:array, Enum.map(l, &{:bytes, &1})} end)
       |> maybe_add(4, map.plutus_v3, fn l -> {:array, Enum.map(l, &{:bytes, &1})} end)
+      |> maybe_add(5, Map.get(map, :plutus_v4), fn l -> {:array, Enum.map(l, &{:bytes, &1})} end)
       |> Enum.reverse()
 
     {:tag, 259, {:map, entries}}

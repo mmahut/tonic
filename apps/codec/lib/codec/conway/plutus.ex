@@ -191,11 +191,23 @@ defmodule Codec.Conway.Plutus do
     with {:ok, [tag_ann, body_ann]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint(tag_ann) do
       case tag do
-        0 -> with {:ok, s} <- decode_native_script(body_ann, era), do: {:ok, {:native, s}}
-        1 -> with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v1, b}}
-        2 -> with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v2, b}}
-        3 -> with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v3, b}}
-        _ -> {:error, :unknown_script_tag}
+        0 ->
+          with {:ok, s} <- decode_native_script(body_ann, era), do: {:ok, {:native, s}}
+
+        1 ->
+          with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v1, b}}
+
+        2 ->
+          with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v2, b}}
+
+        3 ->
+          with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v3, b}}
+
+        4 when era == :dijkstra ->
+          with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v4, b}}
+
+        _ ->
+          {:error, :unknown_script_tag}
       end
     else
       _ -> {:error, :invalid_script}
@@ -206,6 +218,7 @@ defmodule Codec.Conway.Plutus do
   def encode_script({:plutus_v1, b}), do: {:array, [{:uint, 1}, {:bytes, b}]}
   def encode_script({:plutus_v2, b}), do: {:array, [{:uint, 2}, {:bytes, b}]}
   def encode_script({:plutus_v3, b}), do: {:array, [{:uint, 3}, {:bytes, b}]}
+  def encode_script({:plutus_v4, b}), do: {:array, [{:uint, 4}, {:bytes, b}]}
 
   def decode_auxiliary_scripts(%Annotated{} = ann, era \\ :conway) do
     Helpers.decode_list(ann, &decode_native_script(&1, era))

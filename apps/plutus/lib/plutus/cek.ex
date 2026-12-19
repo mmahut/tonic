@@ -356,7 +356,7 @@ defmodule Plutus.Cek do
         end
 
       {:con, _, _} = con when costs.case_on_constants ->
-        case constant_as_tag_fields(con) do
+        case constant_as_tag_fields(con, costs.case_on_data) do
           {:ok, tag, max_branches, fields} ->
             if tuple_size(branches) <= max_branches and tag < tuple_size(branches) do
               branch = elem(branches, tag)
@@ -756,7 +756,7 @@ defmodule Plutus.Cek do
         end
 
       {:con, _, _} = con when costs.case_on_constants ->
-        case constant_as_tag_fields(con) do
+        case constant_as_tag_fields(con, costs.case_on_data) do
           {:ok, tag, max_branches, fields} ->
             if tuple_size(branches) <= max_branches and tag < tuple_size(branches) do
               branch = elem(branches, tag)
@@ -844,11 +844,11 @@ defmodule Plutus.Cek do
     {:error, :non_function_application}
   end
 
-  defp constant_as_tag_fields({:con, :unit, :unit}), do: {:ok, 0, 1, []}
-  defp constant_as_tag_fields({:con, :bool, false}), do: {:ok, 0, 2, []}
-  defp constant_as_tag_fields({:con, :bool, true}), do: {:ok, 1, 2, []}
+  defp constant_as_tag_fields({:con, :unit, :unit}, _case_on_data), do: {:ok, 0, 1, []}
+  defp constant_as_tag_fields({:con, :bool, false}, _case_on_data), do: {:ok, 0, 2, []}
+  defp constant_as_tag_fields({:con, :bool, true}, _case_on_data), do: {:ok, 1, 2, []}
 
-  defp constant_as_tag_fields({:con, :integer, n}) do
+  defp constant_as_tag_fields({:con, :integer, n}, _case_on_data) do
     if n >= 0 and n <= @max_usize do
       {:ok, n, @max_usize, []}
     else
@@ -856,17 +856,26 @@ defmodule Plutus.Cek do
     end
   end
 
-  defp constant_as_tag_fields({:con, {:list, _elem_type}, []}), do: {:ok, 1, 2, []}
+  defp constant_as_tag_fields({:con, {:list, _elem_type}, []}, _case_on_data),
+    do: {:ok, 1, 2, []}
 
-  defp constant_as_tag_fields({:con, {:list, elem_type}, [hd | tl]}) do
+  defp constant_as_tag_fields({:con, {:list, elem_type}, [hd | tl]}, _case_on_data) do
     {:ok, 0, 2, [{:con, elem_type, hd}, {:con, {:list, elem_type}, tl}]}
   end
 
-  defp constant_as_tag_fields({:con, {:pair, t1, t2}, {v1, v2}}) do
+  defp constant_as_tag_fields({:con, {:pair, t1, t2}, {v1, v2}}, _case_on_data) do
     {:ok, 0, 1, [{:con, t1, v1}, {:con, t2, v2}]}
   end
 
-  defp constant_as_tag_fields(_), do: {:error, :non_constr_scrutinized}
+  defp constant_as_tag_fields({:con, :data, {:constr, tag, fields}}, true) do
+    if tag >= 0 and tag <= @max_usize do
+      {:ok, tag, @max_usize, [{:con, {:list, :data}, fields}]}
+    else
+      {:error, :data_case_out_of_bounds}
+    end
+  end
+
+  defp constant_as_tag_fields(_, _), do: {:error, :non_constr_scrutinized}
 
   defp push_arg_values([], stack), do: stack
 

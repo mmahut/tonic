@@ -6,6 +6,7 @@ defmodule Plutus.CostModel do
   defstruct [
     :semantics,
     :case_on_constants,
+    :case_on_data,
     :constr_data_word64_bounds,
     :startup_cpu,
     :startup_mem,
@@ -38,6 +39,7 @@ defmodule Plutus.CostModel do
     {10_000_000_000, 14_000_000}
   end
 
+  def semantics(:v4, _pv), do: :e
   def semantics(:v3, pv) when pv >= 11, do: :e
   def semantics(:v3, _pv), do: :c
   def semantics(v, pv) when v in [:v1, :v2] and pv >= 11, do: :d
@@ -63,8 +65,9 @@ defmodule Plutus.CostModel do
 
     %__MODULE__{
       semantics: sem,
-      case_on_constants: protocol_version >= 11,
-      constr_data_word64_bounds: protocol_version >= 11,
+      case_on_constants: protocol_version >= 11 or plutus_version == :v4,
+      case_on_data: protocol_version >= 12,
+      constr_data_word64_bounds: protocol_version >= 11 or plutus_version == :v4,
       startup_cpu: p.(:cek_startup_cpu),
       startup_mem: p.(:cek_startup_mem),
       const_cpu: p.(:cek_const_cpu),

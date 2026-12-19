@@ -144,6 +144,9 @@ defmodule Plutus.BuiltinInfo do
               :batch5 -> protocol_version >= 10
               :batch6 -> protocol_version >= 11
             end
+
+          :v4 ->
+            true
         end
     end
   end

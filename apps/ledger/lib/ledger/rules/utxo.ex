@@ -78,6 +78,7 @@ defmodule Ledger.Rules.Utxo do
   defp script_original_bytes_size({:plutus_v1, bytes}), do: byte_size(bytes)
   defp script_original_bytes_size({:plutus_v2, bytes}), do: byte_size(bytes)
   defp script_original_bytes_size({:plutus_v3, bytes}), do: byte_size(bytes)
+  defp script_original_bytes_size({:plutus_v4, bytes}), do: byte_size(bytes)
 
   @spec total_ex_units(list()) :: %{mem: non_neg_integer(), steps: non_neg_integer()}
   def total_ex_units(redeemers) do

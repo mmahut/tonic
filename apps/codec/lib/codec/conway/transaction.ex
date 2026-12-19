@@ -4,6 +4,7 @@ defmodule Codec.Conway.Transaction do
 
   @babbage_out_keys MapSet.new(0..3)
   @tx_wits_keys MapSet.new(0..7)
+  @dijkstra_tx_wits_keys MapSet.new(0..8)
   @tx_body_keys MapSet.new([
                   0,
                   1,
@@ -333,7 +334,9 @@ defmodule Codec.Conway.Transaction do
   end
 
   def decode_transaction_witness_set(%Annotated{raw: raw} = ann, era \\ :conway) do
-    with {:ok, fields} <- Helpers.decode_uint_map(ann, @tx_wits_keys),
+    allowed_keys = if era == :dijkstra, do: @dijkstra_tx_wits_keys, else: @tx_wits_keys
+
+    with {:ok, fields} <- Helpers.decode_uint_map(ann, allowed_keys),
          {:ok, vkeys} <-
            decode_opt(fields, 0, fn a ->
              Helpers.decode_nonempty_list_or_set(a, &decode_vkeywitness/1)
@@ -362,6 +365,10 @@ defmodule Codec.Conway.Transaction do
          {:ok, pv3} <-
            decode_opt(fields, 7, fn a ->
              Helpers.decode_set(a, &Plutus.decode_plutus_script/1, nonempty: true)
+           end),
+         {:ok, pv4} <-
+           decode_opt(fields, 8, fn a ->
+             Helpers.decode_set(a, &Plutus.decode_plutus_script/1, nonempty: true)
            end) do
       {:ok,
        %{
@@ -373,6 +380,7 @@ defmodule Codec.Conway.Transaction do
          redeemers: redeemers,
          plutus_v2: pv2,
          plutus_v3: pv3,
+         plutus_v4: pv4,
          raw: raw
        }}
     end

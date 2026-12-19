@@ -42,7 +42,15 @@ defmodule Plutus.Syntax do
   def check_supported_version({1, 0, 0}, _pv, _proto), do: :ok
 
   def check_supported_version({1, 1, 0}, plutus_version, protocol_version) do
-    if plutus_version == :v3 or protocol_version >= 11 do
+    if plutus_version in [:v3, :v4] or protocol_version >= 11 do
+      :ok
+    else
+      {:error, :unsupported_program_version}
+    end
+  end
+
+  def check_supported_version({1, 2, 0}, plutus_version, protocol_version) do
+    if plutus_version == :v4 or protocol_version >= 12 do
       :ok
     else
       {:error, :unsupported_program_version}

@@ -3636,14 +3636,7 @@ defmodule TonicNode.ChainDB do
 
       next_st =
         if raw_next_st.era != cur_st.era and raw_next_st.era == :dijkstra do
-          case Map.get(dijkstra_gen || %{}, "plutusV4CostModel") do
-            v4_cm when is_list(v4_cm) ->
-              next_cms = Map.put(raw_next_st.pparams.cost_models, :v4, v4_cm)
-              %{raw_next_st | pparams: %{raw_next_st.pparams | cost_models: next_cms}}
-
-            _ ->
-              raw_next_st
-          end
+          ensure_dijkstra_v4_cost_model(raw_next_st, dijkstra_gen)
         else
           raw_next_st
         end
@@ -5589,12 +5582,14 @@ defmodule TonicNode.ChainDB do
         ls.active_slot_coeff != params.active_slot_coeff or
         ls.max_lovelace_supply != params.max_lovelace_supply
 
-    next_ls = %{
-      ls
-      | slots_per_epoch: params.slots_per_epoch,
-        active_slot_coeff: params.active_slot_coeff,
-        max_lovelace_supply: params.max_lovelace_supply
-    }
+    next_ls =
+      %{
+        ls
+        | slots_per_epoch: params.slots_per_epoch,
+          active_slot_coeff: params.active_slot_coeff,
+          max_lovelace_supply: params.max_lovelace_supply
+      }
+      |> ensure_dijkstra_v4_cost_model(config.dijkstra_genesis)
 
     if recompute_rupd? and changed? and next_ls.reward_update != nil do
       %{next_ls | reward_update: EpochBoundary.compute_reward_update(next_ls)}
@@ -5602,6 +5597,40 @@ defmodule TonicNode.ChainDB do
       next_ls
     end
   end
+
+  defp ensure_dijkstra_v4_cost_model(%State{era: :dijkstra} = st, dijkstra_gen) do
+    case Map.get(dijkstra_gen || %{}, "plutusV4CostModel") do
+      v4_cm when is_list(v4_cm) ->
+        st_pp =
+          if Map.has_key?(st.pparams.cost_models, :v4) do
+            st
+          else
+            next_cms = Map.put(st.pparams.cost_models, :v4, v4_cm)
+            %{st | pparams: %{st.pparams | cost_models: next_cms}}
+          end
+
+        case st_pp.drep_pulser_ratify do
+          %{ratify_state: %{enact_state: %{cur_pparams: cur_pp} = es} = rs} = dp ->
+            if Map.has_key?(cur_pp.cost_models, :v4) do
+              st_pp
+            else
+              next_cur_cms = Map.put(cur_pp.cost_models, :v4, v4_cm)
+              next_cur_pp = %{cur_pp | cost_models: next_cur_cms}
+              next_es = %{es | cur_pparams: next_cur_pp}
+              next_rs = %{rs | enact_state: next_es}
+              %{st_pp | drep_pulser_ratify: %{dp | ratify_state: next_rs}}
+            end
+
+          _ ->
+            st_pp
+        end
+
+      _ ->
+        st
+    end
+  end
+
+  defp ensure_dijkstra_v4_cost_model(%State{} = st, _dijkstra_gen), do: st
 
   defp tip_map_key(:origin), do: :origin
   defp tip_map_key(%{hash: h}), do: h

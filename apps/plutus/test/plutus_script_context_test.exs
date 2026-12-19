@@ -190,8 +190,8 @@ defmodule Plutus.ScriptContextTest do
     tx = base_tx()
     purpose = {:spending, {tx.id, 0}}
 
-    assert {:error, {:unsupported_plutus_version, :v4}} =
-             Plutus.build_script_context(:v4, tx, purpose)
+    assert {:error, {:unsupported_plutus_version, :v5}} =
+             Plutus.build_script_context(:v5, tx, purpose)
 
     assert {:error, :missing_tx_id} =
              Plutus.build_script_context(:v3, Map.delete(tx, :id), purpose)

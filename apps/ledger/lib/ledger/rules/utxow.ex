@@ -209,7 +209,8 @@ defmodule Ledger.Rules.Utxow do
     plutus_list =
       Enum.map(val.plutus_v1 || [], &{:v1, &1}) ++
         Enum.map(val.plutus_v2 || [], &{:v2, &1}) ++
-        Enum.map(val.plutus_v3 || [], &{:v3, &1})
+        Enum.map(val.plutus_v3 || [], &{:v3, &1}) ++
+        Enum.map(Map.get(val, :plutus_v4) || [], &{:v4, &1})
 
     malformed? =
       Enum.any?(plutus_list, fn {lang, bytes} ->
@@ -254,7 +255,8 @@ defmodule Ledger.Rules.Utxow do
     plutus_list =
       Enum.map(TxDecoder.unwrap_set(tx.witness_set.plutus_v1), &{:plutus_v1, &1}) ++
         Enum.map(TxDecoder.unwrap_set(tx.witness_set.plutus_v2), &{:plutus_v2, &1}) ++
-        Enum.map(TxDecoder.unwrap_set(tx.witness_set.plutus_v3), &{:plutus_v3, &1})
+        Enum.map(TxDecoder.unwrap_set(tx.witness_set.plutus_v3), &{:plutus_v3, &1}) ++
+        Enum.map(TxDecoder.unwrap_set(Map.get(tx.witness_set, :plutus_v4)), &{:plutus_v4, &1})
 
     malformed? =
       Enum.any?(plutus_list, fn {lang, bytes} ->
@@ -279,7 +281,7 @@ defmodule Ledger.Rules.Utxow do
     malformed? =
       Enum.any?(outputs, fn out ->
         case unwrap_script_ref(out.script_ref) do
-          {lang, bytes} when lang in [:plutus_v1, :plutus_v2, :plutus_v3] ->
+          {lang, bytes} when lang in [:plutus_v1, :plutus_v2, :plutus_v3, :plutus_v4] ->
             PlutusEval.check_well_formed(lang_atom(lang), bytes, pv_major, false) != :ok
 
           _ ->
@@ -418,7 +420,7 @@ defmodule Ledger.Rules.Utxow do
       |> TxDecoder.unwrap_set()
       |> Enum.with_index()
       |> Enum.flat_map(fn
-        {{1, sh}, ix} -> [{{6, ix}, sh, {:guarding, sh}}]
+        {{1, sh}, ix} -> [{{6, ix}, sh, {:guarding, ix, sh}}]
         _ -> []
       end)
 
@@ -519,7 +521,7 @@ defmodule Ledger.Rules.Utxow do
       Enum.reduce_while(script_purposes, {:ok, [], MapSet.new()}, fn
         {rk, sh, {:spending, ref, _}}, {:ok, acc, req} ->
           case Map.get(scripts_by_hash, sh) do
-            {lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3] ->
+            {lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3, :plutus_v4] ->
               out = Map.fetch!(lookup_utxo, ref)
 
               case out.datum do
@@ -540,7 +542,7 @@ defmodule Ledger.Rules.Utxow do
                   {:cont, {:ok, [{rk, sh, {:spending, ref, plutus_d}} | acc], req}}
 
                 nil ->
-                  if lang == :plutus_v3 do
+                  if lang in [:plutus_v3, :plutus_v4] do
                     {:cont, {:ok, [{rk, sh, {:spending, ref, nil}} | acc], req}}
                   else
                     {:halt, {{:error, "UnspendableUTxONoDatumHash"}, [], req}}
@@ -618,7 +620,7 @@ defmodule Ledger.Rules.Utxow do
     plutus_purposes =
       Enum.filter(script_purposes, fn {_rk, sh, _info} ->
         match?(
-          {lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3],
+          {lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3, :plutus_v4],
           Map.get(scripts_by_hash, sh)
         )
       end)

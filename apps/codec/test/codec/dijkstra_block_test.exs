@@ -308,4 +308,27 @@ defmodule Codec.DijkstraBlockTest do
     assert {:error, :invalid_proposal_procedure} =
              Transaction.decode_transaction_body(body_ann, :conway)
   end
+
+  test "decodes witness set key 8 Plutus V4 scripts and script_ref tag 4 in Dijkstra only" do
+    v4_script = <<1, 2, 0, 36, 153>>
+    wits_term = {:map, [{{:uint, 8}, {:tag, 258, {:array, [{:bytes, v4_script}]}}}]}
+    {:ok, wits_ann} = Cbor.decode(Cbor.encode(wits_term))
+
+    assert {:ok, wits} = Transaction.decode_transaction_witness_set(wits_ann, :dijkstra)
+    assert wits.plutus_v4 == {true, [v4_script]}
+
+    assert {:error, {:unknown_map_key, 8}} =
+             Transaction.decode_transaction_witness_set(wits_ann, :conway)
+
+    script_term = {:array, [{:uint, 4}, {:bytes, v4_script}]}
+    {:ok, script_ann} = Cbor.decode(Cbor.encode(script_term))
+
+    assert {:ok, {:plutus_v4, ^v4_script}} =
+             Codec.Conway.Plutus.decode_script(script_ann, :dijkstra)
+
+    assert {:error, :unknown_script_tag} = Codec.Conway.Plutus.decode_script(script_ann, :conway)
+
+    assert {:array, [{:uint, 4}, {:bytes, ^v4_script}]} =
+             Codec.Conway.Plutus.encode_script({:plutus_v4, v4_script})
+  end
 end

@@ -6,10 +6,10 @@ defmodule Ledger.PlutusEval do
   @program_cache_max_entries 2_048
   @program_cache_max_bytes 64 * 1024 * 1024
 
-  @spec check_well_formed(:v1 | :v2 | :v3, binary(), non_neg_integer(), boolean()) ::
+  @spec check_well_formed(:v1 | :v2 | :v3 | :v4, binary(), non_neg_integer(), boolean()) ::
           :ok | {:error, term()}
   def check_well_formed(lang, cbor_wrapped_bytes, pv_major, check_version \\ true)
-      when lang in [:v1, :v2, :v3] and is_binary(cbor_wrapped_bytes) do
+      when lang in [:v1, :v2, :v3, :v4] and is_binary(cbor_wrapped_bytes) do
     case decode_cached_program(lang, cbor_wrapped_bytes, pv_major, check_version) do
       {:ok, _program} -> :ok
       {:error, reason} -> {:error, reason}
@@ -123,10 +123,14 @@ defmodule Ledger.PlutusEval do
     plutus_invocations =
       Enum.flat_map(script_purposes, fn {redeemer_key, script_hash, purpose_info} ->
         case Map.get(scripts_by_hash, script_hash) do
-          {lang, script_bytes} when lang in [:plutus_v1, :plutus_v2, :plutus_v3] ->
+          {lang, script_bytes} when lang in [:plutus_v1, :plutus_v2, :plutus_v3, :plutus_v4] ->
             plutus_v = lang_to_version(lang)
             {redeemer_data, ex_units} = Map.fetch!(redeemers_map, redeemer_key)
-            [{plutus_v, script_bytes, purpose_info, redeemer_data, ex_units, redeemer_key}]
+
+            [
+              {plutus_v, script_hash, script_bytes, purpose_info, redeemer_data, ex_units,
+               redeemer_key}
+            ]
 
           _ ->
             []
@@ -148,10 +152,18 @@ defmodule Ledger.PlutusEval do
                  script_purposes,
                  datums_by_hash,
                  redeemers_map,
-                 pv_major
+                 pv_major,
+                 ctx
                ),
              {:ok, prepared} <-
-               prepare_invocations(invocations, base_tx_info, state.pparams, pv_major) do
+               prepare_invocations(
+                 invocations,
+                 base_tx_info,
+                 tx,
+                 state,
+                 state.pparams,
+                 pv_major
+               ) do
           all_passed = run_prepared(prepared, pv_major)
           {:ok, all_passed}
         end
@@ -184,7 +196,7 @@ defmodule Ledger.PlutusEval do
              budget: {steps, mem}
            ) do
         {:ok, value, _spent, _logs} ->
-          if plutus_v == :v3 do
+          if plutus_v in [:v3, :v4] do
             value == {:con, :unit, :unit}
           else
             true
@@ -280,7 +292,8 @@ defmodule Ledger.PlutusEval do
          script_purposes,
          datums_by_hash,
          redeemers_map,
-         pv_major
+         pv_major,
+         ctx
        ) do
     inputs =
       tx.body.inputs
@@ -312,6 +325,40 @@ defmodule Ledger.PlutusEval do
         {to_sc_cred(cred), coin}
       end)
 
+    direct_deposits =
+      (Map.get(tx.body, :direct_deposits) || [])
+      |> Enum.map(fn {raw_acct, coin} ->
+        {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
+        {to_sc_cred(cred), coin}
+      end)
+
+    acct_intervals =
+      (Map.get(tx.body, :account_balance_intervals) || [])
+      |> Enum.map(fn {raw_acct, interval} ->
+        {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
+        {to_sc_cred(cred), interval}
+      end)
+
+    start_acct_intervals =
+      (Map.get(tx.body, :starting_account_balance_intervals) || [])
+      |> Enum.map(fn {raw_acct, interval} ->
+        {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
+        {to_sc_cred(cred), interval}
+      end)
+
+    guards =
+      tx.body
+      |> Map.get(:guards)
+      |> TxDecoder.unwrap_set()
+      |> Enum.map(&to_sc_cred/1)
+
+    req_top_guards =
+      (Map.get(tx.body, :required_top_level_guards) || [])
+      |> Enum.map(fn {cred, datum} ->
+        sc_datum = if datum == nil, do: nil, else: codec_data_to_plutus(datum)
+        {to_sc_cred(cred), sc_datum}
+      end)
+
     signatories =
       tx.body.required_signers
       |> TxDecoder.unwrap_set()
@@ -324,13 +371,24 @@ defmodule Ledger.PlutusEval do
     purpose_by_key =
       Map.new(script_purposes, fn {rk, _sh, info} -> {rk, info} end)
 
+    hash_by_key =
+      Map.new(script_purposes, fn {rk, sh, _info} -> {rk, sh} end)
+
+    sorted_redeemers = Enum.sort_by(redeemers_map, fn {{tag, idx}, _} -> {tag, idx} end)
+
     sc_redeemers =
-      redeemers_map
-      |> Enum.sort_by(fn {{tag, idx}, _} -> {tag, idx} end)
-      |> Enum.flat_map(fn {rk, {r_data, _eu}} ->
+      Enum.flat_map(sorted_redeemers, fn {rk, {r_data, _eu}} ->
         case Map.get(purpose_by_key, rk) do
           nil -> []
           pinfo -> [{to_sc_purpose(pinfo), codec_data_to_plutus(r_data)}]
+        end
+      end)
+
+    sc_redeemers_v4 =
+      Enum.flat_map(sorted_redeemers, fn {rk, {r_data, _eu}} ->
+        case {Map.get(purpose_by_key, rk), Map.get(hash_by_key, rk)} do
+          {nil, _} -> []
+          {pinfo, sh} -> [{sh, to_sc_purpose(pinfo), codec_data_to_plutus(r_data)}]
         end
       end)
 
@@ -360,6 +418,7 @@ defmodule Ledger.PlutusEval do
     {:ok,
      %{
        id: tx.tx_id,
+       sub_tx_ix: Map.get(ctx, :sub_tx_ix),
        protocol_version: pv_major,
        valid_range: valid_range,
        inputs: inputs,
@@ -369,9 +428,15 @@ defmodule Ledger.PlutusEval do
        mint: mint,
        certificates: certs,
        withdrawals: withdrawals,
+       direct_deposits: direct_deposits,
+       account_balance_intervals: acct_intervals,
+       starting_account_balance_intervals: start_acct_intervals,
+       guards: guards,
+       required_top_level_guards: req_top_guards,
        signatories: signatories,
        datums: datums,
        redeemers: sc_redeemers,
+       redeemers_v4: sc_redeemers_v4,
        votes: votes,
        proposal_procedures: proposals,
        current_treasury_amount: tx.body.current_treasury,
@@ -385,7 +450,7 @@ defmodule Ledger.PlutusEval do
     Map.new(list, fn {pid, assets} -> {pid, Map.new(assets)} end)
   end
 
-  defp prepare_invocations(invocations, base_tx_info, %PParams{cost_models: cms}, pv_major) do
+  defp prepare_invocations(invocations, base_tx_info, tx, _state, %PParams{cost_models: cms}, pv_major) do
     used_versions = invocations |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
 
     tx_infos_res =
@@ -405,31 +470,49 @@ defmodule Ledger.PlutusEval do
       Enum.reduce_while(
         invocations,
         {:ok, []},
-        fn {plutus_v, script_bytes, purpose_info, r_data, ex_units, _rk}, {:ok, acc} ->
+        fn {plutus_v, script_hash, script_bytes, purpose_info, r_data, ex_units, _rk}, {:ok, acc} ->
           redeemer_plutus = codec_data_to_plutus(r_data)
           sc_purpose = to_sc_purpose(purpose_info)
           ti = Map.fetch!(tx_infos, plutus_v)
 
-          case map_sc_error(
-                 Plutus.attach_purpose(plutus_v, ti, sc_purpose, redeemer_plutus, pv_major)
-               ) do
-            {:ok, context_data} ->
-              case decode_cached_program(plutus_v, script_bytes, pv_major, true) do
-                {:ok, {:program, ver, term}} ->
-                  applied_term =
-                    apply_script_args(plutus_v, term, purpose_info, redeemer_plutus, context_data)
+          attach_arg =
+            with {:ok, arg} <-
+                   build_attach_arg(plutus_v, script_hash, sc_purpose, base_tx_info, tx) do
+              {:ok, arg}
+            end
 
-                  cost_model = Map.fetch!(compiled_cms, plutus_v)
+          case attach_arg do
+            {:error, pred} ->
+              {:halt, {:error, pred}}
 
-                  {:cont,
-                   {:ok, [{plutus_v, {:program, ver, applied_term}, cost_model, ex_units} | acc]}}
+            {:ok, purpose_arg} ->
+              case map_sc_error(
+                     Plutus.attach_purpose(plutus_v, ti, purpose_arg, redeemer_plutus, pv_major)
+                   ) do
+                {:ok, context_data} ->
+                  case decode_cached_program(plutus_v, script_bytes, pv_major, true) do
+                    {:ok, {:program, ver, term}} ->
+                      applied_term =
+                        apply_script_args(
+                          plutus_v,
+                          term,
+                          purpose_info,
+                          redeemer_plutus,
+                          context_data
+                        )
 
-                {:error, _} ->
-                  {:cont, {:ok, [:failed | acc]}}
+                      cost_model = Map.fetch!(compiled_cms, plutus_v)
+
+                      {:cont,
+                       {:ok, [{plutus_v, {:program, ver, applied_term}, cost_model, ex_units} | acc]}}
+
+                    {:error, _} ->
+                      {:cont, {:ok, [:failed | acc]}}
+                  end
+
+                {:error, predicate} ->
+                  {:halt, {:error, predicate}}
               end
-
-            {:error, predicate} ->
-              {:halt, {:error, predicate}}
           end
         end
       )
@@ -440,6 +523,74 @@ defmodule Ledger.PlutusEval do
     end
   end
 
+  defp build_attach_arg(:v4, script_hash, {:guarding, _ix, guard_sh} = sc_purpose, base_tx_info, tx) do
+    if Map.get(base_tx_info, :sub_tx_ix) == nil do
+      guard_datum =
+        case List.keyfind(Map.get(base_tx_info, :required_top_level_guards, []), {:script_hash, guard_sh}, 0) do
+          {_, datum} -> datum
+          nil -> nil
+        end
+
+      sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
+
+      sub_maps =
+        sub_txs
+        |> Enum.with_index()
+        |> Enum.map(fn {sub, ix} ->
+          sub_guard_datum =
+            case Enum.find(Map.get(sub.body, :required_top_level_guards) || [], fn {c, _} ->
+                   c == {1, guard_sh}
+                 end) do
+              {_, nil} -> nil
+              {_, pd} -> codec_data_to_plutus(pd)
+              nil -> nil
+            end
+
+          %{
+            id: sub.tx_id,
+            sub_tx_ix: ix,
+            protocol_version: base_tx_info.protocol_version,
+            valid_range: base_tx_info.valid_range,
+            inputs: [],
+            reference_inputs: [],
+            outputs: Enum.map(sub.body.outputs_norm, &to_sc_output/1),
+            fee: 0,
+            mint: mint_to_map(sub.body.mint),
+            certificates: sub.body.certs |> TxDecoder.unwrap_set() |> Enum.map(&to_sc_cert/1),
+            withdrawals: [],
+            direct_deposits: [],
+            account_balance_intervals: [],
+            guards: sub.body |> Map.get(:guards) |> TxDecoder.unwrap_set() |> Enum.map(&to_sc_cred/1),
+            required_top_level_guards: [],
+            signatories: sub.body.required_signers |> TxDecoder.unwrap_set(),
+            datums: [],
+            redeemers: [],
+            redeemers_v4: [],
+            votes: [],
+            proposal_procedures: [],
+            current_treasury_amount: sub.body.current_treasury,
+            treasury_donation: sub.body.donation || 0,
+            guard_datum: sub_guard_datum
+          }
+        end)
+
+      case map_sc_error(Plutus.build_top_tx_info_v4(Map.put(base_tx_info, :guard_datum, guard_datum), sub_maps)) do
+        {:ok, top_tx_info} -> {:ok, {:v4_purpose, script_hash, sc_purpose, top_tx_info}}
+        {:error, _} = err -> err
+      end
+    else
+      {:ok, {:v4_purpose, script_hash, sc_purpose, nil}}
+    end
+  end
+
+  defp build_attach_arg(:v4, script_hash, sc_purpose, _base_tx_info, _tx) do
+    {:ok, {:v4_purpose, script_hash, sc_purpose, nil}}
+  end
+
+  defp build_attach_arg(_plutus_v, _script_hash, sc_purpose, _base_tx_info, _tx) do
+    {:ok, sc_purpose}
+  end
+
   defp map_sc_error({:ok, data}), do: {:ok, data}
   defp map_sc_error({:error, :voting_procedures_not_supported}), do: {:error, "VotingProceduresFieldNotSupported"}
   defp map_sc_error({:error, :proposal_procedures_not_supported}), do: {:error, "ProposalProceduresFieldNotSupported"}
@@ -447,13 +598,14 @@ defmodule Ledger.PlutusEval do
   defp map_sc_error({:error, :current_treasury_not_supported}), do: {:error, "CurrentTreasuryFieldNotSupported"}
   defp map_sc_error({:error, :inline_datums_not_supported}), do: {:error, "InlineDatumsNotSupported"}
   defp map_sc_error({:error, :byron_address_in_context}), do: {:error, "ByronTxOutInContext"}
+  defp map_sc_error({:error, :pointer_present_in_output}), do: {:error, "PointerPresentInOutput"}
   defp map_sc_error({:error, :reference_inputs_not_disjoint_from_inputs}), do: {:error, "ReferenceInputsNotDisjointFromInputs"}
   defp map_sc_error({:error, :certificate_not_supported}), do: {:error, "CertificateNotSupported"}
   defp map_sc_error({:error, :voting_purpose_not_supported}), do: {:error, "VotingPurposeNotSupported"}
   defp map_sc_error({:error, :proposing_purpose_not_supported}), do: {:error, "ProposingPurposeNotSupported"}
   defp map_sc_error({:error, other}), do: {:error, inspect(other)}
 
-  defp apply_script_args(:v3, term, _purpose_info, _redeemer, context_data) do
+  defp apply_script_args(pv, term, _purpose_info, _redeemer, context_data) when pv in [:v3, :v4] do
     {:apply, term, {:con, :data, context_data}}
   end
 
@@ -576,6 +728,8 @@ defmodule Ledger.PlutusEval do
   defp to_sc_purpose({:certifying, ix, cert}), do: {:certifying, ix, to_sc_cert(cert)}
   defp to_sc_purpose({:voting, voter}), do: {:voting, to_sc_voter(voter)}
   defp to_sc_purpose({:proposing, ix, prop}), do: {:proposing, ix, to_sc_proposal(prop)}
+  defp to_sc_purpose({:guarding, ix, sh}), do: {:guarding, ix, sh}
+  defp to_sc_purpose({:guarding, sh}), do: {:guarding, 0, sh}
 
   defp to_sc_voter({0, h}), do: {:committee, {:key_hash, h}}
   defp to_sc_voter({1, h}), do: {:committee, {:script_hash, h}}
@@ -734,4 +888,5 @@ defmodule Ledger.PlutusEval do
   defp lang_to_version(:plutus_v1), do: :v1
   defp lang_to_version(:plutus_v2), do: :v2
   defp lang_to_version(:plutus_v3), do: :v3
+  defp lang_to_version(:plutus_v4), do: :v4
 end

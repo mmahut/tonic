@@ -432,6 +432,8 @@ defmodule Ledger.PParams do
       {"plutus_v1", vals}, acc when is_list(vals) -> Map.put(acc, :v1, vals)
       {"plutus_v2", vals}, acc when is_list(vals) -> Map.put(acc, :v2, vals)
       {"plutus_v3", vals}, acc when is_list(vals) -> Map.put(acc, :v3, vals)
+      {"plutus_v4", vals}, acc when is_list(vals) -> Map.put(acc, :v4, vals)
+      {"PlutusV4", vals}, acc when is_list(vals) -> Map.put(acc, :v4, vals)
       _, acc -> acc
     end)
   end

@@ -43,7 +43,12 @@ defmodule Plutus do
     end
   end
 
-  def evaluate_program(program, plutus_version, protocol_version, opts \\ []) do
+  def evaluate_program(
+        {:program, version, _term} = program,
+        plutus_version,
+        protocol_version,
+        opts \\ []
+      ) do
     pv = normalize_plutus_version(plutus_version)
     proto = normalize_protocol_version(protocol_version)
 
@@ -53,6 +58,8 @@ defmodule Plutus do
         list when is_list(list) -> CostModel.new(pv, proto, list)
         nil -> CostModel.default_for(pv, proto)
       end
+
+    costs = %{costs | case_on_data: proto >= 12 and version >= {1, 2, 0}}
 
     budget = Keyword.get(opts, :budget, CostModel.default_budget(proto))
 
@@ -93,6 +100,10 @@ defmodule Plutus do
     ScriptContext.build_tx_info(version, tx)
   end
 
+  def build_top_tx_info_v4(top_tx, sub_txs \\ []) do
+    ScriptContext.build_top_tx_info_v4(top_tx, sub_txs)
+  end
+
   def attach_purpose(version, tx_info, purpose, redeemer \\ {:constr, 0, []}, proto \\ 10) do
     ScriptContext.attach_purpose(version, tx_info, purpose, redeemer, proto)
   end
@@ -100,15 +111,19 @@ defmodule Plutus do
   def normalize_plutus_version(:v1), do: :v1
   def normalize_plutus_version(:v2), do: :v2
   def normalize_plutus_version(:v3), do: :v3
+  def normalize_plutus_version(:v4), do: :v4
   def normalize_plutus_version("V1"), do: :v1
   def normalize_plutus_version("V2"), do: :v2
   def normalize_plutus_version("V3"), do: :v3
+  def normalize_plutus_version("V4"), do: :v4
   def normalize_plutus_version("v1"), do: :v1
   def normalize_plutus_version("v2"), do: :v2
   def normalize_plutus_version("v3"), do: :v3
+  def normalize_plutus_version("v4"), do: :v4
   def normalize_plutus_version(1), do: :v1
   def normalize_plutus_version(2), do: :v2
   def normalize_plutus_version(3), do: :v3
+  def normalize_plutus_version(4), do: :v4
 
   def normalize_protocol_version(n) when is_integer(n), do: n
 

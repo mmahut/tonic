@@ -159,6 +159,7 @@ defmodule Ledger.TxDecoder do
   def script_hash({:plutus_v1, bytes}), do: Crypto.blake2b_224(<<1>> <> bytes)
   def script_hash({:plutus_v2, bytes}), do: Crypto.blake2b_224(<<2>> <> bytes)
   def script_hash({:plutus_v3, bytes}), do: Crypto.blake2b_224(<<3>> <> bytes)
+  def script_hash({:plutus_v4, bytes}), do: Crypto.blake2b_224(<<4>> <> bytes)
 
   @spec parse_address(term()) :: map()
   def parse_address({:byron, raw, _canonical}) do
