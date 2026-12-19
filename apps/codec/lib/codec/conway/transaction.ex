@@ -177,7 +177,12 @@ defmodule Codec.Conway.Transaction do
   def decode_value(%Annotated{term: {:uint, coin}}, _opts), do: {:ok, {:coin, coin}}
 
   def decode_value(%Annotated{} = ann, opts) do
-    with {:ok, [coin_a, ma_a]} <- Helpers.decode_array(ann),
+    modern? = Keyword.get(opts, :era, :conway) in [:conway, :dijkstra, :dijkstra_sub]
+
+    arr_res =
+      if modern?, do: Helpers.decode_definite_array(ann), else: Helpers.decode_array(ann)
+
+    with {:ok, [coin_a, ma_a]} <- arr_res,
          {:ok, coin} <- Helpers.decode_uint(coin_a),
          {:ok, ma} <- decode_multiasset_positive_coin(ma_a, opts) do
       {:ok, {:value, coin, ma}}

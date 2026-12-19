@@ -60,7 +60,7 @@ defmodule Consensus.GenesisTest do
 
   test "LoP drains bucket over time and flags exhausted peers while catching up" do
     clock = SlotClock.preprod()
-    g0 = Genesis.new(clock, lop_max_tokens: 100.0, lop_drain_per_sec: 10.0, lop_token_per_header: 20.0)
+    g0 = Genesis.new(clock, lop_max_tokens: 100, lop_drain_per_sec: 10, lop_token_per_header: 20)
 
     g1 = Genesis.record_peer_header(g0, :fast, %{slot: 10, block_no: 1, hash: <<1::256>>}, 1_000)
     g2 = Genesis.record_peer_header(g1, :slow, %{slot: 10, block_no: 1, hash: <<1::256>>}, 1_000)
@@ -68,7 +68,7 @@ defmodule Consensus.GenesisTest do
     g3 = Genesis.record_peer_header(g2, :fast, %{slot: 20, block_no: 2, hash: <<2::256>>}, 6_000)
     assert {g4, [:slow]} = Genesis.evaluate_lop(g3, 12_000)
     assert {g5, []} = Genesis.evaluate_lop(%{g4 | gsm_state: :caught_up}, 50_000)
-    assert g5.peer_buckets.fast.tokens == 10.0
+    assert g5.peer_buckets.fast.tokens == 10
   end
 
   test "tracks peer header forks, locks LoE at fork slot, handles rollbacks, and evicts sparser long-range fork via GDD" do

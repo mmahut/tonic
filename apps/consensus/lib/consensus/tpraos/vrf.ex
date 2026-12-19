@@ -11,13 +11,17 @@ defmodule Consensus.Tpraos.Vrf do
   @spec mk_seed(<<_::256>>, non_neg_integer(), Consensus.Praos.Nonce.t()) :: <<_::256>>
   def mk_seed(<<uc::binary-size(32)>>, slot, :neutral) when is_integer(slot) and slot >= 0 do
     Crypto.blake2b_256(<<slot::64-big>>)
-    |> :crypto.exor(uc)
+    |> xor32(uc)
   end
 
   def mk_seed(<<uc::binary-size(32)>>, slot, {:nonce, <<eta0::binary-size(32)>>})
       when is_integer(slot) and slot >= 0 do
     Crypto.blake2b_256(<<slot::64-big, eta0::binary-size(32)>>)
-    |> :crypto.exor(uc)
+    |> xor32(uc)
+  end
+
+  defp xor32(<<a::256-big>>, <<b::256-big>>) do
+    <<Bitwise.bxor(a, b)::256-big>>
   end
 
   @spec verify_nonce_vrf(

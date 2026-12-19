@@ -126,7 +126,7 @@ defmodule Ledger.State do
          }}
       end)
 
-    asc = parse_active_slot_coeff(Map.get(shelley_genesis, "activeSlotsCoeff", 0.05))
+    asc = parse_active_slot_coeff(Map.get(shelley_genesis, "activeSlotsCoeff", {1, 20}))
     slots_per_epoch = Map.get(shelley_genesis, "epochLength", 432_000)
     update_quorum = Map.get(shelley_genesis, "updateQuorum", 5)
     alonzo_genesis = Keyword.get(opts, :alonzo_genesis)

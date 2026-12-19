@@ -3,9 +3,9 @@ defmodule Consensus.Genesis do
 
   @default_caught_up_margin_slots 1_000
   @default_fall_behind_margin_slots 3_000
-  @default_lop_max_tokens 1_000.0
-  @default_lop_drain_per_sec 10.0
-  @default_lop_token_per_header 25.0
+  @default_lop_max_tokens 1_000
+  @default_lop_drain_per_sec 10
+  @default_lop_token_per_header 25
   @max_peer_chain_headers 16_384
 
   defstruct gsm_state: :catching_up,
@@ -40,10 +40,9 @@ defmodule Consensus.Genesis do
       caught_up_margin_slots: caught_up_margin,
       fall_behind_margin_slots: fall_behind_margin,
       sgen_window_slots: Keyword.get(opts, :sgen_window_slots, sgen),
-      lop_max_tokens: Keyword.get(opts, :lop_max_tokens, @default_lop_max_tokens) * 1.0,
-      lop_drain_per_sec: Keyword.get(opts, :lop_drain_per_sec, @default_lop_drain_per_sec) * 1.0,
-      lop_token_per_header:
-        Keyword.get(opts, :lop_token_per_header, @default_lop_token_per_header) * 1.0
+      lop_max_tokens: Keyword.get(opts, :lop_max_tokens, @default_lop_max_tokens),
+      lop_drain_per_sec: Keyword.get(opts, :lop_drain_per_sec, @default_lop_drain_per_sec),
+      lop_token_per_header: Keyword.get(opts, :lop_token_per_header, @default_lop_token_per_header)
     }
   end
 
@@ -69,7 +68,10 @@ defmodule Consensus.Genesis do
 
   @spec touch_peer(t(), term(), integer()) :: t()
   def touch_peer(%__MODULE__{} = g, peer_id, now_ms) do
-    bucket = Map.get(g.peer_buckets, peer_id) || %{tokens: g.lop_max_tokens, last_ms: now_ms}
+    bucket =
+      Map.get(g.peer_buckets, peer_id) ||
+        %{tokens: g.lop_max_tokens, tokens_milli: g.lop_max_tokens * 1_000, last_ms: now_ms}
+
     %{g | peer_buckets: Map.put(g.peer_buckets, peer_id, bucket)}
   end
 
@@ -89,7 +91,7 @@ defmodule Consensus.Genesis do
     }
 
     drained = drain_bucket(Map.get(g.peer_buckets, peer_id), g, now_ms)
-    credited = min(drained.tokens + g.lop_token_per_header, g.lop_max_tokens)
+    credited_milli = min(drained.tokens_milli + g.lop_token_per_header * 1_000, g.lop_max_tokens * 1_000)
     max_len = max(@max_peer_chain_headers, g.sgen_window_slots + 2_048)
 
     next_chain =
@@ -97,11 +99,13 @@ defmodule Consensus.Genesis do
       |> Map.get(peer_id, empty_chain())
       |> append_bounded_header(tip_entry, max_len)
 
+    bucket = %{tokens: div(credited_milli, 1_000), tokens_milli: credited_milli, last_ms: now_ms}
+
     %{
       g
       | peer_tips: Map.put(g.peer_tips, peer_id, tip_entry),
         peer_chains: Map.put(g.peer_chains, peer_id, next_chain),
-        peer_buckets: Map.put(g.peer_buckets, peer_id, %{tokens: credited, last_ms: now_ms})
+        peer_buckets: Map.put(g.peer_buckets, peer_id, bucket)
     }
   end
 
@@ -249,8 +253,8 @@ defmodule Consensus.Genesis do
       Enum.reduce(g.peer_buckets, {%{}, []}, fn {peer_id, bucket}, {b_acc, s_acc} ->
         drained = drain_bucket(bucket, g, now_ms)
 
-        if drained.tokens <= 0.0 do
-          {Map.put(b_acc, peer_id, %{drained | tokens: 0.0}), [peer_id | s_acc]}
+        if drained.tokens_milli <= 0 do
+          {Map.put(b_acc, peer_id, %{drained | tokens: 0, tokens_milli: 0}), [peer_id | s_acc]}
         else
           {Map.put(b_acc, peer_id, drained), s_acc}
         end
@@ -260,13 +264,17 @@ defmodule Consensus.Genesis do
   end
 
   defp drain_bucket(nil, g, now_ms) do
-    %{tokens: g.lop_max_tokens, last_ms: now_ms}
+    %{tokens: g.lop_max_tokens, tokens_milli: g.lop_max_tokens * 1_000, last_ms: now_ms}
+  end
+
+  defp drain_bucket(%{tokens_milli: tokens_milli, last_ms: last_ms}, g, now_ms) do
+    elapsed_ms = max(now_ms - last_ms, 0)
+    remaining_milli = max(tokens_milli - elapsed_ms * g.lop_drain_per_sec, 0)
+    %{tokens: div(remaining_milli, 1_000), tokens_milli: remaining_milli, last_ms: now_ms}
   end
 
   defp drain_bucket(%{tokens: tokens, last_ms: last_ms}, g, now_ms) do
-    elapsed_sec = max(now_ms - last_ms, 0) / 1000.0
-    remaining = max(tokens - elapsed_sec * g.lop_drain_per_sec, 0.0)
-    %{tokens: remaining, last_ms: now_ms}
+    drain_bucket(%{tokens_milli: tokens * 1_000, last_ms: last_ms}, g, now_ms)
   end
 
   defp empty_chain, do: %{entries_rev: [], hashes: MapSet.new(), count: 0}
