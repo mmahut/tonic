@@ -150,4 +150,78 @@ defmodule Codec.DijkstraBlockTest do
     assert {:error, :invalid_dijkstra_tx} = DijkstraBlock.decode_tx(mixed_tx_ann)
     assert is_function(&Helpers.decode_fixed_bytes(&1, 28), 1)
   end
+
+  test "decodes Dijkstra TopTx sub_transactions (key 23) and keys 24..27 while rejecting Conway/fee-in-subtx" do
+    kh = :binary.copy(<<0xAA>>, 28)
+    sh = :binary.copy(<<0xBB>>, 28)
+    txin1 = :binary.copy(<<0x11>>, 32)
+    txin2 = :binary.copy(<<0x22>>, 32)
+    addr = <<0x60>> <> kh
+    reward = <<0xE0>> <> kh
+    out_term = {:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 2_000_000}}]}
+
+    sub_body =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, txin2}, {:uint, 0}]}]}}},
+         {{:uint, 1}, {:array, [out_term]}},
+         {{:uint, 24},
+          {:map,
+           [
+             {{:array, [{:uint, 0}, {:bytes, kh}]}, {:simple, 22}},
+             {{:array, [{:uint, 1}, {:bytes, sh}]}, {:uint, 42}}
+           ]}},
+         {{:uint, 25}, {:map, [{{:bytes, reward}, {:uint, 500_000}}]}},
+         {{:uint, 26}, {:map, [{{:bytes, reward}, {:array, [{:uint, 100}, {:simple, 22}]}}]}}
+       ]}
+
+    sub_tx = {:array, [sub_body, {:map, []}, {:simple, 22}]}
+
+    top_body =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, txin1}, {:uint, 0}]}]}}},
+         {{:uint, 1}, {:array, [out_term]}},
+         {{:uint, 2}, {:uint, 200_000}},
+         {{:uint, 14},
+          {:tag, 258,
+           {:array, [{:array, [{:uint, 0}, {:bytes, kh}]}, {:array, [{:uint, 1}, {:bytes, sh}]}]}}},
+         {{:uint, 23}, {:tag, 258, {:array, [sub_tx]}}},
+         {{:uint, 27}, {:map, [{{:bytes, reward}, {:uint, 0}}]}}
+       ]}
+
+    {:ok, top_ann} =
+      Cbor.decode(Cbor.encode({:array, [top_body, {:map, []}, {:simple, 22}, {:simple, 21}]}))
+
+    assert {:ok, dtx} = DijkstraBlock.decode_tx(top_ann)
+    assert {true, [sub]} = dtx.body.sub_transactions
+    assert sub.body.fee == 0
+
+    assert sub.body.required_top_level_guards == [
+             {{0, kh}, nil},
+             {{1, sh}, %{raw: <<24, 42>>, value: {:int, 42}}}
+           ]
+
+    assert sub.body.direct_deposits == [{reward, 500_000}]
+    assert sub.body.account_balance_intervals == [{reward, {:lower_bound, 100}}]
+    assert dtx.body.starting_account_balance_intervals == [{reward, {:exact, 0}}]
+
+    {:ok, top_body_ann} = Cbor.decode(Cbor.encode(top_body))
+
+    assert {:error, {:unknown_map_key, 23}} =
+             Transaction.decode_transaction_body(top_body_ann, :conway)
+
+    sub_body_with_fee =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, txin2}, {:uint, 0}]}]}}},
+         {{:uint, 1}, {:array, [out_term]}},
+         {{:uint, 2}, {:uint, 100}}
+       ]}
+
+    {:ok, sub_fee_ann} = Cbor.decode(Cbor.encode(sub_body_with_fee))
+
+    assert {:error, {:unknown_map_key, 2}} =
+             Transaction.decode_transaction_body(sub_fee_ann, :dijkstra_sub)
+  end
 end

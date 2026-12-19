@@ -672,4 +672,114 @@ defmodule Ledger.TxRulesTest do
     assert {:error, "ScriptWitnessNotValidatingUTXOW"} =
              Ledger.apply_tx(tx_missing_guard_cred, state, %{slot: 0, epoch: 10, network_id: 0})
   end
+
+  test "Dijkstra subtransactions execute before top tx, share batch value conservation, and check requiredTopLevelGuards" do
+    seed1 = :binary.copy(<<0x11>>, 32)
+    {:ok, pub1} = Crypto.ed25519_derive_public(seed1)
+    pkh1 = Crypto.blake2b_224(pub1)
+
+    seed2 = :binary.copy(<<0x22>>, 32)
+    {:ok, pub2} = Crypto.ed25519_derive_public(seed2)
+    pkh2 = Crypto.blake2b_224(pub2)
+
+    guard_script_raw = Cbor.encode({:array, [{:uint, 0}, {:bytes, pkh2}]})
+    guard_native = %{script: {:pubkey, pkh2}, raw: guard_script_raw}
+    guard_sh = Crypto.blake2b_224(<<0>> <> guard_script_raw)
+
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    in2 = {:binary.copy(<<2>>, 32), 0}
+    policy = :binary.copy(<<0xCA>>, 28)
+    token_val = %{coin: 3_000_000, multiasset: %{policy => %{"babel" => 10}}}
+
+    sub_body_raw = :binary.copy(<<0xA1>>, 40)
+    sub_id = Crypto.blake2b_256(sub_body_raw)
+    {:ok, sub_sig} = Crypto.ed25519_sign(seed2, sub_id)
+
+    sub_tx = %{
+      tx_id: sub_id,
+      raw: <<>>,
+      body: %{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh2), 3_000_000)],
+        fee: 0,
+        ttl: nil,
+        certs: nil,
+        withdrawals: nil,
+        aux_data_hash: nil,
+        validity_start: nil,
+        mint: nil,
+        script_data_hash: nil,
+        collateral: nil,
+        guards: nil,
+        required_signers: nil,
+        required_top_level_guards: [{{0, pkh1}, nil}, {{1, guard_sh}, nil}],
+        direct_deposits: nil,
+        network_id: nil,
+        collateral_return_norm: nil,
+        total_collateral: nil,
+        reference_inputs: nil,
+        voting_procedures: nil,
+        proposal_procedures: nil,
+        current_treasury: nil,
+        donation: nil,
+        sub_transactions_norm: [],
+        raw: sub_body_raw
+      },
+      witness_set: %{
+        raw: <<0xA0>>,
+        vkeys: [{pub2, sub_sig}],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1: [],
+        plutus_data: [],
+        datums_raw: nil,
+        redeemers: nil,
+        redeemers_raw: nil,
+        plutus_v2: [],
+        plutus_v3: []
+      },
+      is_valid: true,
+      auxiliary_data: nil,
+      aux_raw: nil
+    }
+
+    top_tx =
+      mk_signed_tx(
+        %{
+          inputs: [in1],
+          outputs_norm: [
+            mk_out(key_addr(0, pkh1), 4_800_000, %{value: %{coin: 4_800_000, multiasset: token_val.multiasset}})
+          ],
+          fee: 200_000,
+          guards: {true, [{0, pkh1}, {1, guard_sh}]},
+          required_signers: {true, [pkh1]},
+          sub_transactions_norm: [sub_tx]
+        },
+        %{native_scripts: [guard_native]}
+      )
+
+    top_tx =
+      put_in(top_tx.witness_set.vkeys, top_tx.witness_set.vkeys ++ [{pub2, Crypto.ed25519_sign(seed2, top_tx.tx_id) |> elem(1)}])
+
+    state = %State{
+      utxo: %{
+        in1 => mk_out(key_addr(0, pkh1), 5_000_000),
+        in2 => mk_out(key_addr(0, pkh2), 3_000_000, %{value: token_val})
+      },
+      pparams: base_pparams(%{protocol_version: {12, 0}})
+    }
+
+    assert {:ok, next_state} = Ledger.apply_tx(top_tx, state, %{slot: 0, epoch: 10, network_id: 0})
+    refute Map.has_key?(next_state.utxo, in1)
+    refute Map.has_key?(next_state.utxo, in2)
+    assert Map.has_key?(next_state.utxo, {sub_id, 0})
+    assert Map.has_key?(next_state.utxo, {top_tx.tx_id, 0})
+    assert next_state.fees == 200_000
+
+    bad_sub = put_in(sub_tx.body.required_top_level_guards, [{{0, :binary.copy(<<0x99>>, 28)}, nil}])
+    bad_top = put_in(top_tx.body.sub_transactions_norm, [bad_sub])
+
+    assert {:error, "MissingRequiredGuards"} =
+             Ledger.apply_tx(bad_top, state, %{slot: 0, epoch: 10, network_id: 0})
+  end
 end

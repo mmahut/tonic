@@ -71,10 +71,32 @@ defmodule Ledger.TxDecoder do
         {out, out_ann} -> normalize_output(out, out_ann)
       end
 
+    sub_txs_norm =
+      body
+      |> Map.get(:sub_transactions)
+      |> unwrap_set()
+      |> Enum.map(fn sub ->
+        build_tx_from_parts(
+          sub.body,
+          sub.body_ann,
+          sub.witness_set,
+          sub.wits_ann,
+          true,
+          sub.auxiliary_data,
+          sub.aux_raw,
+          sub.raw
+        )
+      end)
+
     %{
       tx_id: tx_id,
       raw: raw,
-      body: Map.merge(body, %{outputs_norm: outputs, collateral_return_norm: coll_return}),
+      body:
+        Map.merge(body, %{
+          outputs_norm: outputs,
+          collateral_return_norm: coll_return,
+          sub_transactions_norm: sub_txs_norm
+        }),
       witness_set:
         Map.merge(wits, %{
           datums_raw: datums_raw,
@@ -84,6 +106,23 @@ defmodule Ledger.TxDecoder do
       auxiliary_data: aux_data,
       aux_raw: aux_raw
     }
+  end
+
+  @spec all_referenced_tx_ins(map()) :: [{<<_::256>>, non_neg_integer()}]
+  def all_referenced_tx_ins(tx) do
+    top_ins =
+      unwrap_set(tx.body.inputs) ++
+        unwrap_set(tx.body.reference_inputs) ++
+        unwrap_set(tx.body.collateral)
+
+    sub_ins =
+      tx.body
+      |> Map.get(:sub_transactions_norm, [])
+      |> Enum.flat_map(fn sub ->
+        unwrap_set(sub.body.inputs) ++ unwrap_set(sub.body.reference_inputs)
+      end)
+
+    top_ins ++ sub_ins
   end
 
   @spec decode_utxo_input(binary()) :: {:ok, {<<_::256>>, non_neg_integer()}} | {:error, term()}

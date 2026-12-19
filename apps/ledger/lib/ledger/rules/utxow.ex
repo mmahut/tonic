@@ -8,45 +8,23 @@ defmodule Ledger.Rules.Utxow do
     pv_major = PParams.major_version(state.pparams)
     inputs_list = TxDecoder.unwrap_set(tx.body.inputs)
     ref_inputs_list = TxDecoder.unwrap_set(tx.body.reference_inputs)
+    lookup_utxo = Map.get(utxo_opts, :original_utxo, state.utxo)
 
     with :ok <- Utxo.validate(tx, state, ctx.slot, utxo_opts),
-         :ok <- check_aux_data_hash(tx),
-         :ok <- check_aux_data_scripts(tx, pv_major),
-         :ok <- check_witness_signatures(tx),
-         {:ok, witness_scripts} <- collect_witness_scripts(tx, pv_major),
-         :ok <- check_output_reference_scripts(tx, pv_major),
-         {:ok, ref_scripts} <- collect_input_reference_scripts(inputs_list, ref_inputs_list, state),
-         scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
-         {script_purposes, needed_vkeys, needed_byron} <-
-           collect_needed_witnesses(
+         {:ok, all_passed} <-
+           validate_witnesses_and_scripts(
              tx,
              state,
+             lookup_utxo,
+             ctx,
+             pv_major,
              inputs_list,
-             Map.get(utxo_opts, :initial_state, state)
+             ref_inputs_list,
+             utxo_opts,
+             true
            ),
-         :ok <- check_missing_vkeys(tx, needed_vkeys, needed_byron),
-         :ok <- check_script_sets(script_purposes, witness_scripts, ref_scripts, scripts_by_hash),
-         :ok <- check_native_scripts(tx, script_purposes, scripts_by_hash),
-         {:ok, datums_by_hash, script_purposes} <-
-           check_datums(tx, state, script_purposes, scripts_by_hash, inputs_list, ref_inputs_list),
-         {:ok, redeemers_map, used_plutus_langs} <-
-           check_redeemers(tx, script_purposes, scripts_by_hash),
-         :ok <- check_script_integrity_hash(tx, state.pparams, used_plutus_langs),
-         {:ok, all_passed} <-
-           if(Map.get(ctx, :skip_phase2, false) == true and tx.is_valid == true,
-             do: {:ok, true},
-             else:
-               PlutusEval.evaluate_scripts(
-                 tx,
-                 state,
-                 ctx,
-                 script_purposes,
-                 scripts_by_hash,
-                 datums_by_hash,
-                 redeemers_map
-               )
-           ) do
-      has_plutus = used_plutus_langs != []
+         :ok <- check_required_top_level_guards(tx) do
+      has_plutus = used_plutus?(tx, lookup_utxo, state, utxo_opts)
 
       case {tx.is_valid, has_plutus, all_passed} do
         {true, _, true} ->
@@ -60,6 +38,149 @@ defmodule Ledger.Rules.Utxow do
 
         {false, _, _} ->
           {:error, "ValidationTagMismatch"}
+      end
+    end
+  end
+
+  @spec validate_and_apply_sub(map(), State.t(), map(), map()) ::
+          {:ok, State.t()} | {:error, String.t()}
+  def validate_and_apply_sub(sub_tx, %State{} = state, ctx, utxo_opts) do
+    pv_major = PParams.major_version(state.pparams)
+    inputs_list = TxDecoder.unwrap_set(sub_tx.body.inputs)
+    ref_inputs_list = TxDecoder.unwrap_set(sub_tx.body.reference_inputs)
+    lookup_utxo = Map.get(utxo_opts, :original_utxo, state.utxo)
+    top_is_valid = Map.get(utxo_opts, :top_is_valid, true)
+
+    with :ok <- Utxo.validate_sub(sub_tx, state, ctx.slot, lookup_utxo),
+         {:ok, all_passed} <-
+           validate_witnesses_and_scripts(
+             sub_tx,
+             state,
+             lookup_utxo,
+             ctx,
+             pv_major,
+             inputs_list,
+             ref_inputs_list,
+             utxo_opts,
+             top_is_valid
+           ) do
+      cond do
+        not top_is_valid ->
+          {:ok, state}
+
+        all_passed ->
+          {:ok, apply_valid_utxo(sub_tx, state)}
+
+        true ->
+          {:error, "ValidationTagMismatch"}
+      end
+    end
+  end
+
+  defp validate_witnesses_and_scripts(
+         tx,
+         state,
+         lookup_utxo,
+         ctx,
+         pv_major,
+         inputs_list,
+         ref_inputs_list,
+         utxo_opts,
+         top_is_valid
+       ) do
+    lookup_state = %{state | utxo: lookup_utxo}
+
+    with :ok <- check_aux_data_hash(tx),
+         :ok <- check_aux_data_scripts(tx, pv_major),
+         :ok <- check_witness_signatures(tx),
+         {:ok, witness_scripts} <- collect_witness_scripts(tx, pv_major),
+         :ok <- check_output_reference_scripts(tx, pv_major),
+         {:ok, ref_scripts} <- collect_input_reference_scripts(inputs_list, ref_inputs_list, lookup_utxo),
+         scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
+         {script_purposes, needed_vkeys, needed_byron} <-
+           collect_needed_witnesses(
+             tx,
+             lookup_utxo,
+             inputs_list,
+             Map.get(utxo_opts, :initial_state, state)
+           ),
+         :ok <- check_missing_vkeys(tx, needed_vkeys, needed_byron),
+         :ok <- check_script_sets(script_purposes, witness_scripts, ref_scripts, scripts_by_hash),
+         :ok <- check_native_scripts(tx, script_purposes, scripts_by_hash),
+         {:ok, datums_by_hash, script_purposes} <-
+           check_datums(tx, lookup_utxo, script_purposes, scripts_by_hash, inputs_list, ref_inputs_list),
+         {:ok, redeemers_map, used_plutus_langs} <-
+           check_redeemers(tx, script_purposes, scripts_by_hash),
+         :ok <- check_script_integrity_hash(tx, state.pparams, used_plutus_langs) do
+      if Map.get(ctx, :skip_phase2, false) == true and tx.is_valid == true and top_is_valid do
+        {:ok, true}
+      else
+        PlutusEval.evaluate_scripts(
+          tx,
+          lookup_state,
+          ctx,
+          script_purposes,
+          scripts_by_hash,
+          datums_by_hash,
+          redeemers_map
+        )
+      end
+    end
+  end
+
+  defp used_plutus?(tx, lookup_utxo, state, utxo_opts) do
+    has_self =
+      not Enum.empty?(TxDecoder.normalize_redeemers(tx.witness_set.redeemers)) or
+        has_plutus_witness_or_script_spend?(tx, lookup_utxo, state, utxo_opts)
+
+    sub_txs = Map.get(utxo_opts, :sub_txs, Map.get(tx.body, :sub_transactions_norm, []))
+
+    has_self or
+      Enum.any?(sub_txs, fn sub ->
+        not Enum.empty?(TxDecoder.normalize_redeemers(sub.witness_set.redeemers)) or
+          has_plutus_witness_or_script_spend?(sub, lookup_utxo, state, utxo_opts)
+      end)
+  end
+
+  defp has_plutus_witness_or_script_spend?(tx, lookup_utxo, state, utxo_opts) do
+    pv_major = PParams.major_version(state.pparams)
+    inputs_list = TxDecoder.unwrap_set(tx.body.inputs)
+    ref_inputs_list = TxDecoder.unwrap_set(tx.body.reference_inputs)
+
+    with {:ok, witness_scripts} <- collect_witness_scripts(tx, pv_major),
+         {:ok, ref_scripts} <- collect_input_reference_scripts(inputs_list, ref_inputs_list, lookup_utxo),
+         scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
+         {script_purposes, _vk, _by} <-
+           collect_needed_witnesses(
+             tx,
+             lookup_utxo,
+             inputs_list,
+             Map.get(utxo_opts, :initial_state, state)
+           ),
+         {:ok, _rm, used_langs} <- check_redeemers(tx, script_purposes, scripts_by_hash) do
+      used_langs != []
+    else
+      _ -> false
+    end
+  end
+
+  defp check_required_top_level_guards(tx) do
+    sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
+
+    needed =
+      [tx | sub_txs]
+      |> Enum.flat_map(fn t -> Map.get(t.body, :required_top_level_guards) || [] end)
+      |> MapSet.new(fn {cred, _datum} -> cred end)
+
+    if MapSet.size(needed) == 0 do
+      :ok
+    else
+      top_guards = tx.body |> Map.get(:guards) |> TxDecoder.unwrap_set() |> MapSet.new()
+
+      if MapSet.subset?(needed, top_guards) do
+        :ok
+      else
+        {:error, "MissingRequiredGuards"}
       end
     end
   end
@@ -169,12 +290,12 @@ defmodule Ledger.Rules.Utxow do
     if malformed?, do: {:error, "MalformedReferenceScripts"}, else: :ok
   end
 
-  defp collect_input_reference_scripts(inputs_list, ref_inputs_list, state) do
+  defp collect_input_reference_scripts(inputs_list, ref_inputs_list, lookup_utxo) do
     all_refs = Enum.uniq(inputs_list ++ ref_inputs_list)
 
     scripts =
       Enum.reduce(all_refs, %{}, fn ref, acc ->
-        case Map.get(state.utxo, ref) do
+        case Map.get(lookup_utxo, ref) do
           %{script_ref: sref} when not is_nil(sref) ->
             sc = unwrap_script_ref(sref)
             Map.put(acc, TxDecoder.script_hash(sc), sc)
@@ -191,14 +312,14 @@ defmodule Ledger.Rules.Utxow do
   defp unwrap_script_ref({script, _bytes}), do: script
   defp unwrap_script_ref(script), do: script
 
-  defp collect_needed_witnesses(tx, state, inputs_list, initial_state) do
+  defp collect_needed_witnesses(tx, lookup_utxo, inputs_list, initial_state) do
     sorted_inputs = Enum.sort(inputs_list)
 
     {spend_purposes, spend_vkeys, spend_byron} =
       sorted_inputs
       |> Enum.with_index()
       |> Enum.reduce({[], MapSet.new(), MapSet.new()}, fn {ref, ix}, {sp, vk, by} ->
-        out = Map.fetch!(state.utxo, ref)
+        out = Map.fetch!(lookup_utxo, ref)
 
         case out.address_info.payment_cred do
           {0, kh} -> {sp, MapSet.put(vk, kh), by}
@@ -284,7 +405,7 @@ defmodule Ledger.Rules.Utxow do
       tx.body.collateral
       |> TxDecoder.unwrap_set()
       |> Enum.reduce({MapSet.new(), MapSet.new()}, fn ref, {vk, by} ->
-        case Map.get(state.utxo, ref) do
+        case Map.get(lookup_utxo, ref) do
           %{address_info: %{payment_cred: {0, kh}}} -> {MapSet.put(vk, kh), by}
           %{address_info: %{payment_cred: {:byron, root}}} -> {vk, MapSet.put(by, root)}
           _ -> {vk, by}
@@ -388,7 +509,7 @@ defmodule Ledger.Rules.Utxow do
     if all_valid, do: :ok, else: {:error, "ScriptWitnessNotValidatingUTXOW"}
   end
 
-  defp check_datums(tx, state, script_purposes, scripts_by_hash, inputs_list, ref_inputs_list) do
+  defp check_datums(tx, lookup_utxo, script_purposes, scripts_by_hash, inputs_list, ref_inputs_list) do
     witness_datums =
       tx.witness_set.plutus_data
       |> TxDecoder.unwrap_set()
@@ -399,7 +520,7 @@ defmodule Ledger.Rules.Utxow do
         {rk, sh, {:spending, ref, _}}, {:ok, acc, req} ->
           case Map.get(scripts_by_hash, sh) do
             {lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3] ->
-              out = Map.fetch!(state.utxo, ref)
+              out = Map.fetch!(lookup_utxo, ref)
 
               case out.datum do
                 {:hash, h} ->
@@ -440,7 +561,13 @@ defmodule Ledger.Rules.Utxow do
 
       :ok ->
         allowed_hashes =
-          collect_allowed_datum_hashes(tx, state, inputs_list, ref_inputs_list, required_hashes)
+          collect_allowed_datum_hashes(
+            tx,
+            lookup_utxo,
+            inputs_list,
+            ref_inputs_list,
+            required_hashes
+          )
 
         unmatched =
           witness_datums
@@ -455,7 +582,13 @@ defmodule Ledger.Rules.Utxow do
     end
   end
 
-  defp collect_allowed_datum_hashes(tx, state, _inputs_list, ref_inputs_list, required_hashes) do
+  defp collect_allowed_datum_hashes(
+         tx,
+         lookup_utxo,
+         _inputs_list,
+         ref_inputs_list,
+         required_hashes
+       ) do
     outputs =
       case tx.body.collateral_return_norm do
         nil -> tx.body.outputs_norm
@@ -471,7 +604,7 @@ defmodule Ledger.Rules.Utxow do
       end)
 
     Enum.reduce(ref_inputs_list, out_hashes, fn ref, acc ->
-      case Map.get(state.utxo, ref) do
+      case Map.get(lookup_utxo, ref) do
         %{datum: {:hash, h}} -> MapSet.put(acc, h)
         _ -> acc
       end

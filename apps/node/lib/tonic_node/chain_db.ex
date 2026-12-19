@@ -3537,11 +3537,7 @@ defmodule TonicNode.ChainDB do
 
   defp fetch_needed_utxos(store, txs) do
     txs
-    |> Enum.flat_map(fn tx ->
-      TxDecoder.unwrap_set(tx.body.inputs) ++
-        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
-        TxDecoder.unwrap_set(tx.body.collateral)
-    end)
+    |> Enum.flat_map(&TxDecoder.all_referenced_tx_ins/1)
     |> Enum.uniq()
     |> Enum.reduce(%{}, fn tx_in, acc ->
       case StoreAccess.get_utxo_decoded(store, tx_in) do
@@ -3925,11 +3921,7 @@ defmodule TonicNode.ChainDB do
     restored = ov.restored
 
     txs
-    |> Enum.flat_map(fn tx ->
-      TxDecoder.unwrap_set(tx.body.inputs) ++
-        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
-        TxDecoder.unwrap_set(tx.body.collateral)
-    end)
+    |> Enum.flat_map(&TxDecoder.all_referenced_tx_ins/1)
     |> Enum.uniq()
     |> Enum.reduce(%{}, fn tx_in, acc ->
       raw_k = StoreAccess.encode_tx_in_key(tx_in)

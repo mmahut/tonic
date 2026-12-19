@@ -26,6 +26,54 @@ defmodule Codec.Conway.Transaction do
                   21,
                   22
                 ])
+  @dijkstra_top_body_keys MapSet.new([
+                            0,
+                            1,
+                            2,
+                            3,
+                            4,
+                            5,
+                            7,
+                            8,
+                            9,
+                            11,
+                            13,
+                            14,
+                            15,
+                            16,
+                            17,
+                            18,
+                            19,
+                            20,
+                            21,
+                            22,
+                            23,
+                            24,
+                            25,
+                            26,
+                            27
+                          ])
+  @dijkstra_sub_body_keys MapSet.new([
+                            0,
+                            1,
+                            3,
+                            4,
+                            5,
+                            7,
+                            8,
+                            9,
+                            11,
+                            14,
+                            15,
+                            18,
+                            19,
+                            20,
+                            21,
+                            22,
+                            24,
+                            25,
+                            26
+                          ])
 
   def decode_multiasset_positive_coin(%Annotated{} = ann) do
     with {:ok, ma} <-
@@ -333,14 +381,23 @@ defmodule Codec.Conway.Transaction do
   def encode_transaction_witness_set(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 
   def decode_transaction_body(%Annotated{raw: raw} = ann, era \\ :conway) do
-    with {:ok, fields} <- Helpers.decode_uint_map(ann, @tx_body_keys),
+    allowed_keys =
+      case era do
+        :conway -> @tx_body_keys
+        :dijkstra -> @dijkstra_top_body_keys
+        :dijkstra_sub -> @dijkstra_sub_body_keys
+      end
+
+    output_era = if era in [:dijkstra, :dijkstra_sub], do: :dijkstra, else: :conway
+
+    with {:ok, fields} <- Helpers.decode_uint_map(ann, allowed_keys),
          {:ok, inputs_a} <- fetch_req(fields, 0),
          {:ok, outputs_a} <- fetch_req(fields, 1),
-         {:ok, fee_a} <- fetch_req(fields, 2),
          {:ok, inputs} <-
            Helpers.decode_set(inputs_a, &decode_transaction_input/1, nonempty: false),
-         {:ok, outputs} <- Helpers.decode_list(outputs_a, &decode_transaction_output(&1, era)),
-         {:ok, fee} <- Helpers.decode_uint(fee_a),
+         {:ok, outputs} <-
+           Helpers.decode_list(outputs_a, &decode_transaction_output(&1, output_era)),
+         {:ok, fee} <- decode_body_fee(fields, era),
          {:ok, ttl} <- decode_opt(fields, 3, &Helpers.decode_uint/1),
          {:ok, certs} <- decode_opt(fields, 4, &Certificates.decode_certificates/1),
          {:ok, wdrls} <- decode_opt(fields, 5, &Certificates.decode_withdrawals/1),
@@ -352,9 +409,9 @@ defmodule Codec.Conway.Transaction do
            decode_opt(fields, 13, fn a ->
              Helpers.decode_set(a, &decode_transaction_input/1, nonempty: true)
            end),
-         {:ok, {guards, req_signers}} <- decode_opt_guards_or_signers(fields, era),
+         {:ok, {guards, req_signers}} <- decode_opt_guards_or_signers(fields, output_era),
          {:ok, network_id} <- decode_opt(fields, 15, &Helpers.decode_uint_range(&1, 0, 1)),
-         {:ok, coll_return} <- decode_opt(fields, 16, &decode_transaction_output(&1, era)),
+         {:ok, coll_return} <- decode_opt(fields, 16, &decode_transaction_output(&1, output_era)),
          {:ok, total_coll} <- decode_opt(fields, 17, &Helpers.decode_uint/1),
          {:ok, ref_inputs} <-
            decode_opt(fields, 18, fn a ->
@@ -364,7 +421,14 @@ defmodule Codec.Conway.Transaction do
          {:ok, proposals} <- decode_opt(fields, 20, &Governance.decode_proposal_procedures/1),
          {:ok, treasury} <- decode_opt(fields, 21, &Helpers.decode_uint/1),
          {:ok, donation} <-
-           decode_opt(fields, 22, &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64())) do
+           decode_opt(fields, 22, &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64())),
+         {:ok, sub_txs} <- decode_opt(fields, 23, &decode_dijkstra_sub_transactions/1),
+         {:ok, req_top_guards} <- decode_opt(fields, 24, &decode_required_top_level_guards/1),
+         {:ok, direct_deposits} <- decode_opt(fields, 25, &Certificates.decode_withdrawals/1),
+         {:ok, acct_balance_intervals} <-
+           decode_opt(fields, 26, &decode_account_balance_intervals/1),
+         {:ok, start_acct_balance_intervals} <-
+           decode_opt(fields, 27, &decode_account_balance_intervals/1) do
       {:ok,
        %{
          inputs: inputs,
@@ -388,8 +452,90 @@ defmodule Codec.Conway.Transaction do
          proposal_procedures: proposals,
          current_treasury: treasury,
          donation: donation,
+         sub_transactions: sub_txs,
+         required_top_level_guards: req_top_guards,
+         direct_deposits: direct_deposits,
+         account_balance_intervals: acct_balance_intervals,
+         starting_account_balance_intervals: start_acct_balance_intervals,
          raw: raw
        }}
+    end
+  end
+
+  defp decode_body_fee(_fields, :dijkstra_sub), do: {:ok, 0}
+
+  defp decode_body_fee(fields, _era) do
+    with {:ok, fee_a} <- fetch_req(fields, 2) do
+      Helpers.decode_uint(fee_a)
+    end
+  end
+
+  defp decode_dijkstra_sub_transactions(%Annotated{} = ann) do
+    Helpers.decode_set(ann, &decode_dijkstra_sub_tx/1,
+      nonempty: true,
+      key_fn: & &1.body.raw
+    )
+  end
+
+  defp decode_dijkstra_sub_tx(%Annotated{raw: raw} = ann) do
+    with {:ok, [body_a, wits_a, aux_a]} <- Helpers.decode_array(ann),
+         {:ok, body} <- decode_transaction_body(body_a, :dijkstra_sub),
+         {:ok, wits} <- decode_transaction_witness_set(wits_a, :dijkstra),
+         {:ok, aux} <-
+           Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, :dijkstra)) do
+      aux_raw = if aux == nil, do: nil, else: aux_a.raw
+
+      {:ok,
+       %{
+         body: body,
+         body_ann: body_a,
+         witness_set: wits,
+         wits_ann: wits_a,
+         auxiliary_data: aux,
+         aux_raw: aux_raw,
+         is_valid: true,
+         raw: raw
+       }}
+    else
+      {:error, _} = err -> err
+      _ -> {:error, :invalid_dijkstra_sub_tx}
+    end
+  end
+
+  defp decode_required_top_level_guards(%Annotated{} = ann) do
+    Helpers.decode_map_unique(
+      ann,
+      &Certificates.decode_credential/1,
+      &Helpers.decode_nullable(&1, fn d -> Plutus.decode_plutus_data(d) end),
+      nonempty: true
+    )
+  end
+
+  defp decode_account_balance_intervals(%Annotated{} = ann) do
+    Helpers.decode_map_unique(
+      ann,
+      &Address.decode_reward_account/1,
+      &decode_account_balance_interval/1,
+      nonempty: true
+    )
+  end
+
+  defp decode_account_balance_interval(%Annotated{term: {:uint, coin}}) do
+    {:ok, {:exact, coin}}
+  end
+
+  defp decode_account_balance_interval(%Annotated{} = ann) do
+    with {:ok, [low_a, high_a]} <- Helpers.decode_array(ann),
+         {:ok, low} <- Helpers.decode_nullable(low_a, &Helpers.decode_uint/1),
+         {:ok, high} <- Helpers.decode_nullable(high_a, &Helpers.decode_uint/1) do
+      case {low, high} do
+        {nil, nil} -> {:error, :invalid_account_balance_interval}
+        {l, nil} -> {:ok, {:lower_bound, l}}
+        {nil, h} -> {:ok, {:upper_bound, h}}
+        {l, h} -> {:ok, {:both_bounds, l, h}}
+      end
+    else
+      _ -> {:error, :invalid_account_balance_interval}
     end
   end
 

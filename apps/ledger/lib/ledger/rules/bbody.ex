@@ -182,8 +182,16 @@ defmodule Ledger.Rules.Bbody do
 
   defp apply_txs(txs, state, ctx) do
     Enum.reduce_while(txs, {:ok, state, 0}, fn tx, {:ok, st, ref_acc} ->
-      inputs = TxDecoder.unwrap_set(tx.body.inputs)
-      ref_inputs = TxDecoder.unwrap_set(tx.body.reference_inputs)
+      sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
+
+      inputs =
+        TxDecoder.unwrap_set(tx.body.inputs) ++
+          Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.inputs))
+
+      ref_inputs =
+        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
+          Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.reference_inputs))
+
       ref_sz = Utxo.compute_ref_scripts_size(inputs, ref_inputs, st.utxo)
 
       case LedgerRule.apply_tx(tx, st, ctx) do
