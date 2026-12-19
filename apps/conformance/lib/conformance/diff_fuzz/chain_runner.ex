@@ -32,7 +32,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
 
     start_dt =
       DateTime.utc_now()
-      |> DateTime.add(-350, :second)
+      |> DateTime.add(-650, :second)
       |> DateTime.truncate(:second)
 
     start_iso = DateTime.to_iso8601(start_dt)
@@ -42,7 +42,8 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       epoch_length: 100,
       slot_length: 1.0,
       active_slots_coeff: 0.5,
-      security_param: 10
+      security_param: 10,
+      slots_per_kes_period: 1
     )
 
     Devnet.generate_devnet_genesis!(cli_bin, spec_path, start_iso, genesis_dir,
@@ -50,6 +51,8 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       pools: 2,
       stake_delegators: 2
     )
+
+    Devnet.normalize_alonzo_ex_units!(genesis_dir)
 
     {:ok, peer_a} = MockPeer.start_link(network_magic: Devnet.testnet_magic())
     {:ok, peer_b} = MockPeer.start_link(network_magic: Devnet.testnet_magic())
@@ -189,6 +192,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
           {:both_adopt, ot, tt} ->
             MockPeer.set_chain(env.peer_b, cur_chain ++ [mut_entry])
             _ = {ot, tt}
+            IO.puts("  [2A] #{mut_case.name}: both_adopt (expected=#{mut_case.expect_valid?})")
 
             next_acc =
               record_2a(
@@ -206,6 +210,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
 
           {:both_reject, ot, tt} ->
             MockPeer.set_chain(env.peer_a, cur_chain)
+            IO.puts("  [2A] #{mut_case.name}: both_reject (expected=#{mut_case.expect_valid?})")
 
             next_acc =
               record_2a(
@@ -252,6 +257,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
 
   defp run_suite_3a(env, base_chain, base_state, seed, fork_steps) do
     IO.puts("Running Suite 3A (consensus tip & fork scenarios, fork_steps=#{fork_steps})...")
+    {base_chain, base_state} = refresh_pool_kes_for_3a(env, base_chain, base_state)
     MockPeer.set_chain(env.peer_a, base_chain)
     MockPeer.set_chain(env.peer_b, base_chain)
     base_tip = List.last(base_chain)
@@ -511,12 +517,29 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {final_acc, win_chain, win_state}
   end
 
+  defp refresh_pool_kes_for_3a(env, chain, state) do
+    Enum.reduce([:pool1, :pool2], {chain, state}, fn pkey, {cur_chain, cur_state} ->
+      creds = cur_state.pools[pkey].base_creds
+      abs_kp = Consensus.SlotClock.slot_to_kes_period(cur_state.clock, cur_state.tip.slot)
+
+      if abs_kp >= creds.start_kes_period + 58 do
+        {:ok, blk, next_st} = ChainForge.forge_next(cur_state, pool: pkey)
+        next_chain = cur_chain ++ [blk]
+        MockPeer.set_chain(env.peer_a, next_chain)
+        MockPeer.set_chain(env.peer_b, next_chain)
+        wait_both_at_hash!(env, blk.hash, 15_000)
+        {next_chain, next_st}
+      else
+        {cur_chain, cur_state}
+      end
+    end)
+  end
+
   defp forge_until_slot_lt(state, max_slot, max_blocks) do
     Enum.reduce_while(1..max_blocks, {[], state}, fn _i, {acc, st} ->
-      case ChainForge.forge_next(st, mutate_only: true) do
-        {:ok, cand, _} when cand.slot < max_slot ->
-          {:ok, blk, next_st} = ChainForge.forge_next(st)
-          {:cont, {acc ++ [blk], next_st}}
+      case ChainForge.forge_next(st) do
+        {:ok, cand, next_st} when cand.slot < max_slot ->
+          {:cont, {acc ++ [cand], next_st}}
 
         _ ->
           {:halt, {acc, st}}

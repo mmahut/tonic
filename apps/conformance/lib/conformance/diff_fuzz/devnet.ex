@@ -2518,7 +2518,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     File.write!(path, JSON.encode!(Map.put(cj, "constitution", const)))
   end
 
-  defp normalize_alonzo_ex_units!(genesis_dir) do
+  def normalize_alonzo_ex_units!(genesis_dir) do
     path = Path.join(genesis_dir, "alonzo-genesis.json")
     aj = path |> File.read!() |> JSON.decode!()
     tx_mem = get_in(aj, ["maxTxExUnits", "memory"])
