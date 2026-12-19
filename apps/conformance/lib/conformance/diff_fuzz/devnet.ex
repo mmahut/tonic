@@ -12,7 +12,7 @@ defmodule Conformance.DiffFuzz.Devnet do
 
   def testnet_magic, do: @testnet_magic
 
-  def setup!(work_dir) do
+  def setup!(work_dir, opts \\ []) do
     node_bin = require_executable!("cardano-node")
     cli_bin = require_executable!("cardano-cli")
     mix_bin = require_executable!("mix")
@@ -47,7 +47,7 @@ defmodule Conformance.DiffFuzz.Devnet do
 
     start_iso = DateTime.to_iso8601(start_dt)
     spec_path = Path.join(work_dir, "shelley.spec.json")
-    write_shelley_spec!(spec_path)
+    write_shelley_spec!(spec_path, opts)
     generate_devnet_genesis!(cli_bin, spec_path, start_iso, genesis_dir)
 
     pool1_kes = Path.join([genesis_dir, "pools-keys", "pool1", "kes.skey"])
@@ -120,6 +120,8 @@ defmodule Conformance.DiffFuzz.Devnet do
     tonic_port = reserve_ephemeral_port!()
     tonic_metrics_port = reserve_ephemeral_port!()
     dead_port = reserve_ephemeral_port!()
+    anchor_server = start_anchor_server!()
+    lane_count = Keyword.get(opts, :lane_count, 110)
 
     cnode_cfg_path = Path.join(work_dir, "cnode-config.json")
     cnode_topo_path = Path.join(work_dir, "cnode-topology.json")
@@ -158,6 +160,8 @@ defmodule Conformance.DiffFuzz.Devnet do
       cnode_port: cnode_port,
       tonic_port: tonic_port,
       tonic_metrics_port: tonic_metrics_port,
+      anchor_server: anchor_server,
+      lane_count: lane_count,
       pool1: %{
         kes: pool1_kes,
         vrf: pool1_vrf,
@@ -403,10 +407,59 @@ defmodule Conformance.DiffFuzz.Devnet do
 
   def stop!(env) do
     stop_nodes_only!(env)
+    stop_anchor_server(Map.get(env, :anchor_server))
     File.rm(env.cnode_sock)
     File.rm(env.tonic_sock)
     :ok
   end
+
+  defp start_anchor_server! do
+    body = ~s({"tonic":"fuzz"}\n)
+    hash_hex = Base.encode16(Crypto.blake2b_256(body), case: :lower)
+
+    {:ok, listen_sock} =
+      :gen_tcp.listen(0, [:binary, {:active, false}, {:reuseaddr, true}, {:ip, {127, 0, 0, 1}}])
+
+    {:ok, {_addr, port}} = :inet.sockname(listen_sock)
+
+    resp =
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n#{body}"
+
+    pid = spawn(fn -> anchor_accept_loop(listen_sock, resp) end)
+
+    %{
+      listen_sock: listen_sock,
+      pid: pid,
+      port: port,
+      url: "http://127.0.0.1:#{port}/info.json",
+      hash_hex: hash_hex
+    }
+  end
+
+  defp anchor_accept_loop(listen_sock, resp) do
+    case :gen_tcp.accept(listen_sock) do
+      {:ok, client} ->
+        spawn(fn ->
+          _ = :gen_tcp.recv(client, 0, 1_000)
+          _ = :gen_tcp.send(client, resp)
+          :gen_tcp.close(client)
+        end)
+
+        anchor_accept_loop(listen_sock, resp)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  defp stop_anchor_server(%{listen_sock: sock, pid: pid}) do
+    if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, :normal)
+    :gen_tcp.close(sock)
+  rescue
+    _ -> :ok
+  end
+
+  defp stop_anchor_server(_), do: :ok
 
   def query_tip!(cli_bin, sock_path) do
     case query_cli_tip(cli_bin, sock_path) do
@@ -910,7 +963,7 @@ defmodule Conformance.DiffFuzz.Devnet do
   defp deploy_lanes!(env, addrs, scripts, pparams_json) do
     {init_utxo, init_coin} = pick_utxo!(env.cli_bin, env.cnode_sock, addrs.addr1)
 
-    lane_count = 110
+    lane_count = Map.get(env, :lane_count, 110)
     key_dep = pparams_json["stakeAddressDeposit"] || 2_000_000
     drep_dep = pparams_json["dRepDeposit"] || 500_000_000
     gov_dep = pparams_json["govActionDeposit"] || 1_000_000
@@ -1119,9 +1172,9 @@ defmodule Conformance.DiffFuzz.Devnet do
           "--deposit-return-stake-verification-key-file",
           env.keys.active_stake.vkey_path,
           "--anchor-url",
-          "https://tonic.invalid/info.json",
+          env.anchor_server.url,
           "--anchor-data-hash",
-          String.duplicate("00", 32),
+          env.anchor_server.hash_hex,
           "--out-file",
           active_info_action
         ],
@@ -1561,9 +1614,9 @@ defmodule Conformance.DiffFuzz.Devnet do
           "--deposit-return-stake-verification-key-file",
           env.keys.active_stake.vkey_path,
           "--anchor-url",
-          "https://tonic.invalid/prop2.json",
+          env.anchor_server.url,
           "--anchor-data-hash",
-          String.duplicate("11", 32),
+          env.anchor_server.hash_hex,
           "--out-file",
           new_info_action_path
         ],
@@ -2292,6 +2345,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     slot_length = Keyword.get(opts, :slot_length, 0.4)
     active_slots = Keyword.get(opts, :active_slots_coeff, 0.5)
     security_param = Keyword.get(opts, :security_param, @security_param)
+    slots_per_kes_period = Keyword.get(opts, :slots_per_kes_period, @slots_per_kes_period)
 
     spec = %{
       "activeSlotsCoeff" => active_slots,
@@ -2323,7 +2377,7 @@ defmodule Conformance.DiffFuzz.Devnet do
       },
       "securityParam" => security_param,
       "slotLength" => slot_length,
-      "slotsPerKESPeriod" => @slots_per_kes_period,
+      "slotsPerKESPeriod" => slots_per_kes_period,
       "staking" => %{"pools" => %{}, "stake" => %{}},
       "systemStart" => "2026-01-01T00:00:00Z",
       "updateQuorum" => 1
