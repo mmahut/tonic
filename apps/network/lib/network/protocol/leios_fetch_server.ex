@@ -80,39 +80,45 @@ defmodule Network.Protocol.LeiosFetchServer do
 
     with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
          {:ok, msg} <- LeiosFetch.decode_message(ann) do
-      Mux.ack(data.mux, @protocol_id, raw_size,
-        role: :responder,
-        max_msg_size: data.max_msg_size
-      )
-
       case msg do
         :done ->
+          ack_wire(data, raw_size)
           {:stop, :normal, data}
 
         {:block_request, {_slot, eb_hash}} ->
-          case serve_eb(eb_hash, data) do
+          res = serve_eb(eb_hash, data)
+          ack_wire(data, raw_size)
+
+          case res do
             :ok -> {:keep_state, data}
             {:error, reason} -> {:stop, {:shutdown, reason}, data}
           end
 
         {:block_txs_request, {_slot, eb_hash}, indices} ->
-          case serve_eb_txs(eb_hash, indices, data) do
+          res = serve_eb_txs(eb_hash, indices, data)
+          ack_wire(data, raw_size)
+
+          case res do
             :ok -> {:keep_state, data}
             {:error, reason} -> {:stop, {:shutdown, reason}, data}
           end
 
         other ->
+          ack_wire(data, raw_size)
           {:stop, {:shutdown, {:unexpected_leios_fetch_client_msg, other}}, data}
       end
     else
       {:error, reason} ->
-        Mux.ack(data.mux, @protocol_id, raw_size,
-          role: :responder,
-          max_msg_size: data.max_msg_size
-        )
-
+        ack_wire(data, raw_size)
         {:stop, {:shutdown, reason}, data}
     end
+  end
+
+  defp ack_wire(data, bytes) do
+    Mux.ack(data.mux, @protocol_id, bytes,
+      role: :responder,
+      max_msg_size: data.max_msg_size
+    )
   end
 
   defp serve_eb(eb_hash, data) do

@@ -215,4 +215,53 @@ defmodule Network.LeiosServersTest do
     assert {:ok, [^tx2]} = LeiosFetch.fetch_eb_txs(lf_cli, pt, [1], 2)
     assert {:ok, [^tx1, ^tx2]} = LeiosFetch.fetch_eb_txs(lf_cli, pt, [0, 1], 2)
   end
+
+  test "LeiosNotifyServer handles pipelined request_next messages without agency violation" do
+    {cli_mux, srv_mux} = open_v17_duplex_pair()
+
+    on_exit(fn ->
+      Enum.each([cli_mux, srv_mux], &safe_close_mux/1)
+    end)
+
+    {:ok, notify_provider} = MockNotifyProvider.start_link()
+
+    {:ok, ln_srv} =
+      LeiosNotifyServer.start_link(
+        mux: srv_mux,
+        provider: {MockNotifyProvider, notify_provider}
+      )
+
+    :ok = Mux.register(cli_mux, LeiosNotify.protocol_id(), self(), raw: true)
+
+    req_payload = LeiosNotify.encode_request_next()
+    :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), req_payload)
+    :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), req_payload)
+    :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), req_payload)
+
+    Process.sleep(20)
+    assert Process.alive?(ln_srv)
+
+    rb_hash = :crypto.strong_rand_bytes(32)
+
+    votes =
+      for voter_id <- 1..3 do
+        sig = <<0x80>> <> :crypto.strong_rand_bytes(47)
+        %{rb_hash: rb_hash, voter_id: voter_id, signature: sig}
+      end
+
+    :ok = MockNotifyProvider.push(notify_provider, :unknown_event)
+
+    for v <- votes do
+      :ok = MockNotifyProvider.push(notify_provider, {:votes, [v]})
+    end
+
+    for v <- votes do
+      assert_receive {:mux_raw, 18, raw_reply}, 2_000
+      Mux.ack(cli_mux, LeiosNotify.protocol_id(), byte_size(raw_reply))
+      assert {:ok, ann} = Cbor.decode(raw_reply, max_depth: Cbor.block_max_depth())
+      assert {:ok, {:votes, [^v]}} = LeiosNotify.decode_message(ann)
+    end
+
+    assert Process.alive?(ln_srv)
+  end
 end

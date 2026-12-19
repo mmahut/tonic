@@ -60,6 +60,7 @@ defmodule Network.Protocol.LeiosNotifyServer do
           provider: provider,
           provider_ref: provider_ref,
           max_msg_size: max_msg_size,
+          awaiting_ack_bytes: nil,
           queue: :queue.new(),
           queue_len: 0
         }
@@ -101,8 +102,16 @@ defmodule Network.Protocol.LeiosNotifyServer do
 
   def ln_busy(:info, {:leios_event, event}, data) do
     case send_event(event, data.mux) do
-      :ok -> {:next_state, :ln_idle, data}
-      {:error, reason} -> {:stop, {:shutdown, reason}, data}
+      :ok ->
+        ack_if_pending(data)
+        {:next_state, :ln_idle, %{data | awaiting_ack_bytes: nil}}
+
+      :ignored ->
+        {:keep_state, data}
+
+      {:error, reason} ->
+        ack_if_pending(data)
+        {:stop, {:shutdown, reason}, %{data | awaiting_ack_bytes: nil}}
     end
   end
 
@@ -145,43 +154,57 @@ defmodule Network.Protocol.LeiosNotifyServer do
 
     with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
          {:ok, msg} <- LeiosNotify.decode_message(ann) do
-      Mux.ack(data.mux, @protocol_id, raw_size,
-        role: :responder,
-        max_msg_size: data.max_msg_size
-      )
-
       case msg do
         :request_next ->
-          case :queue.out(data.queue) do
-            {{:value, event}, q2} ->
-              case send_event(event, data.mux) do
-                :ok ->
-                  {:keep_state, %{data | queue: q2, queue_len: data.queue_len - 1}}
-
-                {:error, reason} ->
-                  {:stop, {:shutdown, reason}, data}
-              end
-
-            {:empty, _} ->
-              {:next_state, :ln_busy, data}
-          end
+          serve_queued_or_await(raw_size, data)
 
         :quit ->
+          ack_wire(data, raw_size)
           _ = safe_send(data.mux, LeiosNotify.encode_done())
           {:stop, :normal, data}
 
         other ->
+          ack_wire(data, raw_size)
           {:stop, {:shutdown, {:unexpected_leios_notify_client_msg, other}}, data}
       end
     else
       {:error, reason} ->
-        Mux.ack(data.mux, @protocol_id, raw_size,
-          role: :responder,
-          max_msg_size: data.max_msg_size
-        )
-
+        ack_wire(data, raw_size)
         {:stop, {:shutdown, reason}, data}
     end
+  end
+
+  defp serve_queued_or_await(raw_size, data) do
+    case :queue.out(data.queue) do
+      {{:value, event}, q2} ->
+        next_data = %{data | queue: q2, queue_len: data.queue_len - 1}
+
+        case send_event(event, data.mux) do
+          :ok ->
+            ack_wire(data, raw_size)
+            {:keep_state, next_data}
+
+          :ignored ->
+            serve_queued_or_await(raw_size, next_data)
+
+          {:error, reason} ->
+            ack_wire(data, raw_size)
+            {:stop, {:shutdown, reason}, next_data}
+        end
+
+      {:empty, _} ->
+        {:next_state, :ln_busy, %{data | awaiting_ack_bytes: raw_size}}
+    end
+  end
+
+  defp ack_if_pending(%{awaiting_ack_bytes: nil}), do: :ok
+  defp ack_if_pending(%{awaiting_ack_bytes: bytes} = data), do: ack_wire(data, bytes)
+
+  defp ack_wire(data, bytes) do
+    Mux.ack(data.mux, @protocol_id, bytes,
+      role: :responder,
+      max_msg_size: data.max_msg_size
+    )
   end
 
   defp enqueue_event(data, event) do
@@ -199,7 +222,7 @@ defmodule Network.Protocol.LeiosNotifyServer do
   defp send_event(event, mux) do
     case encode_event(event) do
       {:ok, payload} -> safe_send(mux, payload)
-      :ignore -> :ok
+      :ignore -> :ignored
     end
   end
 
