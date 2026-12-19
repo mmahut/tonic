@@ -1,5 +1,5 @@
 defmodule Consensus.ChainSelection do
-  alias Consensus.Praos.{HeaderValidator, State}
+  alias Consensus.Praos.{HeaderValidator, State, Vrf}
   alias Consensus.SlotClock
 
   @enforce_keys [:clock, :tip, :praos_state, :history, :history_hashes]
@@ -164,12 +164,15 @@ defmodule Consensus.ChainSelection do
          %{slot: cand_slot, vrf_output: <<cand_vrf::binary-size(64)>>},
          clock
        ) do
+    cand_leader = Vrf.leader_hash(cand_vrf)
+    ours_leader = Vrf.leader_hash(ours_vrf)
+
     case SlotClock.vrf_tiebreaker_slots(clock, ours_slot) do
       :unrestricted ->
-        cand_vrf < ours_vrf
+        cand_leader < ours_leader
 
       max_distance when is_integer(max_distance) ->
-        abs(ours_slot - cand_slot) <= max_distance and cand_vrf < ours_vrf
+        abs(ours_slot - cand_slot) <= max_distance and cand_leader < ours_leader
     end
   end
 

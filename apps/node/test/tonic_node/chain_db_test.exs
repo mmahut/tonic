@@ -1598,4 +1598,22 @@ defmodule TonicNode.ChainDBTest do
     :ok = ChainDB.release_state(db2, imm_acq6)
     GenServer.stop(db2)
   end
+
+  test "SnapshotUtil.pool_distr_from_snapshot excludes delegations to retired pools from total_stake" do
+    p_active = :binary.copy(<<0x11>>, 28)
+    p_retired = :binary.copy(<<0x22>>, 28)
+    vrf_active = :binary.copy(<<0xAA>>, 32)
+    c1 = {0, :binary.copy(<<0x01>>, 28)}
+    c2 = {0, :binary.copy(<<0x02>>, 28)}
+
+    snap = %{
+      stake: %{c1 => 1_000_000, c2 => 9_000_000},
+      delegations: %{c1 => p_active, c2 => p_retired},
+      pools: %{p_active => %{vrf: vrf_active, num_delegators: 1}}
+    }
+
+    distr = TonicNode.SnapshotUtil.pool_distr_from_snapshot(snap)
+    assert Map.keys(distr) == [p_active]
+    assert distr[p_active] == %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_active}
+  end
 end

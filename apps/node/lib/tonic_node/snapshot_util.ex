@@ -34,8 +34,12 @@ defmodule TonicNode.SnapshotUtil do
   def pool_distr_from_snapshot(%{stake: stake_map, delegations: delegs_map, pools: snap_pools}) do
     {stakes_by_pool, total_stake, delegs_seen} =
       Enum.reduce(delegs_map, {%{}, 0, MapSet.new()}, fn {cred, pid}, {acc, tot, seen} ->
-        coin = Map.get(stake_map, cred, 0)
-        {Map.update(acc, pid, coin, &(&1 + coin)), tot + coin, MapSet.put(seen, pid)}
+        if Map.has_key?(snap_pools, pid) do
+          coin = Map.get(stake_map, cred, 0)
+          {Map.update(acc, pid, coin, &(&1 + coin)), tot + coin, MapSet.put(seen, pid)}
+        else
+          {acc, tot, seen}
+        end
       end)
 
     denom = max(total_stake, 1)
