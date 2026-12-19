@@ -639,7 +639,14 @@ defmodule Conformance.DiffFuzz.Runner do
             )
             |> Enum.map(&elem(&1, 0))
 
-          Enum.each(confirmed, fn txid ->
+          wait_confirm_ids =
+            if res_lc_b.status == :both_accept do
+              Enum.reject(confirmed, &(&1 == txid_lc_a_hex))
+            else
+              confirmed
+            end
+
+          Enum.each(wait_confirm_ids, fn txid ->
             Devnet.wait_tx_confirmed!(devnet.cli_bin, devnet.cnode_sock, txid, 45_000)
             Devnet.wait_tx_confirmed!(devnet.cli_bin, devnet.tonic_sock, txid, 45_000)
           end)
