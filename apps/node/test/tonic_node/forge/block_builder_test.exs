@@ -364,4 +364,204 @@ defmodule TonicNode.Forge.BlockBuilderTest do
 
     assert Map.has_key?(next_ls.utxo, {valid_id, 0})
   end
+
+  test "forges Conway block with is_valid=false Plutus tx, populates invalid_txs, and keeps valid tx collateral unspent" do
+    creds = make_credentials()
+
+    clock =
+      SlotClock.devnet(
+        epoch_size: 40,
+        slot_length_ms: 1_000,
+        active_slot_coeff: {1, 2},
+        slots_per_kes_period: 10
+      )
+
+    era_history = Config.build_era_history(clock)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("devnet_genesis_is_valid")}
+
+    raw_praos_state = %PraosState{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: epoch_nonce,
+      candidate_nonce: epoch_nonce,
+      epoch_nonce: epoch_nonce,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    pool_distr = %{
+      creds.pool_id => %{
+        stake: 100_000_000_000,
+        total_stake: 100_000_000_000,
+        vrf_hash: creds.vrf_vkey_hash
+      }
+    }
+
+    pool_distrs = %{0 => pool_distr, 1 => pool_distr}
+    pp = %PParams{protocol_version: {10, 0}, cost_models: %{v3: List.duplicate(0, 297)}}
+
+    ledger_state =
+      State.new(
+        epoch: 0,
+        network_id: 0,
+        pools: %{creds.pool_id => %{id: creds.pool_id, vrf: creds.vrf_vkey_hash}},
+        vrf_key_hashes: %{creds.vrf_vkey_hash => 1},
+        pparams: pp,
+        prev_pparams: pp,
+        reserves: 1_000_000_000_000,
+        active_slot_coeff: clock.active_slot_coeff,
+        slots_per_epoch: 40
+      )
+
+    spend_seed = :binary.copy(<<41>>, 32)
+    {_pk1, _pkh1, addr1} = TestChainHelper.key_addr(spend_seed, 0)
+    {_pk2, _pkh2, addr2} = TestChainHelper.key_addr(:binary.copy(<<42>>, 32), 0)
+
+    {:ok, pass_prog} =
+      Plutus.Syntax.parse("(program 1.1.0 (lam _ (con unit ())))",
+        plutus_version: :v3,
+        protocol_version: 10
+      )
+
+    {:ok, pass_flat} = Plutus.Flat.encode(pass_prog)
+    pass_cbor = Cbor.encode({:bytes, pass_flat})
+    pass_addr = <<7::4, 0::4, Crypto.blake2b_224(<<3>> <> pass_cbor)::binary-size(28)>>
+
+    {:ok, fail_prog} =
+      Plutus.Syntax.parse("(program 1.1.0 (lam _ (error)))",
+        plutus_version: :v3,
+        protocol_version: 10
+      )
+
+    {:ok, fail_flat} = Plutus.Flat.encode(fail_prog)
+    fail_cbor = Cbor.encode({:bytes, fail_flat})
+    fail_addr = <<7::4, 0::4, Crypto.blake2b_224(<<3>> <> fail_cbor)::binary-size(28)>>
+
+    in_pass = {:binary.copy(<<71>>, 32), 0}
+    in_coll1 = {:binary.copy(<<72>>, 32), 0}
+    in_fail = {:binary.copy(<<73>>, 32), 0}
+    in_coll2 = {:binary.copy(<<74>>, 32), 0}
+
+    utxo_map = %{
+      in_pass => TestChainHelper.make_utxo_out(pass_addr, 10_000_000),
+      in_coll1 => TestChainHelper.make_utxo_out(addr1, 10_000_000),
+      in_fail => TestChainHelper.make_utxo_out(fail_addr, 10_000_000),
+      in_coll2 => TestChainHelper.make_utxo_out(addr1, 10_000_000)
+    }
+
+    utxo_lookup = fn ref ->
+      case Map.fetch(utxo_map, ref) do
+        {:ok, v} -> {:ok, v}
+        :error -> :not_found
+      end
+    end
+
+    build_v3 = fn s_in, c_in, cbor_script, is_valid?, coll_ret? ->
+      fee = 250_000
+
+      reds_raw =
+        Cbor.encode(
+          {:map,
+           [
+             {{:array, [{:uint, 0}, {:uint, 0}]},
+              {:array, [{:uint, 0}, {:array, [{:uint, 200_000}, {:uint, 50_000_000}]}]}}
+           ]}
+        )
+
+      {:ok, sdh} = Ledger.ScriptIntegrity.compute(reds_raw, nil, [:v3], pp)
+
+      base_body = [
+        {{:uint, 0},
+         {:tag, 258, {:array, [{:array, [{:bytes, elem(s_in, 0)}, {:uint, elem(s_in, 1)}]}]}}},
+        {{:uint, 1},
+         {:array,
+          [{:map, [{{:uint, 0}, {:bytes, addr2}}, {{:uint, 1}, {:uint, 10_000_000 - fee}}]}]}},
+        {{:uint, 2}, {:uint, fee}},
+        {{:uint, 11}, {:bytes, sdh}},
+        {{:uint, 13},
+         {:tag, 258, {:array, [{:array, [{:bytes, elem(c_in, 0)}, {:uint, elem(c_in, 1)}]}]}}}
+      ]
+
+      body_entries =
+        if coll_ret? do
+          base_body ++
+            [
+              {{:uint, 16},
+               {:map, [{{:uint, 0}, {:bytes, addr1}}, {{:uint, 1}, {:uint, 9_500_000}}]}},
+              {{:uint, 17}, {:uint, 500_000}}
+            ]
+        else
+          base_body
+        end
+
+      body_raw = Cbor.encode({:map, body_entries})
+      tx_id = Crypto.blake2b_256(body_raw)
+      {:ok, pub} = Crypto.ed25519_derive_public(spend_seed)
+      {:ok, sig} = Crypto.ed25519_sign(spend_seed, tx_id)
+
+      wits_raw =
+        Cbor.encode(
+          {:map,
+           [
+             {{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}},
+             {{:uint, 5}, {:raw, reds_raw}},
+             {{:uint, 7}, {:tag, 258, {:array, [{:bytes, cbor_script}]}}}
+           ]}
+        )
+
+      {tx_id, Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, is_valid?, nil]})}
+    end
+
+    {tx1_id, tx1_raw} = build_v3.(in_pass, in_coll1, pass_cbor, true, false)
+
+    {tx2_id, tx2_raw, _, _} =
+      TestChainHelper.build_signed_tx([in_coll1], [{addr2, 9_500_000}], 500_000, [spend_seed])
+
+    {tx3_id, tx3_raw} = build_v3.(in_fail, in_coll2, fail_cbor, false, true)
+
+    {slot0, vrf_res0} = find_winning_slot(creds, epoch_nonce, {1, 1}, clock.active_slot_coeff, 0)
+
+    assert {:ok, built, _} =
+             BlockBuilder.build_block(%{
+               credentials: creds,
+               slot: slot0,
+               tip: :origin,
+               vrf_result: vrf_res0,
+               raw_praos_state: raw_praos_state,
+               ledger_state: ledger_state,
+               pool_distrs: pool_distrs,
+               clock: clock,
+               era_history: era_history,
+               network_id: 0,
+               utxo_lookup: utxo_lookup,
+               mempool_entries: [%{raw_tx: tx1_raw}, %{raw_tx: tx2_raw}, %{raw_tx: tx3_raw}]
+             })
+
+    assert built.tx_count == 3
+    assert built.tx_ids == [tx1_id, tx2_id, tx3_id]
+
+    assert {:ok,
+            %Cbor.Annotated{
+              term: {:array, [_era, %Cbor.Annotated{term: {:array, [_hdr, _b, _w, _a, inv_arr]}}]}
+            }} = Cbor.decode(built.raw_wrapped)
+
+    assert %Cbor.Annotated{term: {:array, [%Cbor.Annotated{term: {:uint, 2}}]}} = inv_arr
+
+    assert {:ok, decoded} = Bbody.decode_block_raw(built.raw_wrapped)
+
+    assert {:ok, next_ls} =
+             Bbody.apply_block(decoded, %{ledger_state | utxo: utxo_map}, %{
+               slot: slot0,
+               forecast_slot: slot0,
+               epoch: 0,
+               network_id: 0,
+               era_history: era_history
+             })
+
+    assert Map.has_key?(next_ls.utxo, {tx2_id, 0})
+    assert Map.has_key?(next_ls.utxo, in_fail)
+    refute Map.has_key?(next_ls.utxo, in_coll2)
+    assert Map.has_key?(next_ls.utxo, {tx3_id, 1})
+  end
 end

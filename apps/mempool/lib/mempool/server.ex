@@ -572,9 +572,6 @@ defmodule Mempool.Server do
             base_measure = Measure.tx_measure(raw_tx, decoded, 0)
 
             cond do
-              decoded.is_valid == false ->
-                {:error, :invalid_script_flag, tx_id}
-
               ledger_tx_size(decoded) > pp.max_tx_size ->
                 {:error, "MaxTxSizeUTxO", tx_id}
 
@@ -611,11 +608,6 @@ defmodule Mempool.Server do
     try do
       with :ok <- check_not_duplicate(prepared.tx_id, state),
            :ok <-
-             if(prepared.decoded.is_valid == false,
-               do: {:error, :invalid_script_flag},
-               else: :ok
-             ),
-           :ok <-
              if(ledger_tx_size(prepared.decoded) <= pp.max_tx_size,
                do: :ok,
                else: {:error, "MaxTxSizeUTxO"}
@@ -623,7 +615,11 @@ defmodule Mempool.Server do
            :ok <- check_phase1_ex_units(prepared.decoded, pp),
            {:ok, fetched} <- fetch_tx_utxos(prepared.decoded, state),
            ref_bytes = compute_ref_scripts_bytes(prepared.decoded, fetched),
-           :ok <- check_ref_scripts_cap(ref_bytes, pp),
+           :ok <-
+             if(prepared.decoded.is_valid,
+               do: check_ref_scripts_cap(ref_bytes, pp),
+               else: :ok
+             ),
            measure = Measure.tx_measure(prepared.raw_tx, prepared.decoded, ref_bytes),
            :ok <-
              if(Measure.fits?(Measure.zero(), measure, state.capacity),
@@ -634,7 +630,15 @@ defmodule Mempool.Server do
            {:ok, next_ledger, next_spent, next_created} <-
              validate_against_ledger(prepared.decoded, fetched, state) do
         ticket_no = state.last_ticket_no + 1
-        phase2_key = compute_phase2_key(prepared.decoded, fetched, pp, state.era_history, state.forecast_slot)
+
+        phase2_key =
+          compute_phase2_key(
+            prepared.decoded,
+            fetched,
+            pp,
+            state.era_history,
+            state.forecast_slot
+          )
 
         entry = %Entry{
           tx_id: prepared.tx_id,
@@ -674,7 +678,9 @@ defmodule Mempool.Server do
     q_key = if source == :local, do: :local_waiters, else: :remote_waiters
     src_len = :queue.len(Map.fetch!(state, q_key))
     src_cap = if source == :local, do: state.max_local_waiters, else: state.max_remote_waiters
-    over_cap? = src_len >= src_cap or (source == :remote and state.waiter_count >= state.max_waiters)
+
+    over_cap? =
+      src_len >= src_cap or (source == :remote and state.waiter_count >= state.max_waiters)
 
     cond do
       MapSet.member?(state.waiter_tx_ids, prepared.tx_id) ->
@@ -967,10 +973,21 @@ defmodule Mempool.Server do
                  :ok <- check_phase1_ex_units(entry.decoded_tx, pp),
                  {:ok, fetched} <- fetch_tx_utxos(entry.decoded_tx, st),
                  ref_bytes = compute_ref_scripts_bytes(entry.decoded_tx, fetched),
-                 :ok <- check_ref_scripts_cap(ref_bytes, pp),
+                 :ok <-
+                   if(entry.decoded_tx.is_valid,
+                     do: check_ref_scripts_cap(ref_bytes, pp),
+                     else: :ok
+                   ),
                  measure = Measure.tx_measure(entry.raw_tx, entry.decoded_tx, ref_bytes),
                  :ok <- check_capacity(st.used, measure, st.capacity),
-                 phase2_key = compute_phase2_key(entry.decoded_tx, fetched, pp, st.era_history, st.forecast_slot),
+                 phase2_key =
+                   compute_phase2_key(
+                     entry.decoded_tx,
+                     fetched,
+                     pp,
+                     st.era_history,
+                     st.forecast_slot
+                   ),
                  skip_phase2? = entry.phase2_key != nil and entry.phase2_key == phase2_key,
                  {:ok, next_ledger, next_spent, next_created} <-
                    validate_against_ledger(entry.decoded_tx, fetched, st, skip_phase2?) do

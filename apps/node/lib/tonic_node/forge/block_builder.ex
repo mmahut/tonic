@@ -9,8 +9,6 @@ defmodule TonicNode.Forge.BlockBuilder do
   alias Ledger.TxDecoder
   alias TonicNode.Forge.{Cip0203, Credentials}
 
-  @empty_invalid_raw <<0x80>>
-
   @spec build_block(map()) :: {:ok, map(), Credentials.t()} | {:error, term()}
   def build_block(params) when is_map(params) do
     creds = Map.fetch!(params, :credentials)
@@ -78,6 +76,8 @@ defmodule TonicNode.Forge.BlockBuilder do
           wits_bytes: 0,
           aux_bytes: 0,
           aux_count: 0,
+          invalid_count: 0,
+          invalid_bytes: 0,
           dijkstra_txs_bytes: 0,
           dijkstra_overhead_bytes: 2 + if(leios_cert == nil, do: 1, else: 56),
           selected_count: 0,
@@ -246,7 +246,8 @@ defmodule TonicNode.Forge.BlockBuilder do
     encoded_txs =
       Enum.map(selected, fn tx ->
         aux_term = if tx.aux_raw == nil, do: {:simple, 22}, else: {:raw, tx.aux_raw}
-        {:array, [{:raw, tx.body_raw}, {:raw, tx.wits_raw}, aux_term, {:simple, 21}]}
+        is_valid_term = if Map.get(tx, :is_valid, true), do: {:simple, 21}, else: {:simple, 20}
+        {:array, [{:raw, tx.body_raw}, {:raw, tx.wits_raw}, aux_term, is_valid_term]}
       end)
 
     body_raw =
@@ -306,7 +307,7 @@ defmodule TonicNode.Forge.BlockBuilder do
          true <- fits_ex_units?(tx, acc),
          {fetched_for_tx, merged_utxo} <- resolve_tx_utxos(tx, acc),
          true <- fits_ref_scripts?(tx, merged_utxo, acc),
-         true <- fits_body_size?(body_raw, wits_raw, aux_raw, acc) do
+         true <- fits_body_size?(body_raw, wits_raw, aux_raw, tx.is_valid, acc) do
       case safe_apply_tx(tx, %{acc.working_state | utxo: merged_utxo}, acc.ctx) do
         {:ok, next_state} ->
           tx_eu = tx_ex_units(tx)
@@ -332,10 +333,20 @@ defmodule TonicNode.Forge.BlockBuilder do
               wits_bytes: acc.wits_bytes + byte_size(wits_raw),
               aux_bytes: acc.aux_bytes + aux_delta,
               aux_count: acc.aux_count + if(aux_raw == nil, do: 0, else: 1),
+              invalid_count: acc.invalid_count + if(tx.is_valid, do: 0, else: 1),
+              invalid_bytes:
+                acc.invalid_bytes +
+                  if(tx.is_valid, do: 0, else: cbor_container_hdr_bytes(acc.selected_count)),
               dijkstra_txs_bytes: acc.dijkstra_txs_bytes + dijkstra_tx_bytes,
               selected_count: acc.selected_count + 1,
               selected: [
-                %{tx_id: tx.tx_id, body_raw: body_raw, wits_raw: wits_raw, aux_raw: aux_raw}
+                %{
+                  tx_id: tx.tx_id,
+                  body_raw: body_raw,
+                  wits_raw: wits_raw,
+                  aux_raw: aux_raw,
+                  is_valid: tx.is_valid
+                }
                 | acc.selected
               ]
           }
@@ -346,9 +357,6 @@ defmodule TonicNode.Forge.BlockBuilder do
           select_txs(rest, %{acc | dropped_tx_ids: [tx.tx_id | acc.dropped_tx_ids]})
       end
     else
-      {:drop, tx_id} ->
-        select_txs(rest, %{acc | dropped_tx_ids: [tx_id | acc.dropped_tx_ids]})
-
       false ->
         select_txs(rest, acc)
     end
@@ -375,12 +383,9 @@ defmodule TonicNode.Forge.BlockBuilder do
       case items do
         [body_a, wits_a, third_a, fourth_a] ->
           case split_valid_and_aux(third_a, fourth_a) do
-            {%Annotated{term: {:simple, 21}}, aux_a} ->
+            {%Annotated{term: {:simple, v}}, aux_a} when v in [20, 21] ->
               aux_raw = if aux_a.term == {:simple, 22}, do: nil, else: aux_a.raw
               {:ok, tx, body_a.raw, wits_a.raw, aux_raw}
-
-            {valid_a, _aux_a} when valid_a != nil ->
-              {:drop, tx.tx_id}
 
             _ ->
               false
@@ -450,7 +455,11 @@ defmodule TonicNode.Forge.BlockBuilder do
   end
 
   defp tx_spent_inputs(tx) do
-    TxDecoder.unwrap_set(tx.body.inputs) ++ TxDecoder.unwrap_set(tx.body.collateral)
+    if tx.is_valid do
+      TxDecoder.unwrap_set(tx.body.inputs)
+    else
+      TxDecoder.unwrap_set(tx.body.collateral)
+    end
   end
 
   defp tx_ex_units(tx) do
@@ -475,7 +484,7 @@ defmodule TonicNode.Forge.BlockBuilder do
     acc.ref_scripts_size + tx_ref <= acc.max_ref_scripts_size
   end
 
-  defp fits_body_size?(body_raw, wits_raw, aux_raw, %{dijkstra?: true} = acc) do
+  defp fits_body_size?(body_raw, wits_raw, aux_raw, _is_valid?, %{dijkstra?: true} = acc) do
     next_count = acc.selected_count + 1
 
     next_tx_bytes =
@@ -486,9 +495,10 @@ defmodule TonicNode.Forge.BlockBuilder do
       acc.dijkstra_overhead_bytes <= acc.max_body_size
   end
 
-  defp fits_body_size?(body_raw, wits_raw, aux_raw, acc) do
+  defp fits_body_size?(body_raw, wits_raw, aux_raw, is_valid?, acc) do
     next_count = acc.selected_count + 1
     next_aux_count = acc.aux_count + if(aux_raw == nil, do: 0, else: 1)
+    next_invalid_count = acc.invalid_count + if(is_valid?, do: 0, else: 1)
     next_bodies = cbor_container_hdr_bytes(next_count) + acc.bodies_bytes + byte_size(body_raw)
     next_wits = cbor_container_hdr_bytes(next_count) + acc.wits_bytes + byte_size(wits_raw)
 
@@ -496,7 +506,12 @@ defmodule TonicNode.Forge.BlockBuilder do
       cbor_container_hdr_bytes(next_aux_count) + acc.aux_bytes +
         aux_entry_bytes(aux_raw, acc.selected_count)
 
-    next_bodies + next_wits + next_aux + byte_size(@empty_invalid_raw) <= acc.max_body_size
+    next_invalid_bytes =
+      acc.invalid_bytes + if(is_valid?, do: 0, else: cbor_container_hdr_bytes(acc.selected_count))
+
+    next_invalid = cbor_container_hdr_bytes(next_invalid_count) + next_invalid_bytes
+
+    next_bodies + next_wits + next_aux + next_invalid <= acc.max_body_size
   end
 
   defp aux_entry_bytes(nil, _idx), do: 0
@@ -523,7 +538,17 @@ defmodule TonicNode.Forge.BlockBuilder do
       end)
 
     aux_raw = Cbor.encode({:map, aux_pairs})
-    {bodies_raw, wits_raw, aux_raw, @empty_invalid_raw}
+
+    invalid_indices =
+      selected
+      |> Enum.with_index()
+      |> Enum.flat_map(fn
+        {%{is_valid: false}, idx} -> [{:uint, idx}]
+        _ -> []
+      end)
+
+    invalid_raw = Cbor.encode({:array, invalid_indices})
+    {bodies_raw, wits_raw, aux_raw, invalid_raw}
   end
 
   defp self_verify(

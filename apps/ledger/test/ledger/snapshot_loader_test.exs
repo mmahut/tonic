@@ -212,4 +212,121 @@ defmodule Ledger.SnapshotLoaderTest do
     assert pool.margin == {1, 50}
     assert pool.deposit == 500_000_000
   end
+
+  test "loads cardano-node 11.2.4 Conway wrapped SnapShots and 11-field StakePoolSnapShot/StakePoolState" do
+    pid = :binary.copy(<<0x55>>, 28)
+    vrf = :binary.copy(<<0x66>>, 32)
+    cred_hash = :binary.copy(<<0x77>>, 28)
+    reward_cred = {:array, [{:uint, 0}, {:bytes, cred_hash}]}
+    owners = {:tag, 258, {:array, [{:bytes, cred_hash}]}}
+    delegators = {:tag, 258, {:array, [reward_cred]}}
+
+    pool_cbor =
+      {:array,
+       [
+         {:bytes, vrf},
+         {:array, []},
+         {:uint, 250_000_000},
+         {:uint, 170_000_000},
+         encode_rat({1, 20}),
+         reward_cred,
+         owners,
+         {:array, []},
+         {:simple, 22},
+         {:uint, 500_000_000},
+         delegators
+       ]}
+
+    snap_pool_cbor =
+      {:array,
+       [
+         {:uint, 1_000_000_000},
+         encode_rat({1, 1}),
+         {:tag, 258, {:array, [{:bytes, cred_hash}]}},
+         {:uint, 250_000_000},
+         {:bytes, vrf},
+         {:array, []},
+         {:uint, 250_000_000},
+         {:uint, 170_000_000},
+         encode_rat({1, 20}),
+         {:uint, 1},
+         reward_cred
+       ]}
+
+    inner_snap =
+      {:array,
+       [
+         {:map, [{reward_cred, {:array, [{:uint, 1_000_000_000}, {:bytes, pid}]}}]},
+         {:map, [{{:bytes, pid}, snap_pool_cbor}]}
+       ]}
+
+    snaps =
+      {:array,
+       [
+         {:array, [inner_snap, {:uint, 674}, {:uint, 0}, {:uint, 0}]},
+         {:array, [inner_snap, {:array, []}]},
+         {:array, [inner_snap]},
+         {:uint, 0}
+       ]}
+
+    pp = encode_pparams_cbor()
+    vstate = {:array, [{:map, []}, {:map, []}, {:uint, 0}]}
+    pstate = {:array, [{:map, []}, {:map, [{{:bytes, pid}, pool_cbor}]}, {:map, []}, {:map, []}]}
+    dstate = {:array, [{:map, []}, {:map, []}, {:map, []}, {:map, []}]}
+    cert = {:array, [vstate, pstate, dstate]}
+
+    gov =
+      {:array,
+       [
+         {:array,
+          [{:array, [{:array, []}, {:array, []}, {:array, []}, {:array, []}]}, {:array, []}]},
+         {:array, []},
+         {:array, [{:array, [{:text, ""}, {:bytes, :binary.copy(<<0>>, 32)}]}, {:simple, 22}]},
+         pp,
+         pp
+       ]}
+
+    utxo_st = {:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}, gov, {:map, []}, {:uint, 0}]}
+    es = {:array, [{:array, [{:uint, 0}, {:uint, 0}]}, {:array, [cert, utxo_st]}, snaps]}
+    nes = {:array, [{:uint, 674}, {:map, []}, {:map, []}, es, {:array, []}]}
+
+    tip =
+      {:array,
+       [{:array, [{:uint, 205_977_556}, {:uint, 14_342_400}, {:bytes, :binary.copy(<<3>>, 32)}]}]}
+
+    era_wrap = {:array, [{:uint, 0}, {:array, [tip, nes]}]}
+
+    past =
+      {:array,
+       [{:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}]}, {:array, [{:uint, 0}, {:array, []}]}]}
+
+    telescope =
+      List.duplicate(past, 6) ++
+        [{:array, [{:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}]}, era_wrap]}]
+
+    ls = {:array, [{:array, telescope}]}
+    state_bin = Cbor.encode({:array, [{:uint, 2}, ls]})
+
+    dir = write_snapshot_dir(state_bin)
+    on_exit(fn -> File.rm_rf(dir) end)
+
+    assert {:ok, %{state: st}} = SnapshotLoader.load(dir, network_id: 1)
+    assert st.era == :conway
+    assert st.epoch == 674
+    pool = Map.fetch!(st.pools, pid)
+    assert pool.vrf == vrf
+    assert pool.pledge == 250_000_000
+    assert pool.cost == 170_000_000
+    assert pool.margin == {1, 20}
+    assert pool.deposit == 500_000_000
+
+    snap_pool = Map.fetch!(st.snapshots.mark.pools, pid)
+    assert snap_pool.vrf == vrf
+    assert snap_pool.pledge == 250_000_000
+    assert snap_pool.cost == 170_000_000
+    assert snap_pool.margin == {1, 20}
+    assert snap_pool.num_delegators == 1
+    assert Map.fetch!(st.snapshots.set.stake, {0, cred_hash}) == 1_000_000_000
+    assert Map.fetch!(st.snapshots.go.delegations, {0, cred_hash}) == pid
+  end
 end

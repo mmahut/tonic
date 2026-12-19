@@ -123,7 +123,11 @@ defmodule Mempool.MempoolTest do
 
     in0 = {:binary.copy(<<1>>, 32), 0}
     in1 = {:binary.copy(<<2>>, 32), 0}
-    utxo_map = %{in0 => make_utxo_out(addr_a, 10_000_000), in1 => make_utxo_out(addr_a, 10_000_000)}
+
+    utxo_map = %{
+      in0 => make_utxo_out(addr_a, 10_000_000),
+      in1 => make_utxo_out(addr_a, 10_000_000)
+    }
 
     {mp, _, _, _} = start_mempool(utxo_map)
 
@@ -160,6 +164,7 @@ defmodule Mempool.MempoolTest do
 
     measures = Mempool.measures(mp)
     assert measures.tx_count == 3
+
     assert Map.keys(measures.measures) |> Enum.sort() == [
              "ex_units_memory",
              "ex_units_steps",
@@ -210,7 +215,8 @@ defmodule Mempool.MempoolTest do
       in3 => make_utxo_out(addr_a, 10_000_000)
     }
 
-    {mp, agent, base_state, _} = start_mempool(utxos, tip: %{slot: 100, block_no: 1, hash: <<1::256>>})
+    {mp, agent, base_state, _} =
+      start_mempool(utxos, tip: %{slot: 100, block_no: 1, hash: <<1::256>>})
 
     {tx1_id, tx1_raw} = build_signed_tx([in1], [{addr_a, 9_800_000}], 200_000, [seed_a])
     {tx2_id, tx2_raw} = build_signed_tx([in2], [{addr_a, 9_800_000}], 200_000, [seed_a], ttl: 105)
@@ -239,10 +245,12 @@ defmodule Mempool.MempoolTest do
     assert e4.ticket_no == 4
 
     Agent.update(agent, &Map.delete(&1, in3))
+
     assert {:ok, %{kept: 1, dropped: 1, slot: 107}} =
              Mempool.sync_with_tip(mp, %{slot: 106, block_no: 3, hash: <<3::256>>}, base_state)
 
     Agent.update(agent, &Map.delete(&1, in4))
+
     assert {:ok, %{kept: 0, dropped: 1, slot: 108}} =
              Mempool.sync_with_tip(mp, %{slot: 107, block_no: 4, hash: <<4::256>>}, base_state)
 
@@ -267,7 +275,8 @@ defmodule Mempool.MempoolTest do
       in_other => make_utxo_out(addr_a, 10_000_000)
     }
 
-    {mp, agent, base_state, _} = start_mempool(utxos, tip: %{slot: 10, block_no: 1, hash: <<1::256>>})
+    {mp, agent, base_state, _} =
+      start_mempool(utxos, tip: %{slot: 10, block_no: 1, hash: <<1::256>>})
 
     {tx1_id, tx1_raw} = build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
     {tx2_id, tx2_raw} = build_signed_tx([{tx1_id, 0}], [{addr_a, 9_500_000}], 300_000, [seed_b])
@@ -288,7 +297,10 @@ defmodule Mempool.MempoolTest do
 
     in_fork = {:binary.copy(<<8>>, 32), 0}
     Agent.update(agent, &Map.put(&1, in_fork, make_utxo_out(addr_a, 10_000_000)))
-    {tx_fork_id, tx_fork_raw} = build_signed_tx([in_fork], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    {tx_fork_id, tx_fork_raw} =
+      build_signed_tx([in_fork], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
     {:ok, _} = Mempool.add_tx(mp, tx_fork_raw)
 
     {:ok, %{kept: 1}} =
@@ -339,10 +351,18 @@ defmodule Mempool.MempoolTest do
           inp = Enum.random(inputs)
 
           Agent.update(agent, fn m ->
-            if Map.has_key?(m, inp), do: Map.delete(m, inp), else: Map.put(m, inp, make_utxo_out(addr, 10_000_000))
+            if Map.has_key?(m, inp),
+              do: Map.delete(m, inp),
+              else: Map.put(m, inp, make_utxo_out(addr, 10_000_000))
           end)
 
-          {:ok, _} = Mempool.sync_with_tip(mp, %{slot: next_slot, block_no: step, hash: <<step::256>>}, base_state)
+          {:ok, _} =
+            Mempool.sync_with_tip(
+              mp,
+              %{slot: next_slot, block_no: step, hash: <<step::256>>},
+              base_state
+            )
+
           {next_slot, snap.last_ticket_no}
       end
     end)
@@ -367,8 +387,12 @@ defmodule Mempool.MempoolTest do
     assert {:error, {:unsupported_era, 5}} = Mempool.add_tx(mp, tx_non_conway, era_idx: 5)
 
     flaky_lookup = fn
-      ^in_err -> {:error, :io_error}
-      ^in_boom -> raise "boom"
+      ^in_err ->
+        {:error, :io_error}
+
+      ^in_boom ->
+        raise "boom"
+
       tx_in ->
         Agent.get(agent, fn m ->
           case Map.get(m, tx_in) do
@@ -378,7 +402,13 @@ defmodule Mempool.MempoolTest do
         end)
     end
 
-    {:ok, _} = Mempool.sync_with_tip(mp, %{slot: 101, block_no: 6, hash: <<10::256>>}, base_state, flaky_lookup)
+    {:ok, _} =
+      Mempool.sync_with_tip(
+        mp,
+        %{slot: 101, block_no: 6, hash: <<10::256>>},
+        base_state,
+        flaky_lookup
+      )
 
     {_, tx_err} = build_signed_tx([in_err], [{addr, 9_800_000}], 200_000, [seed])
     assert {:error, :io_error} = Mempool.add_tx(mp, tx_err)
@@ -401,8 +431,13 @@ defmodule Mempool.MempoolTest do
     assert Mempool.has_tx?(mp, tx_ok_id)
 
     tight_base = %{base_state | pparams: base_pparams(%{max_tx_size: 10})}
+
     assert {:ok, %{dropped: 1, kept: 0}} =
-             Mempool.sync_with_tip(mp, %{slot: 111, block_no: 111, hash: <<111::256>>}, tight_base)
+             Mempool.sync_with_tip(
+               mp,
+               %{slot: 111, block_no: 111, hash: <<111::256>>},
+               tight_base
+             )
 
     refute Mempool.has_tx?(mp, tx_ok_id)
   end
@@ -448,11 +483,20 @@ defmodule Mempool.MempoolTest do
     assert {:error, :tx_exceeds_mempool_capacity} = Mempool.add_tx(mp, big_raw, source: :local)
     assert_receive {:rejected, :local, :tx_exceeds_mempool_capacity, ^big_id}, 500
 
-    {tx1_id, tx1_raw} = build_signed_tx([{:binary.copy(<<1>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
-    {tx2_id, tx2_raw} = build_signed_tx([{:binary.copy(<<2>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
-    {_tx3_id, tx3_raw} = build_signed_tx([{:binary.copy(<<3>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
-    {tx4_id, tx4_raw} = build_signed_tx([{:binary.copy(<<4>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
-    {tx5_id, tx5_raw} = build_signed_tx([{:binary.copy(<<5>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+    {tx1_id, tx1_raw} =
+      build_signed_tx([{:binary.copy(<<1>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    {tx2_id, tx2_raw} =
+      build_signed_tx([{:binary.copy(<<2>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    {_tx3_id, tx3_raw} =
+      build_signed_tx([{:binary.copy(<<3>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    {tx4_id, tx4_raw} =
+      build_signed_tx([{:binary.copy(<<4>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    {tx5_id, tx5_raw} =
+      build_signed_tx([{:binary.copy(<<5>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
 
     assert {:ok, _} = Mempool.add_tx(mp, tx1_raw)
     assert {:ok, _} = Mempool.add_tx(mp, tx2_raw)
@@ -489,7 +533,8 @@ defmodule Mempool.MempoolTest do
       |> Map.delete({:binary.copy(<<2>>, 32), 0})
     end)
 
-    {:ok, _} = Mempool.sync_with_tip(mp, %{slot: 120, block_no: 120, hash: <<120::256>>}, base_state)
+    {:ok, _} =
+      Mempool.sync_with_tip(mp, %{slot: 120, block_no: 120, hash: <<120::256>>}, base_state)
 
     assert {:local, ^tx4_id} = Task.await(t_local, 2_000)
     assert {:remote, ^tx5_id} = Task.await(t_remote, 2_000)
@@ -792,19 +837,24 @@ defmodule Mempool.MempoolTest do
     utxos = %{in1 => make_utxo_out(addr_a, 10_000_000)}
     {tx_id, raw_tx} = build_signed_tx([in1], [{addr_b, 9_800_000}], 200_000, [seed_a])
     {:ok, decoded} = TxDecoder.decode_tx(raw_tx)
-    ledger_sz = Ledger.Fee.size_tx_for_fee(decoded.body.raw, decoded.witness_set.raw, decoded.aux_raw)
+
+    ledger_sz =
+      Ledger.Fee.size_tx_for_fee(decoded.body.raw, decoded.witness_set.raw, decoded.aux_raw)
+
     assert byte_size(raw_tx) == ledger_sz + 1
 
     {mp_ok, _, _, _} = start_mempool(utxos, pparams: base_pparams(%{max_tx_size: ledger_sz}))
     assert {:ok, %{tx_id: ^tx_id}} = Mempool.add_tx(mp_ok, raw_tx)
     GenServer.stop(mp_ok)
 
-    {mp_too_small, _, _, _} = start_mempool(utxos, pparams: base_pparams(%{max_tx_size: ledger_sz - 1}))
+    {mp_too_small, _, _, _} =
+      start_mempool(utxos, pparams: base_pparams(%{max_tx_size: ledger_sz - 1}))
+
     assert {:error, "MaxTxSizeUTxO"} = Mempool.add_tx(mp_too_small, raw_tx)
     GenServer.stop(mp_too_small)
   end
 
-  test "rejects transactions flagged with is_valid=false" do
+  test "rejects plain transactions flagged with is_valid=false with ValidationTagMismatch" do
     seed = :binary.copy(<<0xD4>>, 32)
     {_, _, addr} = key_addr(seed)
     in0 = {:binary.copy(<<0xD5>>, 32), 0}
@@ -812,9 +862,118 @@ defmodule Mempool.MempoolTest do
     {mp, _, _, _} = start_mempool(utxos)
 
     {_, valid_raw} = build_signed_tx([in0], [{addr, 9_800_000}], 200_000, [seed])
-    {:ok, %Cbor.Annotated{term: {:array, [body_a, wits_a, _valid_a, aux_a]}}} = Cbor.decode(valid_raw)
-    invalid_flag_raw = Cbor.encode({:array, [{:raw, body_a.raw}, {:raw, wits_a.raw}, false, {:raw, aux_a.raw}]})
-    assert {:error, :invalid_script_flag} = Mempool.add_tx(mp, invalid_flag_raw)
+
+    {:ok, %Cbor.Annotated{term: {:array, [body_a, wits_a, _valid_a, aux_a]}}} =
+      Cbor.decode(valid_raw)
+
+    invalid_flag_raw =
+      Cbor.encode({:array, [{:raw, body_a.raw}, {:raw, wits_a.raw}, false, {:raw, aux_a.raw}]})
+
+    assert {:error, "ValidationTagMismatch"} = Mempool.add_tx(mp, invalid_flag_raw)
+    GenServer.stop(mp)
+  end
+
+  test "admits valid-failing Plutus tx flagged is_valid=false, consumes only collateral, and exposes collateral_return" do
+    coll_seed = :binary.copy(<<0xD6>>, 32)
+    {_, _, coll_addr} = key_addr(coll_seed)
+
+    {:ok, prog} =
+      Plutus.Syntax.parse("(program 1.1.0 (lam _ (error)))",
+        plutus_version: :v3,
+        protocol_version: 10
+      )
+
+    {:ok, flat} = Plutus.Flat.encode(prog)
+    cbor_script = Cbor.encode({:bytes, flat})
+    script_hash = Crypto.blake2b_224(<<3>> <> cbor_script)
+    script_addr = <<7::4, 0::4, script_hash::binary-size(28)>>
+
+    script_in = {:binary.copy(<<0xD7>>, 32), 0}
+    coll_in1 = {:binary.copy(<<0xD8>>, 32), 0}
+    coll_in2 = {:binary.copy(<<0xD9>>, 32), 0}
+
+    utxos = %{
+      script_in => make_utxo_out(script_addr, 10_000_000),
+      coll_in1 => make_utxo_out(coll_addr, 10_000_000),
+      coll_in2 => make_utxo_out(coll_addr, 10_000_000)
+    }
+
+    pp = base_pparams(%{cost_models: %{v3: List.duplicate(0, 297)}})
+    {mp, _, _, _} = start_mempool(utxos, pparams: pp)
+
+    build_failing_v3 = fn s_in, c_in ->
+      fee = 250_000
+
+      redeemers_map_raw =
+        Cbor.encode(
+          {:map,
+           [
+             {{:array, [{:uint, 0}, {:uint, 0}]},
+              {:array, [{:uint, 0}, {:array, [{:uint, 200_000}, {:uint, 50_000_000}]}]}}
+           ]}
+        )
+
+      {:ok, script_data_hash} = Ledger.ScriptIntegrity.compute(redeemers_map_raw, nil, [:v3], pp)
+
+      body_raw =
+        Cbor.encode(
+          {:map,
+           [
+             {{:uint, 0},
+              {:tag, 258, {:array, [{:array, [{:bytes, elem(s_in, 0)}, {:uint, elem(s_in, 1)}]}]}}},
+             {{:uint, 1},
+              {:array,
+               [
+                 {:map,
+                  [{{:uint, 0}, {:bytes, coll_addr}}, {{:uint, 1}, {:uint, 10_000_000 - fee}}]}
+               ]}},
+             {{:uint, 2}, {:uint, fee}},
+             {{:uint, 11}, {:bytes, script_data_hash}},
+             {{:uint, 13},
+              {:tag, 258, {:array, [{:array, [{:bytes, elem(c_in, 0)}, {:uint, elem(c_in, 1)}]}]}}},
+             {{:uint, 16},
+              {:map, [{{:uint, 0}, {:bytes, coll_addr}}, {{:uint, 1}, {:uint, 9_500_000}}]}},
+             {{:uint, 17}, {:uint, 500_000}}
+           ]}
+        )
+
+      tx_id = Crypto.blake2b_256(body_raw)
+      {:ok, pub} = Crypto.ed25519_derive_public(coll_seed)
+      {:ok, sig} = Crypto.ed25519_sign(coll_seed, tx_id)
+
+      wits_raw =
+        Cbor.encode(
+          {:map,
+           [
+             {{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}},
+             {{:uint, 5}, {:raw, redeemers_map_raw}},
+             {{:uint, 7}, {:tag, 258, {:array, [{:bytes, cbor_script}]}}}
+           ]}
+        )
+
+      {tx_id, Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, false, nil]})}
+    end
+
+    {tx1_id, tx1_raw} = build_failing_v3.(script_in, coll_in1)
+    assert {:ok, e1} = Mempool.add_tx(mp, tx1_raw)
+    assert e1.tx_id == tx1_id
+    assert e1.decoded_tx.is_valid == false
+
+    {_dup_coll_id, dup_coll_raw} =
+      build_signed_tx([coll_in1], [{coll_addr, 9_800_000}], 200_000, [coll_seed])
+
+    assert {:error, "BadInputsUTxO"} = Mempool.add_tx(mp, dup_coll_raw)
+
+    {ret_spend_id, ret_spend_raw} =
+      build_signed_tx([{tx1_id, 1}], [{coll_addr, 9_300_000}], 200_000, [coll_seed])
+
+    assert {:ok, e_ret} = Mempool.add_tx(mp, ret_spend_raw)
+    assert e_ret.tx_id == ret_spend_id
+
+    {tx2_id, tx2_raw} = build_failing_v3.(script_in, coll_in2)
+    assert {:ok, e2} = Mempool.add_tx(mp, tx2_raw)
+    assert e2.tx_id == tx2_id
+
     GenServer.stop(mp)
   end
 
@@ -830,12 +989,16 @@ defmodule Mempool.MempoolTest do
     parent = self()
 
     lookup = fn
-      ^in1 -> {:ok, make_utxo_out(addr, 10_000_000)}
+      ^in1 ->
+        {:ok, make_utxo_out(addr, 10_000_000)}
+
       ^in_slow ->
         send(parent, :slow_lookup_started)
         Process.sleep(300)
         {:ok, make_utxo_out(addr, 10_000_000)}
-      _ -> :not_found
+
+      _ ->
+        :not_found
     end
 
     base_state = State.new(epoch: 10, network_id: 0, pparams: base_pparams())
@@ -863,8 +1026,10 @@ defmodule Mempool.MempoolTest do
     assert elapsed_us < 50_000
     assert Enum.map(ents, & &1.tx_id) == [tx1_id]
     assert %{count: 1} = Mempool.sizes(mp)
+
     assert {:ok, [^tx1_id], 1} =
-             Mempool.txs_after(mp, 0) |> then(fn {:ok, es, last} -> {:ok, Enum.map(es, & &1.tx_id), last} end)
+             Mempool.txs_after(mp, 0)
+             |> then(fn {:ok, es, last} -> {:ok, Enum.map(es, & &1.tx_id), last} end)
 
     assert {:ok, %{tx_id: ^tx3_id}} = Task.await(slow_task, 2_000)
 
@@ -880,7 +1045,12 @@ defmodule Mempool.MempoolTest do
 
     sync_task =
       Task.async(fn ->
-        Mempool.sync_with_tip(mp, %{slot: 101, block_no: 6, hash: <<6::256>>}, base_state, slow_reval_lookup)
+        Mempool.sync_with_tip(
+          mp,
+          %{slot: 101, block_no: 6, hash: <<6::256>>},
+          base_state,
+          slow_reval_lookup
+        )
       end)
 
     assert_receive :slow_reval_started, 1_000
@@ -925,9 +1095,28 @@ defmodule Mempool.MempoolTest do
     end
 
     :sys.suspend(mp)
-    Mempool.sync_with_tip_async(mp, %{slot: 12, block_no: 3, hash: <<3::256>>}, base_state, make_lookup.(:async1))
-    Mempool.sync_with_tip_async(mp, %{slot: 13, block_no: 4, hash: <<4::256>>}, base_state, make_lookup.(:async2))
-    Mempool.sync_with_tip_async(mp, %{slot: 14, block_no: 5, hash: <<5::256>>}, base_state, make_lookup.(:async3))
+
+    Mempool.sync_with_tip_async(
+      mp,
+      %{slot: 12, block_no: 3, hash: <<3::256>>},
+      base_state,
+      make_lookup.(:async1)
+    )
+
+    Mempool.sync_with_tip_async(
+      mp,
+      %{slot: 13, block_no: 4, hash: <<4::256>>},
+      base_state,
+      make_lookup.(:async2)
+    )
+
+    Mempool.sync_with_tip_async(
+      mp,
+      %{slot: 14, block_no: 5, hash: <<5::256>>},
+      base_state,
+      make_lookup.(:async3)
+    )
+
     :sys.resume(mp)
 
     _ = Mempool.snapshot(mp)
@@ -990,6 +1179,7 @@ defmodule Mempool.MempoolTest do
     assert {:ok, %{tx_id: ^tx_future_id}} = Mempool.add_tx(mp, tx_future_raw)
 
     {:ok, cur_wall} = SlotClock.unix_ms_to_slot(clock, System.system_time(:millisecond))
+
     {tx_exp_id, tx_exp_raw} =
       build_signed_tx([in2], [{addr, 9_800_000}], 200_000, [seed], ttl: cur_wall + 2)
 
@@ -1079,11 +1269,20 @@ defmodule Mempool.MempoolTest do
         {{:binary.copy(<<i>>, 32), 0}, make_utxo_out(addr, 10_000_000)}
       end)
 
-    {_, tx1_raw} = build_signed_tx([{:binary.copy(<<1>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
-    {_, tx2_raw} = build_signed_tx([{:binary.copy(<<2>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
-    {_, tx_rem1_raw} = build_signed_tx([{:binary.copy(<<3>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
-    {_, tx_rem2_raw} = build_signed_tx([{:binary.copy(<<4>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
-    {tx_loc_id, tx_loc_raw} = build_signed_tx([{:binary.copy(<<5>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+    {_, tx1_raw} =
+      build_signed_tx([{:binary.copy(<<1>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    {_, tx2_raw} =
+      build_signed_tx([{:binary.copy(<<2>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    {_, tx_rem1_raw} =
+      build_signed_tx([{:binary.copy(<<3>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    {_, tx_rem2_raw} =
+      build_signed_tx([{:binary.copy(<<4>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    {tx_loc_id, tx_loc_raw} =
+      build_signed_tx([{:binary.copy(<<5>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
 
     base_state = State.new(epoch: 10, network_id: 0, pparams: pp)
 

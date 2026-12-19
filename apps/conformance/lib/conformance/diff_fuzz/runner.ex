@@ -882,6 +882,37 @@ defmodule Conformance.DiffFuzz.Runner do
 
   defp run_live_forging_suite(devnet, seeds_state) do
     IO.puts("Running Suite C (live cross-forging mempool sequence wave)...")
+
+    frozen_slot = Map.get(devnet.frozen_tip || %{}, "slot", 0)
+    stability_window = get_in(devnet, [:era_history, :stability_window]) || 60
+
+    near_forecast_limit? =
+      case Consensus.SlotClock.unix_ms_to_slot(
+             devnet.frozen_clock,
+             System.system_time(:millisecond)
+           ) do
+        {:ok, cur_slot} -> cur_slot - frozen_slot >= div(stability_window, 2)
+        _ -> true
+      end
+
+    if near_forecast_limit? do
+      Devnet.stop!(devnet)
+      live_dir = Path.join(devnet.work_dir, "live_c")
+      live_devnet = Devnet.setup!(live_dir, lane_count: 60)
+
+      try do
+        live_stats = execute_live_forging_wave(live_devnet, live_devnet.seeds, devnet.repros_dir)
+        {live_stats, devnet}
+      after
+        Devnet.stop!(live_devnet)
+      end
+    else
+      live_stats = execute_live_forging_wave(devnet, seeds_state, devnet.repros_dir)
+      {live_stats, devnet}
+    end
+  end
+
+  defp execute_live_forging_wave(devnet, seeds_state, repros_dir) do
     devnet = Devnet.start_live_forging!(devnet)
     oc = N2CClient.new("oracle_live", devnet.cnode_sock, network_magic: Devnet.testnet_magic())
     tc = N2CClient.new("tonic_live", devnet.tonic_sock, network_magic: Devnet.testnet_magic())
@@ -915,7 +946,7 @@ defmodule Conformance.DiffFuzz.Runner do
               :plain_ada,
               raw_a,
               res1,
-              devnet.repros_dir,
+              repros_dir,
               %{}
             )
 
@@ -928,7 +959,7 @@ defmodule Conformance.DiffFuzz.Runner do
               :plain_ada,
               raw_a_3elem,
               res2,
-              devnet.repros_dir,
+              repros_dir,
               %{}
             )
 
@@ -943,7 +974,7 @@ defmodule Conformance.DiffFuzz.Runner do
               :plain_ada,
               raw_ds,
               res_ds,
-              devnet.repros_dir,
+              repros_dir,
               %{}
             )
 
@@ -957,7 +988,7 @@ defmodule Conformance.DiffFuzz.Runner do
               :plutus_v3_spend,
               v3_seed.raw_tx,
               res_v3,
-              devnet.repros_dir,
+              repros_dir,
               %{}
             )
 
@@ -971,7 +1002,7 @@ defmodule Conformance.DiffFuzz.Runner do
               :plutus_v2_ref_spend,
               v2_seed.raw_tx,
               res_v2,
-              devnet.repros_dir,
+              repros_dir,
               %{}
             )
 
@@ -997,7 +1028,7 @@ defmodule Conformance.DiffFuzz.Runner do
               :plain_ada,
               raw_lc_a,
               res_lc_a,
-              devnet.repros_dir,
+              repros_dir,
               %{}
             )
 
@@ -1021,7 +1052,7 @@ defmodule Conformance.DiffFuzz.Runner do
               :plain_ada,
               raw_lc_b,
               res_lc_b,
-              devnet.repros_dir,
+              repros_dir,
               %{}
             )
 
@@ -1081,7 +1112,7 @@ defmodule Conformance.DiffFuzz.Runner do
 
     N2CClient.close(oc)
     N2CClient.close(tc)
-    {stats, devnet}
+    stats
   end
 
   def swap_to_lane(seed_map, new_txin_str, new_lovelace) do

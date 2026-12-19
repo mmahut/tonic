@@ -221,12 +221,12 @@ defmodule Ledger.SnapshotLoader do
     {vrf_key_hashes, pools, future_pools, retiring, bls_keys}
   end
 
-  defp parse_pool_state(pid, ps_a, era) do
+  defp parse_pool_state(pid, ps_a, _era) do
     {:array, fields} = unwrap(ps_a)
     {:bytes, vrf} = unwrap(Enum.at(fields, 0))
 
     has_bls? =
-      era == :dijkstra and length(fields) >= 10 and
+      length(fields) >= 10 and
         not match?({:uint, _}, unwrap(Enum.at(fields, 1)))
 
     if has_bls? do
@@ -290,12 +290,18 @@ defmodule Ledger.SnapshotLoader do
   defp parse_future_pool(pid, fp_a) do
     {:array, fields} = unwrap(fp_a)
     {:bytes, vrf} = unwrap(Enum.at(fields, 1))
-    {:uint, pledge} = unwrap(Enum.at(fields, 2))
-    {:uint, cost} = unwrap(Enum.at(fields, 3))
-    margin = parse_rat(Enum.at(fields, 4))
-    {:bytes, reward_acct} = unwrap(Enum.at(fields, 5))
+
+    has_bls? =
+      length(fields) >= 10 and
+        not match?({:uint, _}, unwrap(Enum.at(fields, 2)))
+
+    off = if has_bls?, do: 1, else: 0
+    {:uint, pledge} = unwrap(Enum.at(fields, 2 + off))
+    {:uint, cost} = unwrap(Enum.at(fields, 3 + off))
+    margin = parse_rat(Enum.at(fields, 4 + off))
+    {:bytes, reward_acct} = unwrap(Enum.at(fields, 5 + off))
     {_net, reward_cred} = Ledger.TxDecoder.parse_reward_account(reward_acct)
-    owners = parse_bytes_set(Enum.at(fields, 6))
+    owners = parse_bytes_set(Enum.at(fields, 6 + off))
 
     %{
       id: pid,
@@ -353,9 +359,9 @@ defmodule Ledger.SnapshotLoader do
 
     {:ok,
      %{
-       mark: parse_one_snapshot(mark_a, :conway),
-       set: parse_one_snapshot(set_a, :conway),
-       go: parse_one_snapshot(go_a, :conway),
+       mark: mark_a |> unwrap_snapshot_entry() |> parse_one_snapshot(:conway),
+       set: set_a |> unwrap_snapshot_entry() |> parse_one_snapshot(:conway),
+       go: go_a |> unwrap_snapshot_entry() |> parse_one_snapshot(:conway),
        fee: fee
      }, []}
   end
@@ -391,7 +397,20 @@ defmodule Ledger.SnapshotLoader do
      }, set_seats}
   end
 
-  defp parse_one_snapshot(snap_a, era) do
+  defp unwrap_snapshot_entry(snap_a) do
+    case unwrap(snap_a) do
+      {:array, [first_a | _]} ->
+        case unwrap(first_a) do
+          {:array, [_stake_a, _pools_a]} -> first_a
+          _ -> snap_a
+        end
+
+      _ ->
+        snap_a
+    end
+  end
+
+  defp parse_one_snapshot(snap_a, _era) do
     {:array, [stake_a, pools_a]} = unwrap(snap_a)
 
     {stake, delegations} =
@@ -411,7 +430,11 @@ defmodule Ledger.SnapshotLoader do
         owners = parse_bytes_set(Enum.at(pf, 2))
         {:bytes, vrf} = unwrap(Enum.at(pf, 4))
 
-        if era == :dijkstra do
+        has_bls? =
+          length(pf) >= 11 and
+            not match?({:uint, _}, unwrap(Enum.at(pf, 5)))
+
+        if has_bls? do
           bls = parse_pool_bls_opt(Enum.at(pf, 5))
           {:uint, pledge} = unwrap(Enum.at(pf, 6))
           {:uint, cost} = unwrap(Enum.at(pf, 7))
