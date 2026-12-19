@@ -480,22 +480,8 @@ defmodule Ledger.PParams do
         _ -> []
       end
 
-<<<<<<< HEAD
-    cms =
-      Enum.reduce(pairs, %{}, fn {k_a, v_a}, acc ->
-        lang =
-          case unwrap(k_a) do
-            {:uint, 0} -> :v1
-            {:uint, 1} -> :v2
-            {:uint, 2} -> :v3
-            {:uint, 3} -> :v4
-            _ -> nil
-          end
-
-=======
     {cms, unknown_cms} =
       Enum.reduce(pairs, {%{}, %{}}, fn {k_a, v_a}, {known, unknown} ->
->>>>>>> 2479143 (Harden pointer VLQ bounds, Byron attribute keys, set uniqueness, and unknown cost models)
         vals =
           case unwrap(v_a) do
             {:array, items} -> Enum.map(items, &decode_int/1)
@@ -513,7 +499,10 @@ defmodule Ledger.PParams do
           {{:uint, 2}, v} when is_list(v) ->
             {Map.put(known, :v3, v), unknown}
 
-          {{:uint, k}, v} when k >= 3 and k <= 255 and is_list(v) ->
+          {{:uint, 3}, v} when is_list(v) ->
+            {Map.put(known, :v4, v), unknown}
+
+          {{:uint, k}, v} when k >= 4 and k <= 255 and is_list(v) ->
             {known, Map.put(unknown, k, v)}
 
           _ ->
