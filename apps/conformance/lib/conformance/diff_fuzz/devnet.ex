@@ -285,10 +285,26 @@ defmodule Conformance.DiffFuzz.Devnet do
           cond do
             Map.get(seed, :needs_ctx_parity_finalize) ->
               plutus_v = Map.fetch!(seed, :plutus_v)
+              era = List.last(era_history.eras)
+              safe_slot = tip_slot + 1 + era_history.stability_window
+              rel_safe = max(safe_slot - era.start_slot, 0)
+
+              horizon_epochs =
+                if(rel_safe == 0, do: 1, else: div(rel_safe + era.epoch_size - 1, era.epoch_size))
+
+              safe_ttl = era.start_slot + horizon_epochs * era.epoch_size - 1
+              draft_ast = CborMutator.update_body_uint(seed.ast, 3, fn _ -> {:uint, safe_ttl} end)
+
+              {draft_raw, _} =
+                CborMutator.encode_and_resign(draft_ast, seed.skey_seeds,
+                  recompute_sdh: true,
+                  used_langs: [plutus_v],
+                  pparams: pparams
+                )
 
               {final_raw, final_ast, final_txid, exact} =
                 PlutusProbes.finalize_ctx_parity_seed!(
-                  seed.raw_tx,
+                  draft_raw,
                   seed.skey_seeds,
                   plutus_v,
                   pparams,
@@ -1822,7 +1838,7 @@ defmodule Conformance.DiffFuzz.Devnet do
           "--invalid-before",
           "1",
           "--invalid-hereafter",
-          "50000",
+          "100",
           "--tx-out",
           "#{addrs.addr2}+13500000",
           "--fee",
@@ -1867,7 +1883,7 @@ defmodule Conformance.DiffFuzz.Devnet do
           "--invalid-before",
           "1",
           "--invalid-hereafter",
-          "50000",
+          "100",
           "--tx-out",
           "#{addrs.addr2}+13500000",
           "--tx-out-inline-datum-value",
@@ -1917,7 +1933,7 @@ defmodule Conformance.DiffFuzz.Devnet do
           "--invalid-before",
           "1",
           "--invalid-hereafter",
-          "50000",
+          "100",
           "--vote-file",
           drep_yes_vote_path,
           "--tx-out",
