@@ -1392,8 +1392,13 @@ defmodule Network.N2CTest do
     assert {:array, [_, _, _, _, _, {:array, [{:uint, 0}]}, _]} =
              LocalStateQuery.encode_gov_state(gov_no_upd)
 
-    assert {:array, [_, _, _, _, _, {:array, [{:uint, 2}, _]}, _]} =
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 1}, _]}, _]} =
              LocalStateQuery.encode_gov_state(gov_def_upd)
+
+    gov_no_upd_unsolid = Map.put(gov_no_upd, :future_pparams_solidified, false)
+
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 2}, {:array, []}]}, _]} =
+             LocalStateQuery.encode_gov_state(gov_no_upd_unsolid)
 
     gov_pot_none =
       put_in(
@@ -1405,10 +1410,10 @@ defmodule Network.N2CTest do
 
     gov_pot_some = Map.put(gov_def_upd, :future_pparams_solidified, false)
 
-    assert {:array, [_, _, _, _, _, {:array, [{:uint, 1}, {:array, []}]}, _]} =
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 2}, {:array, []}]}, _]} =
              LocalStateQuery.encode_gov_state(gov_pot_none)
 
-    assert {:array, [_, _, _, _, _, {:array, [{:uint, 1}, {:array, [_]}]}, _]} =
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 2}, {:array, [_]}]}, _]} =
              LocalStateQuery.encode_gov_state(gov_pot_some)
 
     assert {:ok, rej_ann} =

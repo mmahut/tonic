@@ -459,47 +459,62 @@ defmodule Conformance.DiffFuzz.SoakRunner do
         network_magic: Devnet.testnet_magic()
       )
 
+    primary = if rem(epoch_idx, 2) == 0, do: :tonic, else: :oracle
+    secondary = if primary == :tonic, do: :oracle, else: :tonic
+
     submissions =
       [
-        {"e#{epoch_idx}_plain_4elem", :plain_ada, raw_p4, txid_p4_hex, true},
-        {"e#{epoch_idx}_plain_3elem", :plain_ada, raw_p3, txid_p3_hex, true},
-        {"e#{epoch_idx}_chain_tx_a", :plain_ada, raw_ca, txid_ca_hex, false},
-        {"e#{epoch_idx}_chain_tx_b", :plain_ada, raw_cb, txid_cb_hex, true},
+        {"e#{epoch_idx}_plain_4elem", :plain_ada, raw_p4, txid_p4_hex, true, {:single, primary}},
+        {"e#{epoch_idx}_plain_3elem", :plain_ada, raw_p3, txid_p3_hex, true,
+         {:single, secondary}},
+        {"e#{epoch_idx}_chain_tx_a", :plain_ada, raw_ca, txid_ca_hex, false, {:single, primary}},
+        {"e#{epoch_idx}_chain_tx_b", :plain_ada, raw_cb, txid_cb_hex, true, {:single, primary}},
         {"e#{epoch_idx}_treasury_donation", :conway_treasury_donation, raw_treas, txid_treas_hex,
-         true},
-        {"e#{epoch_idx}_vote_drep", :gov_vote_drep_yes, raw_dv, txid_dv_hex, true},
-        {"e#{epoch_idx}_vote_spo", :gov_vote_spo_yes, raw_sv, txid_sv_hex, true},
-        {"e#{epoch_idx}_info_proposal", :gov_proposal_info, raw_prop, next_prop_txid_hex, true},
-        {"e#{epoch_idx}_plutus_p1_create", :plain_ada, raw_pl1, txid_pl1_hex, false},
+         true, {:single, secondary}},
+        {"e#{epoch_idx}_vote_drep", :gov_vote_drep_yes, raw_dv, txid_dv_hex, true,
+         {:single, primary}},
+        {"e#{epoch_idx}_vote_spo", :gov_vote_spo_yes, raw_sv, txid_sv_hex, true,
+         {:single, secondary}},
+        {"e#{epoch_idx}_info_proposal", :gov_proposal_info, raw_prop, next_prop_txid_hex, true,
+         {:single, primary}},
+        {"e#{epoch_idx}_plutus_p1_create", :plain_ada, raw_pl1, txid_pl1_hex, false,
+         {:single, primary}},
         {"e#{epoch_idx}_adv_plutus_wrong_redeemer", :plutus_v3_spend, raw_adv_redeemer, nil,
-         false},
-        {"e#{epoch_idx}_plutus_p2_spend", :plutus_v3_spend, raw_pl2, txid_pl2_hex, true},
-        {"e#{epoch_idx}_adv_double_spend_tx_a", :plain_ada, raw_adv_ds, nil, false},
-        {"e#{epoch_idx}_adv_bad_fee_tx_b", :plain_ada, raw_adv_fee, nil, false},
-        {"e#{epoch_idx}_adv_wrong_signer", :plain_ada, raw_adv_badsig, nil, false},
-        {"e#{epoch_idx}_adv_truncated_cbor", :plain_ada, raw_adv_trunc, nil, false}
+         false, :both},
+        {"e#{epoch_idx}_plutus_p2_spend", :plutus_v3_spend, raw_pl2, txid_pl2_hex, true,
+         {:single, primary}},
+        {"e#{epoch_idx}_adv_double_spend_tx_a", :plain_ada, raw_adv_ds, nil, false, :both},
+        {"e#{epoch_idx}_adv_bad_fee_tx_b", :plain_ada, raw_adv_fee, nil, false, :both},
+        {"e#{epoch_idx}_adv_wrong_signer", :plain_ada, raw_adv_badsig, nil, false, :both},
+        {"e#{epoch_idx}_adv_truncated_cbor", :plain_ada, raw_adv_trunc, nil, false, :both}
       ] ++
-        Enum.map(epoch0_seeds, fn {k, s} ->
-          {"e0_seed_#{k}", k, s.raw_tx, s.txid_hex, true}
-        end)
+        (epoch0_seeds
+         |> Enum.with_index()
+         |> Enum.map(fn {{k, s}, idx} ->
+           target = if rem(idx, 2) == 0, do: :tonic, else: :oracle
+           {"e0_seed_#{k}", k, s.raw_tx, s.txid_hex, true, {:single, target}}
+         end))
 
     {tx_stats, oc, tc, wait_confirm_ids, prop_accepted?} =
       Enum.reduce(submissions, {st.tx_stats, oc, tc, [], false}, fn
-        {name, skey, raw, confirm_txid, wait_confirm?}, {acc, o_c, t_c, ids, prop_ok} ->
-          {res, no, nt} = N2CClient.submit_both(o_c, t_c, 6, raw, 15_000)
+        {name, skey, raw, confirm_txid, wait_confirm?, mode}, {acc, o_c, t_c, ids, prop_ok} ->
+          {res, no, nt} = submit_wave_tx(o_c, t_c, raw, mode)
 
           next_acc =
             Runner.record_result(acc, name, skey, raw, res, devnet.repros_dir, %{epoch: epoch_idx})
 
+          accepted? =
+            res.status in [:both_accept, :live_cross_accept_tonic, :live_cross_accept_oracle]
+
           next_ids =
-            if wait_confirm? and res.status == :both_accept and is_binary(confirm_txid) do
+            if wait_confirm? and accepted? and is_binary(confirm_txid) do
               [confirm_txid | ids]
             else
               ids
             end
 
           next_prop_ok =
-            if name == "e#{epoch_idx}_info_proposal" and res.status == :both_accept do
+            if name == "e#{epoch_idx}_info_proposal" and accepted? do
               true
             else
               prop_ok
@@ -708,6 +723,86 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       end)
 
     %{queries: results, state_divergences: divs}
+  end
+
+  defp submit_wave_tx(o_c, t_c, raw, :both) do
+    N2CClient.submit_both(o_c, t_c, 6, raw, 15_000)
+  end
+
+  defp submit_wave_tx(o_c, t_c, raw, {:single, :tonic}) do
+    {outcome, raw_res, next_t} = N2CClient.submit_tx(t_c, 6, raw, 15_000)
+    {build_single_result(:tonic, outcome, raw_res), o_c, next_t}
+  end
+
+  defp submit_wave_tx(o_c, t_c, raw, {:single, :oracle}) do
+    {outcome, raw_res, next_o} = N2CClient.submit_tx(o_c, 6, raw, 15_000)
+    {build_single_result(:oracle, outcome, raw_res), next_o, t_c}
+  end
+
+  defp build_single_result(:tonic, :accept, _raw_res) do
+    %{
+      status: :live_cross_accept_tonic,
+      divergence?: false,
+      critical?: false,
+      oracle_outcome: :ok,
+      oracle_reason: "live_n2n_target",
+      oracle_detail: [],
+      tonic_outcome: :accept,
+      tonic_reason: "accept",
+      tonic_detail: []
+    }
+  end
+
+  defp build_single_result(:oracle, :accept, _raw_res) do
+    %{
+      status: :live_cross_accept_oracle,
+      divergence?: false,
+      critical?: false,
+      oracle_outcome: :accept,
+      oracle_reason: "accept",
+      oracle_detail: [],
+      tonic_outcome: :ok,
+      tonic_reason: "live_n2n_target",
+      tonic_detail: []
+    }
+  end
+
+  defp build_single_result(:tonic, outcome, raw_res) do
+    {reason, detail} = summarize_single_failure(outcome, raw_res, &N2CClient.classify_tonic/1)
+
+    %{
+      status: :live_cross_reject_tonic,
+      divergence?: true,
+      critical?: true,
+      oracle_outcome: :ok,
+      oracle_reason: "live_n2n_expected_accept",
+      oracle_detail: [],
+      tonic_outcome: outcome,
+      tonic_reason: reason,
+      tonic_detail: detail
+    }
+  end
+
+  defp build_single_result(:oracle, outcome, raw_res) do
+    {reason, detail} = summarize_single_failure(outcome, raw_res, &N2CClient.classify_oracle/1)
+
+    %{
+      status: :live_cross_reject_oracle,
+      divergence?: true,
+      critical?: true,
+      oracle_outcome: outcome,
+      oracle_reason: reason,
+      oracle_detail: detail,
+      tonic_outcome: :ok,
+      tonic_reason: "live_n2n_expected_accept",
+      tonic_detail: []
+    }
+  end
+
+  defp summarize_single_failure(:reject, ann, classifier), do: classifier.(ann)
+
+  defp summarize_single_failure(outcome, reason, _classifier) do
+    {"#{outcome}:#{inspect(reason)}", [inspect(reason)]}
   end
 
   defp scan_cnode_block_errors(log_path) do

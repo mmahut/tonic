@@ -1005,20 +1005,24 @@ defmodule Network.Protocol.LocalStateQuery do
       %{ratify_state: %{enact_state: %{cur_pparams: next_pp}}} when not is_nil(next_pp) ->
         cond do
           solidified? and next_pp != gs.cur_pparams ->
-            {:array, [{:uint, 2}, encode_pparams(next_pp)]}
+            {:array, [{:uint, 1}, encode_pparams(next_pp)]}
 
           solidified? ->
             {:array, [{:uint, 0}]}
 
           next_pp != gs.cur_pparams ->
-            {:array, [{:uint, 1}, {:array, [encode_pparams(next_pp)]}]}
+            {:array, [{:uint, 2}, {:array, [encode_pparams(next_pp)]}]}
 
           true ->
-            {:array, [{:uint, 1}, {:array, []}]}
+            {:array, [{:uint, 2}, {:array, []}]}
         end
 
       _ ->
-        {:array, [{:uint, 0}]}
+        if solidified? do
+          {:array, [{:uint, 0}]}
+        else
+          {:array, [{:uint, 2}, {:array, []}]}
+        end
     end
   end
 
