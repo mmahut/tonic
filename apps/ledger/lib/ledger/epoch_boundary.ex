@@ -193,24 +193,61 @@ defmodule Ledger.EpochBoundary do
       state
     else
       st1 = apply_reward_update_filtered(state)
-      st2 = take_snapshot(st1, Map.get(opts, :stake_distr))
-      st3 = pool_reap(st2, new_epoch)
-      st4 = apply_pulser_and_epoch_gov(st3, new_epoch)
-      st5 = apply_donation_to_treasury(st4)
-      st6 = apply_hardfork(st5)
 
-      st7 = %{
-        st6
-        | epoch: new_epoch,
-          blocks_prev: st6.blocks_cur,
-          blocks_cur: %{},
-          reward_update: nil
-      }
-
-      st8 = maybe_rotate_leios_seats(st7)
-      pulser = compute_drep_pulser(st8, new_epoch, opts)
-      %{st8 | drep_pulser_ratify: pulser}
+      if dijkstra_epoch_transition?(st1) do
+        apply_new_epoch_dijkstra(st1, new_epoch, opts)
+      else
+        apply_new_epoch_conway(st1, new_epoch, opts)
+      end
     end
+  end
+
+  defp apply_new_epoch_conway(%State{} = st1, new_epoch, opts) do
+    st2 = take_snapshot(st1, Map.get(opts, :stake_distr))
+    st3 = pool_reap(st2, new_epoch)
+    st4 = apply_pulser_and_epoch_gov(st3, new_epoch)
+    st5 = apply_donation_to_treasury(st4)
+    st6 = apply_hardfork(st5)
+
+    st7 = %{
+      st6
+      | epoch: new_epoch,
+        blocks_prev: st6.blocks_cur,
+        blocks_cur: %{},
+        reward_update: nil
+    }
+
+    st8 = maybe_rotate_leios_seats(st7)
+    pulser = compute_drep_pulser(st8, new_epoch, opts)
+    %{st8 | drep_pulser_ratify: pulser}
+  end
+
+  defp apply_new_epoch_dijkstra(%State{} = st1, new_epoch, opts) do
+    st2 = pool_reap_dijkstra(st1, new_epoch)
+    st3 = apply_pulser_and_epoch_gov(st2, new_epoch)
+    st4 = apply_donation_to_treasury(st3)
+    st5 = apply_hardfork(st4)
+    st6 = take_snapshot(st5, Map.get(opts, :stake_distr))
+    pulser = compute_drep_pulser(st6, new_epoch, opts)
+    st7 = pool_update_dijkstra(st6)
+
+    st8 = %{
+      st7
+      | epoch: new_epoch,
+        blocks_prev: st7.blocks_cur,
+        blocks_cur: %{},
+        reward_update: nil,
+        drep_pulser_ratify: pulser
+    }
+
+    maybe_rotate_leios_seats(st8)
+  end
+
+  defp dijkstra_epoch_transition?(%State{era: :dijkstra}), do: true
+
+  defp dijkstra_epoch_transition?(%State{} = state) do
+    PParams.major_version(state.pparams) >= 12 or
+      PParams.major_version(extract_ratify_state(state).enact_state.cur_pparams) >= 12
   end
 
   defp maybe_rotate_leios_seats(%State{era: :dijkstra} = state) do
@@ -375,23 +412,118 @@ defmodule Ledger.EpochBoundary do
         end
       end)
 
+    {remaining_pools, remaining_retiring, cleaned_accounts, treasury, refunded_total,
+     retired_vrfs,
+     _retiring_now} =
+      reap_retiring_pools(
+        promoted_pools,
+        state.retiring,
+        state.accounts,
+        state.treasury,
+        new_epoch,
+        state.pparams.pool_deposit
+      )
+
+    next_vrf_hashes =
+      state.vrf_key_hashes
+      |> Map.drop(dangling_vrfs)
+      |> remove_vrf_occurrences(retired_vrfs)
+
+    %{
+      state
+      | pools: remaining_pools,
+        future_pools: %{},
+        retiring: remaining_retiring,
+        vrf_key_hashes: next_vrf_hashes,
+        accounts: cleaned_accounts,
+        treasury: treasury,
+        deposited: state.deposited - refunded_total
+    }
+  end
+
+  defp pool_reap_dijkstra(%State{} = state, new_epoch) do
+    {remaining_pools, remaining_retiring, cleaned_accounts, treasury, refunded_total,
+     _retired_vrfs,
+     retiring_now} =
+      reap_retiring_pools(
+        state.pools,
+        state.retiring,
+        state.accounts,
+        state.treasury,
+        new_epoch,
+        state.pparams.pool_deposit
+      )
+
+    retiring_set = MapSet.new(retiring_now)
+
+    released_vrfs =
+      Enum.flat_map(state.pools, fn {pid, pool} ->
+        active_vrf = Map.get(pool, :vrf)
+        retiring? = MapSet.member?(retiring_set, pid)
+
+        case Map.fetch(state.future_pools, pid) do
+          :error ->
+            if retiring? and active_vrf != nil, do: [active_vrf], else: []
+
+          {:ok, fparams} ->
+            future_vrf = Map.get(fparams, :vrf)
+
+            rel_active =
+              if active_vrf != nil and active_vrf != future_vrf, do: [active_vrf], else: []
+
+            rel_future = if retiring? and future_vrf != nil, do: [future_vrf], else: []
+            rel_active ++ rel_future
+        end
+      end)
+
+    next_vrf_hashes = remove_vrf_occurrences(state.vrf_key_hashes, released_vrfs)
+    remaining_bls = Map.drop(state.pool_bls_keys || %{}, retiring_now)
+
+    %{
+      state
+      | pools: remaining_pools,
+        retiring: remaining_retiring,
+        vrf_key_hashes: next_vrf_hashes,
+        pool_bls_keys: remaining_bls,
+        accounts: cleaned_accounts,
+        treasury: treasury,
+        deposited: state.deposited - refunded_total
+    }
+  end
+
+  defp pool_update_dijkstra(%State{} = state) do
+    updated_pools =
+      Enum.reduce(state.future_pools, state.pools, fn {pid, fparams}, acc_pools ->
+        case Map.fetch(acc_pools, pid) do
+          :error ->
+            acc_pools
+
+          {:ok, existing} ->
+            existing_dep = Map.get(existing, :deposit, state.pparams.pool_deposit)
+            Map.put(acc_pools, pid, Map.put(fparams, :deposit, existing_dep))
+        end
+      end)
+
+    %{state | pools: updated_pools, future_pools: %{}}
+  end
+
+  defp reap_retiring_pools(pools, retiring, accounts, treasury, new_epoch, default_deposit) do
     retiring_now =
-      state.retiring
+      retiring
       |> Enum.filter(fn {_pid, e} -> e == new_epoch end)
       |> Enum.map(&elem(&1, 0))
 
     retiring_set = MapSet.new(retiring_now)
 
-    {accounts, treasury, refunded_total, retired_vrfs} =
-      Enum.reduce(retiring_now, {state.accounts, state.treasury, 0, []}, fn pid,
-                                                                            {accts, treas, ref,
-                                                                             r_vrfs} ->
-        case Map.get(promoted_pools, pid) do
+    {accounts_after_refund, next_treasury, refunded_total, retired_vrfs} =
+      Enum.reduce(retiring_now, {accounts, treasury, 0, []}, fn pid,
+                                                                {accts, treas, ref, r_vrfs} ->
+        case Map.get(pools, pid) do
           nil ->
             {accts, treas, ref, r_vrfs}
 
           pool ->
-            dep = Map.get(pool, :deposit, state.pparams.pool_deposit)
+            dep = Map.get(pool, :deposit, default_deposit)
             reward_cred = pool_reward_cred(pool)
             vrf = Map.get(pool, :vrf)
             next_vrfs = if vrf != nil, do: [vrf | r_vrfs], else: r_vrfs
@@ -409,9 +541,9 @@ defmodule Ledger.EpochBoundary do
 
     cleaned_accounts =
       if retiring_now == [] do
-        accounts
+        accounts_after_refund
       else
-        Map.new(accounts, fn {cred, acct} ->
+        Map.new(accounts_after_refund, fn {cred, acct} ->
           if MapSet.member?(retiring_set, acct.pool) do
             {cred, %{acct | pool: nil}}
           else
@@ -420,24 +552,8 @@ defmodule Ledger.EpochBoundary do
         end)
       end
 
-    next_vrf_hashes =
-      state.vrf_key_hashes
-      |> Map.drop(dangling_vrfs)
-      |> remove_vrf_occurrences(retired_vrfs)
-
-    remaining_pools = Map.drop(promoted_pools, retiring_now)
-    remaining_retiring = Map.drop(state.retiring, retiring_now)
-
-    %{
-      state
-      | pools: remaining_pools,
-        future_pools: %{},
-        retiring: remaining_retiring,
-        vrf_key_hashes: next_vrf_hashes,
-        accounts: cleaned_accounts,
-        treasury: treasury,
-        deposited: state.deposited - refunded_total
-    }
+    {Map.drop(pools, retiring_now), Map.drop(retiring, retiring_now), cleaned_accounts,
+     next_treasury, refunded_total, retired_vrfs, retiring_now}
   end
 
   @spec compute_drep_pulser(State.t(), non_neg_integer(), map()) :: map()
