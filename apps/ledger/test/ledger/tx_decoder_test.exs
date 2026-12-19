@@ -1,0 +1,56 @@
+defmodule Ledger.TxDecoderTest do
+  use ExUnit.Case, async: true
+
+  alias Ledger.TxDecoder
+
+  defp base_body_term(inputs) do
+    addr = <<0x61>> <> :binary.copy(<<0x11>>, 28)
+
+    {:map,
+     [
+       {{:uint, 0}, {:array, inputs}},
+       {{:uint, 1},
+        {:array,
+         [
+           {:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 2_000_000}}]}
+         ]}},
+       {{:uint, 2}, {:uint, 170_000}},
+       {{:uint, 3}, {:uint, 180_000_000}}
+     ]}
+  end
+
+  test "decodes 3-element wire transaction with null auxiliary data" do
+    txin_id = :binary.copy(<<0xAB>>, 32)
+    body_term = base_body_term([{:array, [{:bytes, txin_id}, {:uint, 1}]}])
+    body_raw = Cbor.encode(body_term)
+    raw = Cbor.encode({:array, [{:raw, body_raw}, {:map, []}, {:simple, 22}]})
+
+    assert {:ok, tx} = TxDecoder.decode_tx(raw)
+    assert tx.is_valid == true
+    assert tx.auxiliary_data == nil
+    assert tx.aux_raw == nil
+    assert tx.tx_id == Crypto.blake2b_256(body_raw)
+  end
+
+  test "decodes 3-element wire transaction with Shelley map auxiliary data" do
+    txin_id = :binary.copy(<<0xCD>>, 32)
+    body_term = base_body_term([{:array, [{:bytes, txin_id}, {:uint, 0}]}])
+    body_raw = Cbor.encode(body_term)
+    aux_raw = Cbor.encode({:map, [{{:uint, 674}, {:text, "hello"}}]})
+    raw = Cbor.encode({:array, [{:raw, body_raw}, {:map, []}, {:raw, aux_raw}]})
+
+    assert {:ok, tx} = TxDecoder.decode_tx(raw)
+    assert tx.is_valid == true
+    assert tx.auxiliary_data != nil
+    assert tx.aux_raw == aux_raw
+    assert tx.tx_id == Crypto.blake2b_256(body_raw)
+  end
+
+  test "rejects 3-element wire transaction with duplicate inputs" do
+    txin = {:array, [{:bytes, :binary.copy(<<0xEF>>, 32)}, {:uint, 0}]}
+    body_term = base_body_term([txin, txin])
+    raw = Cbor.encode({:array, [body_term, {:map, []}, {:simple, 22}]})
+
+    assert {:error, :invalid_transaction} = TxDecoder.decode_tx(raw)
+  end
+end
