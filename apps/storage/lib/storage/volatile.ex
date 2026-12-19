@@ -221,18 +221,18 @@ defmodule Storage.Volatile do
       else
         to_promote = Enum.take(chain, promote_count)
 
-        with {:ok, imm2} <- append_promoted_blocks(vol, imm, to_promote) do
-          last_promoted = List.last(to_promote)
-          last_is_ebb? = imm2.tip != nil and imm2.tip.is_ebb
-          gc_slot = if last_is_ebb?, do: last_promoted.slot, else: last_promoted.slot + 1
-          {:ok, vol2, _removed} = gc(vol, gc_slot)
+        with {:ok, imm2} <- append_promoted_blocks(vol, imm, to_promote),
+             last_promoted = List.last(to_promote),
+             last_is_ebb? = imm2.tip != nil and imm2.tip.is_ebb,
+             gc_slot = if(last_is_ebb?, do: last_promoted.slot, else: last_promoted.slot + 1),
+             {:ok, vol2, _removed} <- gc(vol, gc_slot) do
           {:ok, vol2, imm2, promote_count}
         end
       end
     end
   end
 
-  @spec gc(t(), non_neg_integer()) :: {:ok, t(), non_neg_integer()}
+  @spec gc(t(), non_neg_integer()) :: {:ok, t(), non_neg_integer()} | {:error, term()}
   def gc(%__MODULE__{} = db, min_slot) when is_integer(min_slot) and min_slot >= 0 do
     removable_files =
       db.file_max_slot
@@ -240,44 +240,128 @@ defmodule Storage.Volatile do
       |> Enum.map(&elem(&1, 0))
       |> MapSet.new()
 
-    if MapSet.size(removable_files) == 0 do
-      {:ok, db, 0}
-    else
-      Enum.each(removable_files, fn fid ->
-        File.rm(block_file_path(db.dir, fid))
+    compact_threshold = max(div(db.blocks_per_file, 4), 1)
+
+    {compact_plans, untouched_infos} =
+      db.by_hash
+      |> Map.values()
+      |> Enum.reject(fn info -> MapSet.member?(removable_files, info.file_id) end)
+      |> Enum.group_by(& &1.file_id)
+      |> Enum.reduce({[], []}, fn {file_id, infos}, {plans_acc, kept_acc} ->
+        {expired, live} = Enum.split_with(infos, fn info -> info.slot < min_slot end)
+
+        compact? =
+          expired != [] and
+            (file_id != db.active_file_id or length(expired) >= compact_threshold)
+
+        if compact? do
+          {[{file_id, Enum.sort_by(live, & &1.offset)} | plans_acc], kept_acc}
+        else
+          {plans_acc, infos ++ kept_acc}
+        end
       end)
 
-      _ = Storage.Fs.sync_dir(db.dir)
+    if MapSet.size(removable_files) == 0 and compact_plans == [] do
+      {:ok, db, 0}
+    else
+      with {:ok, compacted_infos} <- compact_files(db.dir, compact_plans) do
+        Enum.each(removable_files, fn fid ->
+          File.rm(block_file_path(db.dir, fid))
+        end)
 
-      next_active =
-        if MapSet.member?(removable_files, db.active_file_id) do
-          db.active_file_id + 1
-        else
-          db.active_file_id
+        _ = Storage.Fs.sync_dir(db.dir)
+
+        next_active =
+          if MapSet.member?(removable_files, db.active_file_id) do
+            db.active_file_id + 1
+          else
+            db.active_file_id
+          end
+
+        rebuilt =
+          Enum.reduce(
+            compacted_infos ++ untouched_infos,
+            %__MODULE__{
+              dir: db.dir,
+              blocks_per_file: db.blocks_per_file,
+              active_file_id: next_active,
+              by_hash: %{},
+              by_slot: %{},
+              successors: %{},
+              file_counts: %{},
+              file_max_slot: %{}
+            },
+            fn info, acc -> index_info(acc, info) end
+          )
+
+        {:ok, rebuilt, MapSet.size(removable_files) + length(compact_plans)}
+      end
+    end
+  end
+
+  defp compact_files(dir, plans) do
+    plans
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.reduce_while({:ok, []}, fn {file_id, sorted_live}, {:ok, acc} ->
+      case compact_file(dir, file_id, sorted_live) do
+        {:ok, updated_infos} -> {:cont, {:ok, updated_infos ++ acc}}
+        {:error, reason} -> {:halt, {:error, reason}}
+      end
+    end)
+  end
+
+  defp compact_file(dir, file_id, sorted_live) do
+    path = block_file_path(dir, file_id)
+    tmp_path = path <> ".compact"
+
+    read_res =
+      with {:ok, rfd} <- :file.open(String.to_charlist(path), [:read, :binary, :raw]) do
+        try do
+          Enum.reduce_while(sorted_live, {:ok, {0, [], []}}, fn info,
+                                                                {:ok, {offset, raw_acc, info_acc}} ->
+            total_len = @header_size + info.size
+
+            case :file.pread(rfd, info.offset, total_len) do
+              {:ok, raw} when byte_size(raw) == total_len ->
+                updated = %{info | offset: offset}
+                {:cont, {:ok, {offset + total_len, [raw | raw_acc], [updated | info_acc]}}}
+
+              {:ok, _partial} ->
+                {:halt, {:error, :corrupt_volatile_record}}
+
+              :eof ->
+                {:halt, {:error, :corrupt_volatile_record}}
+
+              {:error, reason} ->
+                {:halt, {:error, reason}}
+            end
+          end)
+        after
+          :file.close(rfd)
         end
+      end
 
-      kept_infos =
-        db.by_hash
-        |> Map.values()
-        |> Enum.reject(fn info -> MapSet.member?(removable_files, info.file_id) end)
+    with {:ok, {_total_bytes, raw_rev, info_rev}} <- read_res,
+         :ok <- write_sync_file(tmp_path, Enum.reverse(raw_rev)),
+         :ok <- File.rename(tmp_path, path) do
+      {:ok, Enum.reverse(info_rev)}
+    else
+      {:error, reason} ->
+        _ = File.rm(tmp_path)
+        {:error, reason}
+    end
+  end
 
-      rebuilt =
-        Enum.reduce(
-          kept_infos,
-          %__MODULE__{
-            dir: db.dir,
-            blocks_per_file: db.blocks_per_file,
-            active_file_id: next_active,
-            by_hash: %{},
-            by_slot: %{},
-            successors: %{},
-            file_counts: %{},
-            file_max_slot: %{}
-          },
-          fn info, acc -> index_info(acc, info) end
-        )
-
-      {:ok, rebuilt, MapSet.size(removable_files)}
+  defp write_sync_file(path, data) do
+    with {:ok, fd} <- :file.open(String.to_charlist(path), [:write, :binary, :raw]) do
+      try do
+        with :ok <- :file.write(fd, data),
+             :ok <- :file.sync(fd) do
+          :ok
+        end
+      after
+        :file.close(fd)
+      end
     end
   end
 

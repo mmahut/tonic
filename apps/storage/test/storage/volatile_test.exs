@@ -68,7 +68,7 @@ defmodule Storage.VolatileTest do
     assert {:ok, "b1", _} = Immutable.get_by_slot(imm_after, 10)
     assert {:ok, "b2b", _} = Immutable.get_by_slot(imm_after, 21)
 
-    assert {:error, {:missing_ancestor, ^h1}} = Volatile.chain_to_tip(vol_after, h4b, :origin)
+    assert {:error, {:missing_ancestor, ^h2b}} = Volatile.chain_to_tip(vol_after, h4b, :origin)
     assert {:ok, tail_chain} = Volatile.chain_to_tip(vol_after, h4b, h2b)
     assert Enum.map(tail_chain, & &1.hash) == [h3b, h4b]
 
@@ -151,5 +151,73 @@ defmodule Storage.VolatileTest do
     assert Volatile.count(reopened) == 2
     assert {:ok, "b1", _} = Volatile.get_block(reopened, h1)
     assert {:ok, "b2", _} = Volatile.get_block(reopened, h2)
+  end
+
+  test "gc compacts mixed sealed and active files pinned by high-slot orphans", %{dir: dir} do
+    vol_dir = Path.join(dir, "mixed_gc_vol")
+    {:ok, db} = Volatile.open(vol_dir, blocks_per_file: 4)
+    genesis = <<0::256>>
+
+    h1 = Crypto.blake2b_256("mg-1")
+    h2 = Crypto.blake2b_256("mg-2")
+    h3 = Crypto.blake2b_256("mg-3")
+    h_high = Crypto.blake2b_256("mg-high")
+    h4 = Crypto.blake2b_256("mg-4")
+    h5 = Crypto.blake2b_256("mg-5")
+    h6 = Crypto.blake2b_256("mg-6")
+    h7 = Crypto.blake2b_256("mg-7")
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 1, block_no: 1, hash: h1, prev_hash: genesis, bytes: "b1"})
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 2, block_no: 2, hash: h2, prev_hash: h1, bytes: "b2"})
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 3, block_no: 3, hash: h3, prev_hash: h2, bytes: "b3"})
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{
+        slot: 500,
+        block_no: 50,
+        hash: h_high,
+        prev_hash: :binary.copy(<<0x99>>, 32),
+        bytes: "b_high"
+      })
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 4, block_no: 4, hash: h4, prev_hash: h3, bytes: "b4"})
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 5, block_no: 5, hash: h5, prev_hash: h4, bytes: "b5"})
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 100, block_no: 6, hash: h6, prev_hash: h5, bytes: "b6"})
+
+    {:ok, db, _} =
+      Volatile.put_block(db, %{slot: 101, block_no: 7, hash: h7, prev_hash: h6, bytes: "b7"})
+
+    assert Volatile.count(db) == 8
+
+    assert {:ok, gc_db, changed} = Volatile.gc(db, 100)
+    assert changed == 2
+    assert Volatile.count(gc_db) == 3
+
+    for expired <- [h1, h2, h3, h4, h5] do
+      assert :not_found == Volatile.get_block(gc_db, expired)
+    end
+
+    assert {:ok, "b_high", _} = Volatile.get_block(gc_db, h_high)
+    assert {:ok, "b6", _} = Volatile.get_block(gc_db, h6)
+    assert {:ok, "b7", _} = Volatile.get_block(gc_db, h7)
+
+    leftovers = File.ls!(vol_dir) |> Enum.filter(&String.ends_with?(&1, ".compact"))
+    assert leftovers == []
+
+    assert {:ok, reopened} = Volatile.open(vol_dir, blocks_per_file: 4)
+    assert Volatile.count(reopened) == 3
+    assert {:ok, "b_high", _} = Volatile.get_block(reopened, h_high)
+    assert {:ok, "b6", _} = Volatile.get_block(reopened, h6)
+    assert {:ok, "b7", _} = Volatile.get_block(reopened, h7)
   end
 end

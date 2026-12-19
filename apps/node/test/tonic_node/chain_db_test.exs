@@ -2062,4 +2062,66 @@ defmodule TonicNode.ChainDBTest do
     assert :sys.get_state(db2).max_volatile_blocks == 42
     GenServer.stop(db2)
   end
+
+  test "startup sweeps expired blocks from sealed mixed volatile files so stalled DB recovers in place" do
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_cdb_vol_gc_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db1} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{},
+        max_volatile_blocks: 4
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 40, b3.hash, [])
+
+    for blk <- [b1, b2, b3, b4] do
+      assert {:ok, :adopted, _} = ChainDB.add_block(db1, blk.raw_wrapped, validate_header: false)
+    end
+
+    assert Storage.Volatile.count(:sys.get_state(db1).vol) == 4
+    GenServer.stop(db1)
+
+    vol_dir = Path.join(tmp, "volatile")
+    {:ok, vol} = Storage.Volatile.open(vol_dir, blocks_per_file: 4)
+    o_high = TestChainHelper.build_conway_block(50, 500, :binary.copy(<<0x77>>, 32), [])
+
+    {:ok, vol2, _} =
+      Storage.Volatile.put_block(vol, %{
+        slot: 500,
+        block_no: 50,
+        hash: o_high.hash,
+        prev_hash: :binary.copy(<<0x77>>, 32),
+        bytes: o_high.raw_wrapped
+      })
+
+    assert Storage.Volatile.count(vol2) == 5
+
+    {:ok, db2} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{},
+        max_volatile_blocks: 4
+      )
+
+    assert Storage.Volatile.count(:sys.get_state(db2).vol) == 3
+
+    f4 = TestChainHelper.build_conway_block(4, 41, b3.hash, [])
+
+    assert {:ok, :kept_fork, _} =
+             ChainDB.add_block(db2, f4.raw_wrapped, validate_header: false)
+
+    GenServer.stop(db2)
+  end
 end

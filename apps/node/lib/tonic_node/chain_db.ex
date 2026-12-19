@@ -209,6 +209,7 @@ defmodule TonicNode.ChainDB do
                      imm_by_hash,
                      initial_leios_store
                    ),
+                 {:ok, vol} <- maybe_startup_volatile_gc(vol, imm, boot.tip),
                  {:ok, leios_store} <-
                    ensure_leios_store(initial_leios_store, leios_dir, config, boot.ledger_state) do
               {leios_comm, leios_seats} =
@@ -4291,6 +4292,29 @@ defmodule TonicNode.ChainDB do
 
   defp imm_entry_slot(%{is_ebb: true, block_or_ebb: epoch}, chunk_size), do: epoch * chunk_size
   defp imm_entry_slot(%{block_or_ebb: slot}, _chunk_size), do: slot
+
+  defp maybe_startup_volatile_gc(vol, imm, %{slot: tip_slot}) do
+    case Immutable.tip(imm) do
+      %{} = imm_tip ->
+        imm_slot = imm_entry_slot(imm_tip, imm.chunk_size)
+        gc_slot = if Map.get(imm_tip, :is_ebb, false), do: imm_slot, else: imm_slot + 1
+
+        if tip_slot >= imm_slot do
+          with {:ok, vol2, _} <-
+                 Volatile.gc(vol, gc_slot)
+                 |> check_storage_write(:volatile_gc, vol.dir) do
+            {:ok, vol2}
+          end
+        else
+          {:ok, vol}
+        end
+
+      nil ->
+        {:ok, vol}
+    end
+  end
+
+  defp maybe_startup_volatile_gc(vol, _imm, _tip), do: {:ok, vol}
 
   defp reconstruct_promoted_imm_entry(
          imm,
