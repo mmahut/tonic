@@ -1016,6 +1016,59 @@ defmodule Mempool.MempoolTest do
     GenServer.stop(mp)
   end
 
+  test "default validation slot uses tip_slot + 1 even when wall clock is ahead of stale tip" do
+    seed = :binary.copy(<<0xE9>>, 32)
+    {_, _, addr} = key_addr(seed)
+    in1 = {:binary.copy(<<21>>, 32), 0}
+    in2 = {:binary.copy(<<22>>, 32), 0}
+    utxos = %{in1 => make_utxo_out(addr, 10_000_000), in2 => make_utxo_out(addr, 10_000_000)}
+
+    now_ms = System.system_time(:millisecond)
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: now_ms - 5_000,
+        security_param: 4,
+        active_slot_coeff: {1, 1},
+        epoch_size: 1_000,
+        slot_length_ms: 100
+      )
+
+    {:ok, wall_slot} = SlotClock.unix_ms_to_slot(clock, System.system_time(:millisecond))
+    assert wall_slot >= 45
+
+    base_state = State.new(epoch: 0, network_id: 0, pparams: base_pparams())
+
+    lookup = fn k ->
+      case Map.get(utxos, k) do
+        nil -> :not_found
+        out -> {:ok, out}
+      end
+    end
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: clock,
+        network_id: 0,
+        tip: %{slot: 5, block_no: 1, hash: <<1::256>>},
+        base_state: base_state,
+        utxo_lookup: lookup
+      )
+
+    {tx_ttl_ok_id, tx_ttl_ok_raw} =
+      build_signed_tx([in1], [{addr, 9_800_000}], 200_000, [seed], ttl: 7)
+
+    assert {:ok, %{tx_id: ^tx_ttl_ok_id}} = Mempool.add_tx(mp, tx_ttl_ok_raw)
+
+    {_, tx_vstart_future_raw} =
+      build_signed_tx([in2], [{addr, 9_800_000}], 200_000, [seed], validity_start: 7)
+
+    assert {:error, reason} = Mempool.add_tx(mp, tx_vstart_future_raw)
+    assert inspect(reason) =~ "OutsideValidityIntervalUTxO"
+    GenServer.stop(mp)
+  end
+
   test "enforces separate local vs remote waiter caps, deduplicates parked tx_ids, and expires stale remote waiters" do
     pp = base_pparams(%{max_block_body_size: 1_290})
     seed = :binary.copy(<<0xE3>>, 32)
