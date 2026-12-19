@@ -116,7 +116,12 @@ defmodule Conformance.DiffFuzz.ChainRunner do
         run_suite_2a(env, base_chain, base_state)
 
       {suite_3a, final_oracle_tip, final_tonic_tip} =
-        run_suite_3a(env, chain_after_2a, state_after_2a, seed, fork_steps)
+        if suite_2a.divergences == [] do
+          run_suite_3a(env, chain_after_2a, state_after_2a, seed, fork_steps)
+        else
+          {ot, tt} = settle_and_read_tips(env, 500)
+          {%{scenarios: [], divergences: [], skipped_due_to_2a_divergence: true}, ot, tt}
+        end
 
       total_divergences =
         length(suite_2a.divergences) + length(suite_3a.divergences)
@@ -170,9 +175,10 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     init_acc = %{counts: %{}, divergences: [], cases: []}
 
     {acc, final_chain, final_state} =
-      Enum.reduce(cases, {init_acc, init_chain, init_state}, fn mut_case,
-                                                                {cur_acc, cur_chain, cur_state} ->
-        wait_peer_subscribers!(env.peer_a, 2, 30_000)
+      Enum.reduce_while(cases, {init_acc, init_chain, init_state}, fn mut_case,
+                                                                      {cur_acc, cur_chain,
+                                                                       cur_state} ->
+        wait_peer_subscribers!(env.peer_a, 2, 45_000)
         base_tip = List.last(cur_chain)
         {:ok, mut_entry, next_state_if_valid} = mut_case.fun.(cur_state)
 
@@ -196,7 +202,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
                 env.repros_dir
               )
 
-            {next_acc, cur_chain ++ [mut_entry], next_state_if_valid}
+            {:cont, {next_acc, cur_chain ++ [mut_entry], next_state_if_valid}}
 
           {:both_reject, ot, tt} ->
             MockPeer.set_chain(env.peer_a, cur_chain)
@@ -213,7 +219,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
                 env.repros_dir
               )
 
-            {next_acc, cur_chain, cur_state}
+            {:cont, {next_acc, cur_chain, cur_state}}
 
           {:divergence, ot, tt} ->
             MockPeer.set_chain(env.peer_a, cur_chain)
@@ -231,7 +237,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
                 env.repros_dir
               )
 
-            {next_acc, cur_chain, cur_state}
+            {:halt, {next_acc, cur_chain, cur_state}}
         end
       end)
 

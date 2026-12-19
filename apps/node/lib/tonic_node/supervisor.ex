@@ -193,6 +193,13 @@ defmodule TonicNode.Supervisor do
 
     sync_children =
       if config.peers != [] do
+        devnet_sync_opts =
+          if config.network == :devnet do
+            [max_peer_strikes: 100, max_backoff_ms: 4_000]
+          else
+            []
+          end
+
         sync_opts =
           opts
           |> Keyword.take([
@@ -209,6 +216,7 @@ defmodule TonicNode.Supervisor do
             :governor_interval_ms,
             :peer_sharing_refresh_ms
           ])
+          |> Keyword.merge(devnet_sync_opts)
           |> Keyword.merge(
             name: sync_manager_name,
             config: config,
