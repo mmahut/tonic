@@ -1411,7 +1411,7 @@ defmodule TonicNode.ChainDB do
 
     imm_ls =
       case StoreAccess.get_extra(store, @extra_imm_ledger_state) do
-        {:ok, bin} -> :erlang.binary_to_term(bin)
+        {:ok, bin} -> bin |> :erlang.binary_to_term() |> normalize_persisted_state()
         _ -> %{fallback_ls | utxo: %{}, snapshots: %{}}
       end
 
@@ -5686,6 +5686,8 @@ defmodule TonicNode.ChainDB do
   end
 
   defp attach_snapshots(ls, store) do
+    ls = normalize_persisted_state(ls)
+
     snaps =
       case StoreAccess.get_extra(store, @extra_snapshots) do
         {:ok, bin} -> :erlang.binary_to_term(bin)
@@ -5694,6 +5696,26 @@ defmodule TonicNode.ChainDB do
 
     %{ls | utxo: %{}, snapshots: snaps}
   end
+
+  defp normalize_persisted_state(%State{} = ls) do
+    ls = Map.merge(%State{}, ls)
+
+    pparams =
+      case ls.pparams do
+        %PParams{} = pp -> Map.merge(%PParams{}, pp)
+        other -> other
+      end
+
+    prev_pparams =
+      case ls.prev_pparams do
+        %PParams{} = pp -> Map.merge(%PParams{}, pp)
+        other -> other
+      end
+
+    %{ls | pparams: pparams, prev_pparams: prev_pparams}
+  end
+
+  defp normalize_persisted_state(other), do: other
 
   defp persist_checkpoint(store, ls, tip, praos_state, pool_distrs, write_snapshots?) do
     puts = checkpoint_extra_puts(ls, tip, praos_state, pool_distrs, write_snapshots?)
@@ -6069,6 +6091,7 @@ defmodule TonicNode.ChainDB do
     do: ls
 
   defp sync_network_state_params(%State{} = ls, config, clock, recompute_rupd?) do
+    ls = normalize_persisted_state(ls)
     params = network_state_params(config, clock)
 
     changed? =

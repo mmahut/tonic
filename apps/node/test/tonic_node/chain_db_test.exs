@@ -2124,4 +2124,56 @@ defmodule TonicNode.ChainDBTest do
 
     GenServer.stop(db2)
   end
+
+  test "recovers persisted ledger state missing newly added PParams and State struct fields" do
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_cdb_legacy_pp_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db1} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db1, b1.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db1, b2.raw_wrapped, validate_header: false)
+    GenServer.stop(db1)
+
+    {:ok, store} = Storage.LedgerStore.open(Path.join(tmp, "ledger"), k: 2)
+    {:ok, ls_bin} = TonicNode.StoreAccess.get_extra(store, "node:ledger_state")
+    ls = :erlang.binary_to_term(ls_bin)
+
+    legacy_pp = Map.drop(ls.pparams, [:extra_entropy, :d, :min_utxo_value, :coins_per_utxo_word])
+    legacy_ls = ls |> Map.drop([:ptrs, :ppup]) |> Map.put(:pparams, legacy_pp)
+
+    :ok =
+      TonicNode.StoreAccess.put_extra(
+        store,
+        "node:ledger_state",
+        :erlang.term_to_binary(legacy_ls),
+        sync: true
+      )
+
+    :ok = Storage.LedgerStore.close(store)
+
+    {:ok, db2} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db2, b3.raw_wrapped, validate_header: false)
+    assert {:ok, %{block_no: 3}} = ChainDB.tip(db2)
+    GenServer.stop(db2)
+  end
 end

@@ -419,4 +419,38 @@ defmodule TonicNode.ConfigTest do
                ocert_path: "/tmp/opcert.cert"
              )
   end
+
+  test "Config.load treats missing DijkstraGenesisFile referenced by config as empty map" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_opt_dijk_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    File.write!(
+      Path.join(tmp, "shelley-genesis.json"),
+      JSON.encode!(%{
+        "networkMagic" => 4,
+        "networkId" => "Testnet",
+        "systemStart" => "2023-06-15T00:00:00Z",
+        "activeSlotsCoeff" => 0.05,
+        "securityParam" => 2160,
+        "epochLength" => 86400,
+        "slotLength" => 1.0
+      })
+    )
+
+    config_path = Path.join(tmp, "config.json")
+
+    File.write!(
+      config_path,
+      JSON.encode!(%{
+        "Protocol" => "Cardano",
+        "ShelleyGenesisFile" => "shelley-genesis.json",
+        "DijkstraGenesisFile" => "dijkstra-genesis.json",
+        "ExperimentalHardForksEnabled" => false
+      })
+    )
+
+    assert {:ok, cfg} = Config.load(config_path: config_path, data_dir: Path.join(tmp, "db"))
+    assert cfg.dijkstra_genesis == %{}
+  end
 end

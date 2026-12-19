@@ -367,7 +367,7 @@ defmodule TonicNode.Config do
       dijkstra_rel = Map.get(cfg, "DijkstraGenesisFile")
 
       with {:ok, s_json} <- load_optional_json_ref(shelley_rel, base_dir),
-           {:ok, d_json} <- load_optional_json_ref(dijkstra_rel, base_dir) do
+           {:ok, d_json} <- load_optional_dijkstra_ref(dijkstra_rel, base_dir) do
         {:ok, cfg, s_json, d_json}
       end
     end
@@ -388,6 +388,12 @@ defmodule TonicNode.Config do
   end
 
   defp load_optional_json_ref(_rel, _base_dir), do: {:ok, %{}}
+
+  defp load_optional_dijkstra_ref(rel, base_dir) when is_binary(rel) do
+    maybe_read_optional_json(Path.expand(rel, base_dir))
+  end
+
+  defp load_optional_dijkstra_ref(_rel, _base_dir), do: {:ok, %{}}
 
   defp maybe_read_optional_json(path) do
     case File.read(path) do
