@@ -40,7 +40,10 @@ defmodule TonicNode.Metrics do
     :tonic_leios_votes_cast_total,
     :tonic_leios_certs_verified_total,
     :tonic_leios_certs_aggregated_total,
-    :tonic_leios_ebs_applied_total
+    :tonic_leios_ebs_applied_total,
+    :tonic_peer_sharing_requests_total,
+    :tonic_peer_sharing_peers_shared_total,
+    :tonic_peer_sharing_peers_discovered_total
   ]
 
   @latency_buckets [1, 2, 5, 10, 20, 50, 100, 250, 1_000]
