@@ -1586,7 +1586,8 @@ defmodule TonicNode.SyncManager do
     end
   end
 
-  defp prefetch_batch_ebs(blocks, peer_pid, chain_db, metrics) do
+  @doc false
+  def prefetch_batch_ebs(blocks, peer_pid, chain_db, metrics) do
     Enum.reduce_while(blocks, {:ok, %{}}, fn raw_wrapped, {:ok, local_anns} ->
       case decode_dijkstra_batch_item(raw_wrapped) do
         {:ok, dw, bbody} ->
@@ -1602,7 +1603,7 @@ defmodule TonicNode.SyncManager do
             end
 
           if bbody.leios_cert != nil do
-            case resolve_announcement(dw.prev_hash, next_anns, chain_db) do
+            case resolve_announcement(dw.prev_hash, next_anns, chain_db, peer_pid) do
               {:ok, %{slot: eb_slot, eb_hash: eb_hash}} ->
                 case ensure_eb_stored(
                        peer_pid,
@@ -1618,6 +1619,9 @@ defmodule TonicNode.SyncManager do
 
               :not_found ->
                 {:cont, {:ok, next_anns}}
+
+              {:error, _} = err ->
+                {:halt, err}
             end
           else
             {:cont, {:ok, next_anns}}
@@ -1649,10 +1653,45 @@ defmodule TonicNode.SyncManager do
 
   defp decode_dijkstra_batch_item(_), do: :skip
 
-  defp resolve_announcement(rb_hash, local_anns, chain_db) do
+  defp resolve_announcement(rb_hash, local_anns, chain_db, peer_pid) do
     case Map.get(local_anns, rb_hash) do
-      %{} = ann -> {:ok, ann}
-      nil -> ChainDB.get_leios_announcement(chain_db, rb_hash)
+      %{} = ann ->
+        {:ok, ann}
+
+      nil ->
+        case ChainDB.get_leios_announcement(chain_db, rb_hash) do
+          {:ok, _} = ok -> ok
+          :not_found -> backfill_snapshot_announcement(rb_hash, chain_db, peer_pid)
+        end
+    end
+  end
+
+  defp backfill_snapshot_announcement(rb_hash, chain_db, peer_pid) do
+    case ChainDB.initial_cursor(chain_db) do
+      {snap_slot, ^rb_hash} when is_integer(snap_slot) and snap_slot >= 0 ->
+        pt = {snap_slot, rb_hash}
+
+        case retry_if_busy(fn -> Peer.fetch_range(peer_pid, pt, pt, 30_000) end) do
+          {:ok, [raw_prev]} ->
+            with {:ok, _prev_dw, prev_bbody} <- decode_dijkstra_batch_item(raw_prev),
+                 {eb_hash, eb_size} when is_binary(eb_hash) and is_integer(eb_size) <-
+                   Map.get(prev_bbody.header.body, :eb_announcement) do
+              ann = %{slot: snap_slot, eb_hash: eb_hash, size: eb_size}
+              :ok = ChainDB.put_leios_announcement(chain_db, rb_hash, ann)
+              {:ok, ann}
+            else
+              _ -> :not_found
+            end
+
+          {:ok, []} ->
+            {:error, :snapshot_anchor_block_missing}
+
+          {:error, _} = err ->
+            err
+        end
+
+      _ ->
+        :not_found
     end
   end
 
