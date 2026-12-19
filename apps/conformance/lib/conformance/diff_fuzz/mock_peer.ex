@@ -3,6 +3,15 @@ defmodule Conformance.DiffFuzz.MockPeer do
 
   alias Network.N2N.Server, as: N2NServer
 
+  defmodule NoopMempool do
+    def subscribe(_arg, _pid), do: :ok
+    def unsubscribe(_arg, _pid), do: :ok
+    def has_tx?(_arg, _tx_id), do: false
+    def txs_after(_arg, last_ticket, _limit), do: {:ok, [], last_ticket}
+    def lookup_tx_by_id(_arg, _tx_id), do: :not_found
+    def add_tx(_arg, _raw_tx, _opts \\ []), do: {:error, :noop_mempool}
+  end
+
   def start_link(opts \\ []) do
     GenServer.start_link(__MODULE__, opts)
   end
@@ -52,7 +61,11 @@ defmodule Conformance.DiffFuzz.MockPeer do
         soft_limit: 96,
         peer_sharing: 0,
         idle_timeout_ms: 120_000,
-        chain_provider: {__MODULE__, provider_pid}
+        chain_provider: {__MODULE__, provider_pid},
+        mempool_provider: {__MODULE__.NoopMempool, nil},
+        on_peer_disconnect: fn _ip, reason ->
+          send(provider_pid, {:peer_disconnect, reason})
+        end
       )
 
     actual_port = N2NServer.port(server)
@@ -65,7 +78,8 @@ defmodule Conformance.DiffFuzz.MockPeer do
       chain_index: %{},
       blocks_by_point: %{},
       hash_to_point: %{},
-      subscribers: %{}
+      subscribers: %{},
+      disconnect_reasons: []
     }
 
     {:ok, apply_chain(state, init_blocks)}
@@ -90,7 +104,8 @@ defmodule Conformance.DiffFuzz.MockPeer do
      Map.merge(srv_stats, %{
        tip: current_tip(state.chain),
        chain_len: length(state.chain),
-       subscribers: map_size(state.subscribers)
+       subscribers: map_size(state.subscribers),
+       disconnect_reasons: state.disconnect_reasons
      }), state}
   end
 
@@ -208,6 +223,11 @@ defmodule Conformance.DiffFuzz.MockPeer do
       ^ref -> {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
       _ -> {:noreply, state}
     end
+  end
+
+  def handle_info({:peer_disconnect, reason}, state) do
+    next_reasons = Enum.take([reason | state.disconnect_reasons], 20)
+    {:noreply, %{state | disconnect_reasons: next_reasons}}
   end
 
   def handle_info({:EXIT, _pid, _reason}, state) do
