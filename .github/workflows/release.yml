@@ -154,9 +154,11 @@ jobs:
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           gh release upload "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
             dist/tonic-*.tar.gz \
             dist/tonic-*.tar.gz.sha256 \
             dist/SHA256SUMS \
