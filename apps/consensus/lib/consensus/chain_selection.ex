@@ -1,5 +1,5 @@
 defmodule Consensus.ChainSelection do
-  alias Consensus.Praos.{HeaderValidator, State, Vrf}
+  alias Consensus.Praos.{HeaderValidator, State}
   alias Consensus.SlotClock
   alias Consensus.Tpraos.HeaderValidator, as: TpraosHeaderValidator
 
@@ -161,23 +161,16 @@ defmodule Consensus.ChainSelection do
   end
 
   defp vrf_tiebreak?(
-         %{slot: ours_slot, vrf_output: <<ours_vrf::binary-size(64)>>} = ours,
-         %{slot: cand_slot, vrf_output: <<cand_vrf::binary-size(64)>>} = cand,
+         %{slot: ours_slot, vrf_output: <<ours_vrf::binary-size(64)>>},
+         %{slot: cand_slot, vrf_output: <<cand_vrf::binary-size(64)>>},
          clock
        ) do
-    {cand_leader, ours_leader} =
-      if Map.get(cand, :consensus_era) == :tpraos or Map.get(ours, :consensus_era) == :tpraos do
-        {cand_vrf, ours_vrf}
-      else
-        {Vrf.leader_hash(cand_vrf), Vrf.leader_hash(ours_vrf)}
-      end
-
     case SlotClock.vrf_tiebreaker_slots(clock, ours_slot) do
       :unrestricted ->
-        cand_leader < ours_leader
+        cand_vrf < ours_vrf
 
       max_distance when is_integer(max_distance) ->
-        abs(ours_slot - cand_slot) <= max_distance and cand_leader < ours_leader
+        abs(ours_slot - cand_slot) <= max_distance and cand_vrf < ours_vrf
     end
   end
 
@@ -208,7 +201,10 @@ defmodule Consensus.ChainSelection do
     Enum.take(history, k + 1)
   end
 
-  defp locate_intersection(%__MODULE__{history: history, history_hashes: hashes}, intersection_hash) do
+  defp locate_intersection(
+         %__MODULE__{history: history, history_hashes: hashes},
+         intersection_hash
+       ) do
     if MapSet.member?(hashes, intersection_hash) do
       case Enum.find_index(history, fn e -> tip_key(e.tip) == intersection_hash end) do
         nil ->
@@ -229,7 +225,9 @@ defmodule Consensus.ChainSelection do
     {:error, {:rollback_exceeds_k, depth, k}}
   end
 
-  defp check_base_praos_present(%{praos_state: nil}), do: {:error, :missing_intersection_praos_state}
+  defp check_base_praos_present(%{praos_state: nil}),
+    do: {:error, :missing_intersection_praos_state}
+
   defp check_base_praos_present(_), do: :ok
 
   defp validate_fork_prefix(base_entry, headers, pool_distr_source, opts) do

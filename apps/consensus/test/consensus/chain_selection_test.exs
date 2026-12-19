@@ -134,7 +134,7 @@ defmodule Consensus.ChainSelectionTest do
     assert hash2 != f3_hash
   end
 
-  test "equal-length Praos tiebreaker compares Vrf.leader_hash rather than raw 64-byte output" do
+  test "equal-length Praos tiebreaker compares raw 64-byte OutputVRF rather than Vrf.leader_hash" do
     clock = SlotClock.preprod()
 
     candidates =
@@ -146,12 +146,12 @@ defmodule Consensus.ChainSelectionTest do
     {ours_vrf, cand_vrf} =
       Enum.find_value(candidates, fn {v1, h1} ->
         Enum.find_value(candidates, fn {v2, h2} ->
-          if v1 < v2 and h1 > h2, do: {v1, v2}, else: nil
+          if v1 > v2 and h1 < h2, do: {v1, v2}, else: nil
         end)
       end)
 
-    assert Vrf.leader_hash(cand_vrf) < Vrf.leader_hash(ours_vrf)
-    refute cand_vrf < ours_vrf
+    assert cand_vrf < ours_vrf
+    assert Vrf.leader_hash(cand_vrf) > Vrf.leader_hash(ours_vrf)
 
     ours = %{
       slot: 140_100_005,
