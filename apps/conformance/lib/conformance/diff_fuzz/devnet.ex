@@ -348,7 +348,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     next_env
   end
 
-  defp start_cnode_process!(env, topo_path, pool_keys) do
+  def start_cnode_process!(env, topo_path, pool_keys) do
     key_flags =
       case pool_keys do
         nil ->
@@ -374,7 +374,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     {port, os_pid}
   end
 
-  defp start_tonic_process!(env, topo_path, pool_keys, opts) do
+  def start_tonic_process!(env, topo_path, pool_keys, opts) do
     append? = Keyword.get(opts, :append_log?, false)
     redir = if append?, do: ">>", else: ">"
 
@@ -405,7 +405,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     {port, os_pid}
   end
 
-  defp stop_nodes_only!(env) do
+  def stop_nodes_only!(env) do
     procs =
       [env.tonic_proc, env.cnode_proc]
       |> Enum.reject(&is_nil/1)
@@ -416,6 +416,32 @@ defmodule Conformance.DiffFuzz.Devnet do
       System.cmd("kill", ["-TERM" | os_pids], stderr_to_stdout: true)
       Enum.each(procs, fn {_p, pid} -> wait_os_pid_gone!(pid, 8_000) end)
       Enum.each(procs, fn {p, _pid} -> catch_port_close(p) end)
+    end
+
+    reap_work_dir_children!(env.work_dir)
+  end
+
+  def reap_work_dir_children!(work_dir) when is_binary(work_dir) do
+    self_pid = System.pid()
+    pattern = Path.expand(work_dir) <> "/"
+
+    case System.cmd("pgrep", ["-f", pattern], stderr_to_stdout: true) do
+      {out, 0} ->
+        pids =
+          out
+          |> String.split("\n", trim: true)
+          |> Enum.reject(&(&1 == "" or &1 == self_pid))
+
+        if pids != [] do
+          System.cmd("kill", ["-TERM" | pids], stderr_to_stdout: true)
+          Process.sleep(500)
+          System.cmd("kill", ["-KILL" | pids], stderr_to_stdout: true)
+        end
+
+        :ok
+
+      _ ->
+        :ok
     end
   end
 
@@ -479,7 +505,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     end
   end
 
-  defp wait_cnode_ready!(cli_bin, sock_path, timeout_ms) do
+  def wait_cnode_ready!(cli_bin, sock_path, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_cnode_ready(cli_bin, sock_path, deadline)
   end
@@ -499,7 +525,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     end
   end
 
-  defp wait_tonic_ready!(cli_bin, tonic_sock, metrics_port, tonic_log, timeout_ms) do
+  def wait_tonic_ready!(cli_bin, tonic_sock, metrics_port, tonic_log, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_tonic_ready(cli_bin, tonic_sock, metrics_port, tonic_log, deadline)
   end
@@ -1340,7 +1366,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     %{vkey_path: vkey_path, skey_path: skey_path, seed: seed}
   end
 
-  defp read_skey_seed!(path) do
+  def read_skey_seed!(path) do
     env = path |> File.read!() |> JSON.decode!()
     cbor = env["cborHex"] |> String.trim() |> Base.decode16!(case: :mixed)
     {:ok, %{term: {:bytes, bytes}}} = Cbor.decode(cbor)
@@ -1533,14 +1559,14 @@ defmodule Conformance.DiffFuzz.Devnet do
     |> then(fn {k, v} -> {k, get_in(v, ["value", "lovelace"])} end)
   end
 
-  defp require_executable!(name) do
+  def require_executable!(name) do
     case System.find_executable(name) do
       nil -> Mix.raise("#{name} not found in PATH")
       path -> path
     end
   end
 
-  defp preprod_config_dir(node_bin) do
+  def preprod_config_dir(node_bin) do
     dir = Path.expand("../share/cardano-node/preprod", Path.dirname(node_bin))
 
     if not File.exists?(Path.join(dir, "config.json")),
@@ -1549,21 +1575,26 @@ defmodule Conformance.DiffFuzz.Devnet do
     dir
   end
 
-  defp reserve_ephemeral_port! do
+  def reserve_ephemeral_port! do
     {:ok, sock} = :gen_tcp.listen(0, [:binary, {:active, false}, {:ip, {127, 0, 0, 1}}])
     {:ok, {_addr, port}} = :inet.sockname(sock)
     :ok = :gen_tcp.close(sock)
     port
   end
 
-  defp chmod_keys!(paths) do
+  def chmod_keys!(paths) do
     Enum.each(paths, fn p -> File.chmod!(p, 0o600) end)
   end
 
-  defp write_shelley_spec!(path) do
+  def write_shelley_spec!(path, opts \\ []) do
+    epoch_length = Keyword.get(opts, :epoch_length, @epoch_length)
+    slot_length = Keyword.get(opts, :slot_length, 0.4)
+    active_slots = Keyword.get(opts, :active_slots_coeff, 0.5)
+    security_param = Keyword.get(opts, :security_param, @security_param)
+
     spec = %{
-      "activeSlotsCoeff" => 0.5,
-      "epochLength" => @epoch_length,
+      "activeSlotsCoeff" => active_slots,
+      "epochLength" => epoch_length,
       "genDelegs" => %{},
       "initialFunds" => %{},
       "maxKESEvolutions" => 62,
@@ -1589,8 +1620,8 @@ defmodule Conformance.DiffFuzz.Devnet do
         "rho" => 0.003,
         "tau" => 0.2
       },
-      "securityParam" => @security_param,
-      "slotLength" => 0.4,
+      "securityParam" => security_param,
+      "slotLength" => slot_length,
       "slotsPerKESPeriod" => @slots_per_kes_period,
       "staking" => %{"pools" => %{}, "stake" => %{}},
       "systemStart" => "2026-01-01T00:00:00Z",
@@ -1600,7 +1631,11 @@ defmodule Conformance.DiffFuzz.Devnet do
     File.write!(path, JSON.encode!(spec))
   end
 
-  defp generate_devnet_genesis!(cli_bin, spec_path, start_iso, genesis_dir) do
+  def generate_devnet_genesis!(cli_bin, spec_path, start_iso, genesis_dir, opts \\ []) do
+    utxo_keys = opts |> Keyword.get(:utxo_keys, 4) |> Integer.to_string()
+    pools = opts |> Keyword.get(:pools, 2) |> Integer.to_string()
+    delegators = opts |> Keyword.get(:stake_delegators, 2) |> Integer.to_string()
+
     args = [
       "conway",
       "genesis",
@@ -1610,11 +1645,11 @@ defmodule Conformance.DiffFuzz.Devnet do
       "--genesis-keys",
       "1",
       "--utxo-keys",
-      "4",
+      utxo_keys,
       "--pools",
-      "2",
+      pools,
       "--stake-delegators",
-      "2",
+      delegators,
       "--total-supply",
       "2000000000000",
       "--delegated-supply",
@@ -1631,7 +1666,7 @@ defmodule Conformance.DiffFuzz.Devnet do
     if status != 0, do: Mix.raise("create-testnet-data failed (#{status}): #{out}")
   end
 
-  defp write_cnode_config!(config_dir, genesis_dir, out_path) do
+  def write_cnode_config!(config_dir, genesis_dir, out_path) do
     base = config_dir |> Path.join("config.json") |> File.read!() |> JSON.decode!()
     dijkstra_file = Path.join(genesis_dir, "dijkstra-genesis.json")
 
@@ -1685,15 +1720,20 @@ defmodule Conformance.DiffFuzz.Devnet do
     File.write!(out_path, JSON.encode!(cfg))
   end
 
-  defp write_peer_topology!(peer_port, out_path) do
+  def write_peer_topology!(peer_port, out_path) do
+    write_multi_peer_topology!([peer_port], out_path)
+  end
+
+  def write_multi_peer_topology!(peer_ports, out_path) when is_list(peer_ports) do
+    access_points = Enum.map(peer_ports, &%{"address" => "127.0.0.1", "port" => &1})
+
     topo = %{
-      "bootstrapPeers" => [],
       "localRoots" => [
         %{
-          "accessPoints" => [%{"address" => "127.0.0.1", "port" => peer_port}],
+          "accessPoints" => access_points,
           "advertise" => false,
           "trustable" => true,
-          "valency" => 1
+          "valency" => length(peer_ports)
         }
       ],
       "publicRoots" => [],
