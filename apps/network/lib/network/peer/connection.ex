@@ -172,6 +172,7 @@ defmodule Network.Peer.Connection do
           mux: mux_name,
           enabled: agreed_peer_sharing,
           provider: Keyword.get(opts, :peer_sharing_provider),
+          remote_ip: resolve_remote_ip(Keyword.get(opts, :host)),
           on_peers_shared: Keyword.get(opts, :on_peers_shared)
         ]
 
@@ -330,4 +331,15 @@ defmodule Network.Peer.Connection do
       {val, rest} -> Keyword.put(rest, new, val)
     end
   end
+
+  defp resolve_remote_ip(host) when is_tuple(host) and tuple_size(host) in [4, 8], do: host
+
+  defp resolve_remote_ip(host) when is_binary(host) do
+    case :inet.parse_address(String.to_charlist(host)) do
+      {:ok, ip} -> ip
+      _ -> nil
+    end
+  end
+
+  defp resolve_remote_ip(_), do: nil
 end
