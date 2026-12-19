@@ -132,15 +132,12 @@ defmodule Consensus.SlotClockTest do
 
     assert clock.network_magic == 164
     assert clock.max_major_pv == 12
-    assert SlotClock.era_for_slot(clock, 0).name == :conway
-    assert SlotClock.era_for_slot(clock, 194_399).name == :conway
-    assert SlotClock.era_for_slot(clock, 194_400).name == :dijkstra
-    assert SlotClock.slot_to_epoch(clock, 194_399) == 8
-    assert SlotClock.slot_to_epoch(clock, 194_400) == 9
-    assert SlotClock.slot_to_epoch(clock, 1_084_318) == 50
-    assert SlotClock.epoch_first_slot(clock, 50) == 1_080_000
+    assert clock.system_start_ms == 1_797_552_000_000
+    assert SlotClock.era_for_slot(clock, 0).name == :dijkstra
+    assert SlotClock.slot_to_epoch(clock, 151_200) == 7
+    assert SlotClock.epoch_first_slot(clock, 7) == 151_200
 
-    for slot <- [0, 194_399, 194_400, 1_084_318] do
+    for slot <- [0, 21_600, 151_200] do
       ms = SlotClock.slot_to_unix_ms(clock, slot)
       assert {:ok, ^slot} = SlotClock.unix_ms_to_slot(clock, ms)
     end
