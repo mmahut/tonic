@@ -1,11 +1,70 @@
 defmodule Ledger.EpochBoundary do
   alias Ledger.{PParams, Rational, State, TxDecoder}
 
-  @network_group_keys MapSet.new([2, 3, 4, 20, 21, 22, 24])
-  @economic_group_keys MapSet.new([0, 1, 5, 6, 10, 11, 16, 17, 19, 33])
-  @technical_group_keys MapSet.new([7, 8, 9, 18, 23])
+  @network_group_keys MapSet.new([
+                        2,
+                        3,
+                        4,
+                        20,
+                        21,
+                        22,
+                        24,
+                        34,
+                        35,
+                        36,
+                        37,
+                        40,
+                        41,
+                        42,
+                        43,
+                        44,
+                        45,
+                        46,
+                        47,
+                        48,
+                        49,
+                        50,
+                        51,
+                        52,
+                        53,
+                        54
+                      ])
+  @economic_group_keys MapSet.new([0, 1, 5, 6, 10, 11, 16, 17, 19, 33, 39, 55, 56])
+  @technical_group_keys MapSet.new([7, 8, 9, 18, 23, 38])
   @governance_group_keys MapSet.new([25, 26, 27, 28, 29, 30, 31, 32])
-  @security_group_keys MapSet.new([0, 1, 2, 3, 4, 17, 21, 22, 30, 33])
+  @security_group_keys MapSet.new([
+                         0,
+                         1,
+                         2,
+                         3,
+                         4,
+                         17,
+                         21,
+                         22,
+                         30,
+                         33,
+                         34,
+                         35,
+                         36,
+                         37,
+                         40,
+                         41,
+                         42,
+                         43,
+                         44,
+                         45,
+                         46,
+                         47,
+                         48,
+                         49,
+                         50,
+                         51,
+                         52,
+                         53,
+                         54,
+                         55,
+                         56
+                       ])
 
   @spec rupd_ready?(non_neg_integer(), non_neg_integer(), non_neg_integer()) :: boolean()
   def rupd_ready?(slot, ep_start, rupd_offset), do: slot - ep_start > rupd_offset

@@ -418,7 +418,8 @@ defmodule Codec.Conway.Transaction do
              Helpers.decode_set(a, &decode_transaction_input/1, nonempty: true)
            end),
          {:ok, voting} <- decode_opt(fields, 19, &Governance.decode_voting_procedures/1),
-         {:ok, proposals} <- decode_opt(fields, 20, &Governance.decode_proposal_procedures/1),
+         {:ok, proposals} <-
+           decode_opt(fields, 20, &Governance.decode_proposal_procedures(&1, output_era)),
          {:ok, treasury} <- decode_opt(fields, 21, &Helpers.decode_uint/1),
          {:ok, donation} <-
            decode_opt(fields, 22, &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64())),

@@ -306,6 +306,19 @@ defmodule Ledger.PParams do
         31 -> %{acc | drep_deposit: v}
         32 -> %{acc | drep_activity: v}
         33 -> %{acc | ref_script_base: to_rat(v)}
+        34 -> %{acc | max_ref_scripts_size_per_block: v}
+        35 -> %{acc | max_ref_scripts_size_per_tx: v}
+        36 -> %{acc | ref_script_range: v}
+        37 -> %{acc | ref_script_multiplier: to_rat(v)}
+        40 -> %{acc | leios: Map.put(acc.leios || %{}, :announcement_period_ms, v)}
+        41 -> %{acc | leios: Map.put(acc.leios || %{}, :vote_period_ms, v)}
+        42 -> %{acc | leios: Map.put(acc.leios || %{}, :diffusion_period_ms, v)}
+        43 -> %{acc | leios: Map.put(acc.leios || %{}, :committee_size, v)}
+        44 -> %{acc | leios: Map.put(acc.leios || %{}, :quorum_threshold, to_rat(v))}
+        45 -> %{acc | leios: Map.put(acc.leios || %{}, :max_eb_refs_size, v)}
+        46 -> %{acc | leios: Map.put(acc.leios || %{}, :max_eb_txs_size, v)}
+        47 -> %{acc | leios: Map.put(acc.leios || %{}, :max_eb_ex_units, normalize_ex_units(v))}
+        48 -> %{acc | leios: Map.put(acc.leios || %{}, :max_ref_script_size_per_eb, v)}
         _ -> acc
       end
     end)

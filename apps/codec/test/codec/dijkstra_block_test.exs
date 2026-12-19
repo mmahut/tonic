@@ -264,4 +264,48 @@ defmodule Codec.DijkstraBlockTest do
     assert blk.leios_cert == nil
     assert blk.peras_cert == nil
   end
+
+  test "decodes Dijkstra proposal_procedures with pparam keys 45..48 while Conway rejects them" do
+    reward = <<0xE0>> <> :binary.copy(<<1>>, 28)
+    anchor = {:array, [{:text, "ipfs://test"}, {:bytes, :binary.copy(<<2>>, 32)}]}
+
+    ppu =
+      {:map,
+       [
+         {{:uint, 45}, {:uint, 600_000}},
+         {{:uint, 46}, {:uint, 12_000_000}},
+         {{:uint, 47}, {:array, [{:uint, 7_000_000_000}, {:uint, 2_000_000_000_000}]}},
+         {{:uint, 48}, {:uint, 30_000_000}}
+       ]}
+
+    action = {:array, [{:uint, 0}, {:simple, 22}, ppu, {:simple, 22}]}
+    proc = {:array, [{:uint, 100_000_000_000}, {:bytes, reward}, action, anchor]}
+    txin = {:array, [{:bytes, :binary.copy(<<3>>, 32)}, {:uint, 0}]}
+    out = {:array, [{:bytes, <<0x60>> <> :binary.copy(<<4>>, 28)}, {:uint, 1_000_000}]}
+
+    body_term =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [txin]}}},
+         {{:uint, 1}, {:array, [out]}},
+         {{:uint, 2}, {:uint, 200_000}},
+         {{:uint, 20}, {:tag, 258, {:array, [proc]}}}
+       ]}
+
+    {:ok, body_ann} = Cbor.decode(Cbor.encode(body_term))
+    assert {:ok, decoded} = Transaction.decode_transaction_body(body_ann, :dijkstra)
+
+    {_, [{_dep, _acct, {:parameter_change, nil, params, nil}, _anc}]} =
+      decoded.proposal_procedures
+
+    assert params == [
+             {45, 600_000},
+             {46, 12_000_000},
+             {47, {7_000_000_000, 2_000_000_000_000}},
+             {48, 30_000_000}
+           ]
+
+    assert {:error, :invalid_proposal_procedure} =
+             Transaction.decode_transaction_body(body_ann, :conway)
+  end
 end

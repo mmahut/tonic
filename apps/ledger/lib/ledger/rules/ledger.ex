@@ -206,7 +206,7 @@ defmodule Ledger.Rules.Ledger do
   end
 
   defp check_withdrawals_drep(tx, %State{} = state, pv_major) do
-    if not tx.is_valid or pv_major < 10 do
+    if not tx.is_valid or pv_major < 10 or pv_major >= 12 do
       :ok
     else
       wdrls = tx.body.withdrawals || []

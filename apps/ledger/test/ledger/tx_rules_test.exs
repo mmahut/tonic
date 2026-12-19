@@ -782,4 +782,41 @@ defmodule Ledger.TxRulesTest do
     assert {:error, "MissingRequiredGuards"} =
              Ledger.apply_tx(bad_top, state, %{slot: 0, epoch: 10, network_id: 0})
   end
+
+  test "CIP-0181 allows undelegated reward withdrawal at pv_major >= 12 while rejecting in Conway" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    reward_acct = <<0xE0>> <> pkh
+
+    tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 5_800_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 1_000_000}]
+      })
+
+    base_state = %State{
+      utxo: %{in1 => mk_out(key_addr(0, pkh), 5_000_000)},
+      accounts: %{{0, pkh} => %{rewards: 1_000_000, deposit: 2_000_000, pool: nil, drep: nil}}
+    }
+
+    assert {:error, "ConwayWdrlNotDelegatedToDRep"} =
+             Ledger.apply_tx(
+               tx,
+               %{base_state | pparams: base_pparams(%{protocol_version: {11, 0}})},
+               %{slot: 0, epoch: 10, network_id: 0}
+             )
+
+    assert {:ok, next_state} =
+             Ledger.apply_tx(
+               tx,
+               %{base_state | pparams: base_pparams(%{protocol_version: {12, 0}})},
+               %{slot: 0, epoch: 10, network_id: 0}
+             )
+
+    assert next_state.accounts[{0, pkh}].rewards == 0
+  end
 end
