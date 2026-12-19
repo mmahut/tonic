@@ -50,7 +50,7 @@ defmodule TonicNode.Forge.BlockBuilder do
     }
 
     pp = ledger_state.pparams
-    max_body_size = min(pp.max_block_body_size, clock.max_body_size)
+    max_body_size = pp.max_block_body_size
 
     selection =
       if dijkstra? and leios_cert != nil do

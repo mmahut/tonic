@@ -2205,4 +2205,115 @@ defmodule TonicNode.ChainDBTest do
     assert {:ok, %{block_no: 3}} = ChainDB.tip(db2)
     GenServer.stop(db2)
   end
+
+  test "ChainDB records permanently invalid fork leaves and rejects re-submission or descendants" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_cdb_inv_blk_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    seed_a = :binary.copy(<<0xA1>>, 32)
+    seed_b = :binary.copy(<<0xB2>>, 32)
+    {_, _, addr_a} = TestChainHelper.key_addr(seed_a)
+    {_, _, addr_b} = TestChainHelper.key_addr(seed_b)
+    in0 = {:binary.copy(<<1>>, 32), 0}
+    in_missing = {:binary.copy(<<99>>, 32), 0}
+    utxos = %{in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)}
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 5, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: utxos
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2_good = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b2_good.raw_wrapped, validate_header: false)
+
+    tx_ok = TestChainHelper.build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
+    tx_bad = TestChainHelper.build_signed_tx([in_missing], [{addr_b, 9_800_000}], 200_000, [seed_a])
+    b2_fork = TestChainHelper.build_conway_block(2, 21, b1.hash, [tx_ok])
+    b3_bad = TestChainHelper.build_conway_block(3, 30, b2_fork.hash, [tx_bad])
+
+    assert {:ok, :kept_fork, _} =
+             ChainDB.add_block(db, b2_fork.raw_wrapped, validate_header: false)
+
+    assert {:ok, :fork_invalid_reverted, tip_rev} =
+             ChainDB.add_block(db, b3_bad.raw_wrapped, validate_header: false)
+
+    assert tip_rev.hash == b2_good.hash
+
+    assert {:error, :known_invalid_block} =
+             ChainDB.add_block(db, b3_bad.raw_wrapped, validate_header: false)
+
+    b4_child = TestChainHelper.build_conway_block(4, 40, b3_bad.hash, [])
+
+    assert {:error, :extends_invalid_block} =
+             ChainDB.add_block(db, b4_child.raw_wrapped, validate_header: false)
+
+    b5_grandchild = TestChainHelper.build_conway_block(5, 50, b4_child.hash, [])
+
+    assert {:error, :extends_invalid_block} =
+             ChainDB.add_block(db, b5_grandchild.raw_wrapped, validate_header: false)
+
+    GenServer.stop(db)
+  end
+
+  test "ChainDB.sync_mempool epoch-ticks ledger_state when tip sits on last slot of epoch" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_cdb_mp_tick_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    gen_dir = Path.join(tmp, "gen")
+    File.mkdir_p!(gen_dir)
+
+    File.write!(
+      Path.join(gen_dir, "shelley-genesis.json"),
+      JSON.encode!(%{
+        "networkMagic" => 777,
+        "networkId" => "Testnet",
+        "systemStart" => "2026-01-01T00:00:00Z",
+        "activeSlotsCoeff" => 0.5,
+        "securityParam" => 2,
+        "epochLength" => 100,
+        "slotLength" => 1
+      })
+    )
+
+    {:ok, cfg} =
+      Config.load(
+        network: :devnet,
+        genesis_dir: gen_dir,
+        data_dir: Path.join(tmp, "db"),
+        validate_headers: false,
+        peers: []
+      )
+
+    {:ok, db} = ChainDB.start_link(config: cfg)
+
+    {:ok, mp} =
+      Mempool.Server.start_link(
+        clock: cfg.clock,
+        network_id: cfg.network_id,
+        era_history: cfg.era_history,
+        utxo_lookup: ChainDB.utxo_lookup_fn(db)
+      )
+
+    :ok = ChainDB.set_mempool(db, mp)
+
+    b1 = TestChainHelper.build_conway_block(0, 99, nil, [])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    :ok = ChainDB.sync_mempool(db)
+    _ = Mempool.snapshot(mp)
+
+    mp_state = :sys.get_state(mp)
+    assert mp_state.slot == 100
+    assert mp_state.base_state.epoch == 1
+    assert ChainDB.ledger_state(db).epoch == 0
+
+    GenServer.stop(mp)
+    GenServer.stop(db)
+  end
 end

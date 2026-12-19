@@ -1163,4 +1163,60 @@ defmodule Mempool.MempoolTest do
     assert e2.phase2_key != e0.phase2_key
     GenServer.stop(mp)
   end
+
+  test "invalidates phase2_key when rollback shifts forecast_slot PastHorizon for tx ttl" do
+    seed = :binary.copy(<<0xE5>>, 32)
+    {_, _, addr} = key_addr(seed)
+    in0 = {:binary.copy(<<22>>, 32), 0}
+    utxos = %{in0 => make_utxo_out(addr, 10_000_000)}
+
+    era_history = %{
+      stability_window: 20,
+      system_start_ms: 0,
+      eras: [
+        %{
+          index: 6,
+          start_slot: 0,
+          start_epoch: 0,
+          start_time_ms: 0,
+          end_slot: nil,
+          epoch_size: 100,
+          slot_length_ms: 1_000
+        }
+      ]
+    }
+
+    base_state = State.new(epoch: 0, network_id: 0, slots_per_epoch: 100, pparams: base_pparams())
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: SlotClock.devnet(epoch_length: 100),
+        network_id: 0,
+        era_history: era_history,
+        tip: %{slot: 80, block_no: 5, hash: <<5::256>>},
+        base_state: base_state,
+        utxo_lookup: fn k ->
+          case Map.get(utxos, k) do
+            nil -> :not_found
+            out -> {:ok, out}
+          end
+        end
+      )
+
+    {tx_id, tx_raw} = build_signed_tx([in0], [{addr, 9_800_000}], 200_000, [seed], ttl: 150)
+    assert {:ok, e0} = Mempool.add_tx(mp, tx_raw)
+
+    assert {:ok, %{kept: 1}} =
+             Mempool.sync_with_tip(mp, %{slot: 82, block_no: 6, hash: <<6::256>>}, base_state)
+
+    assert {:ok, e1} = Mempool.lookup_tx_by_id(mp, tx_id)
+    assert e1.phase2_key == e0.phase2_key
+
+    assert {:ok, %{kept: 1}} =
+             Mempool.sync_with_tip(mp, %{slot: 70, block_no: 4, hash: <<4::256>>}, base_state)
+
+    assert {:ok, e2} = Mempool.lookup_tx_by_id(mp, tx_id)
+    assert e2.phase2_key != e0.phase2_key
+    GenServer.stop(mp)
+  end
 end

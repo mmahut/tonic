@@ -37,6 +37,7 @@ defmodule TonicNode.ChainDB do
   @shadow_marker_file "shadow_forge.marker"
   @default_checkpoint_interval 256
   @max_block_fetch_range 2_160
+  @max_invalid_blocks 4_096
 
   def start_link(opts) do
     {gen_opts, db_opts} = Keyword.split(opts, [:name])
@@ -274,6 +275,8 @@ defmodule TonicNode.ChainDB do
                 volatile_ledgers: vol_ledgers,
                 tip_utxo_undo: nil,
                 forge_ctx_cache: %{},
+                invalid_blocks: MapSet.new(),
+                invalid_blocks_queue: :queue.new(),
                 checkpoint_interval:
                   Keyword.get(
                     opts,
@@ -611,6 +614,12 @@ defmodule TonicNode.ChainDB do
       {:error, {:storage_inconsistent, _reason} = err} ->
         Log.error("chain_db", "storage_inconsistent_abort", %{reason: inspect(err)})
         {:stop, {:shutdown, err}, {:error, err}, state}
+
+      {:error, {:extends_invalid_block, bad_hash}} ->
+        {:reply, {:error, :extends_invalid_block}, record_invalid_block(state, bad_hash)}
+
+      {:error, {:invalid_block, bad_hash, reason}} ->
+        {:reply, {:error, reason}, record_invalid_block(state, bad_hash)}
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -2275,80 +2284,88 @@ defmodule TonicNode.ChainDB do
     with {:ok, decoded_wrap} <- Point.decode_wrapped_block(raw_wrapped) do
       hash = decoded_wrap.hash
 
-      if point_known?(state, decoded_wrap.slot, hash) do
-        {:ok, :duplicate, state}
-      else
-        if decoded_wrap.era_tag in [0, 1] do
-          apply_byron_block(raw_wrapped, decoded_wrap, validate_hdr?, opts, state)
-        else
-          vol_meta = %{
-            slot: decoded_wrap.slot,
-            block_no: decoded_wrap.block_no,
-            hash: hash,
-            prev_hash: decoded_wrap.prev_hash || <<0::256>>,
-            bytes: raw_wrapped
-          }
+      cond do
+        known_invalid_block?(state, hash) ->
+          {:error, :known_invalid_block}
 
-          expected_prev = if state.tip == :origin, do: nil, else: state.tip.hash
+        point_known?(state, decoded_wrap.slot, hash) ->
+          {:ok, :duplicate, state}
 
-          cond do
-            decoded_wrap.prev_hash == expected_prev ->
-              forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
+        known_invalid_block?(state, decoded_wrap.prev_hash) ->
+          {:error, {:extends_invalid_block, hash}}
 
-              with {:ok, consensus_hdr, body_parts} <-
-                     Consensus.decode_block_header(raw_wrapped),
-                   {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
-                   {:ok, prepared_state} <- maybe_byron_handoff(decoded_wrap.slot, state),
-                   {:ok, :adopted, next_state} <-
-                     apply_forward_block(
-                       decoded_wrap,
-                       consensus_hdr,
-                       body_parts,
-                       bbody_decoded,
-                       forward_opts,
-                       prepared_state
-                     ),
-                   {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
-                {:ok, :adopted, final_state}
-              end
+        true ->
+          if decoded_wrap.era_tag in [0, 1] do
+            apply_byron_block(raw_wrapped, decoded_wrap, validate_hdr?, opts, state)
+          else
+            vol_meta = %{
+              slot: decoded_wrap.slot,
+              block_no: decoded_wrap.block_no,
+              hash: hash,
+              prev_hash: decoded_wrap.prev_hash || <<0::256>>,
+              bytes: raw_wrapped
+            }
 
-            state.byron_state != nil ->
-              with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
-                   {:ok, vol2, _info} <-
-                     Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
-                     |> check_storage_write(:volatile_put_block, state.vol.dir) do
-                {:ok, :stored_non_extending, %{state | vol: vol2}}
-              end
+            expected_prev = if state.tip == :origin, do: nil, else: state.tip.hash
 
-            true ->
-              with {:ok, consensus_hdr, body_parts} <-
-                     Consensus.decode_block_header(raw_wrapped),
-                   {:ok, _bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
-                   :ok <-
-                     check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
-                   :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
-                   :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
-                   :ok <-
-                     prevalidate_non_extending_header(
-                       validate_hdr?,
-                       consensus_hdr,
-                       decoded_wrap,
-                       opts,
-                       state
-                     ),
-                   {:ok, vol2, _info} <-
-                     Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
-                     |> check_storage_write(:volatile_put_block, state.vol.dir) do
-                state_with_vol = %{state | vol: vol2}
+            cond do
+              decoded_wrap.prev_hash == expected_prev ->
+                forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
 
-                if in_volatile_or_history?(state_with_vol, decoded_wrap.prev_hash) do
-                  try_ranked_fork_leaves(hash, opts, state_with_vol)
-                else
-                  {:ok, :stored_non_extending, state_with_vol}
+                with {:ok, consensus_hdr, body_parts} <-
+                       Consensus.decode_block_header(raw_wrapped),
+                     {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
+                     {:ok, prepared_state} <- maybe_byron_handoff(decoded_wrap.slot, state),
+                     {:ok, :adopted, next_state} <-
+                       apply_forward_block(
+                         decoded_wrap,
+                         consensus_hdr,
+                         body_parts,
+                         bbody_decoded,
+                         forward_opts,
+                         prepared_state
+                       ),
+                     {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+                  {:ok, :adopted, final_state}
                 end
-              end
+
+              state.byron_state != nil ->
+                with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+                     {:ok, vol2, _info} <-
+                       Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
+                       |> check_storage_write(:volatile_put_block, state.vol.dir) do
+                  {:ok, :stored_non_extending, %{state | vol: vol2}}
+                end
+
+              true ->
+                with {:ok, consensus_hdr, body_parts} <-
+                       Consensus.decode_block_header(raw_wrapped),
+                     {:ok, _bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
+                     :ok <-
+                       check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
+                     :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
+                     :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+                     :ok <-
+                       prevalidate_non_extending_header(
+                         validate_hdr?,
+                         consensus_hdr,
+                         decoded_wrap,
+                         opts,
+                         state
+                       ),
+                     {:ok, vol2, _info} <-
+                       Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
+                       |> check_storage_write(:volatile_put_block, state.vol.dir) do
+                  state_with_vol = %{state | vol: vol2}
+
+                  if in_volatile_or_history?(state_with_vol, decoded_wrap.prev_hash) do
+                    try_ranked_fork_leaves(hash, opts, state_with_vol)
+                  else
+                    {:ok, :stored_non_extending, state_with_vol}
+                  end
+                end
+            end
           end
-        end
       end
     end
   rescue
@@ -2714,28 +2731,93 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp try_ranked_fork_leaves(root_hash, opts, state_with_vol) do
-    leaves = ranked_fork_leaves(state_with_vol.vol, root_hash, state_with_vol.clock)
+  defp known_invalid_block?(state, hash) when is_binary(hash) do
+    MapSet.member?(state.invalid_blocks, hash)
+  end
 
-    Enum.reduce_while(leaves, nil, fn leaf, best_non_switch ->
-      case maybe_switch_fork(leaf.hash, opts, state_with_vol) do
-        {:ok, :switched_fork, next_state} ->
-          with {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
-            {:halt, {:ok, :switched_fork, final_state}}
-          else
-            err -> {:halt, err}
+  defp known_invalid_block?(_state, _hash), do: false
+
+  defp permanent_invalid_reason?({:slot_from_near_future, _}), do: false
+  defp permanent_invalid_reason?(:slot_from_near_future), do: false
+  defp permanent_invalid_reason?(:fork_exceeds_security_param), do: false
+  defp permanent_invalid_reason?({:rollback_exceeds_k, _, _}), do: false
+  defp permanent_invalid_reason?(:rollback_exceeds_k), do: false
+  defp permanent_invalid_reason?(:missing_intersection_praos_state), do: false
+  defp permanent_invalid_reason?(_reason), do: true
+
+  defp maybe_record_invalid_block(state, hash, reason) do
+    if permanent_invalid_reason?(reason) do
+      record_invalid_block(state, hash)
+    else
+      state
+    end
+  end
+
+  defp record_invalid_block(state, hash) when is_binary(hash) do
+    if MapSet.member?(state.invalid_blocks, hash) do
+      state
+    else
+      next_set = MapSet.put(state.invalid_blocks, hash)
+      next_q = :queue.in(hash, state.invalid_blocks_queue)
+
+      {final_set, final_q} =
+        if MapSet.size(next_set) > @max_invalid_blocks do
+          case :queue.out(next_q) do
+            {{:value, oldest}, trimmed_q} -> {MapSet.delete(next_set, oldest), trimmed_q}
+            {:empty, trimmed_q} -> {next_set, trimmed_q}
           end
+        else
+          {next_set, next_q}
+        end
 
-        {:error, {:storage_write_failed, _, _} = err} ->
-          {:halt, {:error, err}}
+      %{state | invalid_blocks: final_set, invalid_blocks_queue: final_q}
+    end
+  end
 
-        {:error, {:storage_inconsistent, _} = err} ->
-          {:halt, {:error, err}}
+  defp record_invalid_block(state, _hash), do: state
 
-        outcome ->
-          {:cont, pick_higher_priority_outcome(best_non_switch, outcome)}
-      end
-    end) || {:ok, :kept_fork, state_with_vol}
+  defp try_ranked_fork_leaves(root_hash, opts, state_with_vol) do
+    leaves =
+      ranked_fork_leaves(state_with_vol.vol, root_hash, state_with_vol.clock)
+      |> Enum.reject(&known_invalid_block?(state_with_vol, &1.hash))
+
+    case Enum.reduce_while(leaves, {nil, state_with_vol}, fn leaf, {best_non_switch, cur_state} ->
+           case maybe_switch_fork(leaf.hash, opts, cur_state) do
+             {:ok, :switched_fork, next_state} ->
+               with {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+                 {:halt, {:switched, {:ok, :switched_fork, final_state}}}
+               else
+                 err -> {:halt, {:err, err}}
+               end
+
+             {:error, {:storage_write_failed, _, _} = err} ->
+               {:halt, {:err, {:error, err}}}
+
+             {:error, {:storage_inconsistent, _} = err} ->
+               {:halt, {:err, {:error, err}}}
+
+             {:ok, _tag, next_state} = outcome ->
+               {:cont, {pick_higher_priority_outcome(best_non_switch, outcome), next_state}}
+
+             outcome ->
+               {:cont, {pick_higher_priority_outcome(best_non_switch, outcome), cur_state}}
+           end
+         end) do
+      {:switched, res} ->
+        res
+
+      {:err, err} ->
+        err
+
+      {nil, final_state} ->
+        {:ok, :kept_fork, final_state}
+
+      {{:ok, tag, _old_state}, final_state} ->
+        {:ok, tag, final_state}
+
+      {best_err, _final_state} ->
+        best_err
+    end
   end
 
   defp pick_higher_priority_outcome(nil, candidate), do: candidate
@@ -2798,34 +2880,39 @@ defmodule TonicNode.ChainDB do
         Enum.reduce_while(sorted_paths, {:ok, state}, fn path, {:ok, cur_state} ->
           leaf = List.last(path)
 
-          if cur_state.tip == state.tip do
-            case apply_path_forward(path, opts, cur_state) do
-              {:ok, _status, next_state} ->
-                {:cont, {:ok, next_state}}
+          cond do
+            Enum.any?(path, &known_invalid_block?(cur_state, &1.hash)) ->
+              {:cont, {:ok, cur_state}}
 
-              {:error, {:storage_write_failed, _op, _reason} = err} ->
-                {:halt, {:error, err}}
+            cur_state.tip == state.tip ->
+              case apply_path_forward(path, opts, cur_state) do
+                {:ok, _status, next_state} ->
+                  {:cont, {:ok, next_state}}
 
-              {:error, {:storage_inconsistent, _} = err} ->
-                {:halt, {:error, err}}
-            end
-          else
-            case maybe_switch_fork(leaf.hash, opts, cur_state) do
-              {:ok, :switched_fork, switched_state} ->
-                {:cont, {:ok, switched_state}}
+                {:error, {:storage_write_failed, _op, _reason} = err} ->
+                  {:halt, {:error, err}}
 
-              {:ok, _, kept_state} ->
-                {:cont, {:ok, kept_state}}
+                {:error, {:storage_inconsistent, _} = err} ->
+                  {:halt, {:error, err}}
+              end
 
-              {:error, {:storage_write_failed, _op, _reason} = err} ->
-                {:halt, {:error, err}}
+            true ->
+              case maybe_switch_fork(leaf.hash, opts, cur_state) do
+                {:ok, :switched_fork, switched_state} ->
+                  {:cont, {:ok, switched_state}}
 
-              {:error, {:storage_inconsistent, _} = err} ->
-                {:halt, {:error, err}}
+                {:ok, _, kept_state} ->
+                  {:cont, {:ok, kept_state}}
 
-              _ ->
-                {:cont, {:ok, cur_state}}
-            end
+                {:error, {:storage_write_failed, _op, _reason} = err} ->
+                  {:halt, {:error, err}}
+
+                {:error, {:storage_inconsistent, _} = err} ->
+                  {:halt, {:error, err}}
+
+                _ ->
+                  {:cont, {:ok, cur_state}}
+              end
           end
         end)
     end
@@ -2912,6 +2999,9 @@ defmodule TonicNode.ChainDB do
 
         {:error, {:storage_inconsistent, _} = err} ->
           {:halt, {:error, err}}
+
+        {:error, reason} ->
+          {:halt, {:ok, status, maybe_record_invalid_block(cur_state, info.hash, reason)}}
 
         _ ->
           {:halt, {:ok, status, cur_state}}
@@ -3430,11 +3520,7 @@ defmodule TonicNode.ChainDB do
 
         fork_decision =
           if validate_hdr? do
-            {base_ls, base_pd} =
-              case Map.get(state.volatile_ledgers, intersection_hash) do
-                %{ledger_state: ls, pool_distrs: pd} -> {ls, pd}
-                _ -> {state.ledger_state, state.pool_distrs}
-              end
+            {base_ls, base_pd} = resolve_fork_base_ledger(state, intersection_hash)
 
             max_fork_epoch =
               cand_headers
@@ -3468,10 +3554,10 @@ defmodule TonicNode.ChainDB do
                    val_opts
                  ) do
               {:ok, :switched, _next_chain} ->
-                {:switch, branch_blocks}
+                {:switch, branch_blocks, state}
 
               {:ok, :kept, _next_chain} ->
-                :keep
+                {:keep, state}
 
               {:ok, :switched_prefix, next_chain, reason} ->
                 Log.warning("chain_db", "fork_prefix_selected", %{
@@ -3481,11 +3567,12 @@ defmodule TonicNode.ChainDB do
                 })
 
                 prefix_blocks = take_blocks_through_hash(branch_blocks, next_chain.tip.hash)
+                next_state = record_first_rejected_branch_block(state, branch_blocks, length(prefix_blocks), reason)
 
                 if prefix_blocks == [] do
-                  :keep
+                  {:keep, next_state}
                 else
-                  {:switch, prefix_blocks}
+                  {:switch, prefix_blocks, next_state}
                 end
 
               {:error, {:slot_from_near_future, _} = err} ->
@@ -3497,7 +3584,8 @@ defmodule TonicNode.ChainDB do
                   reason: inspect(reason)
                 })
 
-                :keep
+                next_state = record_first_rejected_branch_block(state, branch_blocks, 0, reason)
+                {:keep, next_state}
             end
           else
             cand_last = List.last(branch_infos)
@@ -3505,25 +3593,51 @@ defmodule TonicNode.ChainDB do
             cand = %{slot: cand_last.slot, block_no: cand_last.block_no, hash: cand_last.hash}
 
             if ChainSelection.prefer_candidate?(ours, cand, state.clock) do
-              {:switch, branch_blocks}
+              {:switch, branch_blocks, state}
             else
-              :keep
+              {:keep, state}
             end
           end
 
         case fork_decision do
-          {:switch, selected_blocks} ->
-            execute_fork_switch(intersection_hash, selected_blocks, opts, state)
+          {:switch, selected_blocks, next_state} ->
+            execute_fork_switch(intersection_hash, selected_blocks, opts, next_state)
 
           {:near_future, err} ->
             {:error, err}
 
-          :keep ->
-            {:ok, :kept_fork, state}
+          {:keep, next_state} ->
+            {:ok, :kept_fork, next_state}
         end
 
       :not_found ->
         {:ok, :stored_non_extending, state}
+    end
+  end
+
+  defp resolve_fork_base_ledger(state, intersection_hash) do
+    case Map.get(state.volatile_ledgers, intersection_hash) do
+      %{ledger_state: ls, pool_distrs: pd} ->
+        {ls, pd}
+
+      _ ->
+        case state.imm_tip_entry do
+          %{ledger_state: imm_ls, snapshots: imm_snaps, pool_distrs: imm_pds} ->
+            {%{imm_ls | utxo: %{}, snapshots: imm_snaps}, imm_pds}
+
+          _ ->
+            {state.ledger_state, state.pool_distrs}
+        end
+    end
+  end
+
+  defp record_first_rejected_branch_block(state, branch_blocks, offset, reason) do
+    case Enum.at(branch_blocks, offset) do
+      {_raw, hdr} ->
+        maybe_record_invalid_block(state, Consensus.header_hash(hdr), reason)
+
+      _ ->
+        state
     end
   end
 
@@ -3593,7 +3707,7 @@ defmodule TonicNode.ChainDB do
               {:halt, {:fatal_error, err}}
 
             {:error, reason} ->
-              {:halt, {:partial_error, acc, reason}}
+              {:halt, {:partial_error, acc, Consensus.header_hash(hdr), reason}}
           end
         end)
 
@@ -3605,7 +3719,7 @@ defmodule TonicNode.ChainDB do
           {:fatal_error, err} ->
             err
 
-          {:partial_error, partial_acc, reason} ->
+          {:partial_error, partial_acc, failed_hash, reason} ->
             if partial_acc.tip != rollback_tip and partial_acc.tip != :origin and
                  MapSet.member?(branch_hashes, partial_acc.tip.hash) and
                  ChainSelection.prefer_candidate?(
@@ -3626,11 +3740,14 @@ defmodule TonicNode.ChainDB do
                      partial_acc.pool_distrs,
                      true
                    ) do
-                :ok -> {:ok, partial_acc}
-                {:error, ckpt_err} -> {:error, ckpt_err}
+                :ok ->
+                  {:ok, maybe_record_invalid_block(partial_acc, failed_hash, reason)}
+
+                {:error, ckpt_err} ->
+                  {:error, ckpt_err}
               end
             else
-              {:error, reason}
+              {:error, failed_hash, reason}
             end
         end
 
@@ -3687,6 +3804,20 @@ defmodule TonicNode.ChainDB do
 
         {:error, {:storage_inconsistent, _reason} = err} ->
           {:error, err}
+
+        {:error, failed_hash, reason} ->
+          Log.warning("chain_db", "fork_invalid_reverted", %{reason: inspect(reason)})
+
+          case restore_old_branch_after_failed_fork(state, rollback_tip, old_tip, rolled_state) do
+            :ok ->
+              {:ok, :fork_invalid_reverted, maybe_record_invalid_block(state, failed_hash, reason)}
+
+            {:error, {:storage_write_failed, _op, _reason} = err} ->
+              {:error, err}
+
+            {:error, err_reason} ->
+              {:error, {:storage_inconsistent, err_reason}}
+          end
 
         {:error, reason} ->
           Log.warning("chain_db", "fork_invalid_reverted", %{reason: inspect(reason)})
@@ -5820,8 +5951,27 @@ defmodule TonicNode.ChainDB do
           {fn tx_in -> StoreAccess.get_utxo_decoded(store, tx_in) end, nil}
       end
 
+    next_slot = if state.tip == :origin, do: 0, else: state.tip.slot + 1
+    next_epoch = SlotClock.slot_to_epoch(state.clock, next_slot)
+
+    mempool_ls =
+      if state.byron_state == nil and next_epoch > state.ledger_state.epoch do
+        {ticked_ls, _pd, _clk} =
+          advance_epochs_distrs_and_clock(
+            state.ledger_state,
+            state.pool_distrs,
+            next_epoch,
+            state.clock,
+            state.config.dijkstra_genesis
+          )
+
+        ticked_ls
+      else
+        state.ledger_state
+      end
+
     light_ls = %{
-      state.ledger_state
+      mempool_ls
       | utxo: %{},
         stake_distr: %{},
         snapshots: %{mark: %{}, set: %{}, go: %{}},

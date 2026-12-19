@@ -634,7 +634,7 @@ defmodule Mempool.Server do
            {:ok, next_ledger, next_spent, next_created} <-
              validate_against_ledger(prepared.decoded, fetched, state) do
         ticket_no = state.last_ticket_no + 1
-        phase2_key = compute_phase2_key(prepared.decoded, fetched, pp)
+        phase2_key = compute_phase2_key(prepared.decoded, fetched, pp, state.era_history, state.forecast_slot)
 
         entry = %Entry{
           tx_id: prepared.tx_id,
@@ -970,7 +970,7 @@ defmodule Mempool.Server do
                  :ok <- check_ref_scripts_cap(ref_bytes, pp),
                  measure = Measure.tx_measure(entry.raw_tx, entry.decoded_tx, ref_bytes),
                  :ok <- check_capacity(st.used, measure, st.capacity),
-                 phase2_key = compute_phase2_key(entry.decoded_tx, fetched, pp),
+                 phase2_key = compute_phase2_key(entry.decoded_tx, fetched, pp, st.era_history, st.forecast_slot),
                  skip_phase2? = entry.phase2_key != nil and entry.phase2_key == phase2_key,
                  {:ok, next_ledger, next_spent, next_created} <-
                    validate_against_ledger(entry.decoded_tx, fetched, st, skip_phase2?) do
@@ -1338,15 +1338,77 @@ defmodule Mempool.Server do
 
   defp safe_release_lookup(_), do: :ok
 
-  defp compute_phase2_key(decoded, fetched_utxos, %PParams{} = pp) do
+  defp compute_phase2_key(decoded, fetched_utxos, %PParams{} = pp, era_history, forecast_slot) do
     sorted_fetched =
       fetched_utxos
       |> Enum.map(fn {k, out} -> {k, Map.get(out, :raw) || out} end)
       |> Enum.sort()
 
     Crypto.blake2b_256(
-      :erlang.term_to_binary({decoded.tx_id, sorted_fetched, pp.protocol_version, pp.cost_models})
+      :erlang.term_to_binary({
+        decoded.tx_id,
+        sorted_fetched,
+        pp.protocol_version,
+        pp.cost_models,
+        era_history,
+        validity_horizon_key(decoded, era_history, forecast_slot)
+      })
     )
+  end
+
+  defp validity_horizon_key(%{body: body}, era_history, forecast_slot) do
+    v_start = Map.get(body, :validity_start)
+    ttl = Map.get(body, :ttl)
+
+    if v_start == nil and ttl == nil do
+      :no_validity
+    else
+      {slot_horizon_status(v_start, era_history, forecast_slot),
+       slot_horizon_status(ttl, era_history, forecast_slot)}
+    end
+  end
+
+  defp validity_horizon_key(_, _era_history, _forecast_slot), do: :no_validity
+
+  defp slot_horizon_status(nil, _era_history, _forecast_slot), do: nil
+
+  defp slot_horizon_status(slot, %{eras: eras} = era_history, forecast_slot)
+       when is_integer(slot) and is_list(eras) and is_integer(forecast_slot) do
+    sw = Map.get(era_history, :stability_window, 129_600)
+    find_horizon_era(eras, slot, forecast_slot, sw)
+  end
+
+  defp slot_horizon_status(_slot, _era_history, _forecast_slot), do: :no_horizon
+
+  defp find_horizon_era([], _slot, _forecast_slot, _sw), do: :outside_forecast
+
+  defp find_horizon_era([era | rest], slot, forecast_slot, sw) do
+    cond do
+      era.end_slot != nil and slot < era.end_slot ->
+        {:ok, Map.get(era, :index, era.start_epoch)}
+
+      era.end_slot == nil ->
+        safe_slot = forecast_slot + 1 + sw
+        rel_safe = max(safe_slot - era.start_slot, 0)
+
+        horizon_epochs =
+          if rel_safe == 0 do
+            1
+          else
+            div(rel_safe + era.epoch_size - 1, era.epoch_size)
+          end
+
+        horizon_slot = era.start_slot + horizon_epochs * era.epoch_size
+
+        if slot < horizon_slot do
+          {:ok, Map.get(era, :index, era.start_epoch)}
+        else
+          :outside_forecast
+        end
+
+      true ->
+        find_horizon_era(rest, slot, forecast_slot, sw)
+    end
   end
 
   defp compute_validation_slot(tip, clock, true) do
