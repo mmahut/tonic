@@ -9,7 +9,12 @@ defmodule Consensus.Praos.LeaderSchedule do
           {pos_integer(), pos_integer()}
         ) :: {:ok, :leader, {<<_::512>>, <<_::640>>}} | {:ok, :not_leader} | {:error, term()}
   def check_slot(_vrf_skey, _slot, _epoch_nonce, {stake_num, stake_den}, _active_slot_coeff)
-      when stake_num <= 0 or stake_den <= 0 do
+      when stake_num < 0 or stake_den <= 0 do
+    {:ok, :not_leader}
+  end
+
+  def check_slot(_vrf_skey, _slot, _epoch_nonce, {0, _stake_den}, {f_num, f_den})
+      when is_integer(f_num) and is_integer(f_den) and f_num < f_den do
     {:ok, :not_leader}
   end
 

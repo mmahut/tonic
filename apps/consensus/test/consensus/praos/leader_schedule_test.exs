@@ -91,4 +91,73 @@ defmodule Consensus.Praos.LeaderScheduleTest do
       end
     end
   end
+
+  test "LeaderSchedule.check_slot agrees with HeaderValidator for f = 1 with zero stake" do
+    clock =
+      SlotClock.devnet(
+        system_start_ms: 1_700_000_000_000,
+        epoch_size: 100,
+        slot_length_ms: 200,
+        active_slot_coeff: {1, 1}
+      )
+
+    {:ok, {vrf_pk, vrf_sk}} = Crypto.vrf_keypair_from_seed(:binary.copy(<<0x2A>>, 32))
+    {:ok, cold_pk} = Crypto.ed25519_derive_public(:binary.copy(<<0x3B>>, 32))
+    cold_sk = :binary.copy(<<0x3B>>, 32)
+    {:ok, {kes_sk0, hot_vk}} = Crypto.kes_keygen(:binary.copy(<<0x4C>>, 32))
+    ocert_msg = HeaderValidator.ocert_signable(hot_vk, 0, 0)
+    {:ok, ocert_sig} = Crypto.ed25519_sign(cold_sk, ocert_msg)
+    pool_id = Crypto.blake2b_224(cold_pk)
+    vrf_hash = Crypto.blake2b_256(vrf_pk)
+
+    nonce = {:nonce, Crypto.blake2b_256("devnet-genesis")}
+    pool_distr = %{pool_id => %{stake: 0, total_stake: 1, vrf_hash: vrf_hash}}
+
+    base_praos = %State{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: nonce,
+      candidate_nonce: nonce,
+      epoch_nonce: nonce,
+      previous_epoch_nonce: nonce,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    assert {:ok, :leader, {out, proof}} =
+             LeaderSchedule.check_slot(vrf_sk, 0, nonce, {0, 1}, {1, 1})
+
+    assert {:ok, all_zero_stake} =
+             LeaderSchedule.epoch_schedule(vrf_sk, 0..4, nonce, {0, 1}, {1, 1})
+
+    assert Enum.map(all_zero_stake, &elem(&1, 0)) == [0, 1, 2, 3, 4]
+
+    body_raw =
+      Cbor.encode(
+        Codec.Conway.Block.encode_header_body(%{
+          block_number: 0,
+          slot: 0,
+          prev_hash: nil,
+          issuer_vkey: cold_pk,
+          vrf_vkey: vrf_pk,
+          vrf_result: {out, proof},
+          block_body_size: 4,
+          block_body_hash: :binary.copy(<<0>>, 32),
+          operational_cert: {hot_vk, 0, 0, ocert_sig},
+          protocol_version: {10, 0}
+        })
+      )
+
+    {:ok, kes_sig} = Crypto.kes_sign(kes_sk0, body_raw)
+    {:ok, body_ann} = Cbor.decode(body_raw)
+
+    header = %{
+      body: elem(Codec.Conway.Block.decode_header_body(body_ann), 1),
+      body_signature: kes_sig,
+      body_raw: body_raw,
+      raw: Cbor.encode({:array, [{:raw, body_raw}, {:bytes, kes_sig}]})
+    }
+
+    assert {:ok, _, _} = HeaderValidator.validate_header(header, base_praos, pool_distr, clock: clock)
+  end
 end
