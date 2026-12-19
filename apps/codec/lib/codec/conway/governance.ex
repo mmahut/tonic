@@ -428,8 +428,35 @@ defmodule Codec.Conway.Governance do
   end
 
   def decode_proposal_procedures(%Annotated{} = ann) do
-    Helpers.decode_set(ann, &decode_proposal_procedure/1, nonempty: true)
+    Helpers.decode_set(ann, &decode_proposal_procedure/1,
+      nonempty: true,
+      key_fn: &proposal_unique_key/1
+    )
   end
+
+  defp proposal_unique_key({dep, acct, act, anc}) do
+    {dep, acct, gov_action_unique_key(act), anc}
+  end
+
+  defp gov_action_unique_key({:treasury_withdrawals, wdrls, guard}) do
+    {:treasury_withdrawals, Map.new(wdrls), guard}
+  end
+
+  defp gov_action_unique_key({:update_committee, gaid, {_tagged, remove}, add, quorum}) do
+    {:update_committee, gaid, MapSet.new(remove), Map.new(add), quorum}
+  end
+
+  defp gov_action_unique_key({:parameter_change, gaid, ppu, guard}) do
+    norm_ppu =
+      Enum.map(ppu, fn
+        {18, cms} when is_list(cms) -> {18, Map.new(cms)}
+        entry -> entry
+      end)
+
+    {:parameter_change, gaid, norm_ppu, guard}
+  end
+
+  defp gov_action_unique_key(action), do: action
 
   def encode_proposal_procedures(set) do
     Helpers.encode_set(set, &encode_proposal_procedure/1)

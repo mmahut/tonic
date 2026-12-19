@@ -130,4 +130,152 @@ defmodule CodecTest do
     ratio = Cbor.encode({:tag, 30, {:array, [{:int, huge_num}, {:int, huge_den}]}})
     assert {:ok, {1, 2}} = Codec.decode("unit-interval", ratio)
   end
+
+  test "enforces pointer VLQ byte-count caps and Byron Word8 attribute keys" do
+    key_hash = :binary.copy(<<0x22>>, 28)
+
+    max_ptr =
+      Cbor.encode(
+        {:bytes,
+         <<0x41, key_hash::binary, 0x8F, 0xFF, 0xFF, 0xFF, 0x7F, 0x83, 0xFF, 0x7F, 0x83, 0xFF,
+           0x7F>>}
+      )
+
+    assert {:ok, _} = Codec.decode("address", max_ptr)
+
+    overlong_slot =
+      Cbor.encode({:bytes, <<0x41, key_hash::binary, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 1, 1>>})
+
+    overlong_tx =
+      Cbor.encode({:bytes, <<0x41, key_hash::binary, 1, 0x80, 0x80, 0x80, 0x00, 1>>})
+
+    overlong_cert =
+      Cbor.encode({:bytes, <<0x41, key_hash::binary, 1, 1, 0x80, 0x80, 0x80, 0x00>>})
+
+    assert {:error, _} = Codec.decode("address", overlong_slot)
+    assert {:error, _} = Codec.decode("address", overlong_tx)
+    assert {:error, _} = Codec.decode("address", overlong_cert)
+
+    ok_payload =
+      Cbor.encode(
+        {:array, [{:bytes, key_hash}, {:map, [{{:uint, 255}, {:bytes, <<1>>}}]}, {:uint, 0}]}
+      )
+
+    ok_byron =
+      Cbor.encode(
+        {:bytes,
+         Cbor.encode(
+           {:array, [{:tag, 24, {:bytes, ok_payload}}, {:uint, :erlang.crc32(ok_payload)}]}
+         )}
+      )
+
+    assert {:ok, _} = Codec.decode("address", ok_byron)
+
+    bad_payload =
+      Cbor.encode(
+        {:array, [{:bytes, key_hash}, {:map, [{{:uint, 256}, {:bytes, <<1>>}}]}, {:uint, 0}]}
+      )
+
+    bad_byron =
+      Cbor.encode(
+        {:bytes,
+         Cbor.encode(
+           {:array, [{:tag, 24, {:bytes, bad_payload}}, {:uint, :erlang.crc32(bad_payload)}]}
+         )}
+      )
+
+    assert {:error, _} = Codec.decode("address", bad_byron)
+  end
+
+  test "rejects semantically duplicate certificates and proposal_procedures differing in set tag or map order" do
+    op = :binary.copy(<<0x11>>, 28)
+    vrf = :binary.copy(<<0x22>>, 32)
+    o1 = :binary.copy(<<0x33>>, 28)
+    o2 = :binary.copy(<<0x44>>, 28)
+    rwd = <<0xE1>> <> :binary.copy(<<0x55>>, 28)
+    rwd2 = <<0xE1>> <> :binary.copy(<<0x66>>, 28)
+    c1 = {:array, [{:uint, 0}, {:bytes, o1}]}
+    c2 = {:array, [{:uint, 0}, {:bytes, o2}]}
+
+    mk_pool = fn owners_term ->
+      {:array,
+       [
+         {:uint, 3},
+         {:bytes, op},
+         {:bytes, vrf},
+         {:uint, 0},
+         {:uint, 340_000_000},
+         {:tag, 30, {:array, [{:uint, 1}, {:uint, 10}]}},
+         {:bytes, rwd},
+         owners_term,
+         {:array, []},
+         nil
+       ]}
+    end
+
+    dup_certs =
+      Cbor.encode(
+        {:tag, 258,
+         {:array,
+          [
+            mk_pool.({:array, [{:bytes, o1}, {:bytes, o2}]}),
+            mk_pool.({:tag, 258, {:array, [{:bytes, o2}, {:bytes, o1}]}})
+          ]}}
+      )
+
+    assert {:error, :duplicate_element} = Codec.decode("certificates", dup_certs)
+
+    anchor = {:array, [{:text, "https://example.com"}, {:bytes, :binary.copy(<<0x77>>, 32)}]}
+
+    mk_uc = fn rem_term, add_pairs ->
+      {:array,
+       [
+         {:uint, 1_000_000},
+         {:bytes, rwd},
+         {:array,
+          [
+            {:uint, 4},
+            nil,
+            rem_term,
+            {:map, add_pairs},
+            {:tag, 30, {:array, [{:uint, 1}, {:uint, 2}]}}
+          ]},
+         anchor
+       ]}
+    end
+
+    dup_uc_props =
+      Cbor.encode(
+        {:tag, 258,
+         {:array,
+          [
+            mk_uc.({:array, [c1, c2]}, [{c1, {:uint, 10}}, {c2, {:uint, 20}}]),
+            mk_uc.({:tag, 258, {:array, [c2, c1]}}, [{c2, {:uint, 20}}, {c1, {:uint, 10}}])
+          ]}}
+      )
+
+    assert {:error, :duplicate_element} = Codec.decode("proposal-procedures", dup_uc_props)
+
+    mk_tw = fn wdrls ->
+      {:array,
+       [
+         {:uint, 1_000_000},
+         {:bytes, rwd},
+         {:array, [{:uint, 2}, {:map, wdrls}, nil]},
+         anchor
+       ]}
+    end
+
+    dup_tw_props =
+      Cbor.encode(
+        {:tag, 258,
+         {:array,
+          [
+            mk_tw.([{{:bytes, rwd}, {:uint, 1}}, {{:bytes, rwd2}, {:uint, 2}}]),
+            mk_tw.([{{:bytes, rwd2}, {:uint, 2}}, {{:bytes, rwd}, {:uint, 1}}])
+          ]}}
+      )
+
+    assert {:error, :duplicate_element} = Codec.decode("proposal-procedures", dup_tw_props)
+  end
 end

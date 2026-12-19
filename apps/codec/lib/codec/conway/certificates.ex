@@ -386,8 +386,19 @@ defmodule Codec.Conway.Certificates do
   end
 
   def decode_certificates(%Annotated{} = ann) do
-    Helpers.decode_set(ann, &decode_certificate/1, nonempty: true)
+    Helpers.decode_set(ann, &decode_certificate/1,
+      nonempty: true,
+      key_fn: &certificate_unique_key/1
+    )
   end
+
+  defp certificate_unique_key(
+         {:pool_reg, op, vrf, pledge, cost, margin, reward, {_tagged, owners}, relays, meta}
+       ) do
+    {:pool_reg, op, vrf, pledge, cost, margin, reward, MapSet.new(owners), relays, meta}
+  end
+
+  defp certificate_unique_key(cert), do: cert
 
   def encode_certificates(set) do
     Helpers.encode_set(set, &encode_certificate/1)
