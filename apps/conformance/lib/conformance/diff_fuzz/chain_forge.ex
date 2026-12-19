@@ -50,7 +50,8 @@ defmodule Conformance.DiffFuzz.ChainForge do
 
   def forge_next(state, opts \\ []) do
     pool_opt = Keyword.get(opts, :pool, :any)
-    min_slot = Keyword.get(opts, :min_slot, default_next_slot(state.tip))
+    next_default = default_next_slot(state.tip)
+    min_slot = max(Keyword.get(opts, :min_slot, next_default), next_default)
     max_search = Keyword.get(opts, :max_search, 2_000)
     txs = Keyword.get(opts, :txs, [])
 
