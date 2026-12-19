@@ -158,23 +158,31 @@ defmodule Ledger.EpochBoundary do
     set_snap = Map.get(state.snapshots, :set, %{})
     stake_map = Map.get(set_snap, :stake, %{})
     delegs = Map.get(set_snap, :delegations, %{})
+    set_pools = Map.get(set_snap, :pools, %{})
+    check_pool_membership? = map_size(set_pools) > 0
     bls_keys = state.pool_bls_keys || %{}
 
     pool_stakes =
       Enum.reduce(delegs, %{}, fn {cred, pool_id}, acc ->
         stk = Map.get(stake_map, cred, 0)
-        if stk > 0, do: Map.update(acc, pool_id, stk, &(&1 + stk)), else: acc
+
+        if stk > 0 and (not check_pool_membership? or Map.has_key?(set_pools, pool_id)) do
+          Map.update(acc, pool_id, stk, &(&1 + stk))
+        else
+          acc
+        end
       end)
 
     eligible =
       Enum.flat_map(pool_stakes, fn {pool_id, stake} ->
         case Map.get(bls_keys, pool_id) do
+          %{vkey: vkey} when is_binary(vkey) -> [{pool_id, stake, vkey}]
           vkey when is_binary(vkey) -> [{pool_id, stake, vkey}]
           _ -> []
         end
       end)
 
-    total_stake = Enum.reduce(pool_stakes, 0, fn {_pid, stk}, acc -> acc + stk end)
+    total_stake = Enum.reduce(eligible, 0, fn {_pid, stk, _vkey}, acc -> acc + stk end)
 
     if eligible == [] or total_stake <= 0 do
       state

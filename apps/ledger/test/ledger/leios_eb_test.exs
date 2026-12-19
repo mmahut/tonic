@@ -128,7 +128,7 @@ defmodule Ledger.LeiosEbTest do
        {true, [owner_kh]}, [], nil}
 
     assert {:ok, st_after_cert, []} = Certs.apply_certs(st, [cert])
-    assert Map.get(st_after_cert.pool_bls_keys, pool_id) == bls_key
+    assert Map.get(st_after_cert.pool_bls_keys, pool_id) == %{vkey: bls_key, registered_epoch: 50}
 
     dijkstra_cert_cbor = Codec.Conway.Certificates.encode_certificate(cert)
 
@@ -146,5 +146,51 @@ defmodule Ledger.LeiosEbTest do
 
     ctx = %{slot: 1_084_400, epoch: 50, network_id: 0, era_history: nil}
     assert {:ok, _} = Utxow.validate_and_apply(tx, st, ctx, %{initial_state: st})
+  end
+
+  test "apply_new_epoch rotates leios_set_seats for both snapshot maps and binary bls keys" do
+    p1 = <<1::224>>
+    p2 = <<2::224>>
+    p3 = <<3::224>>
+    k1 = :crypto.strong_rand_bytes(192)
+    k2 = :crypto.strong_rand_bytes(192)
+    k3 = :crypto.strong_rand_bytes(192)
+
+    c1 = {0, <<11::224>>}
+    c2 = {0, <<12::224>>}
+    c3 = {0, <<13::224>>}
+
+    st = %{
+      base_state()
+      | pool_bls_keys: %{p1 => %{vkey: k1, registered_epoch: 48}, p2 => k2, p3 => k3},
+        snapshots: %{
+          mark: %{
+            stake: %{c1 => 300, c2 => 200, c3 => 100},
+            delegations: %{c1 => p1, c2 => p2, c3 => p3},
+            pools: %{p1 => %{id: p1}, p2 => %{id: p2}}
+          },
+          set: %{stake: %{}, delegations: %{}, pools: %{}},
+          go: %{stake: %{}, delegations: %{}, pools: %{}},
+          fee: 0
+        }
+    }
+
+    st_ep51 = Ledger.EpochBoundary.apply_new_epoch(st, 51)
+
+    assert st_ep51.leios_set_seats == [
+             %{bls_vkey: k1, weight: {3, 5}},
+             %{bls_vkey: k2, weight: {2, 5}}
+           ]
+
+    snap_dir = Path.expand("../../../../data/musashi/db/ledger/1088634", __DIR__)
+
+    if File.exists?(Path.join(snap_dir, "state")) do
+      {:ok, %{state: snap_st}} = Ledger.SnapshotLoader.load(snap_dir)
+      expected = snap_st.leios_set_seats
+      st_for_rot = %{snap_st | snapshots: %{snap_st.snapshots | mark: snap_st.snapshots.set}}
+      rotated = Ledger.EpochBoundary.apply_new_epoch(st_for_rot, snap_st.epoch + 1)
+      assert length(rotated.leios_set_seats) == 146
+      assert rotated.leios_set_seats == expected
+    end
   end
 end

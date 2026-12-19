@@ -275,8 +275,8 @@ defmodule Ledger.Rules.Certs do
     next_bls =
       case leios_key do
         nil -> Map.delete(st.pool_bls_keys, pool_id)
-        {pk, _pop} when is_binary(pk) -> Map.put(st.pool_bls_keys, pool_id, pk)
-        key when is_binary(key) -> Map.put(st.pool_bls_keys, pool_id, key)
+        {pk, _pop} when is_binary(pk) -> Map.put(st.pool_bls_keys, pool_id, %{vkey: pk, registered_epoch: st.epoch})
+        key when is_binary(key) -> Map.put(st.pool_bls_keys, pool_id, %{vkey: key, registered_epoch: st.epoch})
       end
 
     with {:ok, next_st, refund} <-
