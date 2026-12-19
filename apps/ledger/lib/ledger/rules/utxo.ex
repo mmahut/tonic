@@ -185,9 +185,16 @@ defmodule Ledger.Rules.Utxo do
       (body.withdrawals || [])
       |> Enum.any?(fn {acct, _c} -> elem(TxDecoder.parse_reward_account(acct), 0) != expected_net end)
 
+    direct_dep_bad =
+      (Map.get(body, :direct_deposits) || [])
+      |> Enum.any?(fn {acct, _c} -> elem(TxDecoder.parse_reward_account(acct), 0) != expected_net end)
+
     cond do
       wdrl_bad ->
         {:error, "WrongNetworkWithdrawal"}
+
+      direct_dep_bad ->
+        {:error, "DirectDepositAddressesWithWrongNetwork"}
 
       body.network_id != nil and body.network_id != expected_net ->
         {:error, "WrongNetworkInTxBody"}

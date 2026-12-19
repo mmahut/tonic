@@ -819,4 +819,226 @@ defmodule Ledger.TxRulesTest do
 
     assert next_state.accounts[{0, pkh}].rewards == 0
   end
+
+  test "CIP-0159 partial withdrawals require pv_major >= 12 and track remaining rewards" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    reward_acct = <<0xE0>> <> pkh
+
+    tx1 =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 24_800_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 20_000_000}]
+      })
+
+    base_state = %State{
+      utxo: %{in1 => mk_out(key_addr(0, pkh), 5_000_000)},
+      accounts: %{{0, pkh} => %{rewards: 50_000_000, deposit: 2_000_000, pool: nil, drep: nil}}
+    }
+
+    assert {:error, "WithdrawalsNotInRewardsCERTS"} =
+             Ledger.apply_tx(
+               tx1,
+               %{base_state | pparams: base_pparams(%{protocol_version: {11, 0}})},
+               %{slot: 0, epoch: 10, network_id: 0}
+             )
+
+    assert {:ok, state_after_first} =
+             Ledger.apply_tx(
+               tx1,
+               %{base_state | pparams: base_pparams(%{protocol_version: {12, 0}})},
+               %{slot: 0, epoch: 10, network_id: 0}
+             )
+
+    assert state_after_first.accounts[{0, pkh}].rewards == 30_000_000
+
+    in2 = {tx1.tx_id, 0}
+
+    tx_overdraw =
+      mk_signed_tx(%{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh), 59_600_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 35_000_000}]
+      })
+
+    assert {:error, "WithdrawalsNotInRewardsCERTS"} =
+             Ledger.apply_tx(tx_overdraw, state_after_first, %{slot: 0, epoch: 10, network_id: 0})
+
+    tx_drain =
+      mk_signed_tx(%{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh), 54_600_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 30_000_000}]
+      })
+
+    assert {:ok, final_state} =
+             Ledger.apply_tx(tx_drain, state_after_first, %{slot: 0, epoch: 10, network_id: 0})
+
+    assert final_state.accounts[{0, pkh}].rewards == 0
+  end
+
+  test "Dijkstra direct_deposits apply after certs for reg_deposit and unreg_deposit" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    cred = {0, pkh}
+    reward_acct = <<0xE0>> <> pkh
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    in2 = {:binary.copy(<<2>>, 32), 0}
+
+    reg_tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 7_800_000)],
+        fee: 200_000,
+        certs: [{:reg_deposit, cred, 2_000_000}],
+        direct_deposits: [{reward_acct, 50_000_000}]
+      })
+
+    state_empty = %State{
+      utxo: %{in1 => mk_out(key_addr(0, pkh), 60_000_000)},
+      accounts: %{},
+      pparams: base_pparams(%{protocol_version: {12, 0}, key_deposit: 2_000_000})
+    }
+
+    assert {:ok, state_registered} =
+             Ledger.apply_tx(reg_tx, state_empty, %{slot: 0, epoch: 10, network_id: 0})
+
+    assert state_registered.accounts[cred].rewards == 50_000_000
+
+    unreg_tx =
+      mk_signed_tx(%{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh), 11_800_000)],
+        fee: 200_000,
+        certs: [{:unreg_deposit, cred, 2_000_000}],
+        direct_deposits: [{reward_acct, 50_000_000}]
+      })
+
+    state_zero = %State{
+      utxo: %{in2 => mk_out(key_addr(0, pkh), 60_000_000)},
+      accounts: %{cred => %{rewards: 0, deposit: 2_000_000, pool: nil, drep: nil}},
+      pparams: base_pparams(%{protocol_version: {12, 0}, key_deposit: 2_000_000})
+    }
+
+    assert {:error, "DirectDepositUnregisteredAccount"} =
+             Ledger.apply_tx(unreg_tx, state_zero, %{slot: 0, epoch: 10, network_id: 0})
+  end
+
+  test "Dijkstra batch withdrawal cap uses original accounts and validates account balance intervals" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    cred = {0, pkh}
+    reward_acct = <<0xE0>> <> pkh
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    in2 = {:binary.copy(<<2>>, 32), 0}
+
+    sub_body_raw = :binary.copy(<<0xB1>>, 40)
+    sub_id = Crypto.blake2b_256(sub_body_raw)
+    {:ok, sub_sig} = Crypto.ed25519_sign(seed, sub_id)
+
+    sub_tx = %{
+      tx_id: sub_id,
+      raw: <<>>,
+      body: %{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh), 10_000_000)],
+        fee: 0,
+        ttl: nil,
+        certs: nil,
+        withdrawals: nil,
+        aux_data_hash: nil,
+        validity_start: nil,
+        mint: nil,
+        script_data_hash: nil,
+        collateral: nil,
+        guards: nil,
+        required_signers: nil,
+        required_top_level_guards: nil,
+        direct_deposits: [{reward_acct, 50_000_000}],
+        network_id: nil,
+        collateral_return_norm: nil,
+        total_collateral: nil,
+        reference_inputs: nil,
+        voting_procedures: nil,
+        proposal_procedures: nil,
+        current_treasury: nil,
+        donation: nil,
+        sub_transactions_norm: [],
+        raw: sub_body_raw
+      },
+      witness_set: %{
+        raw: <<0xA0>>,
+        vkeys: [{pub, sub_sig}],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1: [],
+        plutus_data: [],
+        datums_raw: nil,
+        redeemers: nil,
+        redeemers_raw: nil,
+        plutus_v2: [],
+        plutus_v3: []
+      },
+      is_valid: true,
+      auxiliary_data: nil,
+      aux_raw: nil
+    }
+
+    batch_tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 79_800_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 20_000_000}],
+        sub_transactions_norm: [sub_tx]
+      })
+
+    batch_state = %State{
+      utxo: %{
+        in1 => mk_out(key_addr(0, pkh), 60_000_000),
+        in2 => mk_out(key_addr(0, pkh), 60_000_000)
+      },
+      accounts: %{cred => %{rewards: 10_000_000, deposit: 2_000_000, pool: nil, drep: nil}},
+      pparams: base_pparams(%{protocol_version: {12, 0}})
+    }
+
+    assert {:error, "WithdrawalsNotInRewardsCERTS"} =
+             Ledger.apply_tx(batch_tx, batch_state, %{slot: 0, epoch: 10, network_id: 0})
+
+    interval_state = %State{
+      utxo: %{in1 => mk_out(key_addr(0, pkh), 5_000_000)},
+      accounts: %{cred => %{rewards: 50_000_000, deposit: 2_000_000, pool: nil, drep: nil}},
+      pparams: base_pparams(%{protocol_version: {12, 0}})
+    }
+
+    interval_ok_tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 4_800_000)],
+        fee: 200_000,
+        account_balance_intervals: [{reward_acct, {:both_bounds, 10_000_000, 60_000_000}}]
+      })
+
+    assert {:ok, _} =
+             Ledger.apply_tx(interval_ok_tx, interval_state, %{slot: 0, epoch: 10, network_id: 0})
+
+    interval_bad_tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 4_800_000)],
+        fee: 200_000,
+        account_balance_intervals: [{reward_acct, {:upper_bound, 50_000_000}}]
+      })
+
+    assert {:error, "BalancesOutsideAccountBalanceIntervals"} =
+             Ledger.apply_tx(interval_bad_tx, interval_state, %{slot: 0, epoch: 10, network_id: 0})
+  end
 end

@@ -9,7 +9,10 @@ defmodule Ledger.Rules.Ledger do
 
     if sub_txs == [] do
       if tx.is_valid do
-        apply_valid_tx(tx, state, ctx, pv_major, %{initial_state: state})
+        apply_valid_tx(tx, state, ctx, pv_major, %{
+          initial_state: state,
+          original_accounts: state.accounts
+        })
       else
         apply_invalid_tx(tx, state, ctx, %{initial_state: state})
       end
@@ -30,6 +33,7 @@ defmodule Ledger.Rules.Ledger do
       utxo_opts = %{
         initial_state: state_after_subs,
         original_utxo: original_utxo,
+        original_accounts: original_state.accounts,
         sub_txs: sub_txs,
         batch_cert_deps_refs: {sub_deps + top_deps, sub_refs + top_refs}
       }
@@ -55,17 +59,25 @@ defmodule Ledger.Rules.Ledger do
     certs = TxDecoder.unwrap_set(sub_tx.body.certs)
     proposals = TxDecoder.unwrap_set(sub_tx.body.proposal_procedures)
     votes = sub_tx.body.voting_procedures || []
+    expected_net = ctx[:network_id] || st.network_id
 
     with :ok <- check_treasury_value(sub_tx, st),
-         {:ok, st_wdrls} <- apply_withdrawals(sub_tx, st),
-         {:ok, st_dd} <- apply_direct_deposits(sub_tx, st_wdrls),
+         :ok <-
+           check_sub_account_balance_intervals(
+             Map.get(sub_tx.body, :account_balance_intervals),
+             st.accounts,
+             expected_net,
+             pv_major
+           ),
+         {:ok, st_wdrls} <- apply_sub_withdrawals(sub_tx, st, original_state.accounts),
          :ok <- check_withdrawals_drep(sub_tx, st, pv_major),
          st_drep =
-           st_dd
+           st_wdrls
            |> update_dormant_drep_expiries(proposals)
            |> update_voting_drep_expiries(votes),
          {:ok, st_certs, unreg_dreps} <- Certs.apply_certs(st_drep, certs),
-         {:ok, st_gov} <- Gov.apply_gov(st_certs, sub_tx.tx_id, proposals, votes, unreg_dreps),
+         {:ok, st_dd} <- apply_direct_deposits(sub_tx, st_certs),
+         {:ok, st_gov} <- Gov.apply_gov(st_dd, sub_tx.tx_id, proposals, votes, unreg_dreps),
          {:ok, st_utxow} <-
            Utxow.validate_and_apply_sub(sub_tx, st_gov, ctx, %{
              initial_state: original_state,
@@ -96,19 +108,22 @@ defmodule Ledger.Rules.Ledger do
     votes = tx.body.voting_procedures || []
     sub_txs = Map.get(utxo_opts, :sub_txs, [])
     original_utxo = Map.get(utxo_opts, :original_utxo, state.utxo)
+    original_accounts = Map.get(utxo_opts, :original_accounts, state.accounts)
+    expected_net = ctx[:network_id] || state.network_id
 
     with :ok <- check_treasury_value(tx, state),
          :ok <- check_ref_scripts_size(tx, sub_txs, original_utxo, state.pparams),
-         {:ok, state_after_wdrls} <- apply_withdrawals(tx, state),
-         {:ok, state_after_dd} <- apply_direct_deposits(tx, state_after_wdrls),
+         {:ok, state_after_wdrls} <-
+           apply_top_withdrawals(tx, sub_txs, state, original_accounts, expected_net, pv_major),
          :ok <- check_withdrawals_drep(tx, state, pv_major),
          state_after_drep_exp =
-           state_after_dd
+           state_after_wdrls
            |> update_dormant_drep_expiries(proposals)
            |> update_voting_drep_expiries(votes),
          {:ok, state_after_certs, unreg_dreps} <- Certs.apply_certs(state_after_drep_exp, certs),
+         {:ok, state_after_dd} <- apply_direct_deposits(tx, state_after_certs),
          {:ok, state_after_gov} <-
-           Gov.apply_gov(state_after_certs, tx.tx_id, proposals, votes, unreg_dreps),
+           Gov.apply_gov(state_after_dd, tx.tx_id, proposals, votes, unreg_dreps),
          {:ok, state_after_utxow} <-
            Utxow.validate_and_apply(tx, state_after_gov, ctx, utxo_opts) do
       {cert_deps, cert_refs} = Certs.cert_deposits_and_refunds(state, certs)
@@ -245,4 +260,138 @@ defmodule Ledger.Rules.Ledger do
       end
     end)
   end
+
+  defp apply_sub_withdrawals(sub_tx, %State{} = state, original_accounts) do
+    wdrls = sub_tx.body.withdrawals || []
+
+    Enum.reduce_while(wdrls, {:ok, state}, fn {raw_acct, amount}, {:ok, st} ->
+      {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
+
+      if Map.has_key?(original_accounts, cred) do
+        case Map.get(st.accounts, cred) do
+          %{rewards: cur} = acct ->
+            accounts = Map.put(st.accounts, cred, %{acct | rewards: cur - amount})
+            {:cont, {:ok, %{st | accounts: accounts}}}
+
+          _ ->
+            {:halt, {:error, "WithdrawalsNotInRewardsCERTS"}}
+        end
+      else
+        {:halt, {:error, "WithdrawalsNotInRewardsCERTS"}}
+      end
+    end)
+  end
+
+  defp apply_top_withdrawals(
+         tx,
+         sub_txs,
+         %State{} = state,
+         original_accounts,
+         expected_net,
+         pv_major
+       )
+       when pv_major >= 12 do
+    with :ok <-
+           check_account_balance_intervals(
+             Map.get(tx.body, :account_balance_intervals),
+             state.accounts,
+             expected_net
+           ),
+         :ok <-
+           check_account_balance_intervals(
+             Map.get(tx.body, :starting_account_balance_intervals),
+             original_accounts,
+             expected_net
+           ) do
+      apply_dijkstra_withdrawals(tx, sub_txs, state, original_accounts)
+    end
+  end
+
+  defp apply_top_withdrawals(
+         tx,
+         _sub_txs,
+         %State{} = state,
+         _original_accounts,
+         _expected_net,
+         _pv_major
+       ) do
+    apply_withdrawals(tx, state)
+  end
+
+  defp apply_dijkstra_withdrawals(tx, sub_txs, %State{} = state, original_accounts) do
+    all_wdrl_totals =
+      [tx | sub_txs]
+      |> Enum.flat_map(&(&1.body.withdrawals || []))
+      |> Enum.reduce(%{}, fn {raw_acct, amount}, acc ->
+        {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
+        Map.update(acc, cred, amount, &(&1 + amount))
+      end)
+
+    agg_ok? =
+      Enum.all?(all_wdrl_totals, fn {cred, total_amt} ->
+        case Map.get(original_accounts, cred) do
+          %{rewards: orig_bal} -> total_amt <= orig_bal
+          _ -> false
+        end
+      end)
+
+    if not agg_ok? do
+      {:error, "WithdrawalsNotInRewardsCERTS"}
+    else
+      top_wdrls = tx.body.withdrawals || []
+
+      Enum.reduce_while(top_wdrls, {:ok, state}, fn {raw_acct, amount}, {:ok, st} ->
+        {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
+
+        case Map.get(st.accounts, cred) do
+          %{rewards: cur} = acct ->
+            accounts = Map.put(st.accounts, cred, %{acct | rewards: cur - amount})
+            {:cont, {:ok, %{st | accounts: accounts}}}
+
+          _ ->
+            {:halt, {:error, "WithdrawalsNotInRewardsCERTS"}}
+        end
+      end)
+    end
+  end
+
+  defp check_sub_account_balance_intervals(intervals, accounts, expected_net, pv_major)
+       when pv_major >= 12 do
+    check_account_balance_intervals(intervals, accounts, expected_net)
+  end
+
+  defp check_sub_account_balance_intervals(_intervals, _accounts, _expected_net, _pv_major),
+    do: :ok
+
+  defp check_account_balance_intervals(nil, _accounts, _expected_net), do: :ok
+  defp check_account_balance_intervals([], _accounts, _expected_net), do: :ok
+
+  defp check_account_balance_intervals(intervals, accounts, expected_net) do
+    Enum.reduce_while(intervals, :ok, fn {raw_acct, interval}, :ok ->
+      {net, cred} = TxDecoder.parse_reward_account(raw_acct)
+
+      cond do
+        expected_net != nil and net != expected_net ->
+          {:halt, {:error, "WrongNetworkInAccountBalanceIntervals"}}
+
+        true ->
+          case Map.get(accounts, cred) do
+            nil ->
+              {:halt, {:error, "MissingAccountsInAccountBalanceIntervals"}}
+
+            %{rewards: bal} ->
+              if interval_contains?(bal, interval) do
+                {:cont, :ok}
+              else
+                {:halt, {:error, "BalancesOutsideAccountBalanceIntervals"}}
+              end
+          end
+      end
+    end)
+  end
+
+  defp interval_contains?(bal, {:exact, n}), do: bal == n
+  defp interval_contains?(bal, {:lower_bound, lo}), do: lo <= bal
+  defp interval_contains?(bal, {:upper_bound, hi}), do: bal < hi
+  defp interval_contains?(bal, {:both_bounds, lo, hi}), do: lo <= bal and bal < hi
 end
