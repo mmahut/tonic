@@ -262,11 +262,14 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {acc, cur_chain, cur_state} = scenario_longer_reorg(env, acc, base_chain, base_state)
     {acc, cur_chain, cur_state} = scenario_equal_length_vrf_tie(env, acc, cur_chain, cur_state)
     {acc, cur_chain, cur_state} = scenario_ocert_tiebreaker(env, acc, cur_chain, cur_state)
-    {acc, cur_chain, cur_state} = scenario_k_boundary(env, acc, cur_chain, cur_state)
+    {acc, cur_chain, cur_state} = scenario_k_exact(env, acc, cur_chain, cur_state)
     {acc, cur_chain, cur_state} = scenario_epoch_rollback(env, acc, cur_chain, cur_state)
 
-    {acc, _cur_chain, _cur_state} =
+    {acc, cur_chain, cur_state} =
       scenario_chaos_forks(env, acc, cur_chain, cur_state, seed, fork_steps)
+
+    {acc, _cur_chain, _cur_state} =
+      scenario_k_over_refused(env, acc, cur_chain, cur_state)
 
     {ot, tt} = settle_and_read_tips(env, 3_000)
 
@@ -372,7 +375,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {acc, chain_high, st_high}
   end
 
-  defp scenario_k_boundary(env, acc, anchor_chain, anchor_state) do
+  defp scenario_k_exact(env, acc, anchor_chain, anchor_state) do
     {ext_10, _} = ChainForge.forge_chain(anchor_state, 10, pool: :pool1)
     chain_10 = anchor_chain ++ ext_10
     MockPeer.set_chain(env.peer_a, chain_10)
@@ -397,7 +400,10 @@ defmodule Conformance.DiffFuzz.ChainRunner do
         env.repros_dir
       )
 
-    base2 = anchor_chain ++ ext_11
+    {acc, chain_11, st_11}
+  end
+
+  defp scenario_k_over_refused(env, acc, base2, st_11) do
     {deep_12, deep_state_12} = ChainForge.forge_chain(st_11, 12, pool: :pool1)
     chain_deep = base2 ++ deep_12
     MockPeer.set_chain(env.peer_a, chain_deep)
@@ -488,13 +494,21 @@ defmodule Conformance.DiffFuzz.ChainRunner do
               env.repros_dir
             )
 
-          next_hist = [{new_chain, next_st} | Enum.take(hist, 6)]
+          next_hist = [{new_chain, next_st} | Enum.take(hist, 16)]
           {next_acc, next_hist, r4}
         end
       end)
 
-    [{last_chain, last_state} | _] = final_hist
-    {final_acc, last_chain, last_state}
+    {ot, _tt} = settle_and_read_tips(env, 1_500)
+
+    {win_chain, win_state} =
+      Enum.find(final_hist, fn {c, _} -> to_hex(List.last(c).hash) == ot["hash"] end) ||
+        Enum.max_by(final_hist, fn {c, _} -> length(c) end)
+
+    MockPeer.set_chain(env.peer_a, win_chain)
+    MockPeer.set_chain(env.peer_b, win_chain)
+    wait_both_at_hash!(env, List.last(win_chain).hash, 15_000)
+    {final_acc, win_chain, win_state}
   end
 
   defp forge_until_slot_lt(state, max_slot, max_blocks) do
