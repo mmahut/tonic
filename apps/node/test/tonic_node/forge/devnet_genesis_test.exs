@@ -652,6 +652,7 @@ defmodule TonicNode.Forge.DevnetGenesisTest do
     File.write!(conway_path, conway_raw)
 
     assert {:ok, gen} = DevnetGenesis.load(tmp)
+
     assert gen.ledger_state.committee_members[{0, :binary.copy(<<0xE2>>, 28)}] ==
              18_446_744_073_709_551_615
 
@@ -745,14 +746,22 @@ defmodule TonicNode.Forge.DevnetGenesisTest do
     )
 
     assert {:ok, gen} = DevnetGenesis.load(tmp)
-    expected_tx_id = Base.decode16!("e66d9be50355b9657fe809de6c2024086b47f4678d1334f6b96b5ccdb9bf1939", case: :lower)
+
+    expected_tx_id =
+      Base.decode16!("e66d9be50355b9657fe809de6c2024086b47f4678d1334f6b96b5ccdb9bf1939",
+        case: :lower
+      )
+
     assert map_size(gen.utxos) == 2
-    assert %{value: %{coin: 3_000_000_000}, address_info: %{type: :byron}} = Map.fetch!(gen.utxos, {expected_tx_id, 0})
+
+    assert %{value: %{coin: 3_000_000_000}, address_info: %{type: :byron}} =
+             Map.fetch!(gen.utxos, {expected_tx_id, 0})
+
     assert gen.ledger_state.reserves == 20_000_000_000_000_000 - 5_000_000_000_000 - 3_000_000_000
 
     assert gen.ledger_state.snapshots.mark.stake == %{{0, del_kh} => 5_000_000_000_000}
-    assert gen.ledger_state.snapshots.set.stake == %{}
-    assert gen.ledger_state.snapshots.go.stake == %{}
+    assert gen.ledger_state.snapshots.set.stake == %{{0, del_kh} => 5_000_000_000_000}
+    assert gen.ledger_state.snapshots.go.stake == %{{0, del_kh} => 5_000_000_000_000}
     assert Map.has_key?(gen.pool_distrs, 0)
     assert Map.has_key?(gen.pool_distrs, 1)
     assert gen.pool_distrs[0][pool_id].stake == 5_000_000_000_000

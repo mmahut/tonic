@@ -39,7 +39,9 @@ defmodule Mix.Tasks.Node.VerifyM7 do
     peer_timeout_ms = Keyword.get(opts, :peer_timeout_ms, 240_000)
 
     if not File.dir?(snapshot_dir), do: Mix.raise("snapshot directory not found: #{snapshot_dir}")
-    if not File.exists?(oracle_socket), do: Mix.raise("preprod oracle socket not found: #{oracle_socket}")
+
+    if not File.exists?(oracle_socket),
+      do: Mix.raise("preprod oracle socket not found: #{oracle_socket}")
 
     rand = System.unique_integer([:positive])
     tmp_dir = "/tmp/tonic-m7-#{rand}"
@@ -54,7 +56,10 @@ defmodule Mix.Tasks.Node.VerifyM7 do
 
     try do
       oracle_tip = query_cli_tip!(cli_bin, oracle_socket)
-      Mix.shell().info("Oracle tip: block=#{oracle_tip["block"]} slot=#{oracle_tip["slot"]} epoch=#{oracle_tip["epoch"]}")
+
+      Mix.shell().info(
+        "Oracle tip: block=#{oracle_tip["block"]} slot=#{oracle_tip["slot"]} epoch=#{oracle_tip["epoch"]}"
+      )
 
       {:ok, cfg} =
         Config.load(
@@ -86,7 +91,10 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       synced_tip = wait_until_synced!(pids.chain_db, cli_bin, oracle_socket, sync_timeout_ms)
       sync_ms = System.monotonic_time(:millisecond) - t0 - boot_ms
       blocks_synced = synced_tip.block_no - init_tip.block_no
-      Mix.shell().info("Check 1 PASSED: synced #{blocks_synced} real Conway blocks in #{sync_ms}ms to block=#{synced_tip.block_no} slot=#{elem(synced_tip.point, 0)}")
+
+      Mix.shell().info(
+        "Check 1 PASSED: synced #{blocks_synced} real Conway blocks in #{sync_ms}ms to block=#{synced_tip.block_no} slot=#{elem(synced_tip.point, 0)}"
+      )
 
       verify_cli_tip!(cli_bin, tonic_sock, oracle_socket, pids.chain_db)
       verify_cli_pparams!(cli_bin, tonic_sock)
@@ -95,7 +103,15 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       if Keyword.get(opts, :no_submit, false) do
         Mix.shell().info("Check 4 SKIPPED (--no-submit)")
       else
-        verify_cli_tx_submit!(cli_bin, tonic_sock, oracle_socket, pids.mempool, work_dir, synced_tip, utxo)
+        verify_cli_tx_submit!(
+          cli_bin,
+          tonic_sock,
+          oracle_socket,
+          pids.mempool,
+          work_dir,
+          synced_tip,
+          utxo
+        )
       end
 
       verify_haskell_peer!(
@@ -131,7 +147,10 @@ defmodule Mix.Tasks.Node.VerifyM7 do
 
   defp preprod_config_dir(node_bin) do
     dir = Path.expand("../share/cardano-node/preprod", Path.dirname(node_bin))
-    if not File.exists?(Path.join(dir, "config.json")), do: Mix.raise("preprod config not found in #{dir}")
+
+    if not File.exists?(Path.join(dir, "config.json")),
+      do: Mix.raise("preprod config not found in #{dir}")
+
     dir
   end
 
@@ -165,7 +184,11 @@ defmodule Mix.Tasks.Node.VerifyM7 do
   end
 
   defp query_cli_tip!(cli_bin, socket_path) do
-    {out, 0} = System.cmd(cli_bin, ["query", "tip", "--testnet-magic", "1", "--socket-path", socket_path], stderr_to_stdout: true)
+    {out, 0} =
+      System.cmd(cli_bin, ["query", "tip", "--testnet-magic", "1", "--socket-path", socket_path],
+        stderr_to_stdout: true
+      )
+
     JSON.decode!(out)
   end
 
@@ -187,7 +210,9 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       end
 
       if tip.block_no != last_bno do
-        Mix.shell().info("  sync progress: tonic_block=#{tip.block_no} / oracle_block=#{target_bno}")
+        Mix.shell().info(
+          "  sync progress: tonic_block=#{tip.block_no} / oracle_block=#{target_bno}"
+        )
       end
 
       Process.sleep(1_000)
@@ -196,20 +221,27 @@ defmodule Mix.Tasks.Node.VerifyM7 do
   end
 
   defp verify_cli_tip!(cli_bin, tonic_sock, oracle_socket, chain_db) do
-    {tonic_tip, oracle_tip} = wait_common_or_ahead_tip!(cli_bin, tonic_sock, oracle_socket, 15_000)
+    {tonic_tip, oracle_tip} =
+      wait_common_or_ahead_tip!(cli_bin, tonic_sock, oracle_socket, 15_000)
 
     cond do
       tonic_tip["era"] != "Conway" ->
         Mix.raise("Check 2 FAILED: expected era Conway, got #{inspect(tonic_tip)}")
 
       abs(tonic_tip["block"] - oracle_tip["block"]) > 5 ->
-        Mix.raise("Check 2 FAILED: tonic block #{tonic_tip["block"]} diverges from oracle #{oracle_tip["block"]}")
+        Mix.raise(
+          "Check 2 FAILED: tonic block #{tonic_tip["block"]} diverges from oracle #{oracle_tip["block"]}"
+        )
 
       tonic_tip["epoch"] != oracle_tip["epoch"] ->
-        Mix.raise("Check 2 FAILED: tonic epoch #{tonic_tip["epoch"]} != oracle #{oracle_tip["epoch"]}")
+        Mix.raise(
+          "Check 2 FAILED: tonic epoch #{tonic_tip["epoch"]} != oracle #{oracle_tip["epoch"]}"
+        )
 
       abs(tonic_tip["slotInEpoch"] - oracle_tip["slotInEpoch"]) > 300 ->
-        Mix.raise("Check 2 FAILED: slotInEpoch mismatch #{inspect(tonic_tip)} vs #{inspect(oracle_tip)}")
+        Mix.raise(
+          "Check 2 FAILED: slotInEpoch mismatch #{inspect(tonic_tip)} vs #{inspect(oracle_tip)}"
+        )
 
       true ->
         :ok
@@ -238,7 +270,9 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       )
     end
 
-    Mix.shell().info("Check 2 PASSED: cardano-cli query tip (hash=#{oracle_hash}) -> #{inspect(tonic_tip)}")
+    Mix.shell().info(
+      "Check 2 PASSED: cardano-cli query tip (hash=#{oracle_hash}) -> #{inspect(tonic_tip)}"
+    )
   end
 
   defp wait_common_or_ahead_tip!(cli_bin, tonic_sock, oracle_socket, timeout_ms) do
@@ -260,7 +294,11 @@ defmodule Mix.Tasks.Node.VerifyM7 do
 
   defp verify_cli_pparams!(cli_bin, tonic_sock) do
     {out, status} =
-      System.cmd(cli_bin, ["query", "protocol-parameters", "--testnet-magic", "1", "--socket-path", tonic_sock], stderr_to_stdout: true)
+      System.cmd(
+        cli_bin,
+        ["query", "protocol-parameters", "--testnet-magic", "1", "--socket-path", tonic_sock],
+        stderr_to_stdout: true
+      )
 
     if status != 0 do
       Mix.raise("Check 3a FAILED: protocol-parameters exit #{status}: #{out}")
@@ -272,7 +310,9 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       Mix.raise("Check 3a FAILED: invalid protocol-parameters JSON: #{inspect(pp)}")
     end
 
-    Mix.shell().info("Check 3a PASSED: cardano-cli query protocol-parameters -> maxTxSize=#{pp["maxTxSize"]} txFeePerByte=#{pp["txFeePerByte"]}")
+    Mix.shell().info(
+      "Check 3a PASSED: cardano-cli query protocol-parameters -> maxTxSize=#{pp["maxTxSize"]} txFeePerByte=#{pp["txFeePerByte"]}"
+    )
   end
 
   defp verify_cli_utxo!(cli_bin, tonic_sock) do
@@ -281,7 +321,11 @@ defmodule Mix.Tasks.Node.VerifyM7 do
     addr = addr_path |> File.read!() |> String.trim()
 
     {out_addr, status_addr} =
-      System.cmd(cli_bin, ["query", "utxo", "--address", addr, "--testnet-magic", "1", "--socket-path", tonic_sock], stderr_to_stdout: true)
+      System.cmd(
+        cli_bin,
+        ["query", "utxo", "--address", addr, "--testnet-magic", "1", "--socket-path", tonic_sock],
+        stderr_to_stdout: true
+      )
 
     if status_addr != 0 do
       Mix.raise("Check 3b FAILED: query utxo --address exit #{status_addr}: #{out_addr}")
@@ -297,7 +341,20 @@ defmodule Mix.Tasks.Node.VerifyM7 do
         lovelace = get_in(info, ["value", "lovelace"])
 
         {out_in, status_in} =
-          System.cmd(cli_bin, ["query", "utxo", "--tx-in", tx_in, "--testnet-magic", "1", "--socket-path", tonic_sock], stderr_to_stdout: true)
+          System.cmd(
+            cli_bin,
+            [
+              "query",
+              "utxo",
+              "--tx-in",
+              tx_in,
+              "--testnet-magic",
+              "1",
+              "--socket-path",
+              tonic_sock
+            ],
+            stderr_to_stdout: true
+          )
 
         if status_in != 0 do
           Mix.raise("Check 3b FAILED: query utxo --tx-in #{tx_in} exit #{status_in}: #{out_in}")
@@ -309,7 +366,10 @@ defmodule Mix.Tasks.Node.VerifyM7 do
           Mix.raise("Check 3b FAILED: query utxo --tx-in missing #{tx_in}: #{out_in}")
         end
 
-        Mix.shell().info("Check 3b PASSED: cardano-cli query utxo -> #{tx_in} (#{lovelace} lovelace)")
+        Mix.shell().info(
+          "Check 3b PASSED: cardano-cli query utxo -> #{tx_in} (#{lovelace} lovelace)"
+        )
+
         %{addr: addr, tx_in: tx_in, lovelace: lovelace}
     end
   end
@@ -324,10 +384,33 @@ defmodule Mix.Tasks.Node.VerifyM7 do
 
     bad_raw = Path.join(work_dir, "bad.raw")
     bad_signed = Path.join(work_dir, "bad.signed")
-    build_and_sign_tx!(cli_bin, bogus_in, utxo.addr, 1_000_000, 200_000, ttl, skey_path, bad_raw, bad_signed)
+
+    build_and_sign_tx!(
+      cli_bin,
+      bogus_in,
+      utxo.addr,
+      1_000_000,
+      200_000,
+      ttl,
+      skey_path,
+      bad_raw,
+      bad_signed
+    )
 
     {bad_out, bad_status} =
-      System.cmd(cli_bin, ["conway", "transaction", "submit", "--testnet-magic", "1", "--socket-path", tonic_sock, "--tx-file", bad_signed],
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "transaction",
+          "submit",
+          "--testnet-magic",
+          "1",
+          "--socket-path",
+          tonic_sock,
+          "--tx-file",
+          bad_signed
+        ],
         stderr_to_stdout: true
       )
 
@@ -335,7 +418,8 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       Mix.raise("Check 4a FAILED: bogus tx unexpectedly accepted: #{bad_out}")
     end
 
-    if String.contains?(bad_out, "DeserialiseFailure") or String.contains?(bad_out, "DecoderError") do
+    if String.contains?(bad_out, "DeserialiseFailure") or
+         String.contains?(bad_out, "DecoderError") do
       Mix.raise("Check 4a FAILED: CBOR decode error on rejection: #{bad_out}")
     end
 
@@ -343,22 +427,55 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       Mix.raise("Check 4a FAILED: expected BadInputsUTxO in rejection, got: #{bad_out}")
     end
 
-    Mix.shell().info("Check 4a PASSED: invalid tx cleanly rejected with BadInputsUTxO -> #{String.trim(bad_out)}")
+    Mix.shell().info(
+      "Check 4a PASSED: invalid tx cleanly rejected with BadInputsUTxO -> #{String.trim(bad_out)}"
+    )
 
     fee = 250_000
     change = utxo.lovelace - fee
-    if change < 1_000_000, do: Mix.raise("Check 4b FAILED: insufficient funds in #{utxo.tx_in} (#{utxo.lovelace})")
+
+    if change < 1_000_000,
+      do: Mix.raise("Check 4b FAILED: insufficient funds in #{utxo.tx_in} (#{utxo.lovelace})")
 
     good_raw = Path.join(work_dir, "good.raw")
     good_signed = Path.join(work_dir, "good.signed")
-    build_and_sign_tx!(cli_bin, utxo.tx_in, utxo.addr, change, fee, ttl, skey_path, good_raw, good_signed)
 
-    {txid_out, 0} = System.cmd(cli_bin, ["conway", "transaction", "txid", "--output-text", "--tx-file", good_signed], stderr_to_stdout: true)
+    build_and_sign_tx!(
+      cli_bin,
+      utxo.tx_in,
+      utxo.addr,
+      change,
+      fee,
+      ttl,
+      skey_path,
+      good_raw,
+      good_signed
+    )
+
+    {txid_out, 0} =
+      System.cmd(
+        cli_bin,
+        ["conway", "transaction", "txid", "--output-text", "--tx-file", good_signed],
+        stderr_to_stdout: true
+      )
+
     txid_hex = String.trim(txid_out)
     txid_bytes = Base.decode16!(txid_hex, case: :mixed)
 
     {good_out, good_status} =
-      System.cmd(cli_bin, ["conway", "transaction", "submit", "--testnet-magic", "1", "--socket-path", tonic_sock, "--tx-file", good_signed],
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "transaction",
+          "submit",
+          "--testnet-magic",
+          "1",
+          "--socket-path",
+          tonic_sock,
+          "--tx-file",
+          good_signed
+        ],
         stderr_to_stdout: true
       )
 
@@ -370,7 +487,8 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       Mix.raise("Check 4b FAILED: valid tx #{txid_hex} not present in Tonic mempool after submit")
     end
 
-    prop_mode = wait_tx_propagated_to_oracle!(cli_bin, oracle_socket, txid_hex, utxo.tx_in, 60_000)
+    prop_mode =
+      wait_tx_propagated_to_oracle!(cli_bin, oracle_socket, txid_hex, utxo.tx_in, 60_000)
 
     Mix.shell().info(
       "Check 4b PASSED: valid tx submitted (#{txid_hex}), in_mempool=true, oracle_propagation=#{prop_mode} -> #{String.trim(good_out)}"
@@ -386,7 +504,16 @@ defmodule Mix.Tasks.Node.VerifyM7 do
     in_oracle_mp? =
       case System.cmd(
              cli_bin,
-             ["query", "tx-mempool", "--testnet-magic", "1", "--socket-path", oracle_socket, "tx-exists", txid_hex],
+             [
+               "query",
+               "tx-mempool",
+               "--testnet-magic",
+               "1",
+               "--socket-path",
+               oracle_socket,
+               "tx-exists",
+               txid_hex
+             ],
              stderr_to_stdout: true
            ) do
         {out, 0} ->
@@ -405,7 +532,16 @@ defmodule Mix.Tasks.Node.VerifyM7 do
       spent_on_oracle? =
         case System.cmd(
                cli_bin,
-               ["query", "utxo", "--tx-in", spent_tx_in, "--testnet-magic", "1", "--socket-path", oracle_socket],
+               [
+                 "query",
+                 "utxo",
+                 "--tx-in",
+                 spent_tx_in,
+                 "--testnet-magic",
+                 "1",
+                 "--socket-path",
+                 oracle_socket
+               ],
                stderr_to_stdout: true
              ) do
           {u_out, 0} ->
@@ -422,7 +558,9 @@ defmodule Mix.Tasks.Node.VerifyM7 do
         :confirmed_on_oracle
       else
         if System.monotonic_time(:millisecond) > deadline do
-          Mix.raise("Check 4b FAILED: tx #{txid_hex} did not propagate via TxSubmission2 to oracle within timeout")
+          Mix.raise(
+            "Check 4b FAILED: tx #{txid_hex} did not propagate via TxSubmission2 to oracle within timeout"
+          )
         end
 
         Process.sleep(1_000)
@@ -431,7 +569,17 @@ defmodule Mix.Tasks.Node.VerifyM7 do
     end
   end
 
-  defp build_and_sign_tx!(cli_bin, tx_in, addr, lovelace_out, fee, ttl, skey_path, raw_path, signed_path) do
+  defp build_and_sign_tx!(
+         cli_bin,
+         tx_in,
+         addr,
+         lovelace_out,
+         fee,
+         ttl,
+         skey_path,
+         raw_path,
+         signed_path
+       ) do
     {out1, s1} =
       System.cmd(
         cli_bin,
@@ -529,14 +677,39 @@ defmodule Mix.Tasks.Node.VerifyM7 do
     base_cfg = config_dir |> Path.join("config.json") |> File.read!() |> JSON.decode!()
 
     hpeer_cfg =
-      base_cfg
-      |> Map.put("ByronGenesisFile", Path.join(config_dir, "byron-genesis.json"))
-      |> Map.put("ShelleyGenesisFile", Path.join(config_dir, "shelley-genesis.json"))
-      |> Map.put("AlonzoGenesisFile", Path.join(config_dir, "alonzo-genesis.json"))
-      |> Map.put("ConwayGenesisFile", Path.join(config_dir, "conway-genesis.json"))
-      |> Map.put("ConsensusMode", "PraosMode")
-      |> Map.put("PeerSharing", false)
-      |> put_in(["TraceOptions", "", "backends"], ["Stdout HumanFormatColoured"])
+      if Map.has_key?(base_cfg, "Configuration") do
+        base_cfg
+        |> put_in(
+          ["Configuration", "Protocol", "ByronGenesisFile"],
+          Path.join(config_dir, "byron-genesis.json")
+        )
+        |> put_in(
+          ["Configuration", "Protocol", "ShelleyGenesisFile"],
+          Path.join(config_dir, "shelley-genesis.json")
+        )
+        |> put_in(
+          ["Configuration", "Protocol", "AlonzoGenesisFile"],
+          Path.join(config_dir, "alonzo-genesis.json")
+        )
+        |> put_in(
+          ["Configuration", "Protocol", "ConwayGenesisFile"],
+          Path.join(config_dir, "conway-genesis.json")
+        )
+        |> put_in(["Configuration", "Consensus", "ConsensusMode"], "PraosMode")
+        |> put_in(["Configuration", "Network", "PeerSharing"], false)
+        |> put_in(["Configuration", "HermodTracing", "TraceOptions", "", "backends"], [
+          "Stdout HumanFormatColoured"
+        ])
+      else
+        base_cfg
+        |> Map.put("ByronGenesisFile", Path.join(config_dir, "byron-genesis.json"))
+        |> Map.put("ShelleyGenesisFile", Path.join(config_dir, "shelley-genesis.json"))
+        |> Map.put("AlonzoGenesisFile", Path.join(config_dir, "alonzo-genesis.json"))
+        |> Map.put("ConwayGenesisFile", Path.join(config_dir, "conway-genesis.json"))
+        |> Map.put("ConsensusMode", "PraosMode")
+        |> Map.put("PeerSharing", false)
+        |> put_in(["TraceOptions", "", "backends"], ["Stdout HumanFormatColoured"])
+      end
 
     hpeer_topo = %{
       "bootstrapPeers" => [],
@@ -573,7 +746,10 @@ defmodule Mix.Tasks.Node.VerifyM7 do
 
     port = Port.open({:spawn_executable, sh_bin}, [:binary, :exit_status, args: ["-c", cmd]])
     {:os_pid, os_pid} = Port.info(port, :os_pid)
-    Mix.shell().info("Check 5: started 2nd Haskell cardano-node os_pid=#{os_pid} connecting to Tonic port=#{tonic_port}")
+
+    Mix.shell().info(
+      "Check 5: started 2nd Haskell cardano-node os_pid=#{os_pid} connecting to Tonic port=#{tonic_port}"
+    )
 
     try do
       {hpeer_tip, served_delta, metrics_body} =
@@ -615,7 +791,18 @@ defmodule Mix.Tasks.Node.VerifyM7 do
        ) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     target_block = tonic_tip.block_no
-    do_wait_hpeer(cli_bin, hpeer_sock, chain_db, target_block, metrics_port, served_before, min_served_delta, deadline, log_path)
+
+    do_wait_hpeer(
+      cli_bin,
+      hpeer_sock,
+      chain_db,
+      target_block,
+      metrics_port,
+      served_before,
+      min_served_delta,
+      deadline,
+      log_path
+    )
   end
 
   defp do_wait_hpeer(
@@ -630,18 +817,30 @@ defmodule Mix.Tasks.Node.VerifyM7 do
          log_path
        ) do
     if System.monotonic_time(:millisecond) > deadline do
-      tail = if File.regular?(log_path), do: File.read!(log_path) |> String.slice(-2000, 2000), else: ""
-      Mix.raise("Check 5 FAILED: timed out waiting for Haskell peer to sync from Tonic.\nLog tail:\n#{tail}")
+      tail =
+        if File.regular?(log_path),
+          do: File.read!(log_path) |> String.slice(-2000, 2000),
+          else: ""
+
+      Mix.raise(
+        "Check 5 FAILED: timed out waiting for Haskell peer to sync from Tonic.\nLog tail:\n#{tail}"
+      )
     end
 
     with true <- File.exists?(hpeer_sock),
-         {out, 0} <- System.cmd(cli_bin, ["query", "tip", "--testnet-magic", "1", "--socket-path", hpeer_sock], stderr_to_stdout: true),
+         {out, 0} <-
+           System.cmd(
+             cli_bin,
+             ["query", "tip", "--testnet-magic", "1", "--socket-path", hpeer_sock],
+             stderr_to_stdout: true
+           ),
          {:ok, tip} <- JSON.decode(out),
          true <- is_integer(tip["block"]) and tip["block"] >= target_block,
          {:ok, %{hash: expected_hash}} <- ChainDB.hash_at_block_no(chain_db, tip["block"]),
          true <- String.downcase(tip["hash"] || "") == Base.encode16(expected_hash, case: :lower),
          metrics_body <- fetch_metrics(metrics_port),
-         blocks_served when is_integer(blocks_served) <- parse_metric(metrics_body, "tonic_blocks_served_total"),
+         blocks_served when is_integer(blocks_served) <-
+           parse_metric(metrics_body, "tonic_blocks_served_total"),
          served_delta = blocks_served - served_before,
          true <- served_delta >= min_served_delta do
       {tip, served_delta, metrics_body}
@@ -666,7 +865,12 @@ defmodule Mix.Tasks.Node.VerifyM7 do
   defp fetch_metrics(port) do
     case :gen_tcp.connect(~c"127.0.0.1", port, [:binary, active: false], 2_000) do
       {:ok, sock} ->
-        :ok = :gen_tcp.send(sock, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        :ok =
+          :gen_tcp.send(
+            sock,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+          )
+
         body = recv_all(sock, [])
         :gen_tcp.close(sock)
         body

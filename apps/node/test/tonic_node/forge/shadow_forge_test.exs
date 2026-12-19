@@ -255,7 +255,15 @@ defmodule TonicNode.Forge.ShadowForgeTest do
 
         if st.blocks_forged >= 2 and File.exists?(isolated_log) do
           iso_txt = File.read!(isolated_log)
-          adopted = collect_adopted_shadow_blocks(pids.chain_db, tonic_slots, pool2_creds.cold_vkey, iso_txt)
+
+          adopted =
+            collect_adopted_shadow_blocks(
+              pids.chain_db,
+              tonic_slots,
+              pool2_creds.cold_vkey,
+              iso_txt
+            )
+
           if length(adopted) >= 2, do: adopted, else: nil
         else
           nil
@@ -680,60 +688,20 @@ defmodule TonicNode.Forge.ShadowForgeTest do
 
   defp write_cnode_config!(config_dir, genesis_dir, out_path) do
     base = config_dir |> Path.join("config.json") |> File.read!() |> JSON.decode!()
-    dijkstra_file = Path.join(genesis_dir, "dijkstra-genesis.json")
 
     cfg =
-      base
-      |> Map.drop([
-        "ByronGenesisHash",
-        "ShelleyGenesisHash",
-        "AlonzoGenesisHash",
-        "ConwayGenesisHash",
-        "DijkstraGenesisHash",
-        "CheckpointsFile",
-        "CheckpointsFileHash"
-      ])
-      |> Map.put("ByronGenesisFile", Path.join(genesis_dir, "byron-genesis.json"))
-      |> Map.put("ShelleyGenesisFile", Path.join(genesis_dir, "shelley-genesis.json"))
-      |> Map.put("AlonzoGenesisFile", Path.join(genesis_dir, "alonzo-genesis.json"))
-      |> Map.put("ConwayGenesisFile", Path.join(genesis_dir, "conway-genesis.json"))
-      |> then(fn m ->
-        if File.exists?(dijkstra_file),
-          do: Map.put(m, "DijkstraGenesisFile", dijkstra_file),
-          else: m
-      end)
-      |> Map.put("Protocol", "Cardano")
-      |> Map.put("RequiresNetworkMagic", "RequiresMagic")
-      |> Map.put("ConsensusMode", "PraosMode")
-      |> Map.put("EnableP2P", true)
-      |> Map.put("PeerSharing", false)
-      |> Map.put("ExperimentalHardForksEnabled", true)
-      |> Map.put("ExperimentalProtocolsEnabled", false)
-      |> Map.put("TestShelleyHardForkAtEpoch", 0)
-      |> Map.put("TestAllegraHardForkAtEpoch", 0)
-      |> Map.put("TestMaryHardForkAtEpoch", 0)
-      |> Map.put("TestAlonzoHardForkAtEpoch", 0)
-      |> Map.put("TestBabbageHardForkAtEpoch", 0)
-      |> Map.put("TestConwayHardForkAtEpoch", 0)
-      |> Map.put("LastKnownBlockVersion-Major", 10)
-      |> Map.put("LastKnownBlockVersion-Minor", 0)
-      |> Map.put("LastKnownBlockVersion-Alt", 0)
-      |> Map.put("TurnOnLogMetrics", false)
-      |> put_in(["TraceOptions", "", "backends"], ["Stdout HumanFormatUncoloured"])
-      |> put_in(["TraceOptions", "ChainDB"], %{"severity" => "Info"})
-      |> put_in(["TraceOptions", "ChainDB.AddBlockEvent.AddBlockValidation"], %{
-        "severity" => "Info"
-      })
-      |> put_in(["TraceOptions", "ChainSync.Client"], %{"severity" => "Info"})
-      |> put_in(["TraceOptions", "BlockFetch.Client"], %{"severity" => "Info"})
-      |> update_in(["TraceOptions"], fn opts ->
-        opts
-        |> Map.put("ChainDB.AddBlockEvent.AddBlockValidation.ValidCandidate", %{
-          "severity" => "Info"
-        })
-        |> Map.put("ChainDB.AddBlockEvent.AddedBlockToQueue", %{"severity" => "Info"})
-        |> Map.put("ChainDB.AddBlockEvent.AddedBlockToVolatileDB", %{"severity" => "Info"})
-      end)
+      TonicNode.Config.devnet_cnode_config(base, genesis_dir,
+        include_peer_targets?: false,
+        trace_overrides: %{
+          "ChainDB" => %{"severity" => "Info"},
+          "ChainDB.AddBlockEvent.AddBlockValidation" => %{"severity" => "Info"},
+          "ChainSync.Client" => %{"severity" => "Info"},
+          "BlockFetch.Client" => %{"severity" => "Info"},
+          "ChainDB.AddBlockEvent.AddBlockValidation.ValidCandidate" => %{"severity" => "Info"},
+          "ChainDB.AddBlockEvent.AddedBlockToQueue" => %{"severity" => "Info"},
+          "ChainDB.AddBlockEvent.AddedBlockToVolatileDB" => %{"severity" => "Info"}
+        }
+      )
 
     File.write!(out_path, JSON.encode!(cfg))
   end

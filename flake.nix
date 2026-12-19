@@ -17,11 +17,11 @@
           cardanoAssets = {
             x86_64-linux = {
               arch = "amd64";
-              sha256 = "530fb99986fbdccc46f9ee0dd86cabb1393b015feac9173cb731d89fa748365f";
+              sha256 = "fb69ec27ecf7ccaa9b44cdc0d4b3cc1e1a97898947b649a451faa9cd48ed5540";
             };
             aarch64-linux = {
               arch = "arm64";
-              sha256 = "3b638c87448bf08d3680f9116ca92e876579b865c0540f8f33b5c586a02ebf8a";
+              sha256 = "f0bb8b864ec1e44f2b28effe051f17479672dfc50ad46e66d44cf0db6e51032b";
             };
           };
           asset = cardanoAssets.${system};
@@ -29,9 +29,9 @@
         {
           cardano-node-bundle = pkgs.stdenv.mkDerivation {
             pname = "cardano-node-bundle";
-            version = "11.1.3";
+            version = "11.2.4";
             src = pkgs.fetchurl {
-              url = "https://github.com/IntersectMBO/cardano-node/releases/download/11.1.3/cardano-node-11.1.3-linux-${asset.arch}.tar.gz";
+              url = "https://github.com/IntersectMBO/cardano-node/releases/download/11.2.4/cardano-node-11.2.4-linux-${asset.arch}.tar.gz";
               sha256 = asset.sha256;
             };
             nativeBuildInputs = [ pkgs.autoPatchelfHook ];

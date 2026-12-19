@@ -9,7 +9,7 @@ defmodule TonicNode.DevnetRewardParityTest do
   @security_param 2
   @slots_per_kes_period 129_600
 
-  test "F11/F12/F13/Tag29: devnet matches cardano-node 11.1.3 UTxO, rewards, snapshots, treasury, DRep expiry through epoch 5 and adopts full withdrawal block" do
+  test "F11/F12/F13/Tag29: devnet matches cardano-node 11.2.4 UTxO, rewards, snapshots, treasury, DRep expiry through epoch 5 and adopts full withdrawal block" do
     node_bin = System.find_executable("cardano-node")
     cli_bin = System.find_executable("cardano-cli")
     assert node_bin != nil and cli_bin != nil
@@ -82,7 +82,10 @@ defmodule TonicNode.DevnetRewardParityTest do
       |> Map.put("securityParam", @security_param)
       |> Map.put("slotLength", 0.2)
       |> Map.put("slotsPerKESPeriod", @slots_per_kes_period)
-      |> update_in(["protocolParams"], &Map.put(&1, "protocolVersion", %{"major" => 10, "minor" => 0}))
+      |> update_in(
+        ["protocolParams"],
+        &Map.put(&1, "protocolVersion", %{"major" => 10, "minor" => 0})
+      )
 
     File.write!(shelley_path, JSON.encode!(sj))
 
@@ -187,7 +190,8 @@ defmodule TonicNode.DevnetRewardParityTest do
       del1_rewards: del1_rewards,
       cnode_utxos: cnode_utxos,
       tonic_utxos: tonic_utxos
-    } = query_epoch_parity_pair!(cli_bin, cnode_sock, tonic_sock, del1_stake_addr, del2_stake_addr)
+    } =
+      query_epoch_parity_pair!(cli_bin, cnode_sock, tonic_sock, del1_stake_addr, del2_stake_addr)
 
     assert eq_epoch >= 5
     assert del1_rewards > 0
@@ -305,24 +309,73 @@ defmodule TonicNode.DevnetRewardParityTest do
     end
   end
 
-  defp query_epoch_parity_pair!(cli_bin, cnode_sock, tonic_sock, del1_addr, del2_addr, attempts \\ 10) do
+  defp query_epoch_parity_pair!(
+         cli_bin,
+         cnode_sock,
+         tonic_sock,
+         del1_addr,
+         del2_addr,
+         attempts \\ 10
+       ) do
     t1_c = query_tip(cli_bin, cnode_sock)
     t1_t = query_tip(cli_bin, tonic_sock)
     ep = t1_c["epoch"]
 
     queries = [
-      {:c_snap, fn -> query_json!(cli_bin, cnode_sock, ["conway", "query", "stake-snapshot", "--all-stake-pools"]) end},
-      {:t_snap, fn -> query_json!(cli_bin, tonic_sock, ["conway", "query", "stake-snapshot", "--all-stake-pools"]) end},
+      {:c_snap,
+       fn ->
+         query_json!(cli_bin, cnode_sock, [
+           "conway",
+           "query",
+           "stake-snapshot",
+           "--all-stake-pools"
+         ])
+       end},
+      {:t_snap,
+       fn ->
+         query_json!(cli_bin, tonic_sock, [
+           "conway",
+           "query",
+           "stake-snapshot",
+           "--all-stake-pools"
+         ])
+       end},
       {:c_d1, fn -> query_stake_info(cli_bin, cnode_sock, del1_addr) end},
       {:t_d1, fn -> query_stake_info(cli_bin, tonic_sock, del1_addr) end},
       {:c_d2, fn -> query_stake_info(cli_bin, cnode_sock, del2_addr) end},
       {:t_d2, fn -> query_stake_info(cli_bin, tonic_sock, del2_addr) end},
-      {:c_treas, fn -> cli_query!(cli_bin, cnode_sock, ["conway", "query", "treasury"]) |> String.trim() end},
-      {:t_treas, fn -> cli_query!(cli_bin, tonic_sock, ["conway", "query", "treasury"]) |> String.trim() end},
-      {:c_drep, fn -> query_json!(cli_bin, cnode_sock, ["conway", "query", "drep-state", "--all-dreps"]) end},
-      {:t_drep, fn -> query_json!(cli_bin, tonic_sock, ["conway", "query", "drep-state", "--all-dreps"]) end},
-      {:c_utxos, fn -> query_json!(cli_bin, cnode_sock, ["conway", "query", "utxo", "--whole-utxo", "--output-json"]) end},
-      {:t_utxos, fn -> query_json!(cli_bin, tonic_sock, ["conway", "query", "utxo", "--whole-utxo", "--output-json"]) end}
+      {:c_treas,
+       fn -> cli_query!(cli_bin, cnode_sock, ["conway", "query", "treasury"]) |> String.trim() end},
+      {:t_treas,
+       fn -> cli_query!(cli_bin, tonic_sock, ["conway", "query", "treasury"]) |> String.trim() end},
+      {:c_drep,
+       fn ->
+         query_json!(cli_bin, cnode_sock, ["conway", "query", "drep-state", "--all-dreps"])
+       end},
+      {:t_drep,
+       fn ->
+         query_json!(cli_bin, tonic_sock, ["conway", "query", "drep-state", "--all-dreps"])
+       end},
+      {:c_utxos,
+       fn ->
+         query_json!(cli_bin, cnode_sock, [
+           "conway",
+           "query",
+           "utxo",
+           "--whole-utxo",
+           "--output-json"
+         ])
+       end},
+      {:t_utxos,
+       fn ->
+         query_json!(cli_bin, tonic_sock, [
+           "conway",
+           "query",
+           "utxo",
+           "--whole-utxo",
+           "--output-json"
+         ])
+       end}
     ]
 
     results =
@@ -365,7 +418,14 @@ defmodule TonicNode.DevnetRewardParityTest do
           end
         end)
 
-        query_epoch_parity_pair!(cli_bin, cnode_sock, tonic_sock, del1_addr, del2_addr, attempts - 1)
+        query_epoch_parity_pair!(
+          cli_bin,
+          cnode_sock,
+          tonic_sock,
+          del1_addr,
+          del2_addr,
+          attempts - 1
+        )
       else
         flunk("epoch kept advancing while comparing parity between cardano-node and Tonic")
       end
@@ -411,7 +471,10 @@ defmodule TonicNode.DevnetRewardParityTest do
   end
 
   defp cli_query!(cli_bin, sock_path, args) do
-    cli!(cli_bin, args ++ ["--testnet-magic", Integer.to_string(@testnet_magic), "--socket-path", sock_path])
+    cli!(
+      cli_bin,
+      args ++ ["--testnet-magic", Integer.to_string(@testnet_magic), "--socket-path", sock_path]
+    )
   end
 
   defp cli!(cli_bin, args) do
@@ -460,47 +523,7 @@ defmodule TonicNode.DevnetRewardParityTest do
         %{"TraceOptions" => %{"" => %{"backends" => ["Stdout HumanFormatUncoloured"]}}}
       end
 
-    dijkstra_file = Path.join(genesis_dir, "dijkstra-genesis.json")
-
-    cfg =
-      base
-      |> Map.drop([
-        "ByronGenesisHash",
-        "ShelleyGenesisHash",
-        "AlonzoGenesisHash",
-        "ConwayGenesisHash",
-        "DijkstraGenesisHash",
-        "CheckpointsFile",
-        "CheckpointsFileHash"
-      ])
-      |> Map.put("ByronGenesisFile", Path.join(genesis_dir, "byron-genesis.json"))
-      |> Map.put("ShelleyGenesisFile", Path.join(genesis_dir, "shelley-genesis.json"))
-      |> Map.put("AlonzoGenesisFile", Path.join(genesis_dir, "alonzo-genesis.json"))
-      |> Map.put("ConwayGenesisFile", Path.join(genesis_dir, "conway-genesis.json"))
-      |> then(fn m ->
-        if File.exists?(dijkstra_file),
-          do: Map.put(m, "DijkstraGenesisFile", dijkstra_file),
-          else: m
-      end)
-      |> Map.put("Protocol", "Cardano")
-      |> Map.put("RequiresNetworkMagic", "RequiresMagic")
-      |> Map.put("ConsensusMode", "PraosMode")
-      |> Map.put("EnableP2P", true)
-      |> Map.put("PeerSharing", false)
-      |> Map.put("ExperimentalHardForksEnabled", true)
-      |> Map.put("ExperimentalProtocolsEnabled", false)
-      |> Map.put("TestShelleyHardForkAtEpoch", 0)
-      |> Map.put("TestAllegraHardForkAtEpoch", 0)
-      |> Map.put("TestMaryHardForkAtEpoch", 0)
-      |> Map.put("TestAlonzoHardForkAtEpoch", 0)
-      |> Map.put("TestBabbageHardForkAtEpoch", 0)
-      |> Map.put("TestConwayHardForkAtEpoch", 0)
-      |> Map.put("LastKnownBlockVersion-Major", 10)
-      |> Map.put("LastKnownBlockVersion-Minor", 0)
-      |> Map.put("LastKnownBlockVersion-Alt", 0)
-      |> Map.put("TurnOnLogMetrics", false)
-      |> put_in(["TraceOptions", "", "backends"], ["Stdout HumanFormatUncoloured"])
-
+    cfg = TonicNode.Config.devnet_cnode_config(base, genesis_dir, include_peer_targets?: false)
     File.write!(out_path, JSON.encode!(cfg))
   end
 

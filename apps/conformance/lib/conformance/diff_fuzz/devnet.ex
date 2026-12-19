@@ -2498,53 +2498,13 @@ defmodule Conformance.DiffFuzz.Devnet do
 
   def write_cnode_config!(config_dir, genesis_dir, out_path) do
     base = config_dir |> Path.join("config.json") |> File.read!() |> JSON.decode!()
-    dijkstra_file = Path.join(genesis_dir, "dijkstra-genesis.json")
 
     cfg =
-      base
-      |> Map.drop([
-        "ByronGenesisHash",
-        "ShelleyGenesisHash",
-        "AlonzoGenesisHash",
-        "ConwayGenesisHash",
-        "DijkstraGenesisHash",
-        "CheckpointsFile",
-        "CheckpointsFileHash"
-      ])
-      |> Map.put("ByronGenesisFile", Path.join(genesis_dir, "byron-genesis.json"))
-      |> Map.put("ShelleyGenesisFile", Path.join(genesis_dir, "shelley-genesis.json"))
-      |> Map.put("AlonzoGenesisFile", Path.join(genesis_dir, "alonzo-genesis.json"))
-      |> Map.put("ConwayGenesisFile", Path.join(genesis_dir, "conway-genesis.json"))
-      |> then(fn m ->
-        if File.exists?(dijkstra_file),
-          do: Map.put(m, "DijkstraGenesisFile", dijkstra_file),
-          else: m
-      end)
-      |> Map.put("Protocol", "Cardano")
-      |> Map.put("RequiresNetworkMagic", "RequiresMagic")
-      |> Map.put("ConsensusMode", "PraosMode")
-      |> Map.put("EnableP2P", true)
-      |> Map.put("PeerSharing", false)
-      |> Map.put("ExperimentalHardForksEnabled", true)
-      |> Map.put("ExperimentalProtocolsEnabled", false)
-      |> Map.put("TestShelleyHardForkAtEpoch", 0)
-      |> Map.put("TestAllegraHardForkAtEpoch", 0)
-      |> Map.put("TestMaryHardForkAtEpoch", 0)
-      |> Map.put("TestAlonzoHardForkAtEpoch", 0)
-      |> Map.put("TestBabbageHardForkAtEpoch", 0)
-      |> Map.put("TestConwayHardForkAtEpoch", 0)
-      |> Map.put("LastKnownBlockVersion-Major", 10)
-      |> Map.put("LastKnownBlockVersion-Minor", 0)
-      |> Map.put("LastKnownBlockVersion-Alt", 0)
-      |> Map.put("TurnOnLogMetrics", false)
-      |> Map.put("TargetNumberOfRootPeers", 5)
-      |> Map.put("TargetNumberOfKnownPeers", 5)
-      |> Map.put("TargetNumberOfEstablishedPeers", 5)
-      |> Map.put("TargetNumberOfActivePeers", 5)
-      |> put_in(["TraceOptions", "", "backends"], ["Stdout HumanFormatUncoloured"])
-      |> put_in(
-        ["TraceOptions", "ChainDB.AddBlockEvent.AddBlockValidation", "severity"],
-        "Notice"
+      Config.devnet_cnode_config(base, genesis_dir,
+        cli_bin: require_executable!("cardano-cli"),
+        trace_overrides: %{
+          "ChainDB.AddBlockEvent.AddBlockValidation" => %{"severity" => "Notice"}
+        }
       )
 
     File.write!(out_path, JSON.encode!(cfg))

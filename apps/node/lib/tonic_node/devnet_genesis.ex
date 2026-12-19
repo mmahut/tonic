@@ -46,8 +46,6 @@ defmodule TonicNode.DevnetGenesis do
         pools: pools
       }
 
-      empty_snap = %{stake: %{}, delegations: %{}, pools: %{}}
-
       max_supply = Map.get(sj, "maxLovelaceSupply", 45_000_000_000_000_000)
       reserves = max(max_supply - initial_funds_total, 0)
       slots_per_epoch = Map.get(sj, "epochLength", 100)
@@ -69,8 +67,8 @@ defmodule TonicNode.DevnetGenesis do
           reserves: reserves,
           snapshots: %{
             mark: snap,
-            set: empty_snap,
-            go: empty_snap,
+            set: snap,
+            go: snap,
             fee: 0
           },
           pparams: pparams,
@@ -259,7 +257,9 @@ defmodule TonicNode.DevnetGenesis do
           tx_in = {Crypto.blake2b_256(addr_raw), 0}
 
           {:ok, out} =
-            TxDecoder.decode_utxo_output(Cbor.encode({:array, [{:bytes, addr_raw}, {:uint, coin}]}))
+            TxDecoder.decode_utxo_output(
+              Cbor.encode({:array, [{:bytes, addr_raw}, {:uint, coin}]})
+            )
 
           {:cont, {:ok, {Map.put(utxo_acc, tx_in, out), sum_acc + coin}}}
         else

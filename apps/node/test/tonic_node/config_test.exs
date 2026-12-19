@@ -243,7 +243,9 @@ defmodule TonicNode.ConfigTest do
   end
 
   test "sanchonet clock filters unstarted eras in era_history and loads v2 config envelope" do
-    tmp = Path.join(System.tmp_dir!(), "tonic_sanchonet_cfg_#{System.unique_integer([:positive])}")
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_sanchonet_cfg_#{System.unique_integer([:positive])}")
+
     File.mkdir_p!(tmp)
 
     shelley = %{
@@ -283,6 +285,63 @@ defmodule TonicNode.ConfigTest do
     assert cfg.config_json["ExperimentalHardForksEnabled"] == true
     assert length(cfg.era_history.eras) == 5
     assert Enum.all?(cfg.era_history.eras, &(&1.start_slot != nil))
+  end
+
+  test "loads cardano-node 11.2.4 v2 enveloped Network, Consensus, Storage, and HermodTracing sections" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-v2-11-2-4-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    shelley = %{
+      "networkMagic" => 2,
+      "networkId" => "Testnet",
+      "systemStart" => "2022-10-25T00:00:00Z",
+      "securityParam" => 432,
+      "epochLength" => 86_400,
+      "slotLength" => 1,
+      "activeSlotsCoeff" => 0.05,
+      "slotsPerKESPeriod" => 129_600,
+      "maxKESEvolutions" => 62
+    }
+
+    File.write!(Path.join(tmp, "shelley-genesis.json"), JSON.encode!(shelley))
+
+    v2_cfg = %{
+      "$schema" =>
+        "https://raw.githubusercontent.com/IntersectMBO/cardano-config/v2/schemas/config.schema.json",
+      "Version" => 2,
+      "MinNodeVersion" => "11.2.0",
+      "Configuration" => %{
+        "Consensus" => %{"ConsensusMode" => "GenesisMode"},
+        "HermodTracing" => %{
+          "TraceOptions" => %{"" => %{"severity" => "Notice"}}
+        },
+        "Network" => %{
+          "PeerSharing" => true,
+          "SyncTargetNumberOfActivePeers" => 7,
+          "DeadlineTargetNumberOfActivePeers" => 9
+        },
+        "Protocol" => %{
+          "ShelleyGenesisFile" => "shelley-genesis.json",
+          "RequiresNetworkMagic" => "RequiresMagic"
+        },
+        "Storage" => %{
+          "LedgerDB" => %{"Backend" => "V2InMemory"}
+        }
+      }
+    }
+
+    cfg_path = Path.join(tmp, "config.json")
+    File.write!(cfg_path, JSON.encode!(v2_cfg))
+
+    assert {:ok, cfg} = Config.load(config_path: cfg_path, network: :preview)
+    assert cfg.network == :preview
+    assert cfg.network_magic == 2
+    assert cfg.peer_sharing == true
+    assert cfg.target_dynamic_peers == 7
+    assert cfg.config_json["ConsensusMode"] == "GenesisMode"
+    assert cfg.config_json["LedgerDB"]["Backend"] == "V2InMemory"
+    assert cfg.config_json["TraceOptions"][""]["severity"] == "Notice"
   end
 
   test "loads musashi config, dijkstra genesis, and leios params" do

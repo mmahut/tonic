@@ -143,7 +143,9 @@ defmodule TonicNode.Config do
             peer_snapshot_peers != []
 
         config_target_peers =
-          case Map.get(cfg_json, "TargetNumberOfActivePeers") do
+          case Map.get(cfg_json, "TargetNumberOfActivePeers") ||
+                 Map.get(cfg_json, "SyncTargetNumberOfActivePeers") ||
+                 Map.get(cfg_json, "DeadlineTargetNumberOfActivePeers") do
             n when is_integer(n) and n > 0 -> n
             _ -> nil
           end
@@ -374,9 +376,12 @@ defmodule TonicNode.Config do
   end
 
   defp unwrap_v2_config(%{"Version" => 2, "Configuration" => %{} = inner} = raw_cfg) do
-    protocol = Map.get(inner, "Protocol", %{})
-    testing = Map.get(inner, "Testing", %{})
-    raw_cfg |> Map.merge(protocol) |> Map.merge(testing)
+    inner
+    |> Enum.sort_by(fn {k, _v} -> k end)
+    |> Enum.reduce(raw_cfg, fn
+      {_section, %{} = values}, acc -> Map.merge(acc, values)
+      _, acc -> acc
+    end)
   end
 
   defp unwrap_v2_config(cfg), do: cfg
@@ -641,6 +646,199 @@ defmodule TonicNode.Config do
 
   defp default_log_level(%{"TraceOptions" => _}), do: :info
   defp default_log_level(_), do: :info
+
+  @spec devnet_cnode_config(map(), String.t(), keyword()) :: map()
+  def devnet_cnode_config(base, genesis_dir, opts \\ []) when is_map(base) do
+    cli_bin =
+      Keyword.get(opts, :cli_bin) || System.find_executable("cardano-cli") || "cardano-cli"
+
+    byron_file = Path.join(genesis_dir, "byron-genesis.json")
+    shelley_file = Path.join(genesis_dir, "shelley-genesis.json")
+    alonzo_file = Path.join(genesis_dir, "alonzo-genesis.json")
+    conway_file = Path.join(genesis_dir, "conway-genesis.json")
+    dijkstra_file = Path.join(genesis_dir, "dijkstra-genesis.json")
+
+    byron_hash = byron_genesis_hash!(cli_bin, byron_file)
+    shelley_hash = file_blake2b_256!(shelley_file)
+    alonzo_hash = file_blake2b_256!(alonzo_file)
+    conway_hash = file_blake2b_256!(conway_file)
+    include_dijkstra? = File.exists?(dijkstra_file)
+    dijkstra_hash = if include_dijkstra?, do: file_blake2b_256!(dijkstra_file), else: nil
+    trace_overrides = Keyword.get(opts, :trace_overrides, %{})
+
+    if Map.has_key?(base, "Configuration") do
+      inner = Map.get(base, "Configuration", %{})
+      storage = Map.get(inner, "Storage", %{})
+
+      base_trace =
+        inner
+        |> get_in(["HermodTracing", "TraceOptions"])
+        |> Kernel.||(%{})
+        |> put_nested(["", "backends"], ["Stdout HumanFormatUncoloured"])
+        |> merge_trace_overrides(trace_overrides)
+
+      hermod =
+        inner
+        |> Map.get("HermodTracing", %{})
+        |> Map.put("TraceOptions", base_trace)
+
+      testing = %{
+        "ExperimentalHardForksEnabled" => false,
+        "TestShelleyHardForkAtEpoch" => 0,
+        "TestAllegraHardForkAtEpoch" => 0,
+        "TestMaryHardForkAtEpoch" => 0,
+        "TestAlonzoHardForkAtEpoch" => 0,
+        "TestBabbageHardForkAtEpoch" => 0,
+        "TestConwayHardForkAtEpoch" => 0
+      }
+
+      testing =
+        if include_dijkstra? do
+          testing
+          |> Map.put("DijkstraGenesisFile", dijkstra_file)
+          |> Map.put("DijkstraGenesisHash", dijkstra_hash)
+        else
+          testing
+        end
+
+      network_cfg =
+        %{
+          "PeerSharing" => false,
+          "ExperimentalProtocolsEnabled" => false
+        }
+        |> maybe_put_peer_targets(Keyword.get(opts, :include_peer_targets?, true))
+
+      Map.put(base, "Configuration", %{
+        "Consensus" => %{"ConsensusMode" => "PraosMode"},
+        "HermodTracing" => hermod,
+        "Network" => network_cfg,
+        "Protocol" => %{
+          "ByronGenesisFile" => byron_file,
+          "ByronGenesisHash" => byron_hash,
+          "ShelleyGenesisFile" => shelley_file,
+          "ShelleyGenesisHash" => shelley_hash,
+          "AlonzoGenesisFile" => alonzo_file,
+          "AlonzoGenesisHash" => alonzo_hash,
+          "ConwayGenesisFile" => conway_file,
+          "ConwayGenesisHash" => conway_hash,
+          "RequiresNetworkMagic" => "RequiresMagic"
+        },
+        "Storage" => storage,
+        "Testing" => testing
+      })
+    else
+      cfg =
+        base
+        |> Map.drop([
+          "ByronGenesisHash",
+          "ShelleyGenesisHash",
+          "AlonzoGenesisHash",
+          "ConwayGenesisHash",
+          "DijkstraGenesisHash",
+          "CheckpointsFile",
+          "CheckpointsFileHash"
+        ])
+        |> Map.put("ByronGenesisFile", byron_file)
+        |> Map.put("ByronGenesisHash", byron_hash)
+        |> Map.put("ShelleyGenesisFile", shelley_file)
+        |> Map.put("ShelleyGenesisHash", shelley_hash)
+        |> Map.put("AlonzoGenesisFile", alonzo_file)
+        |> Map.put("AlonzoGenesisHash", alonzo_hash)
+        |> Map.put("ConwayGenesisFile", conway_file)
+        |> Map.put("ConwayGenesisHash", conway_hash)
+        |> then(fn m ->
+          if include_dijkstra? do
+            m
+            |> Map.put("DijkstraGenesisFile", dijkstra_file)
+            |> Map.put("DijkstraGenesisHash", dijkstra_hash)
+          else
+            m
+          end
+        end)
+        |> Map.put("Protocol", "Cardano")
+        |> Map.put("RequiresNetworkMagic", "RequiresMagic")
+        |> Map.put("ConsensusMode", "PraosMode")
+        |> Map.put("EnableP2P", true)
+        |> Map.put("PeerSharing", false)
+        |> Map.put("ExperimentalHardForksEnabled", false)
+        |> Map.put("ExperimentalProtocolsEnabled", false)
+        |> Map.put("TestShelleyHardForkAtEpoch", 0)
+        |> Map.put("TestAllegraHardForkAtEpoch", 0)
+        |> Map.put("TestMaryHardForkAtEpoch", 0)
+        |> Map.put("TestAlonzoHardForkAtEpoch", 0)
+        |> Map.put("TestBabbageHardForkAtEpoch", 0)
+        |> Map.put("TestConwayHardForkAtEpoch", 0)
+        |> Map.put("LastKnownBlockVersion-Major", 10)
+        |> Map.put("LastKnownBlockVersion-Minor", 0)
+        |> Map.put("LastKnownBlockVersion-Alt", 0)
+        |> Map.put("TurnOnLogMetrics", false)
+        |> put_nested(["TraceOptions", "", "backends"], ["Stdout HumanFormatUncoloured"])
+
+      cfg =
+        if Keyword.get(opts, :include_peer_targets?, true) do
+          cfg
+          |> Map.put("TargetNumberOfRootPeers", 5)
+          |> Map.put("TargetNumberOfKnownPeers", 5)
+          |> Map.put("TargetNumberOfEstablishedPeers", 5)
+          |> Map.put("TargetNumberOfActivePeers", 5)
+        else
+          cfg
+        end
+
+      merged_trace =
+        cfg
+        |> Map.get("TraceOptions", %{})
+        |> merge_trace_overrides(trace_overrides)
+
+      Map.put(cfg, "TraceOptions", merged_trace)
+    end
+  end
+
+  defp maybe_put_peer_targets(map, false), do: map
+
+  defp maybe_put_peer_targets(map, true) do
+    Map.merge(map, %{
+      "DeadlineTargetNumberOfRootPeers" => 5,
+      "DeadlineTargetNumberOfKnownPeers" => 5,
+      "DeadlineTargetNumberOfEstablishedPeers" => 5,
+      "DeadlineTargetNumberOfActivePeers" => 5,
+      "SyncTargetNumberOfRootPeers" => 5,
+      "SyncTargetNumberOfKnownPeers" => 5,
+      "SyncTargetNumberOfEstablishedPeers" => 5,
+      "SyncTargetNumberOfActivePeers" => 5
+    })
+  end
+
+  defp merge_trace_overrides(trace_opts, overrides) do
+    Enum.reduce(overrides, trace_opts, fn {k, v}, acc -> Map.put(acc, k, v) end)
+  end
+
+  defp put_nested(map, [key], value), do: Map.put(map, key, value)
+
+  defp put_nested(map, [key | rest], value) do
+    child =
+      case Map.get(map, key) do
+        %{} = sub -> sub
+        _ -> %{}
+      end
+
+    Map.put(map, key, put_nested(child, rest, value))
+  end
+
+  defp byron_genesis_hash!(cli_bin, byron_file) do
+    {out, 0} =
+      System.cmd(
+        cli_bin,
+        ["byron", "genesis", "print-genesis-hash", "--genesis-json", byron_file],
+        stderr_to_stdout: true
+      )
+
+    String.trim(out)
+  end
+
+  defp file_blake2b_256!(path) do
+    path |> File.read!() |> Crypto.blake2b_256() |> Base.encode16(case: :lower)
+  end
 
   defp decode_json(raw) do
     {:ok, JSON.decode!(raw)}
