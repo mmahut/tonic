@@ -144,20 +144,19 @@ defmodule Codec.Conway.Address do
   end
 
   defp decode_byron_attrs(%Annotated{term: {:map, entries}}) do
-    decode_byron_attr_entries(entries, MapSet.new(), [])
+    decode_byron_attr_entries(entries, -1, [])
   end
 
   defp decode_byron_attrs(_), do: {:error, :invalid_byron_attrs}
 
-  defp decode_byron_attr_entries([], _seen, acc),
-    do: {:ok, Enum.sort_by(acc, &elem(&1, 0))}
+  defp decode_byron_attr_entries([], _prev, acc), do: {:ok, Enum.reverse(acc)}
 
-  defp decode_byron_attr_entries([{k_ann, v_ann} | rest], seen, acc) do
+  defp decode_byron_attr_entries([{k_ann, v_ann} | rest], prev, acc) do
     with {:ok, k} <- Helpers.decode_uint_range(k_ann, 0, 255),
-         false <- MapSet.member?(seen, k),
+         true <- k > prev,
          {:ok, v} <- Helpers.decode_bytes(v_ann),
          :ok <- validate_byron_attr_value(k, v) do
-      decode_byron_attr_entries(rest, MapSet.put(seen, k), [{k, v} | acc])
+      decode_byron_attr_entries(rest, k, [{k, v} | acc])
     else
       _ -> {:error, :invalid_byron_attr_entry}
     end

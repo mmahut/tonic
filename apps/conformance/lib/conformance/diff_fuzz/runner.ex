@@ -1,5 +1,5 @@
 defmodule Conformance.DiffFuzz.Runner do
-  alias Conformance.DiffFuzz.{CborMutator, Devnet, Mutators, N2CClient}
+  alias Conformance.DiffFuzz.{CborMutator, Devnet, Mutators, N2CClient, ReproBundle}
 
   def run(opts \\ []) do
     seed = Keyword.get(opts, :seed, 20_261_219)
@@ -38,10 +38,34 @@ defmodule Conformance.DiffFuzz.Runner do
       seeds_state = devnet.seeds
 
       {suite_a_stats, oracle_client, tonic_client, seeds_state} =
-        run_boundary_suite(devnet, seeds_state, oracle_client, tonic_client)
+        run_case_suite(
+          Mutators.boundary_cases(seeds_state, devnet),
+          "Suite A (boundary cliffs)",
+          devnet,
+          seeds_state,
+          oracle_client,
+          tonic_client
+        )
 
       {suite_a2_stats, oracle_client, tonic_client, seeds_state} =
-        run_deep_suite(devnet, seeds_state, oracle_client, tonic_client)
+        run_case_suite(
+          Mutators.deep_cases(seeds_state, devnet),
+          "Suite A2 (deep Plutus/Conway parity cliffs)",
+          devnet,
+          seeds_state,
+          oracle_client,
+          tonic_client
+        )
+
+      {suite_a3_stats, oracle_client, tonic_client, seeds_state} =
+        run_case_suite(
+          Mutators.wire_crypto_matrix_cases(seeds_state, devnet),
+          "Suite A3 (wire/crypto/hash matrix)",
+          devnet,
+          seeds_state,
+          oracle_client,
+          tonic_client
+        )
 
       {suite_d_stats, oracle_client, tonic_client, seeds_state} =
         run_mempool_chaining_suite(devnet, seeds_state, oracle_client, tonic_client)
@@ -77,6 +101,7 @@ defmodule Conformance.DiffFuzz.Runner do
       total_divergences =
         length(suite_a_stats.divergences) +
           length(suite_a2_stats.divergences) +
+          length(suite_a3_stats.divergences) +
           length(suite_d_stats.divergences) +
           length(suite_e_stats.divergences) +
           length(suite_b_stats.divergences) +
@@ -89,6 +114,7 @@ defmodule Conformance.DiffFuzz.Runner do
         frozen_tip: frozen_tip,
         suite_a_boundary: suite_a_stats,
         suite_a2_deep: suite_a2_stats,
+        suite_a3_wire_crypto: suite_a3_stats,
         suite_d_chaining: suite_d_stats,
         suite_e_semantic: suite_e_stats,
         suite_b_chaos: suite_b_stats,
@@ -129,9 +155,8 @@ defmodule Conformance.DiffFuzz.Runner do
     end
   end
 
-  defp run_boundary_suite(devnet, seeds_state, oracle_client, tonic_client) do
-    cases = Mutators.boundary_cases(seeds_state, devnet)
-    IO.puts("Running Suite A (boundary cliffs): #{length(cases)} cases...")
+  defp run_case_suite(cases, label, devnet, seeds_state, oracle_client, tonic_client) do
+    IO.puts("Running #{label}: #{length(cases)} cases...")
 
     init = %{counts: %{}, reason_pairs: %{}, divergences: [], rotated_lanes: 0}
 
@@ -142,30 +167,6 @@ defmodule Conformance.DiffFuzz.Runner do
         {:ok, raw_tx} = Mutators.apply_case(c, seed_map)
         {res, next_o, next_t} = N2CClient.submit_both(oc, tc, 6, raw_tx, 15_000)
 
-        acc = record_result(acc, c.name, c.seed_key, raw_tx, res, devnet.repros_dir, %{})
-
-        {next_ss, rotated?} =
-          maybe_rotate_seed_lane(ss, c.seed_key, res.oracle_outcome, res.tonic_outcome)
-
-        acc = if rotated?, do: %{acc | rotated_lanes: acc.rotated_lanes + 1}, else: acc
-        {acc, next_o, next_t, next_ss}
-      end)
-
-    {finalize_stats(stats), final_o, final_t, final_seeds}
-  end
-
-  defp run_deep_suite(devnet, seeds_state, oracle_client, tonic_client) do
-    cases = Mutators.deep_cases(seeds_state, devnet)
-    IO.puts("Running Suite A2 (deep Plutus/Conway parity cliffs): #{length(cases)} cases...")
-
-    init = %{counts: %{}, reason_pairs: %{}, divergences: [], rotated_lanes: 0}
-
-    {stats, final_o, final_t, final_seeds} =
-      Enum.reduce(cases, {init, oracle_client, tonic_client, seeds_state}, fn c,
-                                                                              {acc, oc, tc, ss} ->
-        seed_map = Map.fetch!(ss.by_name, c.seed_key)
-        {:ok, raw_tx} = Mutators.apply_case(c, seed_map)
-        {res, next_o, next_t} = N2CClient.submit_both(oc, tc, 6, raw_tx, 15_000)
         acc = record_result(acc, c.name, c.seed_key, raw_tx, res, devnet.repros_dir, %{})
 
         {next_ss, rotated?} =
@@ -914,8 +915,8 @@ defmodule Conformance.DiffFuzz.Runner do
             extra
           )
 
-        save_repro!(repros_dir, entry)
-        [entry | acc.divergences]
+        raw_dir = save_repro!(repros_dir, entry, extra)
+        [Map.put(entry, :repro_bundle_dir, raw_dir) | acc.divergences]
       else
         acc.divergences
       end
@@ -923,16 +924,45 @@ defmodule Conformance.DiffFuzz.Runner do
     %{acc | counts: counts, reason_pairs: reason_pairs, divergences: divergences}
   end
 
-  defp save_repro!(repros_dir, entry) do
+  defp save_repro!(repros_dir, entry, extra) do
     safe_name =
       entry.name
       |> String.replace(~r/[^a-zA-Z0-9_-]+/, "_")
       |> String.slice(0, 64)
 
+    raw_bytes = Base.decode16!(entry.hex, case: :mixed)
     dir = Path.join(repros_dir, "#{entry.status}_#{safe_name}")
     File.mkdir_p!(dir)
-    File.write!(Path.join(dir, "tx.cbor"), Base.decode16!(entry.hex, case: :mixed))
+    File.write!(Path.join(dir, "tx.cbor"), raw_bytes)
     File.write!(Path.join(dir, "meta.json"), JSON.encode!(entry))
+
+    suite = Map.get(extra, :suite, "fuzz_tx")
+    genesis_dir = Path.join(Path.dirname(repros_dir), "genesis")
+
+    repro_cmd =
+      case suite do
+        "fuzz_plutus" -> "nix develop --command mix conformance.fuzz_plutus"
+        "fuzz_soak" -> "nix develop --command mix conformance.fuzz_soak"
+        _ -> "nix develop --command mix conformance.fuzz_tx"
+      end
+
+    ReproBundle.dump!(
+      suite: suite,
+      case_name: entry.name,
+      input_cbor: raw_bytes,
+      genesis_dir: genesis_dir,
+      cnode_result: %{
+        outcome: entry.oracle_outcome,
+        reason: entry.oracle_reason,
+        detail: entry.oracle_detail
+      },
+      tonic_result: %{
+        outcome: entry.tonic_outcome,
+        reason: entry.tonic_reason,
+        detail: entry.tonic_detail
+      },
+      repro_command: repro_cmd
+    )
   end
 
   def finalize_stats(stats) do
@@ -981,6 +1011,10 @@ defmodule Conformance.DiffFuzz.Runner do
 
     IO.puts(
       "Suite A2 (Deep):    #{inspect(report.suite_a2_deep.counts)} (divergences=#{length(report.suite_a2_deep.divergences)})"
+    )
+
+    IO.puts(
+      "Suite A3 (Crypto):  #{inspect(report.suite_a3_wire_crypto.counts)} (divergences=#{length(report.suite_a3_wire_crypto.divergences)})"
     )
 
     IO.puts(

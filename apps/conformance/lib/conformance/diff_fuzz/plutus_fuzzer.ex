@@ -322,7 +322,15 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
     {res, next_o, next_t} = N2CClient.submit_both(st.oc, st.tc, 6, raw_tx, 15_000)
 
     next_stats =
-      Runner.record_result(st.stats, name, plutus_v, raw_tx, res, st.devnet.repros_dir, extra)
+      Runner.record_result(
+        st.stats,
+        name,
+        plutus_v,
+        raw_tx,
+        res,
+        st.devnet.repros_dir,
+        Map.put(extra, :suite, "fuzz_plutus")
+      )
 
     accepted? = res.oracle_outcome == :accept or res.tonic_outcome == :accept
     {%{st | oc: next_o, tc: next_t, stats: next_stats}, accepted?}

@@ -76,7 +76,7 @@ defmodule Codec.Conway.Certificates do
 
   def decode_pool_metadata(%Annotated{} = ann) do
     with {:ok, [url_ann, hash_ann]} <- Helpers.decode_array(ann),
-         {:ok, url} <- Helpers.decode_ascii_text(url_ann, 128),
+         {:ok, url} <- Helpers.decode_bounded_text(url_ann, 128),
          {:ok, hash} <- Helpers.decode_bytes(hash_ann) do
       {:ok, {url, hash}}
     else

@@ -1,5 +1,5 @@
 defmodule Conformance.DiffFuzz.ChainRunner do
-  alias Conformance.DiffFuzz.{BlockMutators, ChainForge, Devnet, MockPeer}
+  alias Conformance.DiffFuzz.{BlockMutators, ChainForge, Devnet, MockPeer, ReproBundle}
 
   def run(opts \\ []) do
     seed = Keyword.get(opts, :seed, 20_261_219)
@@ -662,6 +662,16 @@ defmodule Conformance.DiffFuzz.ChainRunner do
         dir = Path.join(repros_dir, "fork_#{name}")
         File.mkdir_p!(dir)
         File.write!(Path.join(dir, "meta.json"), JSON.encode!(entry))
+
+        ReproBundle.dump!(
+          suite: "fuzz_chain_3a",
+          case_name: name,
+          genesis_dir: Path.join(Path.dirname(repros_dir), "genesis"),
+          cnode_result: ot,
+          tonic_result: tt,
+          repro_command: "nix develop --command mix conformance.fuzz_chain"
+        )
+
         [entry | acc.divergences]
       end
 
@@ -674,6 +684,17 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     File.write!(Path.join(dir, "block.cbor"), mut_entry.raw_wrapped)
     File.write!(Path.join(dir, "header.cbor"), mut_entry.raw_header)
     File.write!(Path.join(dir, "meta.json"), JSON.encode!(entry))
+
+    ReproBundle.dump!(
+      suite: "fuzz_chain_2a",
+      case_name: entry.name,
+      input_cbor: mut_entry.raw_wrapped,
+      sequence: [{"header", mut_entry.raw_header}, {"block", mut_entry.raw_wrapped}],
+      genesis_dir: Path.join(Path.dirname(repros_dir), "genesis"),
+      cnode_result: entry.oracle_tip,
+      tonic_result: entry.tonic_tip,
+      repro_command: "nix develop --command mix conformance.fuzz_chain"
+    )
   end
 
   defp base_hash_short(blk), do: Base.encode16(blk.hash, case: :lower) |> String.slice(0, 12)

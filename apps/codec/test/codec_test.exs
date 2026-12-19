@@ -279,7 +279,7 @@ defmodule CodecTest do
     assert {:error, :duplicate_element} = Codec.decode("proposal-procedures", dup_tw_props)
   end
 
-  test "enforces Wave 1A codec rules for big-int, non-ASCII URLs, tag-30 rationals, uint64 protver, and unsorted Byron attrs" do
+  test "matches Conway Haskell codec rules for big-int, UTF-8 URLs, tag-30 rationals, uint32 protver, and ascending Byron attrs" do
     big_pos = Bitwise.bsl(1, 520) + 123
     big_neg = -big_pos
     enc_pos = Codec.encode("big-int", big_pos)
@@ -288,13 +288,13 @@ defmodule CodecTest do
     {:ok, ^big_neg} = Codec.decode("big-int", enc_neg)
 
     zero32 = :binary.copy(<<0>>, 32)
-    bad_anchor = Cbor.encode({:array, [{:text, "https://exämple.org"}, {:bytes, zero32}]})
-    assert {:error, _} = Codec.decode("anchor", bad_anchor)
+    utf8_anchor = Cbor.encode({:array, [{:text, "https://exämple.org"}, {:bytes, zero32}]})
+    assert {:ok, {"https://exämple.org", ^zero32}} = Codec.decode("anchor", utf8_anchor)
 
-    bad_pool_meta = Cbor.encode({:array, [{:text, "https://exämple.org"}, {:bytes, zero32}]})
-    assert {:error, _} = Codec.decode("pool-metadata", bad_pool_meta)
+    utf8_pool_meta = Cbor.encode({:array, [{:text, "https://exämple.org"}, {:bytes, zero32}]})
+    assert {:ok, {"https://exämple.org", ^zero32}} = Codec.decode("pool-metadata", utf8_pool_meta)
 
-    assert {:error, _} =
+    assert {:ok, {1, 10}} =
              Codec.decode(
                "unit-interval",
                Cbor.encode({:tag, 30, {:array_indef, [{:uint, 1}, {:uint, 10}]}})
@@ -308,7 +308,7 @@ defmodule CodecTest do
                )
              )
 
-    assert {:ok, {10, 5_000_000_000}} =
+    assert {:error, _} =
              Codec.decode(
                "protocol-version",
                Cbor.encode({:array, [{:uint, 10}, {:uint, 5_000_000_000}]})
@@ -339,7 +339,6 @@ defmodule CodecTest do
          ]}
       )
 
-    assert {:ok, {:byron, ^byron_bytes, _canonical}} =
-             Codec.decode("address", Cbor.encode({:bytes, byron_bytes}))
+    assert {:error, _} = Codec.decode("address", Cbor.encode({:bytes, byron_bytes}))
   end
 end

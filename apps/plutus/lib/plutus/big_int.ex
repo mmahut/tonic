@@ -7,9 +7,27 @@ defmodule Plutus.BigInt do
   @limb_mask (1 <<< @limb_bits) - 1
   @native_safe_bits 4_000_000
   @fast_int_bound 1 <<< 256
+  @max_reconstruct_bits 16_000_000
 
   def is_big({:big, _, _}), do: true
   def is_big(_), do: false
+
+  def to_integer(n) when is_integer(n), do: {:ok, n}
+  def to_integer({:big, 0, []}), do: {:ok, 0}
+
+  def to_integer({:big, sign, limbs} = b) when sign in [-1, 1] and is_list(limbs) do
+    if bit_length(b) > @max_reconstruct_bits do
+      {:error, :integer_out_of_bounds}
+    else
+      {:ok, sign * assemble_limbs(limbs, 0, 0)}
+    end
+  end
+
+  defp assemble_limbs([], _shift, acc), do: acc
+
+  defp assemble_limbs([limb | rest], shift, acc) do
+    assemble_limbs(rest, shift + @limb_bits, acc + bsl(limb, shift))
+  end
 
   def bit_length({:big, _sign, limbs}) do
     {top, count} = last_and_count(limbs, 0)

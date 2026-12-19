@@ -110,26 +110,10 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with :ok <- check_bounded_int(a, costs),
-         :ok <- check_bounded_int(b, costs),
-         {:ok, cpu, mem} <-
-           spend(
-             cpu,
-             mem,
-             CostModel.eval_cost(
-               costs,
-               :divide_integer,
-               Data.integer_size(a),
-               Data.integer_size(b)
-             )
-           ) do
-      if b == 0 do
-        {:error, :division_by_zero}
-      else
-        {q, _r} = floor_div_mod(a, b)
-        {:ok, {:con, :integer, q}, cpu, mem, logs}
-      end
-    end
+    dispatch_int_div(:divide_integer, a, b, cpu, mem, costs, logs, fn ia, ib ->
+      {q, _r} = floor_div_mod(ia, ib)
+      q
+    end)
   end
 
   defp dispatch(
@@ -140,25 +124,7 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with :ok <- check_bounded_int(a, costs),
-         :ok <- check_bounded_int(b, costs),
-         {:ok, cpu, mem} <-
-           spend(
-             cpu,
-             mem,
-             CostModel.eval_cost(
-               costs,
-               :quotient_integer,
-               Data.integer_size(a),
-               Data.integer_size(b)
-             )
-           ) do
-      if b == 0 do
-        {:error, :division_by_zero}
-      else
-        {:ok, {:con, :integer, div(a, b)}, cpu, mem, logs}
-      end
-    end
+    dispatch_int_div(:quotient_integer, a, b, cpu, mem, costs, logs, &div/2)
   end
 
   defp dispatch(
@@ -169,43 +135,14 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with :ok <- check_bounded_int(a, costs),
-         :ok <- check_bounded_int(b, costs),
-         {:ok, cpu, mem} <-
-           spend(
-             cpu,
-             mem,
-             CostModel.eval_cost(
-               costs,
-               :remainder_integer,
-               Data.integer_size(a),
-               Data.integer_size(b)
-             )
-           ) do
-      if b == 0 do
-        {:error, :division_by_zero}
-      else
-        {:ok, {:con, :integer, rem(a, b)}, cpu, mem, logs}
-      end
-    end
+    dispatch_int_div(:remainder_integer, a, b, cpu, mem, costs, logs, &rem/2)
   end
 
   defp dispatch(:mod_integer, [{:con, :integer, a}, {:con, :integer, b}], cpu, mem, costs, logs) do
-    with :ok <- check_bounded_int(a, costs),
-         :ok <- check_bounded_int(b, costs),
-         {:ok, cpu, mem} <-
-           spend(
-             cpu,
-             mem,
-             CostModel.eval_cost(costs, :mod_integer, Data.integer_size(a), Data.integer_size(b))
-           ) do
-      if b == 0 do
-        {:error, :division_by_zero}
-      else
-        {_q, r} = floor_div_mod(a, b)
-        {:ok, {:con, :integer, r}, cpu, mem, logs}
-      end
-    end
+    dispatch_int_div(:mod_integer, a, b, cpu, mem, costs, logs, fn ia, ib ->
+      {_q, r} = floor_div_mod(ia, ib)
+      r
+    end)
   end
 
   defp dispatch(
@@ -781,8 +718,9 @@ defmodule Plutus.Builtins do
   end
 
   defp dispatch(:i_data, [{:con, :integer, n}], cpu, mem, costs, logs) do
-    with {:ok, cpu, mem} <- spend(cpu, mem, CostModel.eval_cost_const(costs, :i_data)) do
-      {:ok, {:con, :data, {:i, n}}, cpu, mem, logs}
+    with {:ok, cpu, mem} <- spend(cpu, mem, CostModel.eval_cost_const(costs, :i_data)),
+         {:ok, int} <- BigInt.to_integer(n) do
+      {:ok, {:con, :data, {:i, int}}, cpu, mem, logs}
     end
   end
 
@@ -1835,6 +1773,25 @@ defmodule Plutus.Builtins do
 
       true ->
         {:ok, @max_int64}
+    end
+  end
+
+  defp dispatch_int_div(op, a, b, cpu, mem, costs, logs, fun) do
+    with :ok <- check_bounded_int(a, costs),
+         :ok <- check_bounded_int(b, costs),
+         {:ok, cpu, mem} <-
+           spend(
+             cpu,
+             mem,
+             CostModel.eval_cost(costs, op, BigInt.integer_size(a), BigInt.integer_size(b))
+           ),
+         {:ok, ia} <- BigInt.to_integer(a),
+         {:ok, ib} <- BigInt.to_integer(b) do
+      if ib == 0 do
+        {:error, :division_by_zero}
+      else
+        {:ok, {:con, :integer, fun.(ia, ib)}, cpu, mem, logs}
+      end
     end
   end
 

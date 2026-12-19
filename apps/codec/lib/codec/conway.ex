@@ -245,7 +245,7 @@ defmodule Codec.Conway do
     do: Transaction.decode_transaction_witness_set(ann)
 
   defp decode_rule("unit-interval", ann), do: Helpers.decode_unit_interval(ann)
-  defp decode_rule("url", ann), do: Helpers.decode_ascii_text(ann, 128)
+  defp decode_rule("url", ann), do: Helpers.decode_bounded_text(ann, 128)
   defp decode_rule("value", ann), do: Transaction.decode_value(ann)
   defp decode_rule("vkey", ann), do: Helpers.decode_fixed_bytes(ann, 32)
   defp decode_rule("vkeywitness", ann), do: Transaction.decode_vkeywitness(ann)

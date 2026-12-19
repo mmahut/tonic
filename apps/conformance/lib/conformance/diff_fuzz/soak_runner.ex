@@ -1,5 +1,5 @@
 defmodule Conformance.DiffFuzz.SoakRunner do
-  alias Conformance.DiffFuzz.{CborMutator, Devnet, Mutators, N2CClient, Runner}
+  alias Conformance.DiffFuzz.{CborMutator, Devnet, Mutators, N2CClient, ReproBundle, Runner}
 
   @required_lsq_queries [
     :tip,
@@ -160,6 +160,26 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       report_path = Path.join(work_dir, "soak_report.json")
       File.write!(report_path, JSON.encode!(report))
       print_scoreboard(report, report_path)
+
+      if not report.invariants_passed? or report.total_divergences > 0 do
+        ReproBundle.dump!(
+          suite: "fuzz_soak",
+          case_name: "soak_divergence_seed_#{seed}",
+          genesis_dir: frozen_devnet.genesis_dir,
+          cnode_result: %{
+            final_live_tip: final_c_tip,
+            cnode_block_errors: cnode_block_errors,
+            lsq_parity: lsq_diff.queries
+          },
+          tonic_result: %{
+            final_live_tip: final_t_tip,
+            tonic_metrics: report.tonic_metrics,
+            failed_invariants: report.failed_invariants
+          },
+          repro_command:
+            "nix develop --command mix conformance.fuzz_soak --seed #{seed} --epochs #{target_epochs}"
+        )
+      end
 
       keep? =
         case keep_work_dir_opt do
@@ -505,7 +525,10 @@ defmodule Conformance.DiffFuzz.SoakRunner do
           {res, no, nt} = submit_wave_tx(o_c, t_c, raw, mode)
 
           next_acc =
-            Runner.record_result(acc, name, skey, raw, res, devnet.repros_dir, %{epoch: epoch_idx})
+            Runner.record_result(acc, name, skey, raw, res, devnet.repros_dir, %{
+              epoch: epoch_idx,
+              suite: "fuzz_soak"
+            })
 
           accepted? =
             res.status in [:both_accept, :live_cross_accept_tonic, :live_cross_accept_oracle]

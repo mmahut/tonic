@@ -19,6 +19,8 @@ defmodule Mix.Tasks.Conformance.FuzzChain do
       Mix.raise("Invalid options: #{inspect(invalid)}")
     end
 
+    Mix.Task.run("compile")
+
     Application.ensure_all_started(:tonic_crypto)
     Application.ensure_all_started(:cbor)
     Application.ensure_all_started(:codec)
