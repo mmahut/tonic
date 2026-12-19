@@ -1,11 +1,15 @@
 defmodule Conformance.DiffFuzz.Mutators do
   alias Codec.Conway.Certificates
-  alias Conformance.DiffFuzz.{CborMutator, WireCryptoMutators}
+  alias Conformance.DiffFuzz.{CborMutator, LedgerGovMutators, WireCryptoMutators}
   alias Ledger.{Fee, TxDecoder}
   alias Ledger.Rules.Utxo
 
   def wire_crypto_matrix_cases(seeds, devnet) do
     WireCryptoMutators.cases(seeds, devnet)
+  end
+
+  def ledger_gov_cases(seeds, devnet) do
+    LedgerGovMutators.cases(seeds, devnet)
   end
 
   def boundary_cases(seeds, devnet) do

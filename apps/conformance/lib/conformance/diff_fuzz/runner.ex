@@ -1,5 +1,12 @@
 defmodule Conformance.DiffFuzz.Runner do
-  alias Conformance.DiffFuzz.{CborMutator, Devnet, Mutators, N2CClient, ReproBundle}
+  alias Conformance.DiffFuzz.{
+    CborMutator,
+    Devnet,
+    LedgerGovMutators,
+    Mutators,
+    N2CClient,
+    ReproBundle
+  }
 
   def run(opts \\ []) do
     seed = Keyword.get(opts, :seed, 20_261_219)
@@ -67,6 +74,16 @@ defmodule Conformance.DiffFuzz.Runner do
           tonic_client
         )
 
+      {suite_a4_stats, oracle_client, tonic_client, seeds_state} =
+        run_case_suite(
+          Mutators.ledger_gov_cases(seeds_state, devnet),
+          "Suite A4 (ledger/gov/certs/byron)",
+          devnet,
+          seeds_state,
+          oracle_client,
+          tonic_client
+        )
+
       {suite_d_stats, oracle_client, tonic_client, seeds_state} =
         run_mempool_chaining_suite(devnet, seeds_state, oracle_client, tonic_client)
 
@@ -102,6 +119,7 @@ defmodule Conformance.DiffFuzz.Runner do
         length(suite_a_stats.divergences) +
           length(suite_a2_stats.divergences) +
           length(suite_a3_stats.divergences) +
+          length(suite_a4_stats.divergences) +
           length(suite_d_stats.divergences) +
           length(suite_e_stats.divergences) +
           length(suite_b_stats.divergences) +
@@ -115,6 +133,7 @@ defmodule Conformance.DiffFuzz.Runner do
         suite_a_boundary: suite_a_stats,
         suite_a2_deep: suite_a2_stats,
         suite_a3_wire_crypto: suite_a3_stats,
+        suite_a4_ledger_gov: suite_a4_stats,
         suite_d_chaining: suite_d_stats,
         suite_e_semantic: suite_e_stats,
         suite_b_chaos: suite_b_stats,
@@ -337,7 +356,17 @@ defmodule Conformance.DiffFuzz.Runner do
             %{}
           )
 
-        {finalize_stats(acc), oc, tc, %{seeds_state | spare_lanes: rest_lanes}}
+        {acc, oc, tc, final_lanes} =
+          run_byron_bootstrap_subchain(devnet, plain_seed, addr1_bytes, acc, oc, tc, rest_lanes)
+
+        acc =
+          verify_local_tx_monitor_parity(
+            devnet,
+            acc,
+            [txid_a, txid_b, txid_c]
+          )
+
+        {finalize_stats(acc), oc, tc, %{seeds_state | spare_lanes: final_lanes}}
 
       _ ->
         {finalize_stats(init), oracle_client, tonic_client, seeds_state}
@@ -449,6 +478,214 @@ defmodule Conformance.DiffFuzz.Runner do
        [{:map, [{{:uint, 0}, {:bytes, out_addr_bytes}}, {{:uint, 1}, {:uint, out_coin}}]}]}
     end)
     |> CborMutator.update_body_uint(2, fn _ -> {:uint, fee} end)
+  end
+
+  defp run_byron_bootstrap_subchain(
+         devnet,
+         plain_seed,
+         addr1_bytes,
+         acc,
+         oc,
+         tc,
+         [{byron_lane_str, byron_lane_coin} | tail_lanes]
+       ) do
+    utxo1_seed = devnet.keys.utxo1_seed
+    extra_seed = devnet.keys.extra_skey.seed
+    extra_vkey = CborMutator.pub_key!(extra_seed)
+    magic = Map.get(devnet.pparams_json || %{}, "networkMagic", 42)
+    chain_code = :binary.copy(<<0x55>>, 32)
+    attrs_raw = Cbor.encode({:map, [{{:uint, 2}, {:bytes, Cbor.encode({:uint, magic})}}]})
+    byron_addr = LedgerGovMutators.build_byron_address(extra_vkey, chain_code, magic, false)
+    lane_t = CborMutator.parse_txin_tuple(byron_lane_str)
+    fund_amt = 5_000_000
+
+    ast_fund =
+      plain_seed.ast
+      |> CborMutator.update_body_uint(0, fn _ ->
+        {:tag, 258, {:array, [CborMutator.txin_cbor(lane_t)]}}
+      end)
+      |> CborMutator.update_body_uint(1, fn _ ->
+        {:array,
+         [
+           {:map, [{{:uint, 0}, {:bytes, byron_addr}}, {{:uint, 1}, {:uint, fund_amt}}]},
+           {:map,
+            [
+              {{:uint, 0}, {:bytes, addr1_bytes}},
+              {{:uint, 1}, {:uint, byron_lane_coin - fund_amt - 250_000}}
+            ]}
+         ]}
+      end)
+      |> CborMutator.update_body_uint(2, fn _ -> {:uint, 250_000} end)
+
+    {raw_fund, txid_fund} = CborMutator.encode_and_resign(ast_fund, [utxo1_seed])
+    {res_fund, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_fund, 15_000)
+
+    acc =
+      record_result(
+        acc,
+        "chain_byron_fund",
+        :plain_ada,
+        raw_fund,
+        res_fund,
+        devnet.repros_dir,
+        %{}
+      )
+
+    spend_ast =
+      build_simple_chain_tx(
+        plain_seed.ast,
+        {txid_fund, 0},
+        addr1_bytes,
+        fund_amt - 250_000,
+        250_000
+      )
+
+    spend_body_raw = Cbor.encode({:map, spend_ast.body})
+    spend_txid = Crypto.blake2b_256(spend_body_raw)
+    {:ok, valid_sig} = Crypto.ed25519_sign(extra_seed, spend_txid)
+    <<b0, sig_rest::binary>> = valid_sig
+    bad_sig = <<Bitwise.bxor(b0, 1)>> <> sig_rest
+    <<c0, cc_rest::binary>> = chain_code
+    bad_cc = <<Bitwise.bxor(c0, 1)>> <> cc_rest
+
+    encode_boot = fn vk, sg, cc ->
+      wits =
+        CborMutator.delete_map_entry(spend_ast.wits, {:uint, 0})
+        |> CborMutator.put_map_entry(
+          {:uint, 2},
+          {:array, [{:array, [{:bytes, vk}, {:bytes, sg}, {:bytes, cc}, {:bytes, attrs_raw}]}]}
+        )
+
+      Cbor.encode({:array, [{:raw, spend_body_raw}, {:map, wits}, {:simple, 21}, spend_ast.aux]})
+    end
+
+    raw_bad_sig = encode_boot.(extra_vkey, bad_sig, chain_code)
+    {res_bad_sig, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_bad_sig, 15_000)
+
+    acc =
+      record_result(
+        acc,
+        "chain_byron_spend_bad_sig",
+        :plain_ada,
+        raw_bad_sig,
+        res_bad_sig,
+        devnet.repros_dir,
+        %{}
+      )
+
+    raw_bad_cc = encode_boot.(extra_vkey, valid_sig, bad_cc)
+    {res_bad_cc, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_bad_cc, 15_000)
+
+    acc =
+      record_result(
+        acc,
+        "chain_byron_spend_bad_cc",
+        :plain_ada,
+        raw_bad_cc,
+        res_bad_cc,
+        devnet.repros_dir,
+        %{}
+      )
+
+    raw_valid = encode_boot.(extra_vkey, valid_sig, chain_code)
+    {res_valid, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_valid, 15_000)
+
+    acc =
+      record_result(
+        acc,
+        "chain_byron_spend_valid",
+        :plain_ada,
+        raw_valid,
+        res_valid,
+        devnet.repros_dir,
+        %{}
+      )
+
+    {acc, oc, tc, tail_lanes}
+  end
+
+  defp run_byron_bootstrap_subchain(_devnet, _plain_seed, _addr1_bytes, acc, oc, tc, lanes) do
+    {acc, oc, tc, lanes}
+  end
+
+  defp verify_local_tx_monitor_parity(devnet, acc, txids_bytes) do
+    cli = devnet.cli_bin
+    magic_str = Integer.to_string(Devnet.testnet_magic())
+
+    query_mempool = fn sock, extra_args ->
+      {out, 0} =
+        System.cmd(
+          cli,
+          ["conway", "query", "tx-mempool", "--testnet-magic", magic_str, "--socket-path", sock] ++
+            extra_args,
+          stderr_to_stdout: true
+        )
+
+      JSON.decode!(out)
+    end
+
+    o_info = query_mempool.(devnet.cnode_sock, ["info"])
+    t_info = query_mempool.(devnet.tonic_sock, ["info"])
+
+    info_match? = Map.get(o_info, "numberOfTxs") == Map.get(t_info, "numberOfTxs")
+
+    acc =
+      record_monitor_check(
+        acc,
+        "ltm_mempool_info",
+        info_match?,
+        o_info,
+        t_info,
+        devnet.genesis_dir
+      )
+
+    missing_hex = String.duplicate("00", 32)
+    check_hexes = Enum.map(txids_bytes, &Base.encode16(&1, case: :lower)) ++ [missing_hex]
+
+    Enum.reduce(check_hexes, acc, fn txid_hex, cur_acc ->
+      o_ex = query_mempool.(devnet.cnode_sock, ["tx-exists", txid_hex])
+      t_ex = query_mempool.(devnet.tonic_sock, ["tx-exists", txid_hex])
+      match? = Map.get(o_ex, "exists") == Map.get(t_ex, "exists")
+
+      record_monitor_check(
+        cur_acc,
+        "ltm_tx_exists_#{String.slice(txid_hex, 0, 8)}",
+        match?,
+        o_ex,
+        t_ex,
+        devnet.genesis_dir
+      )
+    end)
+  end
+
+  defp record_monitor_check(acc, _name, true, _o_val, _t_val, _genesis_dir) do
+    %{acc | counts: Map.update(acc.counts, "ltm_match", 1, &(&1 + 1))}
+  end
+
+  defp record_monitor_check(acc, name, false, o_val, t_val, genesis_dir) do
+    bundle_dir =
+      ReproBundle.dump!(
+        suite: "fuzz_tx_ltm",
+        case_name: name,
+        genesis_dir: genesis_dir,
+        cnode_result: o_val,
+        tonic_result: t_val,
+        repro_command: "nix develop --command mix conformance.fuzz_tx"
+      )
+
+    entry = %{
+      name: name,
+      status: "ltm_mismatch",
+      oracle: o_val,
+      tonic: t_val,
+      repro_bundle_dir: bundle_dir
+    }
+
+    %{
+      acc
+      | counts: Map.update(acc.counts, "ltm_mismatch", 1, &(&1 + 1)),
+        divergences: [entry | acc.divergences]
+    }
   end
 
   defp run_semantic_suite(devnet, _seeds_state, oc, tc, seed, sem_iters) do
@@ -1015,6 +1252,10 @@ defmodule Conformance.DiffFuzz.Runner do
 
     IO.puts(
       "Suite A3 (Crypto):  #{inspect(report.suite_a3_wire_crypto.counts)} (divergences=#{length(report.suite_a3_wire_crypto.divergences)})"
+    )
+
+    IO.puts(
+      "Suite A4 (Ledger):  #{inspect(report.suite_a4_ledger_gov.counts)} (divergences=#{length(report.suite_a4_ledger_gov.divergences)})"
     )
 
     IO.puts(
