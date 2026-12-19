@@ -322,7 +322,9 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {ot, tt} = settle_and_read_tips(env, 3_500)
 
     {win_chain, win_state} =
-      if ot["hash"] == List.last(chain_b).hash, do: {chain_b, st_b}, else: {chain_a, st_a}
+      if ot["hash"] == Base.encode16(List.last(chain_b).hash, case: :lower),
+        do: {chain_b, st_b},
+        else: {chain_a, st_a}
 
     MockPeer.set_chain(env.peer_a, win_chain)
     MockPeer.set_chain(env.peer_b, win_chain)
@@ -358,7 +360,8 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {ot, tt} = settle_and_read_tips(env, 3_500)
 
     MockPeer.set_chain(env.peer_a, chain_high)
-    expected_ok? = ot["hash"] == tt["hash"] and ot["hash"] == b_high.hash
+    b_high_hex = Base.encode16(b_high.hash, case: :lower)
+    expected_ok? = ot["hash"] == tt["hash"] and ot["hash"] == b_high_hex
     acc = record_3a(acc, "same_slot_ocert_seq_tiebreaker", ot, tt, expected_ok?, env.repros_dir)
     {acc, chain_high, st_high}
   end
@@ -401,7 +404,8 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {ot_gt, tt_gt} = settle_and_read_tips(env, 3_500)
     MockPeer.set_chain(env.peer_b, chain_deep)
 
-    refused_ok? = ot_gt["hash"] == tt_gt["hash"] and ot_gt["hash"] == deep_hash
+    deep_hex = Base.encode16(deep_hash, case: :lower)
+    refused_ok? = ot_gt["hash"] == tt_gt["hash"] and ot_gt["hash"] == deep_hex
     acc = record_3a(acc, "rollback_over_k12_refused", ot_gt, tt_gt, refused_ok?, env.repros_dir)
     {acc, chain_deep, deep_state_12}
   end
@@ -528,52 +532,58 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   end
 
   defp wait_both_at_hash!(env, target_hash, timeout_ms) do
+    target_hex = to_hex(target_hash)
     deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_wait_both_at_hash(env, target_hash, deadline)
+    do_wait_both_at_hash(env, target_hex, deadline)
   end
 
-  defp do_wait_both_at_hash(env, target_hash, deadline) do
+  defp do_wait_both_at_hash(env, target_hex, deadline) do
     ot = Devnet.query_tip!(env.cli_bin, env.cnode_sock)
     tt = Devnet.query_tip!(env.cli_bin, env.tonic_sock)
 
-    if ot["hash"] == target_hash and tt["hash"] == target_hash do
+    if ot["hash"] == target_hex and tt["hash"] == target_hex do
       {ot, tt}
     else
       if System.monotonic_time(:millisecond) > deadline do
         Mix.raise(
-          "Timed out waiting for both tips at #{target_hash}: oracle=#{inspect(ot)} tonic=#{inspect(tt)}"
+          "Timed out waiting for both tips at #{target_hex}: oracle=#{inspect(ot)} tonic=#{inspect(tt)}"
         )
       else
         Process.sleep(150)
-        do_wait_both_at_hash(env, target_hash, deadline)
+        do_wait_both_at_hash(env, target_hex, deadline)
       end
     end
   end
 
   defp wait_mutation_outcome(env, base_hash, mut_hash, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_wait_mutation_outcome(env, base_hash, mut_hash, deadline)
+    do_wait_mutation_outcome(env, to_hex(base_hash), to_hex(mut_hash), deadline)
   end
 
-  defp do_wait_mutation_outcome(env, base_hash, mut_hash, deadline) do
+  defp to_hex(bin) when is_binary(bin) and byte_size(bin) == 32,
+    do: Base.encode16(bin, case: :lower)
+
+  defp to_hex(hex) when is_binary(hex), do: hex
+
+  defp do_wait_mutation_outcome(env, base_hex, mut_hex, deadline) do
     ot = Devnet.query_tip!(env.cli_bin, env.cnode_sock)
     tt = Devnet.query_tip!(env.cli_bin, env.tonic_sock)
     oh = ot["hash"]
     th = tt["hash"]
 
     cond do
-      oh == mut_hash and th == mut_hash ->
+      oh == mut_hex and th == mut_hex ->
         {:both_adopt, ot, tt}
 
       System.monotonic_time(:millisecond) >= deadline ->
         cond do
-          oh == base_hash and th == base_hash -> {:both_reject, ot, tt}
+          oh == base_hex and th == base_hex -> {:both_reject, ot, tt}
           true -> {:divergence, ot, tt}
         end
 
       true ->
         Process.sleep(150)
-        do_wait_mutation_outcome(env, base_hash, mut_hash, deadline)
+        do_wait_mutation_outcome(env, base_hex, mut_hex, deadline)
     end
   end
 
