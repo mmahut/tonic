@@ -47,6 +47,7 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       devnet = Devnet.start_live_forging!(devnet)
       epoch_timeout_ms = trunc(max(epoch_length * slot_length * 2_500, 60_000))
       wait_equal_epoch!(devnet, 0, 45_000)
+      wait_bidirectional_peering!(devnet, 35_000)
       initial_metrics = read_tonic_metrics(devnet.tonic_metrics_port)
       start_kes_period = Map.get(initial_metrics, "tonic_forge_kes_period", 0)
       restart_epoch = if target_epochs >= 2, do: div(target_epochs, 2), else: -1
@@ -266,6 +267,7 @@ defmodule Conformance.DiffFuzz.SoakRunner do
     )
 
     tip_after = Runner.wait_for_equal_tip!(next_devnet, 45_000)
+    wait_bidirectional_peering!(next_devnet, 35_000)
 
     recovery_info = %{
       performed: true,
@@ -429,8 +431,10 @@ defmodule Conformance.DiffFuzz.SoakRunner do
 
     {raw_adv_fee, _} = CborMutator.encode_and_resign(ast_adv_fee, [devnet.keys.utxo2_seed])
 
+    ast_adv_badsig = CborMutator.update_body_uint(ast_p4, 3, fn _ -> {:uint, 9_999_999} end)
+
     {raw_adv_badsig, _} =
-      CborMutator.encode_and_resign(ast_p4, [devnet.keys.extra_skey.seed])
+      CborMutator.encode_and_resign(ast_adv_badsig, [devnet.keys.extra_skey.seed])
 
     raw_adv_trunc = binary_part(raw_p4, 0, max(byte_size(raw_p4) - 3, 1))
 
@@ -821,6 +825,32 @@ defmodule Conformance.DiffFuzz.SoakRunner do
 
       _ ->
         []
+    end
+  end
+
+  defp wait_bidirectional_peering!(devnet, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_bidirectional_peering(devnet, deadline)
+  end
+
+  defp do_wait_bidirectional_peering(devnet, deadline) do
+    m = read_tonic_metrics(devnet.tonic_metrics_port)
+    inbound = Map.get(m, "tonic_peers_inbound", 0)
+    outbound = Map.get(m, "tonic_peers_outbound", 0)
+
+    if inbound >= 1 and outbound >= 1 do
+      Process.sleep(750)
+      Runner.wait_for_equal_tip!(devnet, 25_000)
+      :ok
+    else
+      if System.monotonic_time(:millisecond) > deadline do
+        Mix.raise(
+          "Timed out waiting for bidirectional peering (inbound=#{inbound}, outbound=#{outbound})"
+        )
+      else
+        Process.sleep(300)
+        do_wait_bidirectional_peering(devnet, deadline)
+      end
     end
   end
 
