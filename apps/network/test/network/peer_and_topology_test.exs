@@ -262,5 +262,45 @@ defmodule Network.PeerAndTopologyTest do
                access_points: [%{host: "backbone.cardano.org", port: 3001}]
              }
            ] = detailed.public_roots
+
+    assert detailed.bootstrap_peers == []
+  end
+
+  @tag :tmp_dir
+  test "Topology parses peer-snapshot.json bigLedgerPools relays and filters invalid entries", %{
+    tmp_dir: dir
+  } do
+    snapshot = %{
+      "NetworkMagic" => 2,
+      "bigLedgerPools" => [
+        %{
+          "relays" => [
+            %{"address" => "preview1-node.play.dev.cardano.org", "port" => 3001},
+            %{"address" => "preview1-node.play.dev.cardano.org", "port" => 3001},
+            %{"address" => "198.51.100.10", "port" => 3002},
+            %{"address" => "missing-port.example.com"},
+            %{"address" => "", "port" => 3001}
+          ]
+        },
+        %{"relays" => "not-a-list"}
+      ]
+    }
+
+    path = Path.join(dir, "peer-snapshot.json")
+    File.write!(path, JSON.encode!(snapshot))
+
+    assert {:ok, relays} = Topology.load_peer_snapshot(path)
+
+    assert relays == [
+             %{
+               host: "preview1-node.play.dev.cardano.org",
+               port: 3001,
+               source: :peer_snapshot,
+               trusted: false
+             },
+             %{host: "198.51.100.10", port: 3002, source: :peer_snapshot, trusted: false}
+           ]
+
+    assert {:error, :invalid_peer_snapshot} = Topology.parse_peer_snapshot(%{})
   end
 end
