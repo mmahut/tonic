@@ -625,4 +625,51 @@ defmodule Network.N2NResponderTest do
                network_magic: 1
              )
   end
+
+  test "disabled peer_sharing omits protocol 10 children on Peer.Connection and InboundConnection and returns :peer_sharing_disabled" do
+    b1 = make_dummy_block(1, 100, nil)
+    {:ok, provider} = MockChainProvider.start_link([b1])
+
+    {:ok, server} =
+      Network.N2N.Server.start_link(
+        host: {127, 0, 0, 1},
+        port: 0,
+        network_magic: 1,
+        peer_sharing: 0,
+        chain_provider: {MockChainProvider, provider}
+      )
+
+    port = Network.N2N.Server.port(server)
+
+    {:ok, peer} =
+      Network.Peer.start_link(
+        host: "127.0.0.1",
+        port: port,
+        network_magic: 1,
+        peer_sharing: 1,
+        initiator_only: true
+      )
+
+    wait_until_peer_connected(peer)
+    assert {:error, :peer_sharing_disabled} = Network.Peer.share_request(peer, 5)
+    st = :sys.get_state(peer)
+    pids = Network.Peer.Connection.pids(st.conn_sup)
+    assert pids.peer_sharing == nil
+    assert pids.peer_sharing_server == nil
+
+    GenServer.stop(peer)
+    GenServer.stop(server)
+  end
+
+  defp wait_until_peer_connected(peer, attempts \\ 40)
+  defp wait_until_peer_connected(_peer, 0), do: flunk("peer failed to connect")
+
+  defp wait_until_peer_connected(peer, attempts) do
+    if Network.Peer.status(peer).status in [:syncing, :at_tip] do
+      :ok
+    else
+      Process.sleep(25)
+      wait_until_peer_connected(peer, attempts - 1)
+    end
+  end
 end

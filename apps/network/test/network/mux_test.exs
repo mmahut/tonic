@@ -57,4 +57,62 @@ defmodule Network.MuxTest do
     overflow = Cbor.encode({:bytes, :binary.copy(<<1>>, 1_500)})
     assert {:error, {:ingress_limit_exceeded, 8, _, 1_408}} = Framer.push(framer, overflow)
   end
+
+  test "Mux defaults N2N inactivity_timeout_ms to :infinity and interleaves multi-SDU egress fairly" do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    server =
+      Task.async(fn ->
+        {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+        :gen_tcp.close(listen)
+        {:ok, _hs} = Network.Protocol.Handshake.accept(sock, network_magic: 1)
+
+        sdus = recv_sdus_until(sock, [], 6)
+        receive do: (:stop -> :ok)
+        :gen_tcp.close(sock)
+        sdus
+      end)
+
+    {:ok, mux} = Network.Mux.start_link(host: "127.0.0.1", port: port, network_magic: 1)
+    :ok = Network.Mux.activate(mux)
+    assert %{inactivity_timeout_ms: :infinity} = :sys.get_state(mux)
+
+    big_payload = :binary.copy(<<0x42>>, 55_000)
+    small_payload = <<1, 2, 3, 4>>
+
+    t_big = Task.async(fn -> Network.Mux.send_payload(mux, 3, :initiator, big_payload) end)
+    t_small = Task.async(fn -> Network.Mux.send_payload(mux, 8, :initiator, small_payload) end)
+
+    assert :ok = Task.await(t_big, 5_000)
+    assert :ok = Task.await(t_small, 5_000)
+
+    Network.Mux.close(mux)
+    send(server.pid, :stop)
+    sdus = Task.await(server, 5_000)
+    proto_seq = Enum.map(sdus, & &1.protocol_id)
+    assert length(proto_seq) == 6
+    assert 8 in proto_seq
+    idx_8 = Enum.find_index(proto_seq, &(&1 == 8))
+
+    {3, last_3} =
+      proto_seq |> Enum.with_index() |> Enum.filter(fn {p, _} -> p == 3 end) |> List.last()
+
+    assert idx_8 < last_3
+  end
+
+  defp recv_sdus_until(_sock, acc, target) when length(acc) >= target, do: Enum.take(acc, target)
+
+  defp recv_sdus_until(sock, acc, target) do
+    case :gen_tcp.recv(sock, 8, 5_000) do
+      {:ok, <<ts::32-big, mode_bit::1, proto_id::15-big, len::16-big>>} ->
+        {:ok, payload} = :gen_tcp.recv(sock, len, 5_000)
+        mode = if mode_bit == 1, do: :responder, else: :initiator
+        sdu = %SDU{timestamp: ts, mode: mode, protocol_id: proto_id, payload: payload}
+        recv_sdus_until(sock, acc ++ [sdu], target)
+
+      {:error, _} ->
+        acc
+    end
+  end
 end

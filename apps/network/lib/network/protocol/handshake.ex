@@ -154,7 +154,6 @@ defmodule Network.Protocol.Handshake do
             )
 
           {:error, reason} ->
-            send_refuse_safely(socket, {:refused, 0, inspect(reason)})
             {:error, reason}
         end
 
@@ -380,14 +379,15 @@ defmodule Network.Protocol.Handshake do
   end
 
   defp process_sdus(
-         [%SDU{protocol_id: 0, mode: :responder, payload: payload} | rest_sdus],
+         [%SDU{protocol_id: 0, mode: mode, payload: payload} | rest_sdus],
          rest_tcp,
          socket,
          framer,
          deadline,
          proposed_versions,
          proposed_vd
-       ) do
+       )
+       when mode in [:responder, :initiator] do
     case Framer.push(framer, payload) do
       {:ok, [], next_framer} ->
         process_sdus(
@@ -401,9 +401,12 @@ defmodule Network.Protocol.Handshake do
         )
 
       {:ok, [msg_ann], _next_framer} ->
-        case validate_reply(msg_ann, proposed_versions, proposed_vd) do
+        case validate_reply(msg_ann, mode, proposed_versions, proposed_vd) do
           {:ok, negotiated} ->
             {:ok, Map.merge(negotiated, %{trailing_sdus: rest_sdus, trailing_tcp: rest_tcp})}
+
+          {:query_reply, table} ->
+            {:query_reply, table}
 
           {:error, _} = err ->
             err
@@ -421,7 +424,17 @@ defmodule Network.Protocol.Handshake do
     {:error, {:unexpected_handshake_sdu, pid, mode}}
   end
 
-  defp validate_reply(msg_ann, proposed_versions, proposed_vd) do
+  defp validate_reply(msg_ann, :initiator, proposed_versions, proposed_vd) do
+    case decode_propose_raw(msg_ann) do
+      {:ok, raw_table} ->
+        negotiate_simultaneous(raw_table, proposed_versions, proposed_vd)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp validate_reply(msg_ann, :responder, proposed_versions, proposed_vd) do
     case decode_message(msg_ann) do
       {:ok, {:accept_version, version, peer_vd}} ->
         cond do
@@ -439,13 +452,89 @@ defmodule Network.Protocol.Handshake do
         {:error, {:handshake_refused, reason}}
 
       {:ok, {:query_reply, table}} ->
-        {:error, {:handshake_query_reply, table}}
+        if proposed_vd.query do
+          {:query_reply, table}
+        else
+          {:error, {:handshake_query_reply, table}}
+        end
 
       {:ok, {:propose_versions, table}} ->
         {:error, {:handshake_simultaneous_open, table}}
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp negotiate_simultaneous(raw_table, proposed_versions, proposed_vd) do
+    common =
+      raw_table
+      |> Map.keys()
+      |> Enum.filter(&(&1 in proposed_versions))
+      |> Enum.max(fn -> nil end)
+
+    case common do
+      nil ->
+        {:error, {:version_mismatch, proposed_versions, Map.keys(raw_table)}}
+
+      chosen_v ->
+        vd_ann = Map.fetch!(raw_table, chosen_v)
+
+        case decode_version_data(chosen_v, vd_ann) do
+          {:error, _} ->
+            {:error, {:handshake_decode_error, chosen_v}}
+
+          {:ok, remote_vd} ->
+            if remote_vd.network_magic != proposed_vd.network_magic do
+              {:error,
+               {:network_magic_mismatch, remote_vd.network_magic, proposed_vd.network_magic}}
+            else
+              agreed_vd = merge_agreed_version_data(chosen_v, proposed_vd, remote_vd)
+
+              if agreed_vd.query do
+                decoded_table =
+                  Enum.reduce(raw_table, %{}, fn {v, ann}, acc ->
+                    case decode_version_data(v, ann) do
+                      {:ok, vd} -> Map.put(acc, v, vd)
+                      {:error, _} -> acc
+                    end
+                  end)
+
+                {:query_reply, decoded_table}
+              else
+                {:ok, %{version: chosen_v, version_data: agreed_vd, simultaneous_open: true}}
+              end
+            end
+        end
+    end
+  end
+
+  defp merge_agreed_version_data(chosen_v, local_vd, remote_vd) do
+    base_agreed = %{
+      network_magic: local_vd.network_magic,
+      initiator_only: local_vd.initiator_only or remote_vd.initiator_only,
+      peer_sharing:
+        if(local_vd.peer_sharing == 1 and remote_vd.peer_sharing == 1, do: 1, else: 0),
+      query: local_vd.query or remote_vd.query
+    }
+
+    cond do
+      chosen_v >= 17 ->
+        Map.put(
+          base_agreed,
+          :peras_support,
+          Map.get(local_vd, :peras_support, false) and Map.get(remote_vd, :peras_support, false)
+        )
+
+      chosen_v == 16 and Map.has_key?(remote_vd, :peras_support) ->
+        Map.put(
+          base_agreed,
+          :peras_support,
+          Map.get(local_vd, :peras_support, false) and Map.get(remote_vd, :peras_support, false)
+        )
+
+      true ->
+        base_agreed
     end
   end
 
