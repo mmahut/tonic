@@ -730,7 +730,7 @@ defmodule Conformance.DiffFuzz.Devnet do
         sig1
       )
 
-    submit_tx_via_cli!(env.cli_bin, env.tonic_sock, sig1)
+    submit_tx_via_cli!(env.cli_bin, env.cnode_sock, sig1)
     wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid1)
     wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid1)
 
@@ -779,7 +779,7 @@ defmodule Conformance.DiffFuzz.Devnet do
         sig2
       )
 
-    submit_tx_via_cli!(env.cli_bin, env.tonic_sock, sig2)
+    submit_tx_via_cli!(env.cli_bin, env.cnode_sock, sig2)
     wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid2)
     wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid2)
 
@@ -1660,7 +1660,6 @@ defmodule Conformance.DiffFuzz.Devnet do
 
   defp write_offline_topology!(out_path) do
     topo = %{
-      "bootstrapPeers" => [],
       "localRoots" => [],
       "publicRoots" => [],
       "useLedgerAfterSlot" => -1
