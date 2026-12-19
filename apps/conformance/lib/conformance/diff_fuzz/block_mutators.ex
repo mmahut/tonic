@@ -196,12 +196,12 @@ defmodule Conformance.DiffFuzz.BlockMutators do
       end),
       mut_case("body_tx_ttl_expired_at_block_slot", false, fn st ->
         {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
-        tx = ChainForge.build_signed_tx(st, ttl: max(cand.slot - 1, 0))
+        tx = ChainForge.build_signed_tx(st, ttl: cand.slot)
         forge_cand_with_txs(st, cand, [tx])
       end),
-      mut_case("body_tx_ttl_exact_block_slot", true, fn st ->
+      mut_case("body_tx_ttl_min_valid_block_slot", true, fn st ->
         {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
-        tx = ChainForge.build_signed_tx(st, ttl: cand.slot)
+        tx = ChainForge.build_signed_tx(st, ttl: cand.slot + 1)
         ChainForge.forge_next(st, txs: [tx])
       end),
       mut_case("body_invalid_tx_idx_oob", false, fn st ->
