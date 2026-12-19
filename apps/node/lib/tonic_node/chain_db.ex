@@ -5700,22 +5700,37 @@ defmodule TonicNode.ChainDB do
   defp normalize_persisted_state(%State{} = ls) do
     ls = Map.merge(%State{}, ls)
 
-    pparams =
-      case ls.pparams do
-        %PParams{} = pp -> Map.merge(%PParams{}, pp)
-        other -> other
-      end
-
-    prev_pparams =
-      case ls.prev_pparams do
-        %PParams{} = pp -> Map.merge(%PParams{}, pp)
-        other -> other
-      end
-
-    %{ls | pparams: pparams, prev_pparams: prev_pparams}
+    %{
+      ls
+      | pparams: normalize_pparams(ls.pparams),
+        prev_pparams: normalize_pparams(ls.prev_pparams),
+        drep_pulser_ratify: normalize_drep_pulser(ls.drep_pulser_ratify)
+    }
   end
 
   defp normalize_persisted_state(other), do: other
+
+  defp normalize_pparams(%PParams{} = pp), do: Map.merge(%PParams{}, pp)
+  defp normalize_pparams(other), do: other
+
+  defp normalize_drep_pulser(%{ratify_state: %{enact_state: %{} = es} = rs} = dp) do
+    next_es =
+      es
+      |> maybe_normalize_map_pparam(:cur_pparams)
+      |> maybe_normalize_map_pparam(:prev_pparams)
+
+    %{dp | ratify_state: %{rs | enact_state: next_es}}
+  end
+
+  defp normalize_drep_pulser(other), do: other
+
+  defp maybe_normalize_map_pparam(map, key) do
+    if Map.has_key?(map, key) do
+      Map.update!(map, key, &normalize_pparams/1)
+    else
+      map
+    end
+  end
 
   defp persist_checkpoint(store, ls, tip, praos_state, pool_distrs, write_snapshots?) do
     puts = checkpoint_extra_puts(ls, tip, praos_state, pool_distrs, write_snapshots?)

@@ -2152,7 +2152,32 @@ defmodule TonicNode.ChainDBTest do
     ls = :erlang.binary_to_term(ls_bin)
 
     legacy_pp = Map.drop(ls.pparams, [:extra_entropy, :d, :min_utxo_value, :coins_per_utxo_word])
-    legacy_ls = ls |> Map.drop([:ptrs, :ppup]) |> Map.put(:pparams, legacy_pp)
+
+    legacy_dp = %{
+      ratify_state: %{
+        enact_state: %{
+          committee_present: true,
+          committee_members: %{},
+          committee_quorum: {1, 1},
+          constitution: ls.constitution,
+          cur_pparams: legacy_pp,
+          prev_pparams: legacy_pp,
+          treasury: 0,
+          withdrawals: %{},
+          roots: ls.proposals_roots
+        },
+        enacted: [],
+        expired: MapSet.new(),
+        delayed: false
+      }
+    }
+
+    legacy_ls =
+      ls
+      |> Map.drop([:ptrs, :ppup])
+      |> Map.put(:pparams, legacy_pp)
+      |> Map.put(:prev_pparams, legacy_pp)
+      |> Map.put(:drep_pulser_ratify, legacy_dp)
 
     :ok =
       TonicNode.StoreAccess.put_extra(
@@ -2171,7 +2196,11 @@ defmodule TonicNode.ChainDBTest do
         initial_utxos: %{}
       )
 
-    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    restored_state = :sys.get_state(db2).ledger_state
+    assert restored_state.drep_pulser_ratify.ratify_state.enact_state.cur_pparams.d == {0, 1}
+    assert restored_state.drep_pulser_ratify.ratify_state.enact_state.prev_pparams.d == {0, 1}
+
+    b3 = TestChainHelper.build_conway_block(3, 130, b2.hash, [])
     assert {:ok, :adopted, _} = ChainDB.add_block(db2, b3.raw_wrapped, validate_header: false)
     assert {:ok, %{block_no: 3}} = ChainDB.tip(db2)
     GenServer.stop(db2)
