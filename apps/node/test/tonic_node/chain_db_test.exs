@@ -1691,4 +1691,275 @@ defmodule TonicNode.ChainDBTest do
     assert_receive {:DOWN, ^ref, :process, ^db3, {:data_dir_lock_lost, {:exit_status, 1}}}, 1_000
     Storage.FileLock.release(port)
   end
+
+  test "enforces volatile orphan and total caps before persisting non-extending blocks while adopting forward blocks" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_cdb_vol_caps_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{},
+        max_volatile_orphans: 2,
+        max_volatile_blocks: 3
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+
+    o1 = TestChainHelper.build_conway_block(10, 100, :binary.copy(<<0xAA>>, 32), [])
+    o2 = TestChainHelper.build_conway_block(11, 110, :binary.copy(<<0xBB>>, 32), [])
+    o3 = TestChainHelper.build_conway_block(12, 120, :binary.copy(<<0xCC>>, 32), [])
+
+    assert {:ok, :stored_non_extending, _} =
+             ChainDB.add_block(db, o1.raw_wrapped, validate_header: false)
+
+    assert {:ok, :stored_non_extending, _} =
+             ChainDB.add_block(db, o2.raw_wrapped, validate_header: false)
+
+    assert Storage.Volatile.count(:sys.get_state(db).vol) == 3
+
+    assert {:error, :volatile_orphan_limit} =
+             ChainDB.add_block(db, o3.raw_wrapped, validate_header: false)
+
+    assert Storage.Volatile.count(:sys.get_state(db).vol) == 3
+
+    f1 = TestChainHelper.build_conway_block(1, 11, nil, [])
+
+    assert {:error, :volatile_capacity_exceeded} =
+             ChainDB.add_block(db, f1.raw_wrapped, validate_header: false)
+
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+    assert {:ok, %{block_no: 2}} = ChainDB.tip(db)
+    GenServer.stop(db)
+  end
+
+  test "pre-validates fork headers before Volatile persistence and falls back to valid sibling leaf",
+       %{tmp: tmp} do
+    alias Consensus.Praos.HeaderValidator
+    alias Consensus.SlotClock
+    alias TonicNode.Forge.{BlockBuilder, Credentials}
+
+    cold_seed = :binary.copy(<<71>>, 32)
+    vrf_seed = :binary.copy(<<72>>, 32)
+    kes_seed = :binary.copy(<<73>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, 0, 0))
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: {hot_vk, 0, 0, ocert_sig},
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: 1_700_000_000_000,
+        security_param: 6,
+        active_slot_coeff: {1, 1},
+        epoch_size: 100,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 6, validate_headers: true)
+    cfg = %{base_cfg | data_dir: tmp, clock: clock, era_history: era_history, peers: []}
+
+    {:ok, db} =
+      ChainDB.start_link(config: cfg, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+    init_ps = :sys.get_state(db).chain.praos_state
+    now_ms = 1_700_000_050_000
+
+    forge = fn slot, tip, ps, cur_creds, entries, utxo_fn ->
+      {:ok, :leader, vrf_res} =
+        Consensus.check_leader(cur_creds.vrf_skey, slot, ps.epoch_nonce, {1, 1}, {1, 1})
+
+      {:ok, built, next_creds} =
+        BlockBuilder.build_block(%{
+          credentials: cur_creds,
+          slot: slot,
+          tip: tip,
+          vrf_result: vrf_res,
+          raw_praos_state: ps,
+          ledger_state: ls,
+          pool_distrs: pds,
+          clock: clock,
+          era_history: era_history,
+          network_id: 0,
+          utxo_lookup: utxo_fn,
+          mempool_entries: entries
+        })
+
+      {:ok, hdr, _} = Consensus.decode_block_header(built.raw_wrapped)
+
+      {:ok, next_ps, _} =
+        Consensus.validate_header(hdr, ps, pds, clock: clock, expected_prev: tip, now_ms: now_ms)
+
+      next_tip = %{slot: slot, block_no: built.block_no, hash: built.header_hash}
+      {built, next_tip, next_ps, next_creds}
+    end
+
+    {a1, _t_a1, _ps_a1, _c1} = forge.(1, :origin, init_ps, creds, [], fn _ -> :not_found end)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, a1.raw_wrapped, now_ms: now_ms)
+
+    {f1, t_f1, ps_f1, _cf1} = forge.(2, :origin, init_ps, creds, [], fn _ -> :not_found end)
+
+    {:ok,
+     %Cbor.Annotated{
+       term:
+         {:array,
+          [era_t, %Cbor.Annotated{term: {:array, [hdr_a, bodies_a, wits_a, aux_a, inv_a]}}]}
+     }} = Cbor.decode(f1.raw_wrapped)
+
+    {:ok, %Cbor.Annotated{term: {:array, [hb_a, %Cbor.Annotated{term: {:bytes, sig_bytes}}]}}} =
+      Cbor.decode(hdr_a.raw)
+
+    tampered_sig = :binary.copy(<<0>>, byte_size(sig_bytes))
+    bad_hdr = Cbor.encode({:array, [{:raw, hb_a.raw}, {:bytes, tampered_sig}]})
+
+    bad_kes_raw =
+      Cbor.encode(
+        {:array,
+         [
+           {:raw, era_t.raw},
+           {:array,
+            [
+              {:raw, bad_hdr},
+              {:raw, bodies_a.raw},
+              {:raw, wits_a.raw},
+              {:raw, aux_a.raw},
+              {:raw, inv_a.raw}
+            ]}
+         ]}
+      )
+
+    bad_kes_hash = Crypto.blake2b_256(bad_hdr)
+    vol_before = Storage.Volatile.count(:sys.get_state(db).vol)
+    assert {:error, :invalid_kes_signature} = ChainDB.add_block(db, bad_kes_raw, now_ms: now_ms)
+    assert Storage.Volatile.count(:sys.get_state(db).vol) == vol_before
+    assert :not_found == Storage.Volatile.get_info(:sys.get_state(db).vol, bad_kes_hash)
+
+    {f2_good, t_f2_good, _ps_f2_good, _} =
+      forge.(4, t_f1, ps_f1, creds, [], fn _ -> :not_found end)
+
+    bad_seed = :binary.copy(<<0x91>>, 32)
+    {_, _, addr_bad} = TestChainHelper.key_addr(bad_seed)
+    {_, _, addr_dest} = TestChainHelper.key_addr(:binary.copy(<<0x92>>, 32))
+    in_missing = {:binary.copy(<<0x93>>, 32), 0}
+
+    {_, tx_bad_raw, _, _} =
+      TestChainHelper.build_signed_tx([in_missing], [{addr_dest, 4_800_000}], 200_000, [bad_seed])
+
+    {f2_invalid, t_f2_invalid, ps_f2_inv, _} =
+      forge.(5, t_f1, ps_f1, creds, [%{raw_tx: tx_bad_raw}], fn
+        ^in_missing -> {:ok, TestChainHelper.make_utxo_out(addr_bad, 5_000_000)}
+        _ -> :not_found
+      end)
+
+    {f3_invalid, _, _, _} =
+      forge.(6, t_f2_invalid, ps_f2_inv, creds, [], fn _ -> :not_found end)
+
+    assert {:ok, :stored_non_extending, _} =
+             ChainDB.add_block(db, f2_good.raw_wrapped, validate_header: false, now_ms: now_ms)
+
+    assert {:ok, :stored_non_extending, _} =
+             ChainDB.add_block(db, f2_invalid.raw_wrapped, validate_header: false, now_ms: now_ms)
+
+    assert {:ok, :stored_non_extending, _} =
+             ChainDB.add_block(db, f3_invalid.raw_wrapped, validate_header: false, now_ms: now_ms)
+
+    assert {:ok, :switched_fork, new_tip} =
+             ChainDB.add_block(db, f1.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+    assert new_tip == t_f2_good
+
+    {f3_near, _, _, _} = forge.(10, t_f1, ps_f1, creds, [], fn _ -> :not_found end)
+
+    near_now_ms = 1_700_000_000_000 + 9_200
+
+    assert {:error, {:slot_from_near_future, _delay}} =
+             ChainDB.add_block(db, f3_near.raw_wrapped, now_ms: near_now_ms)
+
+    GenServer.stop(db)
+  end
+
+  test "rebuild_chain_selection keeps contiguous k+1 history when volatile holds more than k blocks" do
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_cdb_hist_slice_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    clock_k4 =
+      Consensus.SlotClock.devnet(
+        network_magic: 42,
+        security_param: 4,
+        active_slot_coeff: {1, 1},
+        epoch_size: 100,
+        slot_length_ms: 1_000
+      )
+
+    era_history = Config.build_era_history(clock_k4)
+    {:ok, base_cfg4} = Config.load(network: :devnet, k: 4, validate_headers: false, peers: [])
+    cfg4 = %{base_cfg4 | data_dir: tmp, clock: clock_k4, era_history: era_history}
+
+    {:ok, db1} =
+      ChainDB.start_link(
+        config: cfg4,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 40, b3.hash, [])
+
+    for b <- [b1, b2, b3, b4] do
+      assert {:ok, :adopted, _} = ChainDB.add_block(db1, b.raw_wrapped, validate_header: false)
+    end
+
+    GenServer.stop(db1)
+
+    clock_k2 = %{clock_k4 | security_param: 2}
+    {:ok, base_cfg2} = Config.load(network: :devnet, k: 2, validate_headers: false, peers: [])
+    cfg2 = %{base_cfg2 | data_dir: tmp, clock: clock_k2, era_history: era_history}
+
+    {:ok, db2} = ChainDB.start_link(config: cfg2)
+    history_hashes = :sys.get_state(db2).chain.history |> Enum.map(& &1.tip.hash)
+    assert history_hashes == [b4.hash, b3.hash, b2.hash]
+    GenServer.stop(db2)
+  end
 end

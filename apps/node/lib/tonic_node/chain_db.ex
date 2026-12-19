@@ -3,6 +3,7 @@ defmodule TonicNode.ChainDB do
 
   alias Consensus.{ChainSelection, SlotClock}
   alias Consensus.Leios.{BlsCert, Committee}
+  alias Consensus.Praos.HeaderValidator
   alias Consensus.Praos.State, as: PraosState
   alias Ledger.{EpochBoundary, MemPackTxOut, PParams, State, TxDecoder}
   alias Ledger.Rules.{Bbody, LeiosEb}
@@ -261,7 +262,11 @@ defmodule TonicNode.ChainDB do
                 imm_persisted_epoch: imm_entry_epoch(boot.imm_tip_entry),
                 subscribers: %{},
                 acquired: %{},
-                acquired_by_ref: %{}
+                acquired_by_ref: %{},
+                max_volatile_orphans:
+                  Keyword.get(opts, :max_volatile_orphans, max(config.k * 2, 256)),
+                max_volatile_blocks:
+                  Keyword.get(opts, :max_volatile_blocks, max(config.k * 4, 1_024))
               }
 
               update_tip_metrics(state)
@@ -1969,7 +1974,6 @@ defmodule TonicNode.ChainDB do
             {[%{tip: entry_tip, praos_state: entry_ps} | acc], entry_ps}
           end)
 
-        history_entries = Enum.take(rev_entries, clock.security_param)
         anchor_ps = start_ps
 
         anchor_entry =
@@ -1985,7 +1989,7 @@ defmodule TonicNode.ChainDB do
               %{tip: %{slot: anchor_slot, block_no: anchor_bno, hash: h}, praos_state: anchor_ps}
           end
 
-        history = history_entries ++ [anchor_entry]
+        history = Enum.take(rev_entries ++ [anchor_entry], clock.security_param + 1)
 
         hashes =
           MapSet.new(history, fn e -> if(e.tip == :origin, do: :origin, else: e.tip.hash) end)
@@ -2047,23 +2051,22 @@ defmodule TonicNode.ChainDB do
               with :ok <-
                      check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
                    :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
+                   :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+                   :ok <-
+                     prevalidate_non_extending_header(
+                       validate_hdr?,
+                       consensus_hdr,
+                       decoded_wrap,
+                       opts,
+                       state
+                     ),
                    {:ok, vol2, _info} <-
                      Volatile.put_block(state.vol, vol_meta)
                      |> check_storage_write(:volatile_put_block, state.vol.dir) do
                 state_with_vol = %{state | vol: vol2}
 
                 if in_volatile_or_history?(state_with_vol, decoded_wrap.prev_hash) do
-                  leaf_hash = best_fork_descendant(state_with_vol.vol, hash)
-
-                  case maybe_switch_fork(leaf_hash, opts, state_with_vol) do
-                    {:ok, :switched_fork, next_state} ->
-                      with {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
-                        {:ok, :switched_fork, final_state}
-                      end
-
-                    other ->
-                      other
-                  end
+                  try_ranked_fork_leaves(hash, opts, state_with_vol)
                 else
                   {:ok, :stored_non_extending, state_with_vol}
                 end
@@ -2077,21 +2080,166 @@ defmodule TonicNode.ChainDB do
       {:error, {:unexpected_block_error, Exception.message(e)}}
   end
 
-  defp best_fork_descendant(vol, root_hash) do
-    find_best_leaf(vol, root_hash) |> elem(1)
+  defp check_volatile_capacity(state, prev_hash) do
+    connected? = in_volatile_or_history?(state, prev_hash)
+
+    cond do
+      not connected? and count_volatile_orphans(state) >= state.max_volatile_orphans ->
+        {:error, :volatile_orphan_limit}
+
+      Volatile.count(state.vol) >= state.max_volatile_blocks ->
+        {:error, :volatile_capacity_exceeded}
+
+      true ->
+        :ok
+    end
   end
 
-  defp find_best_leaf(vol, hash) do
+  defp count_volatile_orphans(state) do
+    roots = Enum.map(state.chain.history_hashes, fn :origin -> <<0::256>>; h -> h end)
+    initial_vol = Enum.filter(roots, &Map.has_key?(state.vol.by_hash, &1))
+    visited_vol = traverse_vol_reachable(roots, state.vol, MapSet.new(initial_vol))
+    max(Volatile.count(state.vol) - MapSet.size(visited_vol), 0)
+  end
+
+  defp traverse_vol_reachable([], _vol, visited), do: visited
+
+  defp traverse_vol_reachable([node | rest], vol, visited) do
+    children =
+      vol.successors
+      |> Map.get(node, MapSet.new())
+      |> Enum.reject(&MapSet.member?(visited, &1))
+
+    next_visited = Enum.reduce(children, visited, &MapSet.put(&2, &1))
+    traverse_vol_reachable(children ++ rest, vol, next_visited)
+  end
+
+  defp prevalidate_non_extending_header(false, _hdr, _dw, _opts, _state), do: :ok
+
+  defp prevalidate_non_extending_header(true, consensus_hdr, decoded_wrap, opts, state) do
+    parent_key = if decoded_wrap.prev_hash == nil, do: :origin, else: decoded_wrap.prev_hash
+    slot_epoch = SlotClock.slot_to_epoch(state.clock, decoded_wrap.slot)
+    now_ms = Keyword.get(opts, :now_ms, System.system_time(:millisecond))
+
+    case Map.get(state.volatile_ledgers, parent_key) do
+      %{tip: parent_tip, praos_state: parent_ps, ledger_state: parent_ls, pool_distrs: parent_pd}
+      when parent_ps != nil ->
+        {ls_for_slot, pd_for_slot} =
+          advance_epochs_and_distrs(parent_ls, parent_pd, slot_epoch)
+
+        val_opts = [
+          clock: state.clock,
+          now_ms: now_ms,
+          expected_prev: parent_tip,
+          ledger_view: ledger_view_from_pp(ls_for_slot.pparams),
+          max_major_pv: state.clock.max_major_pv
+        ]
+
+        case HeaderValidator.validate_header(consensus_hdr, parent_ps, pd_for_slot, val_opts) do
+          {:ok, _next_ps, _hash} -> :ok
+          {:error, _} = err -> err
+        end
+
+      _ ->
+        hist_entry =
+          Enum.find(state.chain.history, fn e ->
+            tip_map_key(e.tip) == parent_key and e.praos_state != nil
+          end)
+
+        if hist_entry != nil and Map.has_key?(state.pool_distrs, slot_epoch) do
+          {ls_for_slot, _pd} =
+            advance_epochs_and_distrs(state.ledger_state, state.pool_distrs, slot_epoch)
+
+          val_opts = [
+            clock: state.clock,
+            now_ms: now_ms,
+            expected_prev: hist_entry.tip,
+            ledger_view: ledger_view_from_pp(ls_for_slot.pparams),
+            max_major_pv: state.clock.max_major_pv
+          ]
+
+          case HeaderValidator.validate_header(
+                 consensus_hdr,
+                 hist_entry.praos_state,
+                 state.pool_distrs,
+                 val_opts
+               ) do
+            {:ok, _next_ps, _hash} -> :ok
+            {:error, _} = err -> err
+          end
+        else
+          :ok
+        end
+    end
+  end
+
+  defp try_ranked_fork_leaves(root_hash, opts, state_with_vol) do
+    leaves = ranked_fork_leaves(state_with_vol.vol, root_hash, state_with_vol.clock)
+
+    Enum.reduce_while(leaves, nil, fn leaf, best_non_switch ->
+      case maybe_switch_fork(leaf.hash, opts, state_with_vol) do
+        {:ok, :switched_fork, next_state} ->
+          with {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+            {:halt, {:ok, :switched_fork, final_state}}
+          else
+            err -> {:halt, err}
+          end
+
+        {:error, {:storage_write_failed, _, _} = err} ->
+          {:halt, {:error, err}}
+
+        {:error, {:storage_inconsistent, _} = err} ->
+          {:halt, {:error, err}}
+
+        outcome ->
+          {:cont, pick_higher_priority_outcome(best_non_switch, outcome)}
+      end
+    end) || {:ok, :kept_fork, state_with_vol}
+  end
+
+  defp pick_higher_priority_outcome(nil, candidate), do: candidate
+
+  defp pick_higher_priority_outcome(current, candidate) do
+    if fork_outcome_priority(candidate) > fork_outcome_priority(current) do
+      candidate
+    else
+      current
+    end
+  end
+
+  defp fork_outcome_priority({:error, {:slot_from_near_future, _}}), do: 4
+  defp fork_outcome_priority({:error, _}), do: 3
+  defp fork_outcome_priority({:ok, :fork_invalid_reverted, _}), do: 2
+  defp fork_outcome_priority({:ok, :fork_rollback_unavailable, _}), do: 1
+  defp fork_outcome_priority({:ok, :kept_fork, _}), do: 0
+  defp fork_outcome_priority(_), do: 0
+
+  defp ranked_fork_leaves(vol, root_hash, clock) do
+    leaves = collect_fork_leaves(vol, root_hash)
+    cands = Map.new(leaves, fn info -> {info.hash, leaf_selection_candidate(vol, info)} end)
+
+    Enum.sort(leaves, fn l1, l2 ->
+      c1 = Map.fetch!(cands, l1.hash)
+      c2 = Map.fetch!(cands, l2.hash)
+
+      cond do
+        ChainSelection.prefer_candidate?(c2, c1, clock) -> true
+        ChainSelection.prefer_candidate?(c1, c2, clock) -> false
+        true -> {l1.block_no, -l1.slot, l1.hash} >= {l2.block_no, -l2.slot, l2.hash}
+      end
+    end)
+  end
+
+  defp collect_fork_leaves(vol, hash) do
     case Volatile.successors(vol, hash) do
       [] ->
         case Volatile.get_info(vol, hash) do
-          {:ok, info} -> {{info.block_no, info.slot}, hash}
-          :not_found -> {{0, 0}, hash}
+          {:ok, info} -> [info]
+          :not_found -> []
         end
 
       children ->
-        Enum.map(children, fn c -> find_best_leaf(vol, c.hash) end)
-        |> Enum.max_by(&elem(&1, 0))
+        Enum.flat_map(children, fn c -> collect_fork_leaves(vol, c.hash) end)
     end
   end
 
@@ -2576,10 +2724,24 @@ defmodule TonicNode.ChainDB do
 
         fork_decision =
           if validate_hdr? do
+            {base_ls, base_pd} =
+              case Map.get(state.volatile_ledgers, intersection_hash) do
+                %{ledger_state: ls, pool_distrs: pd} -> {ls, pd}
+                _ -> {state.ledger_state, state.pool_distrs}
+              end
+
+            max_fork_epoch =
+              cand_headers
+              |> Enum.map(&SlotClock.slot_to_epoch(state.clock, &1.body.slot))
+              |> Enum.max(fn -> base_ls.epoch end)
+
+            {fork_ls, fork_pd} =
+              advance_epochs_and_distrs(base_ls, base_pd, max(max_fork_epoch, base_ls.epoch))
+
             val_opts = [
               clock: state.clock,
               now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
-              ledger_view: ledger_view_from_pp(state.ledger_state.pparams),
+              ledger_view: ledger_view_from_pp(fork_ls.pparams),
               max_major_pv: state.clock.max_major_pv
             ]
 
@@ -2587,7 +2749,7 @@ defmodule TonicNode.ChainDB do
                    state.chain,
                    intersection_hash,
                    cand_headers,
-                   state.pool_distrs,
+                   fork_pd,
                    val_opts
                  ) do
               {:ok, :switched, _next_chain} ->
@@ -2610,6 +2772,9 @@ defmodule TonicNode.ChainDB do
                 else
                   {:switch, prefix_blocks}
                 end
+
+              {:error, {:slot_from_near_future, _} = err} ->
+                {:near_future, err}
 
               {:error, reason} ->
                 Log.warning("chain_db", "fork_switch_rejected", %{
@@ -2634,6 +2799,9 @@ defmodule TonicNode.ChainDB do
         case fork_decision do
           {:switch, selected_blocks} ->
             execute_fork_switch(intersection_hash, selected_blocks, opts, state)
+
+          {:near_future, err} ->
+            {:error, err}
 
           :keep ->
             {:ok, :kept_fork, state}
