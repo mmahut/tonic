@@ -67,7 +67,7 @@ MUSASHI_EPOCH ?=
 RELEASE_VERSION ?=
 export PREPROD_DATA PREPROD_LOG PREPROD_CONFIG PREPROD_TOPOLOGY PREPROD_PORT PREPROD_METRICS_PORT MAINNET_DATA MAINNET_PRODUCER_LOG MAINNET_CONFIG MAINNET_TOPOLOGY MAINNET_PORT MAINNET_METRICS_PORT MAINNET_HOST MAINNET_KEYS MAINNET_PRODUCER_ID MAINNET_CIP0203 MAINNET_EPOCH PREVIEW_DATA PREVIEW_LOG PREVIEW_CONFIG PREVIEW_TOPOLOGY PREVIEW_PORT PREVIEW_METRICS_PORT PREVIEW_PRODUCER_ID PREVIEW_CIP0203 PREVIEW_RELAY_DATA PREVIEW_RELAY_LOG PREVIEW_RELAY_PORT PREVIEW_RELAY_METRICS_PORT SNAPSHOT_DIR SOAK_REPORT PREVIEW_SHADOW_DATA PREVIEW_SHADOW_PORT PREVIEW_SHADOW_METRICS_PORT PREVIEW_SHADOW_CNODE_PORT MUSASHI_DATA MUSASHI_LOG MUSASHI_CONFIG MUSASHI_TOPOLOGY MUSASHI_PORT MUSASHI_METRICS_PORT MUSASHI_PRODUCER_DATA MUSASHI_PRODUCER_LOG MUSASHI_PRODUCER_PORT MUSASHI_PRODUCER_METRICS_PORT MUSASHI_KEYS MUSASHI_PRODUCER_ID MUSASHI_CIP0203 MUSASHI_EPOCH RELEASE_VERSION
 
-.PHONY: all build release deps compile test format check-format sources conformance validate-reports gate gate-only ci-check clean help oracle-start oracle-stop oracle-status follow-preprod storage-bench run-relay run-preprod-relay run-preview-relay run-musashi-relay musashi-relay musashi-schedule run-musashi-producer musashi-producer mainnet-snapshot run-mainnet-relay mainnet-schedule run-mainnet-producer mainnet-producer preview-snapshot preview-schedule run-preview-producer preview-producer preview-shadow-bootstrap preview-shadow-start preview-shadow-stop preview-shadow-status preview-shadow-verify
+.PHONY: all build release deps compile test format check-format sources conformance validate-reports gate gate-only ci-check clean help oracle-start oracle-stop oracle-status follow-preprod storage-bench run-relay run-preprod-relay run-preview-relay run-musashi-relay musashi-relay musashi-schedule run-musashi-producer musashi-producer mainnet-snapshot run-mainnet-relay mainnet-schedule run-mainnet-producer mainnet-producer preview-snapshot preview-schedule run-preview-producer preview-producer preview-shadow-bootstrap preview-shadow-start preview-shadow-stop preview-shadow-status preview-shadow-verify p2p-soak-start p2p-soak-stop p2p-soak-status p2p-soak-verify
 
 all: build test
 
@@ -185,6 +185,18 @@ preview-shadow-status:
 preview-shadow-verify:
 	$(NIX) bash scripts/preview_shadow.sh verify
 
+p2p-soak-start: compile
+	$(NIX) bash scripts/p2p_soak.sh start
+
+p2p-soak-stop:
+	$(NIX) bash scripts/p2p_soak.sh stop
+
+p2p-soak-status:
+	$(NIX) bash scripts/p2p_soak.sh status
+
+p2p-soak-verify:
+	$(NIX) bash scripts/p2p_soak.sh verify
+
 help:
 	@printf "Tonic Makefile targets:\n\n"
 	@printf "Build & Test:\n"
@@ -229,7 +241,11 @@ help:
 	@printf "  make preview-shadow-start      Start isolated preview shadow-forge test\n"
 	@printf "  make preview-shadow-stop       Stop isolated preview shadow-forge test\n"
 	@printf "  make preview-shadow-status     Check preview shadow-forge status\n"
-	@printf "  make preview-shadow-verify     Verify preview shadow-forge results\n\n"
+	@printf "  make preview-shadow-verify     Verify preview shadow-forge results\n"
+	@printf "  make p2p-soak-start            Start live preview P2P & PeerSharing soak node\n"
+	@printf "  make p2p-soak-stop             Stop live preview P2P soak node\n"
+	@printf "  make p2p-soak-status           Check live preview P2P soak metrics\n"
+	@printf "  make p2p-soak-verify           Monitor P2P soak connections & verify PeerSharing\n\n"
 	@printf "Musashi (Leios):\n"
 	@printf "  make musashi-relay             Run Musashi Dijkstra/Leios relay node\n"
 	@printf "  make musashi-schedule          Print Musashi leader schedule\n"
