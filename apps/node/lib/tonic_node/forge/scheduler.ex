@@ -663,10 +663,14 @@ defmodule TonicNode.Forge.Scheduler do
           Log.info("forge", "block_forged", Map.put(log_fields, :status, status))
 
           if Map.get(ctx.ledger_state, :era) == :dijkstra and state.vote_pool != nil and
-               is_binary(Map.get(built, :raw_header)) do
+               is_binary(Map.get(built, :raw_header)) and
+               match?({eb_h, _sz} when is_binary(eb_h), Map.get(built, :eb_announcement)) do
+            {eb_hash, _eb_size} = built.eb_announcement
+
             VotePool.broadcast_event(
               state.vote_pool,
-              {:block_announcement, %{era_tag: 7, raw: built.raw_header}}
+              {:block_announcement,
+               %{era_tag: 7, raw: built.raw_header, hash: built.header_hash, eb_hash: eb_hash}}
             )
           end
 

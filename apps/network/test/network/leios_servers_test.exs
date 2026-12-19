@@ -120,6 +120,31 @@ defmodule Network.LeiosServersTest do
     {cli_mux, srv_mux}
   end
 
+  defp sample_dijkstra_wrapped_header(slot \\ 100, block_no \\ 5) do
+    header_body_raw =
+      %{
+        block_number: block_no,
+        slot: slot,
+        prev_hash: :binary.copy(<<1>>, 32),
+        issuer_vkey: :binary.copy(<<2>>, 32),
+        vrf_vkey: :binary.copy(<<3>>, 32),
+        vrf_result: {:binary.copy(<<4>>, 64), :binary.copy(<<5>>, 80)},
+        block_body_size: 4,
+        block_body_hash: :binary.copy(<<6>>, 32),
+        operational_cert: {:binary.copy(<<7>>, 32), 0, 8, :binary.copy(<<8>>, 64)},
+        protocol_version: {12, 0},
+        has_leios_cert: false,
+        eb_announcement: {:binary.copy(<<9>>, 32), 120}
+      }
+      |> Codec.Dijkstra.Block.encode_header_body()
+      |> Cbor.encode()
+
+    kes_sig = :binary.copy(<<10>>, 448)
+    raw_hdr = Cbor.encode({:array, [{:raw, header_body_raw}, {:bytes, kes_sig}]})
+    expected_hash = Crypto.blake2b_256(header_body_raw <> kes_sig)
+    {raw_hdr, expected_hash}
+  end
+
   test "LeiosNotifyServer pushes announcements and votes to LeiosNotify client" do
     {cli_mux, srv_mux} = open_v17_duplex_pair()
 
@@ -138,34 +163,7 @@ defmodule Network.LeiosServersTest do
     {:ok, _ln_cli} =
       LeiosNotify.start_link(mux: cli_mux, subscriber: self(), auto_request: true)
 
-    rb_hash = :crypto.strong_rand_bytes(32)
-    sig = <<0x80>> <> :crypto.strong_rand_bytes(47)
-    vote = %{rb_hash: rb_hash, voter_id: 7, signature: sig}
-    :ok = MockNotifyProvider.push(notify_provider, {:votes, [vote]})
-
-    assert_receive {:leios_notify, _, {:votes, [^vote]}}, 2_000
-
-    header_body_raw =
-      %{
-        block_number: 5,
-        slot: 100,
-        prev_hash: :binary.copy(<<1>>, 32),
-        issuer_vkey: :binary.copy(<<2>>, 32),
-        vrf_vkey: :binary.copy(<<3>>, 32),
-        vrf_result: {:binary.copy(<<4>>, 64), :binary.copy(<<5>>, 80)},
-        block_body_size: 4,
-        block_body_hash: :binary.copy(<<6>>, 32),
-        operational_cert: {:binary.copy(<<7>>, 32), 0, 8, :binary.copy(<<8>>, 64)},
-        protocol_version: {12, 0},
-        has_leios_cert: false,
-        eb_announcement: {:binary.copy(<<9>>, 32), 120}
-      }
-      |> Codec.Dijkstra.Block.encode_header_body()
-      |> Cbor.encode()
-
-    kes_sig = :binary.copy(<<10>>, 448)
-    raw_hdr = Cbor.encode({:array, [{:raw, header_body_raw}, {:bytes, kes_sig}]})
-    expected_hash = Crypto.blake2b_256(header_body_raw <> kes_sig)
+    {raw_hdr, expected_hash} = sample_dijkstra_wrapped_header()
 
     :ok =
       MockNotifyProvider.push(notify_provider, {:block_announcement, %{era_tag: 7, raw: raw_hdr}})
@@ -174,6 +172,12 @@ defmodule Network.LeiosServersTest do
                     {:block_announcement,
                      %{era: :dijkstra, hash: ^expected_hash, slot: 100, block_no: 5}}},
                    2_000
+
+    sig = <<0x80>> <> :crypto.strong_rand_bytes(47)
+    vote = %{rb_hash: expected_hash, voter_id: 7, signature: sig}
+    :ok = MockNotifyProvider.push(notify_provider, {:votes, [vote]})
+
+    assert_receive {:leios_notify, _, {:votes, [^vote]}}, 2_000
   end
 
   test "LeiosFetchServer serves EB manifests and selected tx subsets to LeiosFetch client" do
@@ -237,19 +241,30 @@ defmodule Network.LeiosServersTest do
     :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), req_payload)
     :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), req_payload)
     :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), req_payload)
+    :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), req_payload)
 
     Process.sleep(20)
     assert Process.alive?(ln_srv)
 
-    rb_hash = :crypto.strong_rand_bytes(32)
+    {raw_hdr, expected_hash} = sample_dijkstra_wrapped_header()
 
     votes =
       for voter_id <- 1..3 do
         sig = <<0x80>> <> :crypto.strong_rand_bytes(47)
-        %{rb_hash: rb_hash, voter_id: voter_id, signature: sig}
+        %{rb_hash: expected_hash, voter_id: voter_id, signature: sig}
       end
 
     :ok = MockNotifyProvider.push(notify_provider, :unknown_event)
+
+    :ok =
+      MockNotifyProvider.push(notify_provider, {:block_announcement, %{era_tag: 7, raw: raw_hdr}})
+
+    assert_receive {:mux_raw, 18, raw_ann}, 2_000
+    Mux.ack(cli_mux, LeiosNotify.protocol_id(), byte_size(raw_ann))
+    assert {:ok, ann_cbor} = Cbor.decode(raw_ann, max_depth: Cbor.block_max_depth())
+
+    assert {:ok, {:block_announcement, %{hash: ^expected_hash}}} =
+             LeiosNotify.decode_message(ann_cbor)
 
     for v <- votes do
       :ok = MockNotifyProvider.push(notify_provider, {:votes, [v]})
@@ -263,5 +278,61 @@ defmodule Network.LeiosServersTest do
     end
 
     assert Process.alive?(ln_srv)
+  end
+
+  test "LeiosNotifyServer suppresses votes without prior announcement and deduplicates repeated votes" do
+    {cli_mux, srv_mux} = open_v17_duplex_pair()
+
+    on_exit(fn ->
+      Enum.each([cli_mux, srv_mux], &safe_close_mux/1)
+    end)
+
+    {:ok, notify_provider} = MockNotifyProvider.start_link()
+
+    {:ok, _ln_srv} =
+      LeiosNotifyServer.start_link(
+        mux: srv_mux,
+        provider: {MockNotifyProvider, notify_provider}
+      )
+
+    {:ok, _ln_cli} =
+      LeiosNotify.start_link(mux: cli_mux, subscriber: self(), auto_request: true)
+
+    unannounced_vote = %{
+      rb_hash: :crypto.strong_rand_bytes(32),
+      voter_id: 9,
+      signature: <<0x80>> <> :crypto.strong_rand_bytes(47)
+    }
+
+    :ok = MockNotifyProvider.push(notify_provider, {:votes, [unannounced_vote]})
+    refute_receive {:leios_notify, _, _}, 100
+
+    {raw_hdr, expected_hash} = sample_dijkstra_wrapped_header()
+
+    :ok =
+      MockNotifyProvider.push(notify_provider, {:block_announcement, %{era_tag: 7, raw: raw_hdr}})
+
+    assert_receive {:leios_notify, _, {:block_announcement, %{hash: ^expected_hash}}}, 2_000
+
+    vote_1 = %{
+      rb_hash: expected_hash,
+      voter_id: 1,
+      signature: <<0x80>> <> :crypto.strong_rand_bytes(47)
+    }
+
+    vote_2 = %{
+      rb_hash: expected_hash,
+      voter_id: 2,
+      signature: <<0x80>> <> :crypto.strong_rand_bytes(47)
+    }
+
+    :ok = MockNotifyProvider.push(notify_provider, {:votes, [vote_1, vote_1]})
+    assert_receive {:leios_notify, _, {:votes, [^vote_1]}}, 2_000
+
+    :ok = MockNotifyProvider.push(notify_provider, {:votes, [vote_1]})
+    refute_receive {:leios_notify, _, _}, 100
+
+    :ok = MockNotifyProvider.push(notify_provider, {:votes, [vote_1, vote_2]})
+    assert_receive {:leios_notify, _, {:votes, [^vote_2]}}, 2_000
   end
 end
