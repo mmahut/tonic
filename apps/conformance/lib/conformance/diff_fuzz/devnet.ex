@@ -1181,27 +1181,25 @@ defmodule Conformance.DiffFuzz.Devnet do
         stderr_to_stdout: true
       )
 
-    gov_args = [
+    cert_args = [
       "--tx-in",
       Enum.at(all_rich_utxos, 0),
       "--certificate-file",
       active_stake_cert,
       "--certificate-file",
       active_drep_cert,
-      "--proposal-file",
-      active_info_action,
       "--change-address",
       addrs.addr1
     ]
 
-    raw3 = Path.join(env.tx_work, "setup_gov.raw")
-    sig3 = Path.join(env.tx_work, "setup_gov.signed")
+    raw3 = Path.join(env.tx_work, "setup_gov_certs.raw")
+    sig3 = Path.join(env.tx_work, "setup_gov_certs.signed")
 
     {txid3, _, _} =
       build_and_sign_cli_tx!(
         env.cli_bin,
         env.cnode_sock,
-        gov_args,
+        cert_args,
         [env.keys.utxo1_skey, env.keys.active_stake.skey_path, env.keys.active_drep.skey_path],
         raw3,
         sig3
@@ -1210,6 +1208,32 @@ defmodule Conformance.DiffFuzz.Devnet do
     submit_tx_via_cli!(env.cli_bin, env.cnode_sock, sig3)
     wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid3)
     wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid3)
+
+    prop_args = [
+      "--tx-in",
+      "#{txid3}#0",
+      "--proposal-file",
+      active_info_action,
+      "--change-address",
+      addrs.addr1
+    ]
+
+    raw4 = Path.join(env.tx_work, "setup_gov_prop.raw")
+    sig4 = Path.join(env.tx_work, "setup_gov_prop.signed")
+
+    {txid4, _, _} =
+      build_and_sign_cli_tx!(
+        env.cli_bin,
+        env.cnode_sock,
+        prop_args,
+        [env.keys.utxo1_skey],
+        raw4,
+        sig4
+      )
+
+    submit_tx_via_cli!(env.cli_bin, env.cnode_sock, sig4)
+    wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid4)
+    wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid4)
 
     {ada_lanes,
      %{
@@ -1230,7 +1254,7 @@ defmodule Conformance.DiffFuzz.Devnet do
        token_name_hex: token_name_hex,
        v3_mint_asset: "#{scripts.v3_mint_pid}.7633",
        utxo1_rich_change: "#{txid2}#6",
-       active_proposal: %{txid_hex: txid3, txid_bytes: Base.decode16!(txid3, case: :mixed), ix: 0}
+       active_proposal: %{txid_hex: txid4, txid_bytes: Base.decode16!(txid4, case: :mixed), ix: 0}
      }}
   end
 
