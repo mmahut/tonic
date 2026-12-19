@@ -8,6 +8,7 @@ defmodule Network.Peer do
 
   @default_reconnect_min_ms 1_000
   @default_reconnect_max_ms 15_000
+  @stable_connection_ms 10_000
   @max_recent_points 32
   @max_fetch_queue 64
 
@@ -72,6 +73,7 @@ defmodule Network.Peer do
       reconnect_min_ms: Keyword.get(opts, :reconnect_min_ms, @default_reconnect_min_ms),
       reconnect_max_ms: Keyword.get(opts, :reconnect_max_ms, @default_reconnect_max_ms),
       backoff_ms: Keyword.get(opts, :reconnect_min_ms, @default_reconnect_min_ms),
+      connected_at_ms: nil,
       status: :connecting,
       connect_ref: nil,
       conn_sup: nil,
@@ -263,7 +265,7 @@ defmodule Network.Peer do
         current_block_no: conn_info.block_no,
         recent_points: push_point(state.recent_points, conn_info.found_point),
         point_heights: trim_heights(point_heights, state.recent_points, conn_info.found_point),
-        backoff_ms: state.reconnect_min_ms,
+        connected_at_ms: System.monotonic_time(:millisecond),
         last_error: nil,
         in_flight: 0,
         had_connected: true,
@@ -675,6 +677,10 @@ defmodule Network.Peer do
     fail_pending_fetches(state.fetch_queue, state.fetch_worker_meta, {:disconnected, reason})
     notify_subscriber(state, {:disconnected, reason})
 
+    stable? =
+      is_integer(state.connected_at_ms) and
+        System.monotonic_time(:millisecond) - state.connected_at_ms >= @stable_connection_ms
+
     cleared = %{
       state
       | conn_sup: nil,
@@ -693,6 +699,8 @@ defmodule Network.Peer do
         fetch_job_ref: nil,
         fetch_worker_ref: nil,
         fetch_worker_meta: nil,
+        backoff_ms: if(stable?, do: state.reconnect_min_ms, else: state.backoff_ms),
+        connected_at_ms: nil,
         status: :disconnected,
         reconnect_count: state.reconnect_count + 1
     }
