@@ -1,0 +1,1702 @@
+defmodule Conformance.DiffFuzz.Devnet do
+  alias Conformance.DiffFuzz.CborMutator
+  alias Ledger.PParams
+  alias Plutus.{Flat, Syntax}
+  alias TonicNode.Forge.Credentials
+
+  @testnet_magic 42
+  @security_param 10
+  @epoch_length 200
+  @slots_per_kes_period 120
+
+  def testnet_magic, do: @testnet_magic
+
+  def setup!(work_dir) do
+    node_bin = require_executable!("cardano-node")
+    cli_bin = require_executable!("cardano-cli")
+    mix_bin = require_executable!("mix")
+    sh_bin = require_executable!("sh")
+    repo_dir = File.cwd!()
+    config_dir = preprod_config_dir(node_bin)
+
+    work_dir = Path.expand(work_dir)
+    genesis_dir = Path.join(work_dir, "genesis")
+    cnode_db = Path.join(work_dir, "cnode_db")
+    tonic_db = Path.join(work_dir, "tonic_db")
+    tx_work = Path.join(work_dir, "txwork")
+    scripts_dir = Path.join(work_dir, "scripts")
+    repros_dir = Path.join(work_dir, "repros")
+    cnode_sock = Path.join(work_dir, "cnode.sock")
+    tonic_sock = Path.join(work_dir, "tonic.sock")
+    cnode_log = Path.join(work_dir, "cnode.log")
+    tonic_log = Path.join(work_dir, "tonic.log")
+
+    Enum.each(
+      [work_dir, genesis_dir, cnode_db, tonic_db, tx_work, scripts_dir, repros_dir],
+      &File.mkdir_p!/1
+    )
+
+    File.rm(cnode_sock)
+    File.rm(tonic_sock)
+
+    start_dt =
+      DateTime.utc_now()
+      |> DateTime.add(6, :second)
+      |> DateTime.truncate(:second)
+
+    start_iso = DateTime.to_iso8601(start_dt)
+    spec_path = Path.join(work_dir, "shelley.spec.json")
+    write_shelley_spec!(spec_path)
+    generate_devnet_genesis!(cli_bin, spec_path, start_iso, genesis_dir)
+
+    pool1_kes = Path.join([genesis_dir, "pools-keys", "pool1", "kes.skey"])
+    pool1_vrf = Path.join([genesis_dir, "pools-keys", "pool1", "vrf.skey"])
+    pool1_ocert = Path.join([genesis_dir, "pools-keys", "pool1", "opcert.cert"])
+
+    pool2_kes = Path.join([genesis_dir, "pools-keys", "pool2", "kes.skey"])
+    pool2_vrf = Path.join([genesis_dir, "pools-keys", "pool2", "vrf.skey"])
+    pool2_ocert = Path.join([genesis_dir, "pools-keys", "pool2", "opcert.cert"])
+
+    utxo1_skey = Path.join([genesis_dir, "utxo-keys", "utxo1", "utxo.skey"])
+    utxo1_vkey = Path.join([genesis_dir, "utxo-keys", "utxo1", "utxo.vkey"])
+    utxo2_skey = Path.join([genesis_dir, "utxo-keys", "utxo2", "utxo.skey"])
+    utxo2_vkey = Path.join([genesis_dir, "utxo-keys", "utxo2", "utxo.vkey"])
+
+    stake2_skey = Path.join([genesis_dir, "stake-delegators", "delegator2", "staking.skey"])
+    stake2_vkey = Path.join([genesis_dir, "stake-delegators", "delegator2", "staking.vkey"])
+
+    chmod_keys!([pool1_kes, pool1_vrf, pool2_kes, pool2_vrf, utxo1_skey, utxo2_skey, stake2_skey])
+
+    utxo1_seed = read_skey_seed!(utxo1_skey)
+    utxo2_seed = read_skey_seed!(utxo2_skey)
+
+    fresh_stake =
+      generate_keypair!(cli_bin, "conway stake-address", Path.join(tx_work, "fresh_stake"))
+
+    fresh_drep =
+      generate_keypair!(cli_bin, "conway governance drep", Path.join(tx_work, "fresh_drep"))
+
+    extra_skey = generate_keypair!(cli_bin, "conway address", Path.join(tx_work, "extra_key"))
+
+    {:ok, _} =
+      Credentials.load(
+        kes_path: pool1_kes,
+        vrf_path: pool1_vrf,
+        ocert_path: pool1_ocert,
+        max_kes_evolutions: 62
+      )
+
+    {:ok, _} =
+      Credentials.load(
+        kes_path: pool2_kes,
+        vrf_path: pool2_vrf,
+        ocert_path: pool2_ocert,
+        max_kes_evolutions: 62
+      )
+
+    cnode_port = reserve_ephemeral_port!()
+    tonic_port = reserve_ephemeral_port!()
+    tonic_metrics_port = reserve_ephemeral_port!()
+
+    cnode_cfg_path = Path.join(work_dir, "cnode-config.json")
+    cnode_topo_path = Path.join(work_dir, "cnode-topology.json")
+    tonic_topo_path = Path.join(work_dir, "tonic-topology.json")
+    offline_topo_path = Path.join(work_dir, "offline-topology.json")
+
+    write_cnode_config!(config_dir, genesis_dir, cnode_cfg_path)
+    write_peer_topology!(tonic_port, cnode_topo_path)
+    write_peer_topology!(cnode_port, tonic_topo_path)
+    write_offline_topology!(offline_topo_path)
+
+    env_base = %{
+      node_bin: node_bin,
+      cli_bin: cli_bin,
+      mix_bin: mix_bin,
+      sh_bin: sh_bin,
+      repo_dir: repo_dir,
+      work_dir: work_dir,
+      genesis_dir: genesis_dir,
+      cnode_db: cnode_db,
+      tonic_db: tonic_db,
+      tx_work: tx_work,
+      scripts_dir: scripts_dir,
+      repros_dir: repros_dir,
+      cnode_sock: cnode_sock,
+      tonic_sock: tonic_sock,
+      cnode_log: cnode_log,
+      tonic_log: tonic_log,
+      cnode_cfg_path: cnode_cfg_path,
+      cnode_topo_path: cnode_topo_path,
+      tonic_topo_path: tonic_topo_path,
+      offline_topo_path: offline_topo_path,
+      cnode_port: cnode_port,
+      tonic_port: tonic_port,
+      tonic_metrics_port: tonic_metrics_port,
+      pool1: %{kes: pool1_kes, vrf: pool1_vrf, ocert: pool1_ocert},
+      pool2: %{kes: pool2_kes, vrf: pool2_vrf, ocert: pool2_ocert},
+      keys: %{
+        utxo1_skey: utxo1_skey,
+        utxo1_vkey: utxo1_vkey,
+        utxo1_seed: utxo1_seed,
+        utxo1_vkh: Crypto.blake2b_224(CborMutator.pub_key!(utxo1_seed)),
+        utxo2_skey: utxo2_skey,
+        utxo2_vkey: utxo2_vkey,
+        utxo2_seed: utxo2_seed,
+        utxo2_vkh: Crypto.blake2b_224(CborMutator.pub_key!(utxo2_seed)),
+        stake2_skey: stake2_skey,
+        stake2_vkey: stake2_vkey,
+        fresh_stake: fresh_stake,
+        fresh_drep: fresh_drep,
+        extra_skey: extra_skey
+      },
+      cnode_proc: nil,
+      tonic_proc: nil
+    }
+
+    env = start_connected_forging(env_base, append_log?: false, tonic_forge?: false)
+
+    try do
+      wait_blocks!(cli_bin, cnode_sock, tonic_sock, 3, 90_000)
+      pparams_path = Path.join(tx_work, "pparams.json")
+      pparams_json = verify_pparams_match!(cli_bin, cnode_sock, tonic_sock, pparams_path)
+      pparams = pparams_from_cli_json(pparams_json)
+
+      scripts = create_scripts!(cli_bin, scripts_dir, env.keys.utxo1_vkh)
+      addrs = build_addresses!(cli_bin, env.keys, scripts)
+
+      {lanes, utxos} = deploy_lanes!(env, addrs, scripts, pparams_path)
+      seeds = build_golden_seeds!(env, addrs, scripts, lanes, utxos, pparams_json, pparams_path)
+
+      Map.merge(env, %{
+        pparams_path: pparams_path,
+        pparams_json: pparams_json,
+        pparams: pparams,
+        scripts: scripts,
+        addrs: addrs,
+        lanes: lanes,
+        utxos: utxos,
+        seeds: seeds
+      })
+    rescue
+      e ->
+        stop!(env)
+        reraise e, __STACKTRACE__
+    end
+  end
+
+  def freeze!(env) do
+    stop_nodes_only!(env)
+    File.rm(env.cnode_sock)
+    File.rm(env.tonic_sock)
+
+    cnode_proc =
+      start_cnode_process!(
+        env,
+        env.offline_topo_path,
+        nil
+      )
+
+    tonic_proc =
+      start_tonic_process!(
+        env,
+        env.offline_topo_path,
+        nil,
+        append_log?: true
+      )
+
+    next_env = %{env | cnode_proc: cnode_proc, tonic_proc: tonic_proc}
+    wait_cnode_ready!(next_env.cli_bin, next_env.cnode_sock, 45_000)
+
+    wait_tonic_ready!(
+      next_env.cli_bin,
+      next_env.tonic_sock,
+      next_env.tonic_metrics_port,
+      next_env.tonic_log,
+      45_000
+    )
+
+    tip = assert_tips_match!(next_env.cli_bin, next_env.cnode_sock, next_env.tonic_sock)
+    {Map.put(next_env, :frozen_tip, tip), tip}
+  end
+
+  def start_live_forging!(env) do
+    stop_nodes_only!(env)
+    File.rm(env.cnode_sock)
+    File.rm(env.tonic_sock)
+    start_connected_forging(env, append_log?: true, tonic_forge?: true)
+  end
+
+  def stop!(env) do
+    stop_nodes_only!(env)
+    File.rm(env.cnode_sock)
+    File.rm(env.tonic_sock)
+    :ok
+  end
+
+  def query_tip!(cli_bin, sock_path) do
+    case query_cli_tip(cli_bin, sock_path) do
+      {:ok, tip} -> tip
+      other -> Mix.raise("Failed to query tip at #{sock_path}: #{inspect(other)}")
+    end
+  end
+
+  def assert_tips_match!(cli_bin, cnode_sock, tonic_sock) do
+    ctip = query_tip!(cli_bin, cnode_sock)
+    ttip = query_tip!(cli_bin, tonic_sock)
+
+    if ctip["block"] != ttip["block"] or ctip["slot"] != ttip["slot"] or
+         ctip["hash"] != ttip["hash"] do
+      Mix.raise("Devnet tip mismatch: oracle=#{inspect(ctip)} vs tonic=#{inspect(ttip)}")
+    end
+
+    ctip
+  end
+
+  def fetch_tonic_metrics(port) do
+    with {:ok, sock} <-
+           :gen_tcp.connect(
+             {127, 0, 0, 1},
+             port,
+             [:binary, {:active, false}, {:packet, :raw}],
+             2_000
+           ) do
+      try do
+        req = "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+
+        with :ok <- :gen_tcp.send(sock, req),
+             {:ok, raw} <- recv_all_tcp(sock, []) do
+          body =
+            case String.split(raw, "\r\n\r\n", parts: 2) do
+              [_hdr, b] -> b
+              _ -> raw
+            end
+
+          {:ok, parse_prometheus_text(body)}
+        end
+      after
+        :gen_tcp.close(sock)
+      end
+    end
+  end
+
+  def wait_tx_confirmed!(cli_bin, sock_path, txid_hex, timeout_ms \\ 30_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_tx_confirmed(cli_bin, sock_path, txid_hex, deadline)
+  end
+
+  defp do_wait_tx_confirmed(cli_bin, sock_path, txid_hex, deadline) do
+    if System.monotonic_time(:millisecond) > deadline do
+      Mix.raise("Timed out waiting for tx #{txid_hex} confirmation on #{sock_path}")
+    end
+
+    {out, st} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "query",
+          "utxo",
+          "--tx-in",
+          "#{txid_hex}#0",
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic),
+          "--socket-path",
+          sock_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    case {st, JSON.decode(out)} do
+      {0, {:ok, m}} when is_map(m) and map_size(m) > 0 ->
+        :ok
+
+      _ ->
+        Process.sleep(300)
+        do_wait_tx_confirmed(cli_bin, sock_path, txid_hex, deadline)
+    end
+  end
+
+  defp start_connected_forging(env, opts) do
+    append? = Keyword.get(opts, :append_log?, false)
+    tonic_forge? = Keyword.get(opts, :tonic_forge?, true)
+
+    cnode_proc = start_cnode_process!(env, env.cnode_topo_path, env.pool1)
+    tonic_keys = if tonic_forge?, do: env.pool2, else: nil
+    tonic_proc = start_tonic_process!(env, env.tonic_topo_path, tonic_keys, append_log?: append?)
+
+    next_env = %{env | cnode_proc: cnode_proc, tonic_proc: tonic_proc}
+    wait_cnode_ready!(next_env.cli_bin, next_env.cnode_sock, 60_000)
+
+    wait_tonic_ready!(
+      next_env.cli_bin,
+      next_env.tonic_sock,
+      next_env.tonic_metrics_port,
+      next_env.tonic_log,
+      60_000
+    )
+
+    next_env
+  end
+
+  defp start_cnode_process!(env, topo_path, pool_keys) do
+    key_flags =
+      case pool_keys do
+        nil ->
+          ""
+
+        %{kes: kes, vrf: vrf, ocert: ocert} ->
+          " --shelley-kes-key \"#{kes}\" --shelley-vrf-key \"#{vrf}\" --shelley-operational-certificate \"#{ocert}\""
+      end
+
+    cmd =
+      "exec \"#{env.node_bin}\" run" <>
+        " --config \"#{env.cnode_cfg_path}\"" <>
+        " --topology \"#{topo_path}\"" <>
+        " --database-path \"#{env.cnode_db}\"" <>
+        " --socket-path \"#{env.cnode_sock}\"" <>
+        " --host-addr 127.0.0.1" <>
+        " --port #{env.cnode_port}" <>
+        key_flags <>
+        " >>\"#{env.cnode_log}\" 2>&1"
+
+    port = Port.open({:spawn_executable, env.sh_bin}, [:binary, :exit_status, args: ["-c", cmd]])
+    {:os_pid, os_pid} = Port.info(port, :os_pid)
+    {port, os_pid}
+  end
+
+  defp start_tonic_process!(env, topo_path, pool_keys, opts) do
+    append? = Keyword.get(opts, :append_log?, false)
+    redir = if append?, do: ">>", else: ">"
+
+    key_flags =
+      case pool_keys do
+        nil ->
+          ""
+
+        %{kes: kes, vrf: vrf, ocert: ocert} ->
+          " --shelley-kes-key \"#{kes}\" --shelley-vrf-key \"#{vrf}\" --shelley-operational-certificate \"#{ocert}\" --producer-id 0"
+      end
+
+    cmd =
+      "cd \"#{env.repo_dir}\" && exec \"#{env.mix_bin}\" node.run" <>
+        " --network devnet" <>
+        " --genesis-dir \"#{env.genesis_dir}\"" <>
+        " --topology \"#{topo_path}\"" <>
+        " --database-path \"#{env.tonic_db}\"" <>
+        " --socket-path \"#{env.tonic_sock}\"" <>
+        " --host 127.0.0.1" <>
+        " --port #{env.tonic_port}" <>
+        " --metrics-port #{env.tonic_metrics_port}" <>
+        key_flags <>
+        " #{redir}\"#{env.tonic_log}\" 2>&1"
+
+    port = Port.open({:spawn_executable, env.sh_bin}, [:binary, :exit_status, args: ["-c", cmd]])
+    {:os_pid, os_pid} = Port.info(port, :os_pid)
+    {port, os_pid}
+  end
+
+  defp stop_nodes_only!(env) do
+    procs =
+      [env.tonic_proc, env.cnode_proc]
+      |> Enum.reject(&is_nil/1)
+
+    os_pids = Enum.map(procs, fn {_p, pid} -> Integer.to_string(pid) end)
+
+    if os_pids != [] do
+      System.cmd("kill", ["-TERM" | os_pids], stderr_to_stdout: true)
+      Enum.each(procs, fn {_p, pid} -> wait_os_pid_gone!(pid, 8_000) end)
+      Enum.each(procs, fn {p, _pid} -> catch_port_close(p) end)
+    end
+  end
+
+  defp wait_os_pid_gone!(os_pid, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_os_pid_gone(os_pid, deadline)
+  end
+
+  defp do_wait_os_pid_gone(os_pid, deadline) do
+    case System.cmd("kill", ["-0", Integer.to_string(os_pid)], stderr_to_stdout: true) do
+      {_, 0} ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          System.cmd("kill", ["-KILL", Integer.to_string(os_pid)], stderr_to_stdout: true)
+          Process.sleep(150)
+          :ok
+        else
+          Process.sleep(100)
+          do_wait_os_pid_gone(os_pid, deadline)
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp catch_port_close(port) do
+    try do
+      Port.close(port)
+    catch
+      _, _ -> :ok
+    end
+  end
+
+  defp wait_cnode_ready!(cli_bin, sock_path, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_cnode_ready(cli_bin, sock_path, deadline)
+  end
+
+  defp do_wait_cnode_ready(cli_bin, sock_path, deadline) do
+    if System.monotonic_time(:millisecond) > deadline do
+      Mix.raise("Timed out waiting for cardano-node readiness at #{sock_path}")
+    end
+
+    case query_cli_tip(cli_bin, sock_path) do
+      {:ok, _} ->
+        :ok
+
+      _ ->
+        Process.sleep(250)
+        do_wait_cnode_ready(cli_bin, sock_path, deadline)
+    end
+  end
+
+  defp wait_tonic_ready!(cli_bin, tonic_sock, metrics_port, tonic_log, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_tonic_ready(cli_bin, tonic_sock, metrics_port, tonic_log, deadline)
+  end
+
+  defp do_wait_tonic_ready(cli_bin, tonic_sock, metrics_port, tonic_log, deadline) do
+    if System.monotonic_time(:millisecond) > deadline do
+      tail =
+        if File.regular?(tonic_log),
+          do: File.read!(tonic_log) |> String.slice(-2000, 2000),
+          else: ""
+
+      Mix.raise("Timed out waiting for Tonic readiness.\nLog tail:\n#{tail}")
+    end
+
+    with {:ok, _tip} <- query_cli_tip(cli_bin, tonic_sock),
+         {:ok, _metrics} <- fetch_tonic_metrics(metrics_port) do
+      :ok
+    else
+      _ ->
+        Process.sleep(250)
+        do_wait_tonic_ready(cli_bin, tonic_sock, metrics_port, tonic_log, deadline)
+    end
+  end
+
+  defp wait_blocks!(cli_bin, cnode_sock, tonic_sock, min_block, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_blocks(cli_bin, cnode_sock, tonic_sock, min_block, deadline)
+  end
+
+  defp do_wait_blocks(cli_bin, cnode_sock, tonic_sock, min_block, deadline) do
+    if System.monotonic_time(:millisecond) > deadline do
+      Mix.raise("Timed out waiting for devnet block #{min_block}")
+    end
+
+    with {:ok, ct} <- query_cli_tip(cli_bin, cnode_sock),
+         true <- is_integer(ct["block"]) and ct["block"] >= min_block,
+         {:ok, tt} <- query_cli_tip(cli_bin, tonic_sock),
+         true <- is_integer(tt["block"]) and tt["block"] >= ct["block"] do
+      :ok
+    else
+      _ ->
+        Process.sleep(300)
+        do_wait_blocks(cli_bin, cnode_sock, tonic_sock, min_block, deadline)
+    end
+  end
+
+  defp create_scripts!(cli_bin, scripts_dir, utxo1_vkh) do
+    v3_spend_path = Path.join(scripts_dir, "v3_spend_eq42.plutus")
+    v3_mint_path = Path.join(scripts_dir, "v3_mint_eq77.plutus")
+    v2_spend_path = Path.join(scripts_dir, "v2_datum_eq_redeemer.plutus")
+    v1_spend_path = Path.join(scripts_dir, "v1_datum_eq_redeemer.plutus")
+    native_path = Path.join(scripts_dir, "native_utxo1.script")
+
+    write_plutus_v3_eq_file!(v3_spend_path, 42)
+    write_plutus_v3_eq_file!(v3_mint_path, 77)
+    write_plutus_datum_eq_redeemer_file!(v2_spend_path, :v2, "PlutusScriptV2")
+    write_plutus_datum_eq_redeemer_file!(v1_spend_path, :v1, "PlutusScriptV1")
+
+    native_script = %{
+      "type" => "all",
+      "scripts" => [
+        %{"type" => "sig", "keyHash" => Base.encode16(utxo1_vkh, case: :lower)}
+      ]
+    }
+
+    File.write!(native_path, JSON.encode!(native_script))
+
+    v3_mint_pid = policy_id!(cli_bin, v3_mint_path)
+    native_pid = policy_id!(cli_bin, native_path)
+
+    %{
+      v3_spend_path: v3_spend_path,
+      v3_mint_path: v3_mint_path,
+      v3_mint_pid: v3_mint_pid,
+      v2_spend_path: v2_spend_path,
+      v1_spend_path: v1_spend_path,
+      native_path: native_path,
+      native_pid: native_pid
+    }
+  end
+
+  defp write_plutus_v3_eq_file!(path, val) do
+    src = """
+    (program 1.1.0
+      (lam ctx
+        (force
+          [ [ [ (force (builtin ifThenElse))
+                [ [ (builtin equalsData)
+                    [ (force (builtin headList))
+                      [ (force (builtin tailList))
+                        [ (force (force (builtin sndPair)))
+                          [ (builtin unConstrData) ctx ]
+                        ]
+                      ]
+                    ]
+                  ]
+                  (con data (I #{val}))
+                ]
+              ]
+              (delay (con unit ()))
+            ]
+            (delay (error))
+          ]
+        )
+      )
+    )
+    """
+
+    {:ok, prog} = Syntax.parse(src, plutus_version: :v3, protocol_version: 10)
+    {:ok, flat} = Flat.encode(prog)
+    write_envelope!(path, "PlutusScriptV3", Cbor.encode({:bytes, flat}))
+  end
+
+  defp write_plutus_datum_eq_redeemer_file!(path, version, type_str) do
+    src = """
+    (program 1.0.0
+      (lam d
+        (lam r
+          (lam ctx
+            (force
+              [ [ [ (force (builtin ifThenElse))
+                    [ [ (builtin equalsData) d ] r ]
+                  ]
+                  (delay (con unit ()))
+                ]
+                (delay (error))
+              ]
+            )
+          )
+        )
+      )
+    )
+    """
+
+    {:ok, prog} = Syntax.parse(src, plutus_version: version, protocol_version: 10)
+    {:ok, flat} = Flat.encode(prog)
+    write_envelope!(path, type_str, Cbor.encode({:bytes, flat}))
+  end
+
+  defp write_envelope!(path, type_str, cbor_bytes) do
+    env = %{
+      "type" => type_str,
+      "description" => "",
+      "cborHex" => Base.encode16(cbor_bytes, case: :lower)
+    }
+
+    File.write!(path, JSON.encode!(env))
+  end
+
+  defp policy_id!(cli_bin, script_path) do
+    {out, 0} =
+      System.cmd(cli_bin, ["conway", "transaction", "policyid", "--script-file", script_path],
+        stderr_to_stdout: true
+      )
+
+    String.trim(out)
+  end
+
+  defp build_addresses!(cli_bin, keys, scripts) do
+    addr1 = build_enterprise_addr!(cli_bin, keys.utxo1_vkey)
+    addr2 = build_base_addr!(cli_bin, keys.utxo2_vkey, keys.stake2_vkey)
+    extra_addr = build_enterprise_addr!(cli_bin, keys.extra_skey.vkey_path)
+    v3_addr = build_script_addr!(cli_bin, scripts.v3_spend_path)
+    v2_addr = build_script_addr!(cli_bin, scripts.v2_spend_path)
+    v1_addr = build_script_addr!(cli_bin, scripts.v1_spend_path)
+    native_addr = build_script_addr!(cli_bin, scripts.native_path)
+
+    {fresh_stake_addr, 0} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "stake-address",
+          "build",
+          "--stake-verification-key-file",
+          keys.fresh_stake.vkey_path,
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic)
+        ],
+        stderr_to_stdout: true
+      )
+
+    %{
+      addr1: addr1,
+      addr2: addr2,
+      extra_addr: extra_addr,
+      v3_addr: v3_addr,
+      v2_addr: v2_addr,
+      v1_addr: v1_addr,
+      native_addr: native_addr,
+      fresh_stake_addr: String.trim(fresh_stake_addr)
+    }
+  end
+
+  defp deploy_lanes!(env, addrs, scripts, _pparams_path) do
+    {init_utxo, init_coin} = pick_utxo!(env.cli_bin, env.cnode_sock, addrs.addr1)
+
+    if init_coin < 2_000_000_000 do
+      Mix.raise("Insufficient initial utxo1 lovelace: #{init_coin}")
+    end
+
+    lane_outs =
+      Enum.flat_map(0..29, fn _ ->
+        ["--tx-out", "#{addrs.addr1}+10000000"]
+      end)
+
+    v3_outs =
+      Enum.flat_map(0..5, fn _ ->
+        ["--tx-out", "#{addrs.v3_addr}+5000000", "--tx-out-inline-datum-value", "42"]
+      end)
+
+    v3_ref_out = [
+      "--tx-out",
+      "#{addrs.addr1}+10000000",
+      "--tx-out-reference-script-file",
+      scripts.v3_spend_path
+    ]
+
+    v2_outs =
+      Enum.flat_map(0..3, fn _ ->
+        ["--tx-out", "#{addrs.v2_addr}+5000000", "--tx-out-inline-datum-value", "42"]
+      end)
+
+    v2_ref_out = [
+      "--tx-out",
+      "#{addrs.addr1}+10000000",
+      "--tx-out-reference-script-file",
+      scripts.v2_spend_path
+    ]
+
+    v1_outs =
+      Enum.flat_map(0..3, fn _ ->
+        ["--tx-out", "#{addrs.v1_addr}+5000000", "--tx-out-datum-embed-value", "42"]
+      end)
+
+    native_outs =
+      Enum.flat_map(0..3, fn _ ->
+        ["--tx-out", "#{addrs.native_addr}+5000000"]
+      end)
+
+    coll_outs =
+      Enum.flat_map(0..5, fn _ ->
+        ["--tx-out", "#{addrs.addr1}+5000000"]
+      end)
+
+    funding_args =
+      ["--tx-in", init_utxo] ++
+        lane_outs ++
+        v3_outs ++
+        v3_ref_out ++
+        v2_outs ++
+        v2_ref_out ++
+        v1_outs ++
+        native_outs ++
+        coll_outs ++
+        ["--change-address", addrs.addr1]
+
+    raw1 = Path.join(env.tx_work, "setup_lanes.raw")
+    sig1 = Path.join(env.tx_work, "setup_lanes.signed")
+
+    {txid1, _, _} =
+      build_and_sign_cli_tx!(
+        env.cli_bin,
+        env.cnode_sock,
+        funding_args,
+        [env.keys.utxo1_skey],
+        raw1,
+        sig1
+      )
+
+    submit_tx_via_cli!(env.cli_bin, env.tonic_sock, sig1)
+    wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid1)
+    wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid1)
+
+    ada_lanes = Enum.map(0..29, fn ix -> {"#{txid1}##{ix}", 10_000_000} end)
+    v3_utxos = Enum.map(30..35, fn ix -> "#{txid1}##{ix}" end)
+    v3_ref_utxo = "#{txid1}#36"
+    v2_utxos = Enum.map(37..40, fn ix -> "#{txid1}##{ix}" end)
+    v2_ref_utxo = "#{txid1}#41"
+    v1_utxos = Enum.map(42..45, fn ix -> "#{txid1}##{ix}" end)
+    native_utxos = Enum.map(46..49, fn ix -> "#{txid1}##{ix}" end)
+    coll_utxos = Enum.map(50..55, fn ix -> "#{txid1}##{ix}" end)
+    change_utxo = "#{txid1}#56"
+
+    token_name_hex = "66757a7a"
+    asset_id = "#{scripts.native_pid}.#{token_name_hex}"
+
+    mint_args = [
+      "--tx-in",
+      change_utxo,
+      "--mint",
+      "4000 #{asset_id}",
+      "--mint-script-file",
+      scripts.native_path,
+      "--tx-out",
+      "#{addrs.addr1}+5000000 + 1000 #{asset_id}",
+      "--tx-out",
+      "#{addrs.addr1}+5000000 + 1000 #{asset_id}",
+      "--tx-out",
+      "#{addrs.addr1}+5000000 + 1000 #{asset_id}",
+      "--tx-out",
+      "#{addrs.addr1}+5000000 + 1000 #{asset_id}",
+      "--change-address",
+      addrs.addr1
+    ]
+
+    raw2 = Path.join(env.tx_work, "setup_assets.raw")
+    sig2 = Path.join(env.tx_work, "setup_assets.signed")
+
+    {txid2, _, _} =
+      build_and_sign_cli_tx!(
+        env.cli_bin,
+        env.cnode_sock,
+        mint_args,
+        [env.keys.utxo1_skey],
+        raw2,
+        sig2
+      )
+
+    submit_tx_via_cli!(env.cli_bin, env.tonic_sock, sig2)
+    wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid2)
+    wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid2)
+
+    ma_utxos = Enum.map(0..3, fn ix -> "#{txid2}##{ix}" end)
+
+    {ada_lanes,
+     %{
+       v3_utxos: v3_utxos,
+       v3_ref_utxo: v3_ref_utxo,
+       v2_utxos: v2_utxos,
+       v2_ref_utxo: v2_ref_utxo,
+       v1_utxos: v1_utxos,
+       native_utxos: native_utxos,
+       coll_utxos: coll_utxos,
+       ma_utxos: ma_utxos,
+       asset_id: asset_id,
+       token_name_hex: token_name_hex,
+       v3_mint_asset: "#{scripts.v3_mint_pid}.7633",
+       utxo1_rich_change: "#{txid2}#4"
+     }}
+  end
+
+  defp build_golden_seeds!(env, addrs, scripts, lanes, utxos, pparams_json, _pparams_path) do
+    {lane_plain, rest} = pop_lane!(lanes)
+    {lane_meta, rest} = pop_lane!(rest)
+    {lane_v3_fee, rest} = pop_lane!(rest)
+    {lane_v3_ref_fee, rest} = pop_lane!(rest)
+    {lane_v2_ref_fee, rest} = pop_lane!(rest)
+    {lane_v1_fee, rest} = pop_lane!(rest)
+    {lane_v3_mint, rest} = pop_lane!(rest)
+    {lane_reg_cert, rest} = pop_lane!(rest)
+    {lane_drep_cert, rest} = pop_lane!(rest)
+    {lane_donation, rest} = pop_lane!(rest)
+
+    plain_ada =
+      build_seed!(
+        env,
+        "plain_ada",
+        [
+          "--tx-in",
+          elem(lane_plain, 0),
+          "--tx-out",
+          "#{addrs.addr2}+2000000",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{primary_lane: lane_plain, used_langs: [], aux_json: nil}
+      )
+
+    meta_json_path = Path.join(env.tx_work, "meta.json")
+    File.write!(meta_json_path, JSON.encode!(%{"674" => %{"msg" => ["tonic-diff-fuzz"]}}))
+
+    plain_with_metadata =
+      build_seed!(
+        env,
+        "plain_with_metadata",
+        [
+          "--tx-in",
+          elem(lane_meta, 0),
+          "--tx-out",
+          "#{addrs.addr2}+2000000",
+          "--metadata-json-file",
+          meta_json_path,
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{primary_lane: lane_meta, used_langs: [], metadata_path: meta_json_path}
+      )
+
+    ma_txin = Enum.at(utxos.ma_utxos, 0)
+
+    multi_asset =
+      build_seed!(
+        env,
+        "multi_asset",
+        [
+          "--tx-in",
+          ma_txin,
+          "--mint",
+          "50 #{utxos.asset_id}",
+          "--mint-script-file",
+          scripts.native_path,
+          "--tx-out",
+          "#{addrs.addr2}+1500000 + 250 #{utxos.asset_id}",
+          "--tx-out",
+          "#{addrs.addr1}+1500000 + 800 #{utxos.asset_id}",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{primary_lane: {ma_txin, 5_000_000}, used_langs: []}
+      )
+
+    native_txin = Enum.at(utxos.native_utxos, 0)
+
+    native_script_spend =
+      build_seed!(
+        env,
+        "native_script_spend",
+        [
+          "--tx-in",
+          native_txin,
+          "--tx-in-script-file",
+          scripts.native_path,
+          "--tx-out",
+          "#{addrs.addr2}+2000000",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{primary_lane: {native_txin, 5_000_000}, used_langs: []}
+      )
+
+    coll_utxo = Enum.at(utxos.coll_utxos, 0)
+    v3_txin = Enum.at(utxos.v3_utxos, 0)
+
+    plutus_v3_spend =
+      build_seed!(
+        env,
+        "plutus_v3_spend",
+        [
+          "--tx-in",
+          v3_txin,
+          "--tx-in-script-file",
+          scripts.v3_spend_path,
+          "--tx-in-inline-datum-present",
+          "--tx-in-redeemer-value",
+          "42",
+          "--tx-in",
+          elem(lane_v3_fee, 0),
+          "--tx-in-collateral",
+          coll_utxo,
+          "--tx-out",
+          "#{addrs.addr2}+5000000",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{
+          primary_lane: lane_v3_fee,
+          script_txin: v3_txin,
+          coll_utxo: coll_utxo,
+          used_langs: [:v3]
+        }
+      )
+
+    v3_ref_txin = Enum.at(utxos.v3_utxos, 1)
+
+    plutus_v3_ref_spend =
+      build_seed!(
+        env,
+        "plutus_v3_ref_spend",
+        [
+          "--tx-in",
+          v3_ref_txin,
+          "--spending-tx-in-reference",
+          utxos.v3_ref_utxo,
+          "--spending-plutus-script-v3",
+          "--spending-reference-tx-in-inline-datum-present",
+          "--spending-reference-tx-in-redeemer-value",
+          "42",
+          "--tx-in",
+          elem(lane_v3_ref_fee, 0),
+          "--tx-in-collateral",
+          coll_utxo,
+          "--tx-out",
+          "#{addrs.addr2}+5000000",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{
+          primary_lane: lane_v3_ref_fee,
+          script_txin: v3_ref_txin,
+          ref_utxo: utxos.v3_ref_utxo,
+          coll_utxo: coll_utxo,
+          used_langs: [:v3]
+        }
+      )
+
+    v2_ref_txin = Enum.at(utxos.v2_utxos, 0)
+
+    plutus_v2_ref_spend =
+      build_seed!(
+        env,
+        "plutus_v2_ref_spend",
+        [
+          "--tx-in",
+          v2_ref_txin,
+          "--spending-tx-in-reference",
+          utxos.v2_ref_utxo,
+          "--spending-plutus-script-v2",
+          "--spending-reference-tx-in-inline-datum-present",
+          "--spending-reference-tx-in-redeemer-value",
+          "42",
+          "--tx-in",
+          elem(lane_v2_ref_fee, 0),
+          "--tx-in-collateral",
+          coll_utxo,
+          "--tx-out",
+          "#{addrs.addr2}+5000000",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{
+          primary_lane: lane_v2_ref_fee,
+          script_txin: v2_ref_txin,
+          ref_utxo: utxos.v2_ref_utxo,
+          coll_utxo: coll_utxo,
+          used_langs: [:v2]
+        }
+      )
+
+    v1_txin = Enum.at(utxos.v1_utxos, 0)
+
+    plutus_v1_spend =
+      build_seed!(
+        env,
+        "plutus_v1_spend",
+        [
+          "--tx-in",
+          v1_txin,
+          "--tx-in-script-file",
+          scripts.v1_spend_path,
+          "--tx-in-datum-value",
+          "42",
+          "--tx-in-redeemer-value",
+          "42",
+          "--tx-in",
+          elem(lane_v1_fee, 0),
+          "--tx-in-collateral",
+          coll_utxo,
+          "--tx-out",
+          "#{addrs.addr2}+5000000",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{
+          primary_lane: lane_v1_fee,
+          script_txin: v1_txin,
+          coll_utxo: coll_utxo,
+          used_langs: [:v1]
+        }
+      )
+
+    plutus_v3_mint =
+      build_seed!(
+        env,
+        "plutus_v3_mint",
+        [
+          "--tx-in",
+          elem(lane_v3_mint, 0),
+          "--mint",
+          "100 #{utxos.v3_mint_asset}",
+          "--mint-script-file",
+          scripts.v3_mint_path,
+          "--mint-redeemer-value",
+          "77",
+          "--tx-in-collateral",
+          coll_utxo,
+          "--tx-out",
+          "#{addrs.addr2}+2000000 + 100 #{utxos.v3_mint_asset}",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{primary_lane: lane_v3_mint, coll_utxo: coll_utxo, used_langs: [:v3]}
+      )
+
+    key_dep = pparams_json["stakeAddressDeposit"] || 2_000_000
+    drep_dep = pparams_json["dRepDeposit"] || 500_000_000
+
+    reg_cert_path = Path.join(env.tx_work, "fresh_stake.regcert")
+
+    {_, 0} =
+      System.cmd(
+        env.cli_bin,
+        [
+          "conway",
+          "stake-address",
+          "registration-certificate",
+          "--stake-verification-key-file",
+          env.keys.fresh_stake.vkey_path,
+          "--key-reg-deposit-amt",
+          Integer.to_string(key_dep),
+          "--out-file",
+          reg_cert_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    conway_reg_cert =
+      build_seed!(
+        env,
+        "conway_reg_cert",
+        [
+          "--tx-in",
+          elem(lane_reg_cert, 0),
+          "--certificate-file",
+          reg_cert_path,
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey, env.keys.fresh_stake.skey_path],
+        [env.keys.utxo1_seed, env.keys.fresh_stake.seed],
+        %{primary_lane: lane_reg_cert, used_langs: []}
+      )
+
+    drep_cert_path = Path.join(env.tx_work, "fresh_drep.regcert")
+
+    {_, 0} =
+      System.cmd(
+        env.cli_bin,
+        [
+          "conway",
+          "governance",
+          "drep",
+          "registration-certificate",
+          "--drep-verification-key-file",
+          env.keys.fresh_drep.vkey_path,
+          "--key-reg-deposit-amt",
+          Integer.to_string(drep_dep),
+          "--out-file",
+          drep_cert_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    conway_drep_cert =
+      build_seed!(
+        env,
+        "conway_drep_cert",
+        [
+          "--tx-in",
+          elem(lane_drep_cert, 0),
+          "--tx-in",
+          utxos.utxo1_rich_change,
+          "--certificate-file",
+          drep_cert_path,
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey, env.keys.fresh_drep.skey_path],
+        [env.keys.utxo1_seed, env.keys.fresh_drep.seed],
+        %{primary_lane: lane_drep_cert, used_langs: []}
+      )
+
+    conway_treasury_donation =
+      build_seed!(
+        env,
+        "conway_treasury_donation",
+        [
+          "--tx-in",
+          elem(lane_donation, 0),
+          "--treasury-donation",
+          "1000000",
+          "--current-treasury-value",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{primary_lane: lane_donation, used_langs: []}
+      )
+
+    %{
+      spare_lanes: rest,
+      by_name: %{
+        plain_ada: plain_ada,
+        plain_with_metadata: plain_with_metadata,
+        multi_asset: multi_asset,
+        native_script_spend: native_script_spend,
+        plutus_v3_spend: plutus_v3_spend,
+        plutus_v3_ref_spend: plutus_v3_ref_spend,
+        plutus_v2_ref_spend: plutus_v2_ref_spend,
+        plutus_v1_spend: plutus_v1_spend,
+        plutus_v3_mint: plutus_v3_mint,
+        conway_reg_cert: conway_reg_cert,
+        conway_drep_cert: conway_drep_cert,
+        conway_treasury_donation: conway_treasury_donation
+      }
+    }
+  end
+
+  defp pop_lane!([h | t]), do: {h, t}
+
+  defp build_seed!(env, name, tx_args, skey_paths, skey_seeds, extra_meta) do
+    raw_path = Path.join(env.tx_work, "seed_#{name}.raw")
+    signed_path = Path.join(env.tx_work, "seed_#{name}.signed")
+
+    {txid_hex, txid_bytes, raw_tx} =
+      build_and_sign_cli_tx!(
+        env.cli_bin,
+        env.cnode_sock,
+        tx_args,
+        skey_paths,
+        raw_path,
+        signed_path
+      )
+
+    {:ok, ast} = CborMutator.decode_tx_ast(raw_tx)
+
+    Map.merge(
+      %{
+        name: name,
+        txid_hex: txid_hex,
+        txid_bytes: txid_bytes,
+        raw_tx: raw_tx,
+        ast: ast,
+        skey_seeds: skey_seeds
+      },
+      extra_meta
+    )
+  end
+
+  defp build_and_sign_cli_tx!(cli_bin, sock_path, tx_args, skey_paths, raw_path, signed_path) do
+    base_args = [
+      "conway",
+      "transaction",
+      "build",
+      "--testnet-magic",
+      Integer.to_string(@testnet_magic),
+      "--socket-path",
+      sock_path
+    ]
+
+    {out, st} =
+      System.cmd(cli_bin, base_args ++ tx_args ++ ["--out-file", raw_path],
+        stderr_to_stdout: true
+      )
+
+    if st != 0 do
+      Mix.raise("cardano-cli transaction build failed (#{st}): #{out}")
+    end
+
+    sign_args =
+      [
+        "conway",
+        "transaction",
+        "sign",
+        "--tx-body-file",
+        raw_path,
+        "--testnet-magic",
+        Integer.to_string(@testnet_magic),
+        "--out-file",
+        signed_path
+      ] ++ Enum.flat_map(skey_paths, fn p -> ["--signing-key-file", p] end)
+
+    {sign_out, sign_st} = System.cmd(cli_bin, sign_args, stderr_to_stdout: true)
+    if sign_st != 0, do: Mix.raise("cardano-cli sign failed (#{sign_st}): #{sign_out}")
+
+    {txid_out, 0} =
+      System.cmd(
+        cli_bin,
+        ["conway", "transaction", "txid", "--output-text", "--tx-file", signed_path],
+        stderr_to_stdout: true
+      )
+
+    txid_hex = String.trim(txid_out)
+    txid_bytes = Base.decode16!(txid_hex, case: :mixed)
+    signed_env = signed_path |> File.read!() |> JSON.decode!()
+    raw_tx = signed_env["cborHex"] |> String.trim() |> Base.decode16!(case: :mixed)
+    {txid_hex, txid_bytes, raw_tx}
+  end
+
+  defp submit_tx_via_cli!(cli_bin, sock_path, signed_path) do
+    {sub_out, sub_st} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "transaction",
+          "submit",
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic),
+          "--socket-path",
+          sock_path,
+          "--tx-file",
+          signed_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    if sub_st != 0 do
+      Mix.raise("cardano-cli submit via #{sock_path} failed (#{sub_st}): #{sub_out}")
+    end
+  end
+
+  defp generate_keypair!(cli_bin, group, prefix) do
+    vkey_path = prefix <> ".vkey"
+    skey_path = prefix <> ".skey"
+
+    cmd =
+      String.split(group, " ") ++
+        ["key-gen", "--verification-key-file", vkey_path, "--signing-key-file", skey_path]
+
+    {out, st} = System.cmd(cli_bin, cmd, stderr_to_stdout: true)
+    if st != 0, do: Mix.raise("cardano-cli #{group} key-gen failed: #{out}")
+    seed = read_skey_seed!(skey_path)
+    %{vkey_path: vkey_path, skey_path: skey_path, seed: seed}
+  end
+
+  defp read_skey_seed!(path) do
+    env = path |> File.read!() |> JSON.decode!()
+    cbor = env["cborHex"] |> String.trim() |> Base.decode16!(case: :mixed)
+    {:ok, %{term: {:bytes, bytes}}} = Cbor.decode(cbor)
+    binary_part(bytes, 0, 32)
+  end
+
+  defp verify_pparams_match!(cli_bin, cnode_sock, tonic_sock, out_path) do
+    c_pp = query_pparams!(cli_bin, cnode_sock, out_path)
+    t_pp = query_pparams!(cli_bin, tonic_sock, nil)
+
+    keys = [
+      "utxoCostPerByte",
+      "txFeePerByte",
+      "txFeeFixed",
+      "collateralPercentage",
+      "maxCollateralInputs",
+      "maxTxExecutionUnits",
+      "maxBlockExecutionUnits",
+      "executionUnitPrices",
+      "costModels"
+    ]
+
+    Enum.each(keys, fn k ->
+      if Map.get(c_pp, k) != Map.get(t_pp, k) do
+        Mix.raise(
+          "Protocol parameter mismatch on #{k}: oracle=#{inspect(Map.get(c_pp, k))} tonic=#{inspect(Map.get(t_pp, k))}"
+        )
+      end
+    end)
+
+    c_pp
+  end
+
+  defp query_pparams!(cli_bin, sock_path, save_path) do
+    {out, 0} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "query",
+          "protocol-parameters",
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic),
+          "--socket-path",
+          sock_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    if is_binary(save_path), do: File.write!(save_path, out)
+    JSON.decode!(out)
+  end
+
+  defp pparams_from_cli_json(json) do
+    cms = json["costModels"] || %{}
+    pv = json["protocolVersion"] || %{}
+
+    %PParams{
+      protocol_version: {Map.get(pv, "major", 10), Map.get(pv, "minor", 0)},
+      min_fee_a: Map.get(json, "txFeePerByte", 44),
+      min_fee_b: Map.get(json, "txFeeFixed", 155_381),
+      coins_per_utxo_byte: Map.get(json, "utxoCostPerByte", 4_310),
+      max_tx_size: Map.get(json, "maxTxSize", 16_384),
+      max_val_size: Map.get(json, "maxValueSize", 5_000),
+      key_deposit: Map.get(json, "stakeAddressDeposit", 2_000_000),
+      pool_deposit: Map.get(json, "stakePoolDeposit", 500_000_000),
+      drep_deposit: Map.get(json, "dRepDeposit", 500_000_000),
+      collateral_percentage: Map.get(json, "collateralPercentage", 150),
+      max_collateral_inputs: Map.get(json, "maxCollateralInputs", 3),
+      cost_models: %{
+        v1: Map.get(cms, "PlutusV1", []),
+        v2: Map.get(cms, "PlutusV2", []),
+        v3: Map.get(cms, "PlutusV3", [])
+      }
+    }
+  end
+
+  defp query_cli_tip(cli_bin, sock_path) do
+    if File.exists?(sock_path) do
+      case System.cmd(
+             cli_bin,
+             [
+               "conway",
+               "query",
+               "tip",
+               "--testnet-magic",
+               Integer.to_string(@testnet_magic),
+               "--socket-path",
+               sock_path
+             ],
+             stderr_to_stdout: true
+           ) do
+        {out, 0} ->
+          case JSON.decode(out) do
+            {:ok, tip} when is_map(tip) -> {:ok, tip}
+            _ -> :not_ready
+          end
+
+        _ ->
+          :not_ready
+      end
+    else
+      :not_ready
+    end
+  end
+
+  defp build_enterprise_addr!(cli_bin, vkey_path) do
+    {out, 0} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "address",
+          "build",
+          "--payment-verification-key-file",
+          vkey_path,
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic)
+        ],
+        stderr_to_stdout: true
+      )
+
+    String.trim(out)
+  end
+
+  defp build_base_addr!(cli_bin, payment_vkey, stake_vkey) do
+    {out, 0} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "address",
+          "build",
+          "--payment-verification-key-file",
+          payment_vkey,
+          "--stake-verification-key-file",
+          stake_vkey,
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic)
+        ],
+        stderr_to_stdout: true
+      )
+
+    String.trim(out)
+  end
+
+  defp build_script_addr!(cli_bin, script_path) do
+    {out, 0} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "address",
+          "build",
+          "--payment-script-file",
+          script_path,
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic)
+        ],
+        stderr_to_stdout: true
+      )
+
+    String.trim(out)
+  end
+
+  defp query_address_utxos!(cli_bin, sock_path, addr) do
+    {out, 0} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "query",
+          "utxo",
+          "--address",
+          addr,
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic),
+          "--socket-path",
+          sock_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    JSON.decode!(out)
+  end
+
+  defp pick_utxo!(cli_bin, sock_path, addr) do
+    query_address_utxos!(cli_bin, sock_path, addr)
+    |> Enum.max_by(fn {_k, v} -> get_in(v, ["value", "lovelace"]) || 0 end)
+    |> then(fn {k, v} -> {k, get_in(v, ["value", "lovelace"])} end)
+  end
+
+  defp require_executable!(name) do
+    case System.find_executable(name) do
+      nil -> Mix.raise("#{name} not found in PATH")
+      path -> path
+    end
+  end
+
+  defp preprod_config_dir(node_bin) do
+    dir = Path.expand("../share/cardano-node/preprod", Path.dirname(node_bin))
+
+    if not File.exists?(Path.join(dir, "config.json")),
+      do: Mix.raise("preprod config missing in #{dir}")
+
+    dir
+  end
+
+  defp reserve_ephemeral_port! do
+    {:ok, sock} = :gen_tcp.listen(0, [:binary, {:active, false}, {:ip, {127, 0, 0, 1}}])
+    {:ok, {_addr, port}} = :inet.sockname(sock)
+    :ok = :gen_tcp.close(sock)
+    port
+  end
+
+  defp chmod_keys!(paths) do
+    Enum.each(paths, fn p -> File.chmod!(p, 0o600) end)
+  end
+
+  defp write_shelley_spec!(path) do
+    spec = %{
+      "activeSlotsCoeff" => 0.5,
+      "epochLength" => @epoch_length,
+      "genDelegs" => %{},
+      "initialFunds" => %{},
+      "maxKESEvolutions" => 62,
+      "maxLovelaceSupply" => 2_000_000_000_000,
+      "networkId" => "Testnet",
+      "networkMagic" => @testnet_magic,
+      "protocolParams" => %{
+        "a0" => 0.3,
+        "decentralisationParam" => 0,
+        "eMax" => 18,
+        "extraEntropy" => %{"tag" => "NeutralNonce"},
+        "keyDeposit" => 2_000_000,
+        "maxBlockBodySize" => 90_112,
+        "maxBlockHeaderSize" => 1_100,
+        "maxTxSize" => 16_384,
+        "minFeeA" => 44,
+        "minFeeB" => 155_381,
+        "minPoolCost" => 0,
+        "minUTxOValue" => 0,
+        "nOpt" => 100,
+        "poolDeposit" => 500_000_000,
+        "protocolVersion" => %{"major" => 10, "minor" => 0},
+        "rho" => 0.003,
+        "tau" => 0.2
+      },
+      "securityParam" => @security_param,
+      "slotLength" => 0.4,
+      "slotsPerKESPeriod" => @slots_per_kes_period,
+      "staking" => %{"pools" => %{}, "stake" => %{}},
+      "systemStart" => "2026-01-01T00:00:00Z",
+      "updateQuorum" => 1
+    }
+
+    File.write!(path, JSON.encode!(spec))
+  end
+
+  defp generate_devnet_genesis!(cli_bin, spec_path, start_iso, genesis_dir) do
+    args = [
+      "conway",
+      "genesis",
+      "create-testnet-data",
+      "--spec-shelley",
+      spec_path,
+      "--genesis-keys",
+      "1",
+      "--utxo-keys",
+      "4",
+      "--pools",
+      "2",
+      "--stake-delegators",
+      "2",
+      "--total-supply",
+      "2000000000000",
+      "--delegated-supply",
+      "500000000000",
+      "--testnet-magic",
+      Integer.to_string(@testnet_magic),
+      "--start-time",
+      start_iso,
+      "--out-dir",
+      genesis_dir
+    ]
+
+    {out, status} = System.cmd(cli_bin, args, stderr_to_stdout: true)
+    if status != 0, do: Mix.raise("create-testnet-data failed (#{status}): #{out}")
+  end
+
+  defp write_cnode_config!(config_dir, genesis_dir, out_path) do
+    base = config_dir |> Path.join("config.json") |> File.read!() |> JSON.decode!()
+    dijkstra_file = Path.join(genesis_dir, "dijkstra-genesis.json")
+
+    cfg =
+      base
+      |> Map.drop([
+        "ByronGenesisHash",
+        "ShelleyGenesisHash",
+        "AlonzoGenesisHash",
+        "ConwayGenesisHash",
+        "DijkstraGenesisHash",
+        "CheckpointsFile",
+        "CheckpointsFileHash"
+      ])
+      |> Map.put("ByronGenesisFile", Path.join(genesis_dir, "byron-genesis.json"))
+      |> Map.put("ShelleyGenesisFile", Path.join(genesis_dir, "shelley-genesis.json"))
+      |> Map.put("AlonzoGenesisFile", Path.join(genesis_dir, "alonzo-genesis.json"))
+      |> Map.put("ConwayGenesisFile", Path.join(genesis_dir, "conway-genesis.json"))
+      |> then(fn m ->
+        if File.exists?(dijkstra_file),
+          do: Map.put(m, "DijkstraGenesisFile", dijkstra_file),
+          else: m
+      end)
+      |> Map.put("Protocol", "Cardano")
+      |> Map.put("RequiresNetworkMagic", "RequiresMagic")
+      |> Map.put("ConsensusMode", "PraosMode")
+      |> Map.put("EnableP2P", true)
+      |> Map.put("PeerSharing", false)
+      |> Map.put("ExperimentalHardForksEnabled", true)
+      |> Map.put("ExperimentalProtocolsEnabled", false)
+      |> Map.put("TestShelleyHardForkAtEpoch", 0)
+      |> Map.put("TestAllegraHardForkAtEpoch", 0)
+      |> Map.put("TestMaryHardForkAtEpoch", 0)
+      |> Map.put("TestAlonzoHardForkAtEpoch", 0)
+      |> Map.put("TestBabbageHardForkAtEpoch", 0)
+      |> Map.put("TestConwayHardForkAtEpoch", 0)
+      |> Map.put("LastKnownBlockVersion-Major", 10)
+      |> Map.put("LastKnownBlockVersion-Minor", 0)
+      |> Map.put("LastKnownBlockVersion-Alt", 0)
+      |> Map.put("TurnOnLogMetrics", false)
+      |> Map.put("TargetNumberOfRootPeers", 5)
+      |> Map.put("TargetNumberOfKnownPeers", 5)
+      |> Map.put("TargetNumberOfEstablishedPeers", 5)
+      |> Map.put("TargetNumberOfActivePeers", 5)
+      |> put_in(["TraceOptions", "", "backends"], ["Stdout HumanFormatUncoloured"])
+      |> put_in(
+        ["TraceOptions", "ChainDB.AddBlockEvent.AddBlockValidation", "severity"],
+        "Notice"
+      )
+
+    File.write!(out_path, JSON.encode!(cfg))
+  end
+
+  defp write_peer_topology!(peer_port, out_path) do
+    topo = %{
+      "bootstrapPeers" => [],
+      "localRoots" => [
+        %{
+          "accessPoints" => [%{"address" => "127.0.0.1", "port" => peer_port}],
+          "advertise" => false,
+          "trustable" => true,
+          "valency" => 1
+        }
+      ],
+      "publicRoots" => [],
+      "useLedgerAfterSlot" => -1
+    }
+
+    File.write!(out_path, JSON.encode!(topo))
+  end
+
+  defp write_offline_topology!(out_path) do
+    topo = %{
+      "bootstrapPeers" => [],
+      "localRoots" => [],
+      "publicRoots" => [],
+      "useLedgerAfterSlot" => -1
+    }
+
+    File.write!(out_path, JSON.encode!(topo))
+  end
+
+  defp recv_all_tcp(sock, acc) do
+    case :gen_tcp.recv(sock, 0, 2_000) do
+      {:ok, chunk} -> recv_all_tcp(sock, [chunk | acc])
+      {:error, :closed} -> {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp parse_prometheus_text(body) do
+    body
+    |> String.split("\n", trim: true)
+    |> Enum.reduce(%{}, fn line, acc ->
+      trimmed = String.trim(line)
+
+      if trimmed == "" or String.starts_with?(trimmed, "#") do
+        acc
+      else
+        case String.split(trimmed, " ", parts: 2) do
+          [k, v] ->
+            case Integer.parse(String.trim(v)) do
+              {int, ""} -> Map.put(acc, k, int)
+              _ -> acc
+            end
+
+          _ ->
+            acc
+        end
+      end
+    end)
+  end
+end
