@@ -113,7 +113,7 @@ defmodule Plutus.CekBuiltinsTest do
     assert spent2.cpu > 0
   end
 
-  test "Finding #8: gates constrData tag bounds on PV >= 11 and rejects out-of-range in serialiseData" do
+  test "Finding #8: gates constrData tag bounds on PV >= 11 and serialises Conway tag 102 in PV 10" do
     neg_constr =
       "(program 1.0.0 [ [ (builtin constrData) (con integer -1) ] [ (builtin mkNilData) (con unit ()) ] ])"
 
@@ -131,7 +131,7 @@ defmodule Plutus.CekBuiltinsTest do
     ser_neg =
       "(program 1.0.0 [ (builtin serialiseData) [ [ (builtin constrData) (con integer -1) ] [ (builtin mkNilData) (con unit ()) ] ] ])"
 
-    assert {:error, {:evaluation_error, :constr_tag_out_of_bounds}} =
+    assert {:ok, {:program, _, {:con, :bytestring, <<216, 102, 130, 32, 128>>}}, _, _} =
              Plutus.evaluate_text(ser_neg, :v3, 10)
   end
 
@@ -169,5 +169,90 @@ defmodule Plutus.CekBuiltinsTest do
 
     assert {:ok, {:program, {1, 0, 0}, {:con, :integer, 6}}, _, _} =
              Plutus.evaluate_program({:program, {1, 0, 0}, deep_prog}, :v3, 11)
+  end
+
+  test "Conway string costing counts Unicode codepoints rather than grapheme clusters, and MSM validates empty list types" do
+    {:ok, _res, eq_crlf_budget, _} =
+      Plutus.evaluate_program(
+        {:program, {1, 1, 0},
+         {:apply, {:apply, {:builtin, :equals_string}, {:con, :string, "\r\n"}},
+          {:con, :string, "a"}}},
+        :v3,
+        10
+      )
+
+    {:ok, _res, eq_ab_budget, _} =
+      Plutus.evaluate_program(
+        {:program, {1, 1, 0},
+         {:apply, {:apply, {:builtin, :equals_string}, {:con, :string, "ab"}},
+          {:con, :string, "a"}}},
+        :v3,
+        10
+      )
+
+    assert eq_crlf_budget == eq_ab_budget
+
+    {:ok, _res, app_emoji_budget, _} =
+      Plutus.evaluate_program(
+        {:program, {1, 1, 0},
+         {:apply, {:apply, {:builtin, :append_string}, {:con, :string, "👨‍👩‍👧‍👦"}},
+          {:con, :string, "a"}}},
+        :v3,
+        10
+      )
+
+    {:ok, _res, app_7_budget, _} =
+      Plutus.evaluate_program(
+        {:program, {1, 1, 0},
+         {:apply, {:apply, {:builtin, :append_string}, {:con, :string, "abcdefg"}},
+          {:con, :string, "a"}}},
+        :v3,
+        10
+      )
+
+    assert app_emoji_budget == app_7_budget
+
+    assert {:error, {:evaluation_error, :type_mismatch}} =
+             Plutus.evaluate_program(
+               {:program, {1, 1, 0},
+                {:apply,
+                 {:apply, {:builtin, :bls12_381_g1_multi_scalar_mul}, {:con, {:list, :bool}, []}},
+                 {:con, {:list, :bls12_381_g1_element}, []}}},
+               :v3,
+               11
+             )
+  end
+
+  test "serialiseData handles Conway negative and > uint64 Constr tags" do
+    for {tag, expected_term} <- [
+          {-1, {:nint, -1}},
+          {-1_000_000_000_000_000_000_000, :neg_bignum},
+          {18_446_744_073_709_551_616, :pos_bignum}
+        ] do
+      c_term =
+        {:apply, {:builtin, :serialise_data},
+         {:apply, {:apply, {:builtin, :constr_data}, {:con, :integer, tag}},
+          {:con, {:list, :data}, []}}}
+
+      assert {:ok, {:program, _, {:con, :bytestring, cbor}}, _, _} =
+               Plutus.evaluate_program({:program, {1, 1, 0}, c_term}, :v3, 10)
+
+      assert {:ok,
+              %Cbor.Annotated{
+                term:
+                  {:tag, 102,
+                   %Cbor.Annotated{
+                     term: {:array, [tag_ann, %Cbor.Annotated{term: {:array, []}}]}
+                   }}
+              }} = Cbor.decode(cbor)
+
+      case expected_term do
+        {:nint, n} -> assert tag_ann.term == {:nint, n}
+        :neg_bignum -> assert {:tag, 3, _} = tag_ann.term
+        :pos_bignum -> assert {:tag, 2, _} = tag_ann.term
+      end
+
+      assert {:error, :invalid_constr_tag} = Plutus.Data.from_cbor(cbor)
+    end
   end
 end

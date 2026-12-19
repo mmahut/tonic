@@ -134,4 +134,23 @@ defmodule Plutus.FlatTest do
 
     assert {:error, {:free_variable, 2, 1}} = Flat.decode(out_of_scope_branch)
   end
+
+  test "Flat.decode rejects overlong >10-byte Word64 varints for version/var/constr while allowing large integers" do
+    overlong_var_body =
+      <<2::4, 0::4, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x01>>
+
+    {:ok, hdr} = Flat.encode({:program, {1, 0, 0}, {:lam, {:var, 1}}})
+    <<maj::8, min::8, pat::8, _::binary>> = hdr
+    overlong_prog = <<maj, min, pat, overlong_var_body::binary>>
+    assert {:error, :word64_overflow} = Flat.decode(overlong_prog)
+
+    overlong_ver =
+      <<0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00, 0x00, 0x06>>
+
+    assert {:error, :word64_overflow} = Flat.decode(overlong_ver)
+
+    big = Bitwise.bsl(1, 200)
+    {:ok, big_bytes} = Flat.encode({:program, {1, 0, 0}, {:con, :integer, big}})
+    assert {:ok, {:program, {1, 0, 0}, {:con, :integer, ^big}}} = Flat.decode(big_bytes)
+  end
 end

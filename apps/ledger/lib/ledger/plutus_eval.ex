@@ -635,7 +635,7 @@ defmodule Ledger.PlutusEval do
       |> Enum.sort_by(fn {{t, h}, _} -> {if(t == 1, do: 0, else: 1), h} end)
       |> Enum.map(fn {cred, epoch} -> {to_sc_cred(cred), epoch} end)
 
-    {:update_committee, prev, rem_list, add_list, quorum}
+    {:update_committee, prev, rem_list, add_list, reduce_rational(quorum)}
   end
 
   defp to_sc_gov_action({:new_constitution, prev, {_anchor, sh}}) do
@@ -663,7 +663,8 @@ defmodule Ledger.PlutusEval do
   end
 
   defp encode_pp_val_plutus(k, {n, d}) when k in [9, 10, 11, 33] do
-    {:list, [{:i, n}, {:i, d}]}
+    {rn, rd} = reduce_rational({n, d})
+    {:list, [{:i, rn}, {:i, rd}]}
   end
 
   defp encode_pp_val_plutus(18, cm_list) when is_list(cm_list) do
@@ -680,7 +681,9 @@ defmodule Ledger.PlutusEval do
   end
 
   defp encode_pp_val_plutus(19, {{mn, md}, {sn, sd}}) do
-    {:list, [{:list, [{:i, mn}, {:i, md}]}, {:list, [{:i, sn}, {:i, sd}]}]}
+    {rmn, rmd} = reduce_rational({mn, md})
+    {rsn, rsd} = reduce_rational({sn, sd})
+    {:list, [{:list, [{:i, rmn}, {:i, rmd}]}, {:list, [{:i, rsn}, {:i, rsd}]}]}
   end
 
   defp encode_pp_val_plutus(k, {mem, steps}) when k in [20, 21] do
@@ -688,15 +691,31 @@ defmodule Ledger.PlutusEval do
   end
 
   defp encode_pp_val_plutus(25, list) when is_list(list) do
-    {:list, Enum.map(list, fn {n, den} -> {:list, [{:i, n}, {:i, den}]} end)}
+    {:list,
+     Enum.map(list, fn {n, den} ->
+       {rn, rd} = reduce_rational({n, den})
+       {:list, [{:i, rn}, {:i, rd}]}
+     end)}
   end
 
   defp encode_pp_val_plutus(26, list) when is_list(list) do
-    {:list, Enum.map(list, fn {n, den} -> {:list, [{:i, n}, {:i, den}]} end)}
+    {:list,
+     Enum.map(list, fn {n, den} ->
+       {rn, rd} = reduce_rational({n, den})
+       {:list, [{:i, rn}, {:i, rd}]}
+     end)}
   end
 
   defp encode_pp_val_plutus(_k, v) when is_integer(v), do: {:i, v}
   defp encode_pp_val_plutus(_k, _v), do: {:constr, 0, []}
+
+  defp reduce_rational({n, d}) when is_integer(n) and is_integer(d) and d != 0 do
+    {n, d} = if d < 0, do: {-n, -d}, else: {n, d}
+    g = Integer.gcd(abs(n), d)
+    {div(n, g), div(d, g)}
+  end
+
+  defp reduce_rational(other), do: other
 
   @spec codec_data_to_plutus(map()) :: term()
   def codec_data_to_plutus(%{value: val}), do: codec_data_to_plutus(val)

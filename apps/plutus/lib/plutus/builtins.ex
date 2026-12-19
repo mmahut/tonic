@@ -1156,7 +1156,7 @@ defmodule Plutus.Builtins do
       n = min(length(scalars), length(points))
 
       cond do
-        n > 0 and (s_type != :integer or p_type != :bls12_381_g1_element) ->
+        s_type != :integer or p_type != :bls12_381_g1_element ->
           {:error, :type_mismatch}
 
         true ->
@@ -1193,7 +1193,7 @@ defmodule Plutus.Builtins do
       n = min(length(scalars), length(points))
 
       cond do
-        n > 0 and (s_type != :integer or p_type != :bls12_381_g2_element) ->
+        s_type != :integer or p_type != :bls12_381_g2_element ->
           {:error, :type_mismatch}
 
         true ->
@@ -1813,7 +1813,17 @@ defmodule Plutus.Builtins do
     div(byte_size(s), 4)
   end
 
-  defp string_size(s, _costs), do: String.length(s)
+  defp string_size(s, _costs), do: utf8_codepoints(s, 0)
+
+  defp utf8_codepoints(<<>>, count), do: count
+
+  defp utf8_codepoints(<<b::8, rest::binary>>, count) when band(b, 0xC0) != 0x80 do
+    utf8_codepoints(rest, count + 1)
+  end
+
+  defp utf8_codepoints(<<_::8, rest::binary>>, count) do
+    utf8_codepoints(rest, count)
+  end
 
   defp shift_amount_cost(shift, %CostModel{semantics: sem}) do
     cond do

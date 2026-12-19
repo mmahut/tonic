@@ -312,7 +312,29 @@ defmodule Plutus.Flat do
 
   defp read_list_acc(_, _fun, _acc), do: {:error, :unexpected_eof}
 
-  defp read_word(bits), do: read_big_word(bits, 0, 0)
+  defp read_word(bits), do: read_word64(bits, 0, 0)
+
+  defp read_word64(<<1::1, _chunk::7, _rest::bitstring>>, _acc, 63) do
+    {:error, :word64_overflow}
+  end
+
+  defp read_word64(<<0::1, chunk::7, _rest::bitstring>>, _acc, 63) when chunk > 1 do
+    {:error, :word64_overflow}
+  end
+
+  defp read_word64(<<0::1, chunk::7, rest::bitstring>>, acc, 63) do
+    {:ok, bor(acc, bsl(chunk, 63)), rest}
+  end
+
+  defp read_word64(<<1::1, chunk::7, rest::bitstring>>, acc, shift) do
+    read_word64(rest, bor(acc, bsl(chunk, shift)), shift + 7)
+  end
+
+  defp read_word64(<<0::1, chunk::7, rest::bitstring>>, acc, shift) do
+    {:ok, bor(acc, bsl(chunk, shift)), rest}
+  end
+
+  defp read_word64(_, _acc, _shift), do: {:error, :unexpected_eof}
 
   defp read_big_word(<<1::1, chunk::7, rest::bitstring>>, acc, shift) do
     read_big_word(rest, bor(acc, bsl(chunk, shift)), shift + 7)
