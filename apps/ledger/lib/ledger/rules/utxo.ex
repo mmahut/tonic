@@ -34,7 +34,8 @@ defmodule Ledger.Rules.Utxo do
          ref_scripts_size = compute_ref_scripts_size(all_inputs, all_ref_inputs, original_utxo),
          :ok <- check_min_fee(tx, all_redeemers, ref_scripts_size, pp),
          :ok <- check_max_ex_units(all_redeemers, pp, pv_major),
-         :ok <- check_outputs(body.outputs_norm, body.collateral_return_norm, state.network_id, pp),
+         :ok <-
+           check_outputs(body.outputs_norm, body.collateral_return_norm, state.network_id, pp),
          :ok <- check_network_ids(body, state.network_id),
          :ok <- check_collateral(body, coll_inputs, has_redeemers, original_utxo, pp, pv_major),
          :ok <- check_value_conservation(tx, sub_txs, state, original_utxo, opts) do
@@ -193,7 +194,8 @@ defmodule Ledger.Rules.Utxo do
         out.address_info.byron_attrs_size > 64 ->
           {:halt, {:error, "OutputBootAddrAttrsTooBig"}}
 
-        pv_major >= 5 and pp.max_val_size > 0 and canonical_value_size(out.value) > pp.max_val_size ->
+        pv_major >= 5 and pp.max_val_size > 0 and
+            canonical_value_size(out.value) > pp.max_val_size ->
           {:halt, {:error, "OutputTooBigUTxO"}}
 
         not Value.non_negative?(out.value) or out.value.coin < min_coin ->
@@ -208,11 +210,15 @@ defmodule Ledger.Rules.Utxo do
   defp check_network_ids(body, expected_net) do
     wdrl_bad =
       (body.withdrawals || [])
-      |> Enum.any?(fn {acct, _c} -> elem(TxDecoder.parse_reward_account(acct), 0) != expected_net end)
+      |> Enum.any?(fn {acct, _c} ->
+        elem(TxDecoder.parse_reward_account(acct), 0) != expected_net
+      end)
 
     direct_dep_bad =
       (Map.get(body, :direct_deposits) || [])
-      |> Enum.any?(fn {acct, _c} -> elem(TxDecoder.parse_reward_account(acct), 0) != expected_net end)
+      |> Enum.any?(fn {acct, _c} ->
+        elem(TxDecoder.parse_reward_account(acct), 0) != expected_net
+      end)
 
     cond do
       wdrl_bad ->
@@ -357,7 +363,9 @@ defmodule Ledger.Rules.Utxo do
 
     produced =
       out_val
-      |> Value.add(Value.from_coin(tx.body.fee + cert_deps + prop_deps + donation + direct_dep_coin))
+      |> Value.add(
+        Value.from_coin(tx.body.fee + cert_deps + prop_deps + donation + direct_dep_coin)
+      )
       |> Value.add(neg_mint)
 
     if Value.equal?(consumed, produced) do
@@ -368,16 +376,35 @@ defmodule Ledger.Rules.Utxo do
   end
 
   defp canonical_value_size(%{coin: c, multiasset: ma}) when map_size(ma) == 0 do
-    byte_size(Cbor.encode({:uint, c}))
+    cbor_uint_size(c)
   end
 
   defp canonical_value_size(%{coin: c, multiasset: ma}) do
-    ma_list =
-      ma
-      |> Enum.map(fn {pid, assets} ->
-        {pid, Enum.to_list(assets)}
+    ma_bytes =
+      Enum.reduce(ma, cbor_map_len_size(map_size(ma)), fn {pid, assets}, acc ->
+        assets_bytes =
+          Enum.reduce(assets, cbor_map_len_size(map_size(assets)), fn {name, qty}, a_acc ->
+            a_acc + cbor_bytes_size(byte_size(name)) + cbor_int_size(qty)
+          end)
+
+        acc + cbor_bytes_size(byte_size(pid)) + assets_bytes
       end)
 
-    byte_size(Cbor.encode(Codec.Conway.Transaction.encode_value({:value, c, ma_list})))
+    1 + cbor_uint_size(c) + ma_bytes
   end
+
+  defp cbor_map_len_size(len) when len <= 23, do: 1
+  defp cbor_map_len_size(_len), do: 2
+
+  defp cbor_bytes_size(len), do: cbor_uint_size(len) + len
+
+  defp cbor_int_size(n) when n >= 0, do: cbor_uint_size(n)
+  defp cbor_int_size(n), do: cbor_uint_size(-n - 1)
+
+  defp cbor_uint_size(n) when n >= 0 and n <= 23, do: 1
+  defp cbor_uint_size(n) when n <= 0xFF, do: 2
+  defp cbor_uint_size(n) when n <= 0xFFFF, do: 3
+  defp cbor_uint_size(n) when n <= 0xFFFF_FFFF, do: 5
+  defp cbor_uint_size(n) when n <= 0xFFFF_FFFF_FFFF_FFFF, do: 9
+  defp cbor_uint_size(n), do: byte_size(Cbor.encode({:uint, n}))
 end

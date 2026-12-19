@@ -1618,4 +1618,84 @@ defmodule Ledger.TxRulesTest do
     refute Map.has_key?(next_state.utxo, sub_in)
     refute Map.has_key?(next_state.utxo, top_in)
   end
+
+  test "OutputTooBigUTxO uses variable map framing matching Haskell serialize at 5000-byte cliff" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    tx_in = {:binary.copy(<<0xAA>>, 32), 0}
+    pid1 = :binary.copy(<<0x01>>, 28)
+    pid2 = :binary.copy(<<0x02>>, 28)
+
+    assets500 =
+      for i <- 1..500, i != 200, into: %{} do
+        {"token#{i}", 1}
+      end
+      |> Map.put("tokenPrice", 100)
+
+    ma_5000 = %{
+      pid1 => %{:binary.copy(<<0x55>>, 32) => 1},
+      pid2 => assets500
+    }
+
+    in_coin = 200_000_000
+    out_coin = 105_099_900
+    fee = 1_000_000
+    change_coin = in_coin - out_coin - fee
+
+    out_ok =
+      mk_out(key_addr(0, pkh), out_coin, %{
+        format: :babbage,
+        value: %{coin: out_coin, multiasset: ma_5000},
+        raw: :binary.copy(<<0>>, 5045)
+      })
+
+    change_out = mk_out(key_addr(0, pkh), change_coin)
+
+    tx_ok =
+      mk_signed_tx(%{
+        inputs: [tx_in],
+        outputs_norm: [out_ok, change_out],
+        fee: fee
+      })
+
+    pp = base_pparams(%{protocol_version: {8, 0}, max_val_size: 5_000})
+
+    state = %State{
+      era: :babbage,
+      epoch: 104,
+      network_id: 0,
+      utxo: %{
+        tx_in =>
+          mk_out(key_addr(0, pkh), in_coin, %{
+            value: %{coin: in_coin, multiasset: ma_5000}
+          })
+      },
+      pparams: pp
+    }
+
+    assert {:ok, _} =
+             Ledger.apply_tx(tx_ok, state, %{slot: 43_488_253, epoch: 104, network_id: 0})
+
+    ma_5001 = put_in(ma_5000[pid2]["tokenPrice"], 300)
+
+    out_too_big =
+      mk_out(key_addr(0, pkh), out_coin, %{
+        format: :babbage,
+        value: %{coin: out_coin, multiasset: ma_5001},
+        raw: :binary.copy(<<0>>, 5046)
+      })
+
+    tx_too_big =
+      mk_signed_tx(%{
+        inputs: [tx_in],
+        outputs_norm: [out_too_big, change_out],
+        fee: fee
+      })
+
+    state_big = put_in(state.utxo[tx_in].value.multiasset, ma_5001)
+
+    assert {:error, "OutputTooBigUTxO"} =
+             Ledger.apply_tx(tx_too_big, state_big, %{slot: 43_488_253, epoch: 104, network_id: 0})
+  end
 end
