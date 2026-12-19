@@ -5063,8 +5063,8 @@ defmodule TonicNode.ChainDB do
     ls = acq.ledger_state
 
     tip_slot =
-      case acq.tip.point do
-        {s, _} when is_integer(s) -> s
+      case acq.tip do
+        %{slot: s} when is_integer(s) -> s
         _ -> 0
       end
 
