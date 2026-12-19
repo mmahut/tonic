@@ -272,6 +272,29 @@ defmodule Conformance.DiffFuzz.Devnet do
     {Map.put(next_env, :frozen_tip, tip), tip}
   end
 
+  def reset_frozen_mempools!(env) do
+    stop_nodes_only!(env)
+    File.rm(env.cnode_sock)
+    File.rm(env.tonic_sock)
+
+    cnode_proc = start_cnode_process!(env, env.offline_topo_path, nil)
+    wait_cnode_ready!(env.cli_bin, env.cnode_sock, 45_000)
+
+    tonic_proc = start_tonic_process!(env, env.tonic_offline_topo_path, nil, append_log?: true)
+    next_env = %{env | cnode_proc: cnode_proc, tonic_proc: tonic_proc}
+
+    wait_tonic_ready!(
+      next_env.cli_bin,
+      next_env.tonic_sock,
+      next_env.tonic_metrics_port,
+      next_env.tonic_log,
+      45_000
+    )
+
+    assert_tips_match!(next_env.cli_bin, next_env.cnode_sock, next_env.tonic_sock)
+    next_env
+  end
+
   def enrich_frozen_seeds!(env) do
     tip_slot = Map.get(env.frozen_tip || %{}, "slot", 0)
     ls = env.frozen_ledger_state
