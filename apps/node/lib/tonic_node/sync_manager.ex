@@ -75,6 +75,8 @@ defmodule TonicNode.SyncManager do
         {:error, _} -> %{point: :origin, block_no: 0}
       end
 
+    now_ms = System.monotonic_time(:millisecond)
+
     base_state = %{
       config: config,
       chain_db: chain_db,
@@ -102,6 +104,10 @@ defmodule TonicNode.SyncManager do
       timer_refs: %{},
       peer_backoff_ms: %{},
       peer_paused: MapSet.new(),
+      peer_strikes: %{},
+      max_peer_strikes: Keyword.get(opts, :max_peer_strikes, 5),
+      peer_last_progress_ms: %{},
+      peer_stall_threshold_ms: Keyword.get(opts, :peer_stall_threshold_ms, stall_threshold_ms),
       non_extending_batches: %{},
       max_orphan_batches: Keyword.get(opts, :max_orphan_batches, @default_max_orphan_batches),
       invalid_hashes: MapSet.new(),
@@ -112,7 +118,7 @@ defmodule TonicNode.SyncManager do
       watchdog_interval_ms: watchdog_interval_ms,
       stall_threshold_ms: stall_threshold_ms,
       last_observed_tip: init_tip,
-      last_tip_advance_ms: System.monotonic_time(:millisecond)
+      last_tip_advance_ms: now_ms
     }
 
     peers =
@@ -124,10 +130,11 @@ defmodule TonicNode.SyncManager do
         end
       end)
 
+    peer_progress = Map.new(Map.keys(peers), fn pid -> {pid, now_ms} end)
     Metrics.set_gauge(metrics, :tonic_peers_outbound, map_size(peers))
     schedule_watchdog(watchdog_interval_ms)
 
-    {:ok, %{base_state | peers: peers}}
+    {:ok, %{base_state | peers: peers, peer_last_progress_ms: peer_progress}}
   end
 
   @impl true
@@ -205,11 +212,13 @@ defmodule TonicNode.SyncManager do
           pt = {header.slot, header.hash}
           existing_rev = Map.get(state.pending_by_peer, peer_pid, [])
           updated_rev = [{pt, server_tip.block_no, header.block_no} | existing_rev]
+          now_ms = System.monotonic_time(:millisecond)
 
           next = %{
             state
             | pending_by_peer: Map.put(state.pending_by_peer, peer_pid, updated_rev),
-              pending_counts: Map.put(state.pending_counts, peer_pid, count + 1)
+              pending_counts: Map.put(state.pending_counts, peer_pid, count + 1),
+              peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms)
           }
 
           {:noreply, maybe_dispatch_fetches(next, peer_pid)}
@@ -228,10 +237,10 @@ defmodule TonicNode.SyncManager do
         :origin ->
           []
 
-        {rb_slot, _rb_hash} when is_integer(rb_slot) ->
+        {rb_slot, rb_hash} when is_integer(rb_slot) ->
           state.pending_by_peer
           |> Map.get(peer_pid, [])
-          |> Enum.filter(fn {{s, _h}, _, _} -> s <= rb_slot end)
+          |> Enum.filter(fn {{s, h}, _, _} -> s < rb_slot or (s == rb_slot and h == rb_hash) end)
       end
 
     next =
@@ -257,6 +266,9 @@ defmodule TonicNode.SyncManager do
       version: info.version,
       tip_block_no: info.tip.block_no
     })
+
+    now_ms = System.monotonic_time(:millisecond)
+    state = %{state | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms)}
 
     next =
       case Map.get(state.peers, peer_pid) do
@@ -335,6 +347,8 @@ defmodule TonicNode.SyncManager do
   end
 
   def handle_info({:network_peer, peer_pid, {:at_tip, _tip}}, state) do
+    now_ms = System.monotonic_time(:millisecond)
+    state = %{state | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms)}
     {:noreply, flush_pending_peer(state, peer_pid)}
   end
 
@@ -356,11 +370,28 @@ defmodule TonicNode.SyncManager do
     {:noreply, maybe_dispatch_fetches(next, peer_pid)}
   end
 
-  def handle_info({:retry_near_future, peer_pid, blocks}, state) do
+  def handle_info({:batch_applied, peer_pid, res}, state) do
     if Map.has_key?(state.peers, peer_pid) do
-      res = apply_fetched_blocks(blocks, state.chain_db, state.validate_opts, state.metrics)
       next = handle_applied_result(res, peer_pid, state)
       {:noreply, maybe_dispatch_fetches(next, peer_pid)}
+    else
+      {:noreply, %{state | fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid)}}
+    end
+  end
+
+  def handle_info({:retry_near_future, peer_pid, blocks}, state) do
+    if Map.has_key?(state.peers, peer_pid) do
+      mgr = self()
+      chain_db = state.chain_db
+      validate_opts = state.validate_opts
+      metrics = state.metrics
+
+      spawn(fn ->
+        res = apply_fetched_blocks(blocks, chain_db, validate_opts, metrics)
+        send(mgr, {:batch_applied, peer_pid, res})
+      end)
+
+      {:noreply, state}
     else
       {:noreply, %{state | fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid)}}
     end
@@ -381,9 +412,16 @@ defmodule TonicNode.SyncManager do
          not Enum.any?(state.peers, fn {_pid, info} -> info == peer_info end) do
       case start_linked_peer(peer_info, state) do
         {:ok, pid} ->
+          now_ms = System.monotonic_time(:millisecond)
           next_peers = Map.put(state.peers, pid, peer_info)
           Metrics.set_gauge(state.metrics, :tonic_peers_outbound, map_size(next_peers))
-          {:noreply, %{state | peers: next_peers}}
+
+          {:noreply,
+           %{
+             state
+             | peers: next_peers,
+               peer_last_progress_ms: Map.put(state.peer_last_progress_ms, pid, now_ms)
+           }}
 
         {:error, _reason} ->
           {wait_ms, next} = bump_backoff_for_info(state, peer_info)
@@ -402,7 +440,10 @@ defmodule TonicNode.SyncManager do
     state =
       case safe_chain_tip(state.chain_db) do
         {:ok, tip} when tip != state.last_observed_tip ->
-          %{state | last_observed_tip: tip, last_tip_advance_ms: now_ms}
+          check_per_peer_stalls(
+            %{state | last_observed_tip: tip, last_tip_advance_ms: now_ms},
+            now_ms
+          )
 
         {:ok, _tip} ->
           if map_size(state.peers) > 0 and
@@ -415,13 +456,21 @@ defmodule TonicNode.SyncManager do
               if Process.alive?(pid), do: Peer.reset_sync(pid)
             end)
 
-            %{state | pending_by_peer: %{}, pending_counts: %{}, last_tip_advance_ms: now_ms}
+            reset_progress = Map.new(Map.keys(state.peers), fn pid -> {pid, now_ms} end)
+
+            %{
+              state
+              | pending_by_peer: %{},
+                pending_counts: %{},
+                last_tip_advance_ms: now_ms,
+                peer_last_progress_ms: reset_progress
+            }
           else
-            state
+            check_per_peer_stalls(state, now_ms)
           end
 
         _ ->
-          state
+          check_per_peer_stalls(state, now_ms)
       end
 
     {:noreply, state}
@@ -453,6 +502,8 @@ defmodule TonicNode.SyncManager do
             fetch_inflight: MapSet.delete(state.fetch_inflight, pid),
             timer_refs: Map.delete(state.timer_refs, pid),
             peer_paused: MapSet.delete(state.peer_paused, pid),
+            peer_strikes: Map.delete(state.peer_strikes, pid),
+            peer_last_progress_ms: Map.delete(state.peer_last_progress_ms, pid),
             non_extending_batches: Map.delete(state.non_extending_batches, pid)
         }
 
@@ -598,6 +649,7 @@ defmodule TonicNode.SyncManager do
     mgr = self()
     musashi? = state.config.network == :musashi
     chain_db = state.chain_db
+    validate_opts = state.validate_opts
     metrics = state.metrics
 
     spawn(fn ->
@@ -620,7 +672,14 @@ defmodule TonicNode.SyncManager do
           res
         end
 
-      send(mgr, {:batch_fetched, peer_pid, from_pt, to_pt, res})
+      case res do
+        {:ok, blocks} when is_list(blocks) ->
+          applied = apply_fetched_blocks(blocks, chain_db, validate_opts, metrics)
+          send(mgr, {:batch_applied, peer_pid, applied})
+
+        other ->
+          send(mgr, {:batch_fetched, peer_pid, from_pt, to_pt, other})
+      end
     end)
 
     %{
@@ -679,18 +738,15 @@ defmodule TonicNode.SyncManager do
     next = %{state | fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid)}
 
     case res do
-      {:ok, true, _connected?, switched?} ->
-        next =
-          if switched? do
-            %{next | invalid_hashes: MapSet.new(), invalid_queue: :queue.new()}
-          else
-            next
-          end
+      {:ok, true, _connected?, _switched?} ->
+        now_ms = System.monotonic_time(:millisecond)
 
         next
         |> reset_peer_backoff(peer_pid)
         |> clear_non_extending(peer_pid)
-        |> Map.put(:last_tip_advance_ms, System.monotonic_time(:millisecond))
+        |> Map.put(:peer_strikes, Map.delete(next.peer_strikes, peer_pid))
+        |> Map.put(:peer_last_progress_ms, Map.put(next.peer_last_progress_ms, peer_pid, now_ms))
+        |> Map.put(:last_tip_advance_ms, now_ms)
 
       {:ok, false, true, _switched?} ->
         clear_non_extending(next, peer_pid)
@@ -745,8 +801,55 @@ defmodule TonicNode.SyncManager do
           })
         end
 
-        schedule_delayed_resync(next, peer_pid)
+        strikes = Map.get(next.peer_strikes, peer_pid, 0) + 1
+
+        if strikes >= next.max_peer_strikes do
+          Log.warning("sync_manager", "peer_evicted_misbehavior", %{
+            strikes: strikes,
+            reason: inspect(reason)
+          })
+
+          {_wait_ms, next} = bump_peer_backoff(next, peer_pid)
+
+          Task.start(fn ->
+            if Process.alive?(peer_pid), do: Process.exit(peer_pid, :shutdown)
+          end)
+
+          %{
+            next
+            | peer_strikes: Map.delete(next.peer_strikes, peer_pid),
+              peer_paused: MapSet.put(next.peer_paused, peer_pid),
+              pending_by_peer: Map.delete(next.pending_by_peer, peer_pid),
+              pending_counts: Map.delete(next.pending_counts, peer_pid)
+          }
+        else
+          next
+          |> Map.put(:peer_strikes, Map.put(next.peer_strikes, peer_pid, strikes))
+          |> schedule_delayed_resync(peer_pid)
+        end
     end
+  end
+
+  defp check_per_peer_stalls(state, now_ms) do
+    Enum.reduce(Map.keys(state.peers), state, fn pid, acc ->
+      busy? =
+        MapSet.member?(acc.fetch_inflight, pid) or Map.get(acc.pending_counts, pid, 0) > 0
+
+      paused? = MapSet.member?(acc.peer_paused, pid)
+      last_ms = Map.get(acc.peer_last_progress_ms, pid, acc.last_tip_advance_ms)
+      stalled_ms = now_ms - last_ms
+
+      if busy? and not paused? and stalled_ms >= acc.peer_stall_threshold_ms do
+        Log.warning("sync_manager", "peer_stalled_resetting", %{stalled_ms: stalled_ms})
+
+        acc
+        |> resync_peer(pid)
+        |> Map.put(:fetch_inflight, MapSet.delete(acc.fetch_inflight, pid))
+        |> Map.put(:peer_last_progress_ms, Map.put(acc.peer_last_progress_ms, pid, now_ms))
+      else
+        acc
+      end
+    end)
   end
 
   defp clear_non_extending(state, peer_pid) do
@@ -758,17 +861,31 @@ defmodule TonicNode.SyncManager do
   defp cacheable_invalid_reason?(:invalid_shelley_header), do: true
   defp cacheable_invalid_reason?(:invalid_header_prev_hash), do: true
   defp cacheable_invalid_reason?(:invalid_conway_block), do: true
+  defp cacheable_invalid_reason?(:invalid_header), do: true
+  defp cacheable_invalid_reason?(:not_a_conway_block), do: true
   defp cacheable_invalid_reason?(:invalid_kes_signature), do: true
   defp cacheable_invalid_reason?({:invalid_kes_signature, _}), do: true
   defp cacheable_invalid_reason?(:invalid_ocert_signature), do: true
   defp cacheable_invalid_reason?({:ocert_counter_too_small, _, _}), do: true
   defp cacheable_invalid_reason?({:invalid_ocert_counter, _, _}), do: true
+  defp cacheable_invalid_reason?({:counter_too_small, _, _}), do: true
+  defp cacheable_invalid_reason?({:counter_over_incremented, _, _}), do: true
   defp cacheable_invalid_reason?({:kes_period_out_of_range, _, _}), do: true
   defp cacheable_invalid_reason?({:kes_period_expired, _, _}), do: true
   defp cacheable_invalid_reason?({:kes_period_before_start, _, _}), do: true
+  defp cacheable_invalid_reason?({:kes_before_start, _, _}), do: true
+  defp cacheable_invalid_reason?({:kes_after_end, _, _, _}), do: true
   defp cacheable_invalid_reason?({:body_too_large, _, _}), do: true
+  defp cacheable_invalid_reason?({:block_body_too_large, _, _}), do: true
+  defp cacheable_invalid_reason?({:block_ex_units_too_big, _, _}), do: true
+  defp cacheable_invalid_reason?({:block_ref_scripts_too_big, _, _}), do: true
   defp cacheable_invalid_reason?({:header_too_large, _, _}), do: true
   defp cacheable_invalid_reason?({:slot_too_far_in_future, _, _}), do: true
+  defp cacheable_invalid_reason?({:slot_not_increasing, _, _}), do: true
+  defp cacheable_invalid_reason?({:invalid_block_number, _, _}), do: true
+  defp cacheable_invalid_reason?({:unexpected_prev_hash, _}), do: true
+  defp cacheable_invalid_reason?({:unsupported_protocol_version, _, _}), do: true
+  defp cacheable_invalid_reason?({:tx_failed, _, _}), do: true
   defp cacheable_invalid_reason?(:unknown_pool), do: true
   defp cacheable_invalid_reason?({:unknown_pool, _}), do: true
   defp cacheable_invalid_reason?({:header_mismatch, _}), do: true
