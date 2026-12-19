@@ -41,7 +41,8 @@ defmodule Ledger.PlutusEval do
              plutus_version: lang,
              protocol_version: pv_major,
              check_trailing: true,
-             check_builtins: true
+             check_builtins: true,
+             check_scope: check_version
            ),
          :ok <-
            if(check_version,

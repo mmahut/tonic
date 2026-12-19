@@ -345,6 +345,44 @@ defmodule Ledger.TxRulesTest do
              PlutusEval.evaluate_scripts(tx, state, %{slot: 0}, purposes, scripts, %{}, redeemers)
   end
 
+  test "free de Bruijn variables pass phase-1 check_well_formed(false) and fail phase-2" do
+    for free_term <- [{:var, 0}, {:delay, {:var, 1}}] do
+      {:ok, flat_open} = Flat.encode({:program, {1, 0, 0}, free_term})
+      cbor_script = Cbor.encode({:bytes, flat_open})
+
+      assert :ok = PlutusEval.check_well_formed(:v2, cbor_script, 8, false)
+
+      assert {:error, {:free_variable, _, _}} =
+               PlutusEval.check_well_formed(:v2, cbor_script, 8, true)
+
+      sh = Crypto.blake2b_224(<<2>> <> cbor_script)
+      in_ref = {:binary.copy(<<1>>, 32), 0}
+
+      script_addr = %{
+        type: :enterprise,
+        network: 0,
+        payment_cred: {1, sh},
+        stake_cred: nil,
+        raw: <<7::4, 0::4, sh::binary>>,
+        byron_attrs_size: 0
+      }
+
+      tx = mk_signed_tx(%{inputs: [in_ref]})
+
+      state = %State{
+        utxo: %{in_ref => mk_out(script_addr, 5_000_000, %{datum: {:inline, %{value: {:int, 0}}}})},
+        pparams: base_pparams(%{cost_models: %{v2: List.duplicate(1, 175)}})
+      }
+
+      purposes = [{{0, 0}, sh, {:spending, in_ref, {:i, 0}}}]
+      scripts = %{sh => {:plutus_v2, cbor_script}}
+      redeemers = %{{0, 0} => {%{value: {:int, 0}}, {1_000_000, 10_000_000}}}
+
+      assert {:ok, false} =
+               PlutusEval.evaluate_scripts(tx, state, %{slot: 0}, purposes, scripts, %{}, redeemers)
+    end
+  end
+
   test "M2: forecast horizon uses forecast_slot, ceil epoch, and exclusive upper bound" do
     era_history = %{
       stability_window: 129_600,
