@@ -20,7 +20,12 @@ defmodule TonicNode.Forge.BlockBuilderTest do
     {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
     {:ok, {_vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
     {:ok, {kes_sk, hot_vk}} = Crypto.kes_keygen(kes_seed)
-    {:ok, ocert_sig} = Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, seq_no, start_kes_period))
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(
+        cold_seed,
+        HeaderValidator.ocert_signable(hot_vk, seq_no, start_kes_period)
+      )
 
     {:ok, creds} =
       Credentials.from_raw(
@@ -47,7 +52,15 @@ defmodule TonicNode.Forge.BlockBuilderTest do
 
   test "forges valid Conway blocks with mempool txs, drops failing txs, and encodes producer_id" do
     creds = make_credentials()
-    clock = SlotClock.devnet(epoch_size: 40, slot_length_ms: 1_000, active_slot_coeff: {1, 2}, slots_per_kes_period: 10)
+
+    clock =
+      SlotClock.devnet(
+        epoch_size: 40,
+        slot_length_ms: 1_000,
+        active_slot_coeff: {1, 2},
+        slots_per_kes_period: 10
+      )
+
     era_history = Config.build_era_history(clock)
 
     epoch_nonce = {:nonce, Crypto.blake2b_256("devnet_genesis")}
@@ -91,13 +104,25 @@ defmodule TonicNode.Forge.BlockBuilderTest do
     {_pk2, _pkh2, addr2} = TestChainHelper.key_addr(:binary.copy(<<22>>, 32), 0)
     tx_in = {:binary.copy(<<55>>, 32), 0}
     utxo_map = %{tx_in => TestChainHelper.make_utxo_out(addr1, 10_000_000)}
-    utxo_lookup = fn ref -> Map.fetch(utxo_map, ref) |> then(fn {:ok, v} -> {:ok, v}; :error -> :not_found end) end
+
+    utxo_lookup = fn ref ->
+      Map.fetch(utxo_map, ref)
+      |> then(fn
+        {:ok, v} -> {:ok, v}
+        :error -> :not_found
+      end)
+    end
 
     {valid_id, valid_raw, _, _} =
       TestChainHelper.build_signed_tx([tx_in], [{addr2, 9_500_000}], 500_000, [spend_seed])
 
     {bad_id, bad_raw, _, _} =
-      TestChainHelper.build_signed_tx([{:binary.copy(<<99>>, 32), 0}], [{addr2, 1_000_000}], 500_000, [spend_seed])
+      TestChainHelper.build_signed_tx(
+        [{:binary.copy(<<99>>, 32), 0}],
+        [{addr2, 1_000_000}],
+        500_000,
+        [spend_seed]
+      )
 
     entries = [
       %{raw_tx: bad_raw},
@@ -134,16 +159,30 @@ defmodule TonicNode.Forge.BlockBuilderTest do
     assert :ok == Consensus.validate_block_body(hdr0, body_parts0)
 
     {:ok, next_ps, _hdr0_hash} =
-      Consensus.validate_header(hdr0, raw_praos_state, pool_distrs, clock: clock, expected_prev: :origin)
+      Consensus.validate_header(hdr0, raw_praos_state, pool_distrs,
+        clock: clock,
+        expected_prev: :origin
+      )
 
     {:ok, decoded0} = Bbody.decode_block_raw(built0.raw_wrapped)
-    {:ok, next_ls} = Bbody.apply_block(decoded0, %{ledger_state | utxo: utxo_map}, %{slot: slot0, forecast_slot: slot0, epoch: 0, network_id: 0, era_history: era_history})
+
+    {:ok, next_ls} =
+      Bbody.apply_block(decoded0, %{ledger_state | utxo: utxo_map}, %{
+        slot: slot0,
+        forecast_slot: slot0,
+        epoch: 0,
+        network_id: 0,
+        era_history: era_history
+      })
+
     assert [decoded_tx] = decoded0.txs
     assert decoded_tx.tx_id == valid_id
     assert Map.has_key?(next_ls.utxo, {valid_id, 0})
 
     tip1 = %{slot: slot0, block_no: 0, hash: built0.header_hash}
-    {slot1, vrf_res1} = find_winning_slot(creds1, next_ps.epoch_nonce, {1, 1}, clock.active_slot_coeff, slot0 + 1)
+
+    {slot1, vrf_res1} =
+      find_winning_slot(creds1, next_ps.epoch_nonce, {1, 1}, clock.active_slot_coeff, slot0 + 1)
 
     assert {:ok, built1, _creds2} =
              BlockBuilder.build_block(%{
@@ -222,5 +261,107 @@ defmodule TonicNode.Forge.BlockBuilderTest do
                mempool_entries: [],
                producer_id: 420
              })
+  end
+
+  test "includes valid 3-element wire transactions without explicit is_valid flag" do
+    creds = make_credentials()
+
+    clock =
+      SlotClock.devnet(
+        epoch_size: 40,
+        slot_length_ms: 1_000,
+        active_slot_coeff: {1, 2},
+        slots_per_kes_period: 10
+      )
+
+    era_history = Config.build_era_history(clock)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("devnet_genesis_3elem")}
+
+    raw_praos_state = %PraosState{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: epoch_nonce,
+      candidate_nonce: epoch_nonce,
+      epoch_nonce: epoch_nonce,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    pool_distr = %{
+      creds.pool_id => %{
+        stake: 100_000_000_000,
+        total_stake: 100_000_000_000,
+        vrf_hash: creds.vrf_vkey_hash
+      }
+    }
+
+    pool_distrs = %{0 => pool_distr, 1 => pool_distr}
+
+    ledger_state =
+      State.new(
+        epoch: 0,
+        network_id: 0,
+        pools: %{creds.pool_id => %{id: creds.pool_id, vrf: creds.vrf_vkey_hash}},
+        vrf_key_hashes: %{creds.vrf_vkey_hash => 1},
+        pparams: %PParams{protocol_version: {10, 0}},
+        prev_pparams: %PParams{protocol_version: {10, 0}},
+        reserves: 1_000_000_000_000,
+        active_slot_coeff: clock.active_slot_coeff,
+        slots_per_epoch: 40
+      )
+
+    spend_seed = :binary.copy(<<31>>, 32)
+    {_pk1, _pkh1, addr1} = TestChainHelper.key_addr(spend_seed, 0)
+    {_pk2, _pkh2, addr2} = TestChainHelper.key_addr(:binary.copy(<<32>>, 32), 0)
+    tx_in = {:binary.copy(<<66>>, 32), 0}
+    utxo_map = %{tx_in => TestChainHelper.make_utxo_out(addr1, 10_000_000)}
+
+    utxo_lookup = fn ref ->
+      case Map.fetch(utxo_map, ref) do
+        {:ok, v} -> {:ok, v}
+        :error -> :not_found
+      end
+    end
+
+    {valid_id, valid_raw, _, _} =
+      TestChainHelper.build_signed_tx([tx_in], [{addr2, 9_500_000}], 500_000, [spend_seed])
+
+    {:ok, %Cbor.Annotated{term: {:array, [body_a, wits_a, _valid_a, aux_a]}}} =
+      Cbor.decode(valid_raw)
+
+    raw_3elem = Cbor.encode({:array, [{:raw, body_a.raw}, {:raw, wits_a.raw}, {:raw, aux_a.raw}]})
+    {slot0, vrf_res0} = find_winning_slot(creds, epoch_nonce, {1, 1}, clock.active_slot_coeff, 0)
+
+    assert {:ok, built, _} =
+             BlockBuilder.build_block(%{
+               credentials: creds,
+               slot: slot0,
+               tip: :origin,
+               vrf_result: vrf_res0,
+               raw_praos_state: raw_praos_state,
+               ledger_state: ledger_state,
+               pool_distrs: pool_distrs,
+               clock: clock,
+               era_history: era_history,
+               network_id: 0,
+               utxo_lookup: utxo_lookup,
+               mempool_entries: [%{raw_tx: raw_3elem}]
+             })
+
+    assert built.tx_count == 1
+    assert built.tx_ids == [valid_id]
+    assert {:ok, decoded} = Bbody.decode_block_raw(built.raw_wrapped)
+
+    assert {:ok, next_ls} =
+             Bbody.apply_block(decoded, %{ledger_state | utxo: utxo_map}, %{
+               slot: slot0,
+               forecast_slot: slot0,
+               epoch: 0,
+               network_id: 0,
+               era_history: era_history
+             })
+
+    assert Map.has_key?(next_ls.utxo, {valid_id, 0})
   end
 end

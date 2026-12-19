@@ -276,7 +276,9 @@ defmodule TonicNode.Forge.BlockBuilder do
          {:ok, kes_sig, updated_creds} <-
            Credentials.sign_header_body(creds, header_body_raw, abs_kes_period) do
       header_raw = Cbor.encode({:array, [{:raw, header_body_raw}, {:bytes, kes_sig}]})
-      raw_wrapped = Cbor.encode({:array, [{:uint, 8}, {:array, [{:raw, header_raw}, {:raw, body_raw}]}]})
+
+      raw_wrapped =
+        Cbor.encode({:array, [{:uint, 8}, {:array, [{:raw, header_raw}, {:raw, body_raw}]}]})
 
       {:ok,
        %{
@@ -311,7 +313,10 @@ defmodule TonicNode.Forge.BlockBuilder do
           tx_ref_sz = tx_ref_scripts_size(tx, merged_utxo)
           spent = tx_spent_inputs(tx)
           aux_delta = aux_entry_bytes(aux_raw, acc.selected_count)
-          dijkstra_tx_bytes = 2 + byte_size(body_raw) + byte_size(wits_raw) + if(aux_raw == nil, do: 1, else: byte_size(aux_raw))
+
+          dijkstra_tx_bytes =
+            2 + byte_size(body_raw) + byte_size(wits_raw) +
+              if(aux_raw == nil, do: 1, else: byte_size(aux_raw))
 
           next_acc = %{
             acc
@@ -365,15 +370,28 @@ defmodule TonicNode.Forge.BlockBuilder do
       end
 
     with %{} = tx <- decoded_tx,
-         {:ok, %Annotated{term: {kind, [body_a, wits_a, third_a, fourth_a]}}}
-         when kind in [:array, :array_indef] <-
-           Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()),
-         {valid_a, aux_a} when valid_a != nil <- split_valid_and_aux(third_a, fourth_a) do
-      if valid_a.term == {:simple, 21} do
-        aux_raw = if aux_a.term == {:simple, 22}, do: nil, else: aux_a.raw
-        {:ok, tx, body_a.raw, wits_a.raw, aux_raw}
-      else
-        {:drop, tx.tx_id}
+         {:ok, %Annotated{term: {kind, items}}} when kind in [:array, :array_indef] <-
+           Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()) do
+      case items do
+        [body_a, wits_a, third_a, fourth_a] ->
+          case split_valid_and_aux(third_a, fourth_a) do
+            {%Annotated{term: {:simple, 21}}, aux_a} ->
+              aux_raw = if aux_a.term == {:simple, 22}, do: nil, else: aux_a.raw
+              {:ok, tx, body_a.raw, wits_a.raw, aux_raw}
+
+            {valid_a, _aux_a} when valid_a != nil ->
+              {:drop, tx.tx_id}
+
+            _ ->
+              false
+          end
+
+        [body_a, wits_a, aux_a] ->
+          aux_raw = if aux_a.term == {:simple, 22}, do: nil, else: aux_a.raw
+          {:ok, tx, body_a.raw, wits_a.raw, aux_raw}
+
+        _ ->
+          false
       end
     else
       _ -> false
