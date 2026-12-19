@@ -158,14 +158,13 @@ defmodule Network.Point do
       )
       when k in [:array, :array_indef] and era_tag in 1..7 do
     era = Map.fetch!(@header_eras, era_tag)
-    hash = Crypto.blake2b_256(raw_header)
 
     with {:ok, meta} <- extract_shelley_header_meta(raw_header) do
       {:ok,
        %{
          era: era,
          era_tag: era_tag,
-         hash: hash,
+         hash: meta.header_hash,
          slot: meta.slot,
          block_no: meta.block_no,
          prev_hash: meta.prev_hash,
@@ -212,8 +211,6 @@ defmodule Network.Point do
           end
 
         tag ->
-          hash = Crypto.blake2b_256(header_raw)
-
           with {:ok, meta} <- extract_shelley_header_meta(header_raw, tag),
                :ok <-
                  if(verify_body,
@@ -224,7 +221,7 @@ defmodule Network.Point do
              %{
                era: era,
                era_tag: tag,
-               hash: hash,
+               hash: meta.header_hash,
                slot: meta.slot,
                block_no: meta.block_no,
                prev_hash: meta.prev_hash,
@@ -241,7 +238,7 @@ defmodule Network.Point do
 
   defp extract_shelley_header_meta(raw_header, era_tag \\ nil) do
     with {:ok, ann} <- Cbor.decode(raw_header, max_depth: Cbor.block_max_depth()) do
-      extract_shelley_header_meta_ann(ann, era_tag)
+      extract_shelley_header_meta_ann(ann, raw_header, era_tag)
     end
   end
 
@@ -251,6 +248,7 @@ defmodule Network.Point do
              {k1,
               [
                 %Annotated{
+                  raw: hb_raw,
                   term:
                     {k2,
                      [
@@ -259,9 +257,10 @@ defmodule Network.Point do
                        prev_ann | _
                      ] = hb_items}
                 },
-                _sig
+                sig_ann
               ]}
          },
+         raw_header,
          era_tag
        )
        when k1 in [:array, :array_indef] and k2 in [:array, :array_indef] do
@@ -277,18 +276,28 @@ defmodule Network.Point do
     else
       {body_size, body_hash} = extract_body_commitment(hb_items, era_tag)
 
+      header_hash =
+        case {length(hb_items), sig_ann.term} do
+          {12, {:bytes, sig}} when is_binary(hb_raw) ->
+            Crypto.blake2b_256(hb_raw <> sig)
+
+          _ ->
+            Crypto.blake2b_256(raw_header)
+        end
+
       {:ok,
        %{
          block_no: block_no,
          slot: slot,
          prev_hash: prev_hash,
          body_size: body_size,
-         body_hash: body_hash
+         body_hash: body_hash,
+         header_hash: header_hash
        }}
     end
   end
 
-  defp extract_shelley_header_meta_ann(_, _), do: {:error, :invalid_shelley_header}
+  defp extract_shelley_header_meta_ann(_, _, _), do: {:error, :invalid_shelley_header}
 
   defp extract_body_commitment(hb_items, era_tag) when era_tag in 2..5 do
     case {Enum.at(hb_items, 7), Enum.at(hb_items, 8)} do
@@ -312,10 +321,27 @@ defmodule Network.Point do
 
   defp extract_body_commitment(_hb_items, _era_tag), do: {nil, nil}
 
-  defp verify_body_parts(era_tag, %{body_size: expected_size, body_hash: expected_hash}, parts)
+  defp verify_body_parts(8, %{body_size: expected_size, body_hash: expected_hash}, [body_raw])
        when is_integer(expected_size) and is_binary(expected_hash) do
+    actual_size = byte_size(body_raw)
+
+    if actual_size != expected_size do
+      {:error, {:block_body_size_mismatch, expected_size, actual_size}}
+    else
+      actual_hash = Crypto.blake2b_256(body_raw)
+
+      if actual_hash == expected_hash do
+        :ok
+      else
+        {:error, {:block_body_hash_mismatch, expected_hash, actual_hash}}
+      end
+    end
+  end
+
+  defp verify_body_parts(era_tag, %{body_size: expected_size, body_hash: expected_hash}, parts)
+       when is_integer(expected_size) and is_binary(expected_hash) and era_tag in 2..7 do
     valid_count? =
-      (era_tag in 2..4 and length(parts) == 3) or (era_tag in 5..8 and length(parts) == 4)
+      (era_tag in 2..4 and length(parts) == 3) or (era_tag in 5..7 and length(parts) == 4)
 
     if not valid_count? do
       {:error, :invalid_block_body_parts}

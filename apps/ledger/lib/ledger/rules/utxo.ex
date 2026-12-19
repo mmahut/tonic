@@ -7,24 +7,56 @@ defmodule Ledger.Rules.Utxo do
     body = tx.body
     pp = state.pparams
     pv_major = PParams.major_version(pp)
+    original_utxo = Map.get(opts, :original_utxo, state.utxo)
+    sub_txs = Map.get(opts, :sub_txs, Map.get(body, :sub_transactions_norm, []))
     inputs = TxDecoder.unwrap_set(body.inputs)
     ref_inputs = TxDecoder.unwrap_set(body.reference_inputs)
     coll_inputs = TxDecoder.unwrap_set(body.collateral)
-    redeemers = TxDecoder.normalize_redeemers(tx.witness_set.redeemers)
-    has_redeemers = redeemers != []
+
+    all_redeemers =
+      [tx | sub_txs]
+      |> Enum.flat_map(&TxDecoder.normalize_redeemers(&1.witness_set.redeemers))
+
+    has_redeemers = all_redeemers != []
+
+    all_inputs =
+      inputs ++ Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.inputs))
+
+    all_ref_inputs =
+      ref_inputs ++ Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.reference_inputs))
 
     with :ok <- check_non_empty_inputs(inputs),
          :ok <- check_disjoint_ref_inputs(inputs, ref_inputs, pv_major),
          :ok <- check_validity_interval(body.validity_start, body.ttl, slot, pv_major),
-         :ok <- check_all_inputs_exist(inputs, ref_inputs, coll_inputs, state.utxo),
+         :ok <- check_all_inputs_exist(inputs, state.utxo),
+         :ok <- check_all_inputs_exist(all_inputs, all_ref_inputs, coll_inputs, original_utxo),
          :ok <- check_max_tx_size(tx, pp),
-         ref_scripts_size = compute_ref_scripts_size(inputs, ref_inputs, state.utxo),
-         :ok <- check_min_fee(tx, redeemers, ref_scripts_size, pp),
-         :ok <- check_max_ex_units(redeemers, pp, pv_major),
+         ref_scripts_size = compute_ref_scripts_size(all_inputs, all_ref_inputs, original_utxo),
+         :ok <- check_min_fee(tx, all_redeemers, ref_scripts_size, pp),
+         :ok <- check_max_ex_units(all_redeemers, pp, pv_major),
          :ok <- check_outputs(body.outputs_norm, body.collateral_return_norm, state.network_id, pp),
          :ok <- check_network_ids(body, state.network_id),
-         :ok <- check_collateral(body, coll_inputs, has_redeemers, state.utxo, pp, pv_major),
-         :ok <- check_value_conservation(tx, inputs, state, opts) do
+         :ok <- check_collateral(body, coll_inputs, has_redeemers, original_utxo, pp, pv_major),
+         :ok <- check_value_conservation(tx, sub_txs, state, original_utxo, opts) do
+      :ok
+    end
+  end
+
+  @spec validate_sub(map(), State.t(), non_neg_integer(), map()) :: :ok | {:error, String.t()}
+  def validate_sub(sub_tx, %State{} = state, slot, original_utxo) do
+    body = sub_tx.body
+    pp = state.pparams
+    pv_major = PParams.major_version(pp)
+    inputs = TxDecoder.unwrap_set(body.inputs)
+    ref_inputs = TxDecoder.unwrap_set(body.reference_inputs)
+
+    with :ok <- check_non_empty_inputs(inputs),
+         :ok <- check_disjoint_ref_inputs(inputs, ref_inputs, pv_major),
+         :ok <- check_validity_interval(body.validity_start, body.ttl, slot, pv_major),
+         :ok <- check_all_inputs_exist(inputs, state.utxo),
+         :ok <- check_all_inputs_exist(ref_inputs, original_utxo),
+         :ok <- check_outputs(body.outputs_norm, nil, state.network_id, pp),
+         :ok <- check_network_ids(body, state.network_id) do
       :ok
     end
   end
@@ -46,6 +78,7 @@ defmodule Ledger.Rules.Utxo do
   defp script_original_bytes_size({:plutus_v1, bytes}), do: byte_size(bytes)
   defp script_original_bytes_size({:plutus_v2, bytes}), do: byte_size(bytes)
   defp script_original_bytes_size({:plutus_v3, bytes}), do: byte_size(bytes)
+  defp script_original_bytes_size({:plutus_v4, bytes}), do: byte_size(bytes)
 
   @spec total_ex_units(list()) :: %{mem: non_neg_integer(), steps: non_neg_integer()}
   def total_ex_units(redeemers) do
@@ -87,14 +120,16 @@ defmodule Ledger.Rules.Utxo do
     end
   end
 
-  defp check_all_inputs_exist(inputs, ref_inputs, coll_inputs, utxo) do
-    all = inputs ++ ref_inputs ++ coll_inputs
-
-    if Enum.all?(all, &Map.has_key?(utxo, &1)) do
+  defp check_all_inputs_exist(inputs, utxo) do
+    if Enum.all?(inputs, &Map.has_key?(utxo, &1)) do
       :ok
     else
       {:error, "BadInputsUTxO"}
     end
+  end
+
+  defp check_all_inputs_exist(inputs, ref_inputs, coll_inputs, utxo) do
+    check_all_inputs_exist(inputs ++ ref_inputs ++ coll_inputs, utxo)
   end
 
   defp check_max_tx_size(tx, pp) do
@@ -175,9 +210,16 @@ defmodule Ledger.Rules.Utxo do
       (body.withdrawals || [])
       |> Enum.any?(fn {acct, _c} -> elem(TxDecoder.parse_reward_account(acct), 0) != expected_net end)
 
+    direct_dep_bad =
+      (Map.get(body, :direct_deposits) || [])
+      |> Enum.any?(fn {acct, _c} -> elem(TxDecoder.parse_reward_account(acct), 0) != expected_net end)
+
     cond do
       wdrl_bad ->
         {:error, "WrongNetworkWithdrawal"}
+
+      direct_dep_bad ->
+        {:error, "DirectDepositAddressesWithWrongNetwork"}
 
       body.network_id != nil and body.network_id != expected_net ->
         {:error, "WrongNetworkInTxBody"}
@@ -250,37 +292,63 @@ defmodule Ledger.Rules.Utxo do
     end
   end
 
-  defp check_value_conservation(tx, inputs, state, opts) do
-    body = tx.body
+  defp check_value_conservation(tx, sub_txs, state, original_utxo, opts) do
+    all_txs = [tx | sub_txs]
     init_state = Map.get(opts, :initial_state, state)
-    in_val = inputs |> Enum.map(&Map.fetch!(state.utxo, &1).value) |> Value.sum()
-    out_val = body.outputs_norm |> Enum.map(& &1.value) |> Value.sum()
+
+    in_val =
+      all_txs
+      |> Enum.flat_map(&TxDecoder.unwrap_set(&1.body.inputs))
+      |> Enum.map(&Map.fetch!(original_utxo, &1).value)
+      |> Value.sum()
+
+    out_val =
+      all_txs
+      |> Enum.flat_map(& &1.body.outputs_norm)
+      |> Enum.map(& &1.value)
+      |> Value.sum()
 
     wdrl_coin =
-      (body.withdrawals || [])
+      all_txs
+      |> Enum.flat_map(&(&1.body.withdrawals || []))
       |> Enum.reduce(0, fn {_acct, c}, acc -> acc + c end)
 
-    certs = TxDecoder.unwrap_set(body.certs)
-    {cert_deps, cert_refs} = Certs.cert_deposits_and_refunds(init_state, certs)
+    direct_dep_coin =
+      all_txs
+      |> Enum.flat_map(&(Map.get(&1.body, :direct_deposits) || []))
+      |> Enum.reduce(0, fn {_acct, c}, acc -> acc + c end)
+
+    {cert_deps, cert_refs} =
+      case Map.get(opts, :batch_cert_deps_refs) do
+        {deps, refs} ->
+          {deps, refs}
+
+        nil ->
+          certs = TxDecoder.unwrap_set(tx.body.certs)
+          Certs.cert_deposits_and_refunds(init_state, certs)
+      end
 
     prop_count =
-      body.proposal_procedures
-      |> TxDecoder.unwrap_set()
+      all_txs
+      |> Enum.flat_map(&TxDecoder.unwrap_set(&1.body.proposal_procedures))
       |> length()
 
     prop_deps = prop_count * (state.pparams.gov_action_deposit || 0)
 
-    donation = body.donation || 0
+    donation = Enum.reduce(all_txs, 0, fn t, acc -> acc + (t.body.donation || 0) end)
 
     {pos_mint, neg_mint} =
-      case body.mint do
-        nil ->
-          {Value.zero(), Value.zero()}
+      Enum.reduce(all_txs, {Value.zero(), Value.zero()}, fn t, {pos_acc, neg_acc} ->
+        case t.body.mint do
+          nil ->
+            {pos_acc, neg_acc}
 
-        mint_list ->
-          mint_map = Map.new(mint_list, fn {pol, assets} -> {pol, Map.new(assets)} end)
-          Value.split_mint(mint_map)
-      end
+          mint_list ->
+            mint_map = Map.new(mint_list, fn {pol, assets} -> {pol, Map.new(assets)} end)
+            {p, n} = Value.split_mint(mint_map)
+            {Value.add(pos_acc, p), Value.add(neg_acc, n)}
+        end
+      end)
 
     consumed =
       in_val
@@ -289,7 +357,7 @@ defmodule Ledger.Rules.Utxo do
 
     produced =
       out_val
-      |> Value.add(Value.from_coin(body.fee + cert_deps + prop_deps + donation))
+      |> Value.add(Value.from_coin(tx.body.fee + cert_deps + prop_deps + donation + direct_dep_coin))
       |> Value.add(neg_mint)
 
     if Value.equal?(consumed, produced) do

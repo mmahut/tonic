@@ -126,4 +126,41 @@ defmodule Consensus.SlotClockTest do
     assert {:ok, restored} = SlotClock.with_era_bounds(SlotClock.sanchonet(), bounds)
     assert SlotClock.era_for_slot(restored, 864_000).name == :conway
   end
+
+  test "musashi HardFork era transitions match live Dijkstra testnet bounds" do
+    clock = SlotClock.musashi()
+
+    assert clock.network_magic == 164
+    assert clock.max_major_pv == 12
+    assert SlotClock.era_for_slot(clock, 0).name == :conway
+    assert SlotClock.era_for_slot(clock, 194_399).name == :conway
+    assert SlotClock.era_for_slot(clock, 194_400).name == :dijkstra
+    assert SlotClock.slot_to_epoch(clock, 194_399) == 8
+    assert SlotClock.slot_to_epoch(clock, 194_400) == 9
+    assert SlotClock.slot_to_epoch(clock, 1_084_318) == 50
+    assert SlotClock.epoch_first_slot(clock, 50) == 1_080_000
+
+    for slot <- [0, 194_399, 194_400, 1_084_318] do
+      ms = SlotClock.slot_to_unix_ms(clock, slot)
+      assert {:ok, ^slot} = SlotClock.unix_ms_to_slot(clock, ms)
+    end
+  end
+
+  test "dijkstra starts in conway at epoch 0 and supports dynamic transition to dijkstra" do
+    clock = SlotClock.dijkstra()
+    assert clock.network_magic == 6
+    assert clock.max_major_pv == 12
+    assert clock.system_start_ms == 1_792_281_600_000
+    assert SlotClock.era_for_slot(clock, 0).name == :conway
+    assert SlotClock.era_for_epoch(clock, 2).name == :conway
+    assert {:ok, 86_400} = SlotClock.unix_ms_to_slot(clock, 1_792_281_600_000 + 86_400_000)
+
+    clock2 = SlotClock.transition_era(clock, :dijkstra, 3)
+    assert SlotClock.era_for_slot(clock2, 259_199).name == :conway
+    assert SlotClock.era_for_slot(clock2, 259_200).name == :dijkstra
+
+    bounds = SlotClock.era_bounds(clock2)
+    assert {:ok, restored} = SlotClock.with_era_bounds(SlotClock.dijkstra(), bounds)
+    assert SlotClock.era_for_slot(restored, 259_200).name == :dijkstra
+  end
 end

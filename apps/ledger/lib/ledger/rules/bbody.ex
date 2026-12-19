@@ -1,6 +1,7 @@
 defmodule Ledger.Rules.Bbody do
   alias Cbor.Annotated
   alias Codec.Conway.{Block, Helpers}
+  alias Codec.Dijkstra.Block, as: DijkstraBlock
   alias Codec.MultiEra.Block, as: MultiEraBlock
   alias Ledger.{PParams, State, TxDecoder}
   alias Ledger.Rules.Ledger, as: LedgerRule
@@ -36,6 +37,47 @@ defmodule Ledger.Rules.Bbody do
   end
 
   @spec decode_block_annotated(Annotated.t()) :: {:ok, map()} | {:error, term()}
+  def decode_block_annotated(%Annotated{term: {:array, [_hdr_a, _body_a]}} = ann) do
+    with {:ok, block} <- DijkstraBlock.decode_block(ann) do
+      txs =
+        Enum.map(block.transactions, fn tx ->
+          TxDecoder.build_tx_from_parts(
+            tx.body,
+            tx.body_ann,
+            tx.witness_set,
+            tx.wits_ann,
+            tx.is_valid,
+            tx.auxiliary_data,
+            tx.aux_raw,
+            tx.raw
+          )
+        end)
+
+      leios_hdr? = Map.has_key?(block.header.body, :has_leios_cert)
+
+      header_hash =
+        if leios_hdr? do
+          Crypto.blake2b_256(block.header.body_raw <> block.header.body_signature)
+        else
+          Crypto.blake2b_256(block.header.raw)
+        end
+
+      {:ok,
+       %{
+         era: :dijkstra,
+         header: block.header,
+         header_hash: header_hash,
+         txs: txs,
+         leios_cert: block.leios_cert,
+         peras_cert: block.peras_cert,
+         has_leios_cert: Map.get(block.header.body, :has_leios_cert, false),
+         eb_announcement: Map.get(block.header.body, :eb_announcement),
+         computed_body_size: block.computed_body_size,
+         computed_body_hash: Crypto.blake2b_256(block.body_raw)
+       }}
+    end
+  end
+
   def decode_block_annotated(%Annotated{} = ann) do
     with {:ok, [hdr_a, bodies_a, wits_a, aux_a, invalid_a]} <- Helpers.decode_array(ann),
          {:ok, block} <- Block.decode_block(ann),
@@ -104,7 +146,8 @@ defmodule Ledger.Rules.Bbody do
     pp = state.pparams
     pv_major = PParams.major_version(pp)
 
-    with :ok <- check_body_size(decoded_block, hb, pp),
+    with :ok <- check_leios_cert_consistency(hb, decoded_block),
+         :ok <- check_body_size(decoded_block, hb, pp),
          :ok <- check_body_hash(decoded_block, hb),
          :ok <- check_block_ex_units(decoded_block.txs, pp, pv_major),
          {:ok, next_state, total_ref_size} <-
@@ -119,6 +162,16 @@ defmodule Ledger.Rules.Bbody do
       end
     end
   end
+
+  defp check_leios_cert_consistency(%{has_leios_cert: has_cert?}, %{leios_cert: cert}) do
+    if has_cert? == (cert != nil) do
+      :ok
+    else
+      {:error, {:inconsistent_leios_cert_flag, has_cert?, cert != nil}}
+    end
+  end
+
+  defp check_leios_cert_consistency(_hb, _decoded_block), do: :ok
 
   defp check_body_size(block, hb, %PParams{max_block_body_size: max_size}) do
     cond do
@@ -175,8 +228,16 @@ defmodule Ledger.Rules.Bbody do
     txs
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, state, 0}, fn {tx, tx_idx}, {:ok, st, ref_acc} ->
-      inputs = TxDecoder.unwrap_set(tx.body.inputs)
-      ref_inputs = TxDecoder.unwrap_set(tx.body.reference_inputs)
+      sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
+
+      inputs =
+        TxDecoder.unwrap_set(tx.body.inputs) ++
+          Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.inputs))
+
+      ref_inputs =
+        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
+          Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.reference_inputs))
+
       ref_sz = Utxo.compute_ref_scripts_size(inputs, ref_inputs, st.utxo)
 
       case LedgerRule.apply_tx(tx, st, Map.put(ctx, :tx_idx, tx_idx)) do

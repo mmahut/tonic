@@ -1354,6 +1354,112 @@ defmodule TonicNode.SyncManagerTest do
     GenServer.stop(db)
   end
 
+  test "prefetch_batch_ebs backfills missing snapshot-anchor eb_announcement", %{tmp: tmp} do
+    build_dijkstra_raw = fn block_no, slot, prev_hash, eb_ann, leios_cert ->
+      body_cbor =
+        {:array,
+         [
+           {:array, []},
+           Codec.Dijkstra.Block.encode_leios_cert(leios_cert),
+           {:simple, 22}
+         ]}
+
+      body_bin = Cbor.Encoder.encode(body_cbor)
+
+      hb_cbor =
+        Codec.Dijkstra.Block.encode_header_body(%{
+          block_number: block_no,
+          slot: slot,
+          prev_hash: prev_hash,
+          issuer_vkey: :binary.copy(<<1>>, 32),
+          vrf_vkey: :binary.copy(<<2>>, 32),
+          vrf_result: {:binary.copy(<<3>>, 32), :binary.copy(<<4>>, 80)},
+          block_body_size: byte_size(body_bin),
+          block_body_hash: Crypto.blake2b_256(body_bin),
+          operational_cert: {:binary.copy(<<5>>, 32), 0, 0, :binary.copy(<<6>>, 64)},
+          protocol_version: {12, 0},
+          has_leios_cert: leios_cert != nil,
+          eb_announcement: eb_ann
+        })
+
+      hdr_cbor = {:array, [hb_cbor, {:bytes, :binary.copy(<<7>>, 448)}]}
+      hdr_bin = Cbor.Encoder.encode(hdr_cbor)
+      hash = Crypto.blake2b_256(hdr_bin)
+      raw_wrapped = Cbor.Encoder.encode({:array, [{:uint, 8}, {:array, [hdr_cbor, body_cbor]}]})
+      {hash, raw_wrapped}
+    end
+
+    snap_slot = 59_060
+    eb_slot = snap_slot
+    eb_raw = Cbor.Encoder.encode({:array, [{:uint, eb_slot}, {:array, []}]})
+    eb_hash = Crypto.blake2b_256(eb_raw)
+    {snap_hash, snap_raw} = build_dijkstra_raw.(100, snap_slot, :binary.copy(<<0>>, 32), {eb_hash, 815}, nil)
+    cert = %{bitmap: <<1>>, agg_sig: :binary.copy(<<9>>, 48)}
+    {_next_hash, next_raw} = build_dijkstra_raw.(101, 59_065, snap_hash, nil, cert)
+
+    {:ok, cfg} = Config.load(network: :musashi, data_dir: tmp, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TonicNode.TestChainHelper.base_ledger_state()
+      )
+
+    :sys.replace_state(db, fn s -> %{s | snapshot_tip: %{slot: snap_slot, hash: snap_hash}} end)
+    assert {^snap_slot, ^snap_hash} = ChainDB.initial_cursor(db)
+    assert :not_found = ChainDB.get_leios_announcement(db, snap_hash)
+
+    {:ok, metrics} = Metrics.start_link([])
+    test_pid = self()
+
+    fake_leios_fetch =
+      spawn_link(fn ->
+        loop = fn f ->
+          receive do
+            {:"$gen_call", from, {:fetch_eb, req_pt}} ->
+              send(test_pid, {:fetched_eb, req_pt})
+              GenServer.reply(from, {:ok, %{refs: [], raw_eb: eb_raw}})
+              f.(f)
+
+            _ ->
+              f.(f)
+          end
+        end
+
+        loop.(loop)
+      end)
+
+    fake_peer =
+      spawn_link(fn ->
+        loop = fn f ->
+          receive do
+            {:"$gen_call", from, {:fetch_range, pt, pt, _timeout}} when pt == {snap_slot, snap_hash} ->
+              send(test_pid, {:fetched_anchor_block, pt})
+              GenServer.reply(from, {:ok, [snap_raw]})
+              f.(f)
+
+            {:"$gen_call", from, :leios_fetch_pid} ->
+              GenServer.reply(from, {:ok, fake_leios_fetch})
+              f.(f)
+
+            _ ->
+              f.(f)
+          end
+        end
+
+        loop.(loop)
+      end)
+
+    assert :ok = SyncManager.prefetch_batch_ebs([next_raw], fake_peer, db, metrics)
+    assert_receive {:fetched_anchor_block, {^snap_slot, ^snap_hash}}, 500
+    assert_receive {:fetched_eb, {^eb_slot, ^eb_hash}}, 500
+    assert {:ok, %{slot: ^snap_slot, eb_hash: ^eb_hash, size: 815}} =
+             ChainDB.get_leios_announcement(db, snap_hash)
+    assert {:ok, %{refs: [], raw_eb: ^eb_raw}} = ChainDB.get_leios_eb(db, eb_hash)
+
+    GenServer.stop(db)
+  end
+
   defp wait_until(timeout_ms, fun) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(deadline, fun)

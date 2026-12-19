@@ -3,6 +3,7 @@ defmodule TonicNode.Supervisor do
 
   alias TonicNode.{ChainDB, Config, Log, Metrics, SoakRecorder, SyncManager}
   alias TonicNode.Forge.{DoubleSignGuard, Scheduler}
+  alias TonicNode.Leios.VotePool
 
   def start_link(opts) do
     {sup_opts, node_opts} = Keyword.split(opts, [:name])
@@ -38,6 +39,7 @@ defmodule TonicNode.Supervisor do
       chain_db: find_child(children, ChainDB),
       soak_recorder: find_child(periph_children, SoakRecorder),
       mempool: find_child(children, Mempool.Server),
+      vote_pool: find_child(periph_children, VotePool),
       sync_manager: find_child(periph_children, SyncManager),
       n2n_server: find_child(periph_children, Network.N2N.Server),
       n2c_server: find_child(periph_children, Network.N2C.Server),
@@ -171,6 +173,24 @@ defmodule TonicNode.Supervisor do
       restart: :permanent
     }
 
+    {vote_pool_children, vote_pool_name} =
+      if config.network == :musashi do
+        vp_name = {:via, Registry, {TonicNode.Registry, {node_id, :vote_pool}}}
+
+        vp_child =
+          {VotePool,
+           [
+             name: vp_name,
+             chain_db: chain_db_name,
+             metrics: metrics_name,
+             leios_params: config.leios_params
+           ]}
+
+        {[vp_child], vp_name}
+      else
+        {[], nil}
+      end
+
     sync_children =
       if config.peers != [] do
         sync_opts =
@@ -194,6 +214,7 @@ defmodule TonicNode.Supervisor do
             config: config,
             chain_db: chain_db_name,
             mempool: mempool_name,
+            vote_pool: vote_pool_name,
             metrics: metrics_name,
             shadow_forge: config.shadow_forge == true,
             on_headers_served: fn _mode, n ->
@@ -205,6 +226,17 @@ defmodule TonicNode.Supervisor do
           )
 
         [{SyncManager, sync_opts}]
+      else
+        []
+      end
+
+    extra_n2n_opts =
+      if config.network == :musashi do
+        [
+          versions: Network.Protocol.Handshake.leios_versions(),
+          leios: true,
+          leios_notify_provider: {VotePool, vote_pool_name}
+        ]
       else
         []
       end
@@ -266,7 +298,7 @@ defmodule TonicNode.Supervisor do
                  reason: inspect(reason)
                })
              end
-           ]}
+           ] ++ extra_n2n_opts}
         ]
       else
         []
@@ -303,6 +335,7 @@ defmodule TonicNode.Supervisor do
             guard: guard_name,
             chain_db: chain_db_name,
             mempool: mempool_name,
+            vote_pool: vote_pool_name,
             metrics: metrics_name,
             clock: config.clock,
             network: config.network,
@@ -310,6 +343,7 @@ defmodule TonicNode.Supervisor do
             producer_id: config.producer_id,
             cip0203_payload: config.cip0203_payload || false,
             allow_preview_forging: config.allow_preview_forging == true,
+            allow_musashi_forging: config.allow_musashi_forging == true,
             allow_mainnet_forging: config.allow_mainnet_forging == true,
             shadow_forge: config.shadow_forge == true,
             data_dir: config.data_dir
@@ -324,6 +358,7 @@ defmodule TonicNode.Supervisor do
              network_magic: config.network_magic,
              network_id: config.network_id,
              allow_preview_forging: config.allow_preview_forging == true,
+             allow_musashi_forging: config.allow_musashi_forging == true,
              allow_mainnet_forging: config.allow_mainnet_forging == true,
              shadow_forge: config.shadow_forge == true
            ]},
@@ -344,7 +379,8 @@ defmodule TonicNode.Supervisor do
     ensure_registry()
 
     peripheral_children =
-      soak_recorder_children ++ sync_children ++ n2n_children ++ n2c_children ++ forge_children
+      vote_pool_children ++
+        soak_recorder_children ++ sync_children ++ n2n_children ++ n2c_children ++ forge_children
 
     peripherals_spec = %{
       id: __MODULE__.Peripherals,

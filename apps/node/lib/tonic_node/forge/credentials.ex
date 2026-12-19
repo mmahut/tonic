@@ -1,7 +1,11 @@
 defmodule TonicNode.Forge.Credentials do
   alias Cbor.Annotated
   alias Codec.Conway.Block
+  alias Consensus.Leios.BlsCert
   alias Consensus.Praos.HeaderValidator
+  alias Crypto.Pure.Bls12381.G2
+
+  @bls_envelope_type "BlsSigningKey_bls12-381-BLS-Signature-Minimal-Signature-Size"
 
   defstruct [
     :pool_id,
@@ -18,8 +22,16 @@ defmodule TonicNode.Forge.Credentials do
     :max_kes_evolutions,
     :kes_path,
     :vrf_path,
-    :ocert_path
+    :ocert_path,
+    :bls_path,
+    bls_keys: []
   ]
+
+  @type bls_key :: %{
+          skey: non_neg_integer(),
+          vkey: <<_::1536>>,
+          vkey_compressed: <<_::768>>
+        }
 
   @type t :: %__MODULE__{
           pool_id: <<_::224>>,
@@ -36,7 +48,9 @@ defmodule TonicNode.Forge.Credentials do
           max_kes_evolutions: pos_integer(),
           kes_path: String.t() | nil,
           vrf_path: String.t() | nil,
-          ocert_path: String.t() | nil
+          ocert_path: String.t() | nil,
+          bls_path: String.t() | nil,
+          bls_keys: [bls_key()]
         }
 
   @spec load(keyword()) :: {:ok, t()} | {:error, term()}
@@ -44,13 +58,15 @@ defmodule TonicNode.Forge.Credentials do
     kes_path = Keyword.fetch!(opts, :kes_path)
     vrf_path = Keyword.fetch!(opts, :vrf_path)
     ocert_path = Keyword.fetch!(opts, :ocert_path)
+    bls_path = Keyword.get(opts, :bls_path)
     max_kes = Keyword.fetch!(opts, :max_kes_evolutions)
 
     with :ok <- check_key_permissions(kes_path),
          :ok <- check_key_permissions(vrf_path),
          {:ok, raw_kes} <- read_envelope_bytes(kes_path, "KesSigningKey_ed25519_kes_2^6"),
          {:ok, raw_vrf} <- read_envelope_bytes(vrf_path, "VrfSigningKey_PraosVRF"),
-         {:ok, {ocert, cold_vk}} <- read_ocert_envelope(ocert_path) do
+         {:ok, {ocert, cold_vk}} <- read_ocert_envelope(ocert_path),
+         {:ok, bls_keys} <- maybe_load_bls_keys(bls_path) do
       from_raw(
         %{
           kes_skey: raw_kes,
@@ -59,7 +75,9 @@ defmodule TonicNode.Forge.Credentials do
           cold_vkey: cold_vk,
           kes_path: kes_path,
           vrf_path: vrf_path,
-          ocert_path: ocert_path
+          ocert_path: ocert_path,
+          bls_path: bls_path,
+          bls_keys: bls_keys
         },
         max_kes_evolutions: max_kes
       )
@@ -95,7 +113,9 @@ defmodule TonicNode.Forge.Credentials do
          max_kes_evolutions: max_kes,
          kes_path: Map.get(attrs, :kes_path),
          vrf_path: Map.get(attrs, :vrf_path),
-         ocert_path: Map.get(attrs, :ocert_path)
+         ocert_path: Map.get(attrs, :ocert_path),
+         bls_path: Map.get(attrs, :bls_path),
+         bls_keys: Map.get(attrs, :bls_keys, [])
        }}
     else
       {:error, _} = err -> err
@@ -156,9 +176,15 @@ defmodule TonicNode.Forge.Credentials do
   end
 
   @spec reload(t()) :: {:ok, t()} | {:error, term()}
-  def reload(%__MODULE__{kes_path: kp, vrf_path: vp, ocert_path: op, max_kes_evolutions: max_k})
+  def reload(%__MODULE__{
+        kes_path: kp,
+        vrf_path: vp,
+        ocert_path: op,
+        bls_path: bp,
+        max_kes_evolutions: max_k
+      })
       when is_binary(kp) and is_binary(vp) and is_binary(op) do
-    load(kes_path: kp, vrf_path: vp, ocert_path: op, max_kes_evolutions: max_k)
+    load(kes_path: kp, vrf_path: vp, ocert_path: op, bls_path: bp, max_kes_evolutions: max_k)
   end
 
   def reload(%__MODULE__{}), do: {:error, :no_credential_paths}
@@ -248,6 +274,51 @@ defmodule TonicNode.Forge.Credentials do
     end
   end
 
+  defp maybe_load_bls_keys(nil), do: {:ok, []}
+
+  defp maybe_load_bls_keys(path) when is_binary(path) do
+    with :ok <- check_key_permissions(path),
+         {:ok, decoded} <- read_json_envelope(path) do
+      envelopes =
+        cond do
+          is_map(decoded) -> [decoded]
+          is_list(decoded) and decoded != [] -> decoded
+          true -> :invalid
+        end
+
+      if envelopes == :invalid do
+        {:error, {:invalid_envelope, path}}
+      else
+        Enum.reduce_while(envelopes, {:ok, []}, fn env, {:ok, acc} ->
+          case decode_bls_envelope(env, path) do
+            {:ok, key} -> {:cont, {:ok, [key | acc]}}
+            {:error, _} = err -> {:halt, err}
+          end
+        end)
+        |> case do
+          {:ok, rev} -> {:ok, Enum.reverse(rev)}
+          {:error, _} = err -> err
+        end
+      end
+    end
+  end
+
+  defp decode_bls_envelope(%{"type" => type, "cborHex" => hex}, path) do
+    with :ok <- check_envelope_type(type, @bls_envelope_type),
+         {:ok, bin} <- decode_hex(hex),
+         {:ok, %Annotated{term: {:bytes, <<sk_bytes::binary-size(32)>>}}} <- Cbor.decode(bin),
+         sk = :binary.decode_unsigned(sk_bytes, :big),
+         {:ok, vkey} <- BlsCert.derive_vkey(sk),
+         {:ok, vkey_compressed} <- G2.compress_bytes(vkey) do
+      {:ok, %{skey: sk, vkey: vkey, vkey_compressed: vkey_compressed}}
+    else
+      {:error, _} = err -> err
+      _ -> {:error, {:invalid_envelope, path}}
+    end
+  end
+
+  defp decode_bls_envelope(_env, path), do: {:error, {:invalid_envelope, path}}
+
   defp read_json_envelope(path) do
     with {:ok, raw} <- File.read(path) do
       {:ok, JSON.decode!(raw)}
@@ -285,7 +356,8 @@ defmodule TonicNode.Forge.Credentials do
       redacted = %{
         creds
         | vrf_skey: "REDACTED",
-          kes_skey: "REDACTED"
+          kes_skey: "REDACTED",
+          bls_keys: Enum.map(creds.bls_keys, &Map.put(&1, :skey, "REDACTED"))
       }
 
       Inspect.Any.inspect(redacted, opts)

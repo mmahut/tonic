@@ -591,4 +591,81 @@ defmodule Ledger.EpochBoundaryTest do
     assert rupd.delta_t == 0
     assert rupd.delta_r == 0
   end
+
+  test "Dijkstra min_pool_margin clamps effective pool margin during reward distribution" do
+    p1 = :binary.copy(<<1>>, 28)
+    c1 = {0, :binary.copy(<<2>>, 28)}
+    c2 = {0, :binary.copy(<<3>>, 28)}
+
+    pool_zero = %{
+      owners: [elem(c1, 1)],
+      pledge: 100_000_000_000,
+      cost: 170_000_000,
+      margin: {0, 1},
+      reward_cred: c1,
+      deposit: 500_000_000
+    }
+
+    pool_floored = %{pool_zero | margin: {3, 200}}
+    pp_zero = %PParams{rho: {3, 1_000}, tau: {2, 10}, a0: {3, 10}, n_opt: 150}
+    pp_floor = PParams.apply_update(pp_zero, %{39 => {3, 200}})
+    assert pp_floor.min_pool_margin == {3, 200}
+    assert PParams.min_pool_margin_from_genesis(%{"minPoolMargin" => 0.015}) == {3, 200}
+
+    snaps_zero = %{
+      mark: %{
+        stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000},
+        delegations: %{c1 => p1, c2 => p1},
+        pools: %{p1 => pool_zero}
+      },
+      set: %{
+        stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000},
+        delegations: %{c1 => p1, c2 => p1},
+        pools: %{p1 => pool_zero}
+      },
+      go: %{
+        stake: %{c1 => 200_000_000_000, c2 => 50_000_000_000_000},
+        delegations: %{c1 => p1, c2 => p1},
+        pools: %{p1 => pool_zero}
+      },
+      fee: 50_000_000
+    }
+
+    snaps_explicit = %{
+      snaps_zero
+      | go: %{snaps_zero.go | pools: %{p1 => pool_floored}}
+    }
+
+    base = %State{
+      epoch: 56,
+      treasury: 1_000_000_000,
+      reserves: 14_000_000_000_000_000,
+      fees: 50_000_000,
+      deposited: 504_000_000,
+      blocks_prev: %{p1 => 1_080},
+      blocks_cur: %{},
+      accounts: %{
+        c1 => %{rewards: 0, deposit: 2_000_000, pool: p1, drep: nil},
+        c2 => %{rewards: 0, deposit: 2_000_000, pool: p1, drep: nil}
+      },
+      pools: %{p1 => pool_zero},
+      pparams: pp_floor,
+      prev_pparams: pp_floor,
+      snapshots: snaps_zero
+    }
+
+    ru_clamped = EpochBoundary.compute_reward_update(base)
+
+    ru_explicit =
+      EpochBoundary.compute_reward_update(%{
+        base
+        | pparams: pp_zero,
+          prev_pparams: pp_zero,
+          snapshots: snaps_explicit
+      })
+
+    assert ru_clamped.rs == ru_explicit.rs
+    assert ru_clamped.delta_t == ru_explicit.delta_t
+    assert ru_clamped.delta_r == ru_explicit.delta_r
+  end
 end

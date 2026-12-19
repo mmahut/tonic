@@ -40,7 +40,8 @@ defmodule Ledger.GovernanceTest do
       id: id,
       action: action,
       deposit: Keyword.get(opts, :deposit, 1_000),
-      return_account: Keyword.get(opts, :return_account, <<0xE0, :binary.copy(<<1>>, 28)::binary>>),
+      return_account:
+        Keyword.get(opts, :return_account, <<0xE0, :binary.copy(<<1>>, 28)::binary>>),
       anchor: {"", <<0::256>>},
       proposed_in: Keyword.get(opts, :proposed_in, 100),
       expires_after: Keyword.get(opts, :expires_after, 106),
@@ -76,7 +77,9 @@ defmodule Ledger.GovernanceTest do
       treasury: 10_000,
       deposited: 1_000,
       stake_distr: %{a1 => 1_000},
-      accounts: %{a1 => %{deposit: 2_000_000, rewards: 0, pool: p1, drep: {:key_hash, elem(d1, 1)}}},
+      accounts: %{
+        a1 => %{deposit: 2_000_000, rewards: 0, pool: p1, drep: {:key_hash, elem(d1, 1)}}
+      },
       pools: %{p1 => pool1},
       dreps: %{d1 => %{deposit: 500_000_000, expiry: 120, anchor: nil, delegs: MapSet.new([a1])}},
       committee_present: true,
@@ -129,10 +132,14 @@ defmodule Ledger.GovernanceTest do
       )
 
     st_sec = base_gov_state(%{proposals: [prop_sec]})
-    st_sec_102 = st_sec |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+
+    st_sec_102 =
+      st_sec |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+
     assert st_sec_102.pparams.coins_per_utxo_byte == 4_310
 
     prop_sec_spo = %{prop_sec | spo_votes: %{p1 => 1}}
+
     st_sec_yes =
       base_gov_state(%{proposals: [prop_sec_spo]})
       |> EpochBoundary.apply_new_epoch(101)
@@ -161,7 +168,9 @@ defmodule Ledger.GovernanceTest do
         }
       })
 
-    st_gov_102 = st_gov |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+    st_gov_102 =
+      st_gov |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+
     assert st_gov_102.pparams.gov_action_lifetime == 6
   end
 
@@ -216,6 +225,7 @@ defmodule Ledger.GovernanceTest do
     assert st102.accounts[a1].rewards == 0
 
     p1_yes = %{p1 | committee_votes: %{h1 => 1, h2 => 1}, drep_votes: %{d1 => 1}}
+
     st_en =
       base_gov_state(%{proposals: [p1_yes, p2], deposited: 2_000})
       |> EpochBoundary.apply_new_epoch(101)
@@ -233,8 +243,27 @@ defmodule Ledger.GovernanceTest do
     p1 = :binary.copy(<<0x51>>, 28)
     p2 = :binary.copy(<<0x52>>, 28)
 
-    pool1 = %{id: p1, vrf: :binary.copy(<<1>>, 32), pledge: 0, cost: 0, margin: {0, 1}, reward_cred: a1, owners: [], deposit: 0}
-    pool2 = %{id: p2, vrf: :binary.copy(<<2>>, 32), pledge: 0, cost: 0, margin: {0, 1}, reward_cred: a2, owners: [], deposit: 0}
+    pool1 = %{
+      id: p1,
+      vrf: :binary.copy(<<1>>, 32),
+      pledge: 0,
+      cost: 0,
+      margin: {0, 1},
+      reward_cred: a1,
+      owners: [],
+      deposit: 0
+    }
+
+    pool2 = %{
+      id: p2,
+      vrf: :binary.copy(<<2>>, 32),
+      pledge: 0,
+      cost: 0,
+      margin: {0, 1},
+      reward_cred: a2,
+      owners: [],
+      deposit: 0
+    }
 
     prop_nc =
       mk_prop(gaid(1), {:no_confidence, nil},
@@ -254,7 +283,9 @@ defmodule Ledger.GovernanceTest do
         }
       })
 
-    st_abstain_102 = st_abstain |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+    st_abstain_102 =
+      st_abstain |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+
     assert st_abstain_102.committee_present == false
 
     prop_hf =
@@ -293,11 +324,16 @@ defmodule Ledger.GovernanceTest do
         pparams: full_pparams(%{committee_min_size: 3})
       })
 
-    st_min3_102 = st_min3 |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+    st_min3_102 =
+      st_min3 |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+
     assert st_min3_102.pparams.n_opt == 500
 
     st_min2 = %{st_min3 | pparams: full_pparams(%{committee_min_size: 2})}
-    st_min2_102 = st_min2 |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+
+    st_min2_102 =
+      st_min2 |> EpochBoundary.apply_new_epoch(101) |> EpochBoundary.apply_new_epoch(102)
+
     assert st_min2_102.pparams.n_opt == 600
   end
 
@@ -357,8 +393,19 @@ defmodule Ledger.GovernanceTest do
     unreg_acct = <<0xE0, :binary.copy(<<0x99>>, 28)::binary>>
     reg_acct = <<0xE0, elem(a1, 1)::binary>>
 
-    w1 = mk_prop(gaid(1), {:treasury_withdrawals, [{unreg_acct, 1_000}], nil}, cc: %{h1 => 1, h2 => 1}, drep: %{d1 => 1}, deposit: 0)
-    w2 = mk_prop(gaid(2), {:treasury_withdrawals, [{reg_acct, 600}], nil}, cc: %{h1 => 1, h2 => 1}, drep: %{d1 => 1}, deposit: 0)
+    w1 =
+      mk_prop(gaid(1), {:treasury_withdrawals, [{unreg_acct, 1_000}], nil},
+        cc: %{h1 => 1, h2 => 1},
+        drep: %{d1 => 1},
+        deposit: 0
+      )
+
+    w2 =
+      mk_prop(gaid(2), {:treasury_withdrawals, [{reg_acct, 600}], nil},
+        cc: %{h1 => 1, h2 => 1},
+        drep: %{d1 => 1},
+        deposit: 0
+      )
 
     st_m11 =
       base_gov_state(%{treasury: 1_000, deposited: 0, proposals: [w1, w2]})
@@ -390,7 +437,9 @@ defmodule Ledger.GovernanceTest do
     assert st_m12.committee_present == true
 
     bad_term =
-      mk_prop(gaid(4), {:update_committee, nil, [], [{{0, :binary.copy(<<0x77>>, 28)}, 300}], {1, 2}},
+      mk_prop(
+        gaid(4),
+        {:update_committee, nil, [], [{{0, :binary.copy(<<0x77>>, 28)}, 300}], {1, 2}},
         drep: %{d1 => 1},
         spo: %{p1 => 1}
       )
@@ -403,6 +452,7 @@ defmodule Ledger.GovernanceTest do
     assert st_m13.proposals != []
 
     nc_enact = mk_prop(gaid(6), {:no_confidence, nil}, drep: %{d1 => 1}, spo: %{p1 => 1})
+
     st_nc =
       base_gov_state(%{proposals: [nc_enact]})
       |> EpochBoundary.apply_new_epoch(101)
@@ -412,7 +462,9 @@ defmodule Ledger.GovernanceTest do
     assert st_nc.committee_state == %{}
 
     uc_prop =
-      mk_prop(gaid(7), {:update_committee, gaid(6), [], [{{0, :binary.copy(<<0x77>>, 28)}, 200}], {1, 2}},
+      mk_prop(
+        gaid(7),
+        {:update_committee, gaid(6), [], [{{0, :binary.copy(<<0x77>>, 28)}, 200}], {1, 2}},
         drep: %{d1 => 1},
         spo: %{p1 => 1}
       )
@@ -438,10 +490,15 @@ defmodule Ledger.GovernanceTest do
     assert Map.has_key?(st_uc.committee_members, {0, :binary.copy(<<0x77>>, 28)})
 
     assert_raise ArgumentError, fn ->
-      PParams.from_json(%{"stake_pool_voting_thresholds" => %{"bogus_threshold" => %{"numerator" => 1, "denominator" => 2}}})
+      PParams.from_json(%{
+        "stake_pool_voting_thresholds" => %{
+          "bogus_threshold" => %{"numerator" => 1, "denominator" => 2}
+        }
+      })
     end
 
     ghost_pool = :binary.copy(<<0xFE>>, 28)
+
     st_reap =
       base_gov_state(%{
         future_pools: %{ghost_pool => %{id: ghost_pool, vrf: :binary.copy(<<9>>, 32)}},
@@ -454,7 +511,15 @@ defmodule Ledger.GovernanceTest do
 
     drep_st = base_gov_state(%{pparams: full_pparams(%{protocol_version: {9, 0}})})
     d2 = {0, :binary.copy(<<0xD2>>, 28)}
-    drep_st = put_in(drep_st.dreps[d2], %{deposit: 500_000_000, expiry: 120, anchor: nil, delegs: MapSet.new()})
+
+    drep_st =
+      put_in(drep_st.dreps[d2], %{
+        deposit: 500_000_000,
+        expiry: 120,
+        anchor: nil,
+        delegs: MapSet.new()
+      })
+
     {:ok, drep_st2, _} = Certs.apply_certs(drep_st, [{:deleg_drep, a1, {:key_hash, elem(d2, 1)}}])
     assert MapSet.member?(drep_st2.dreps[d1].delegs, a1)
     assert MapSet.member?(drep_st2.dreps[d2].delegs, a1)
@@ -474,10 +539,142 @@ defmodule Ledger.GovernanceTest do
     attrs_raw = Cbor.encode({:map, [{{:uint, 2}, {:bytes, <<0x1A, 0, 0, 0, 2>>}}]})
 
     expected =
-      <<0x83, 0x00, 0x82, 0x00, 0x58, 0x40>> <> vkey <> cc <> attrs_raw
+      (<<0x83, 0x00, 0x82, 0x00, 0x58, 0x40>> <> vkey <> cc <> attrs_raw)
       |> Crypto.sha3_256()
       |> Crypto.blake2b_224()
 
     assert Ledger.TxDecoder.bootstrap_address_root(vkey, cc, attrs_raw) == expected
+  end
+
+  test "Dijkstra hardfork enacts gov deposit refund before SNAP so mark and next set include it" do
+    h1 = {0, :binary.copy(<<0xA1>>, 28)}
+    h2 = {0, :binary.copy(<<0xA2>>, 28)}
+    d1 = {0, :binary.copy(<<0xD1>>, 28)}
+    a1 = {0, :binary.copy(<<0x01>>, 28)}
+    p1 = :binary.copy(<<0x51>>, 28)
+    gov_dep = 100_000_000_000
+
+    prop =
+      mk_prop(gaid(40), {:hard_fork, nil, {12, 0}},
+        deposit: gov_dep,
+        cc: %{h1 => 1, h2 => 1},
+        drep: %{d1 => 1},
+        spo: %{p1 => 1}
+      )
+
+    st100 =
+      base_gov_state(%{
+        pparams: full_pparams(%{protocol_version: {11, 2}}),
+        prev_pparams: full_pparams(%{protocol_version: {11, 2}}),
+        deposited: gov_dep,
+        proposals: [prop]
+      })
+
+    st101 = EpochBoundary.apply_new_epoch(st100, 101)
+    assert st101.era == :conway
+    assert st101.snapshots.mark.stake[a1] == 1_000
+
+    st102 = EpochBoundary.apply_new_epoch(st101, 102)
+    assert st102.era == :dijkstra
+    assert st102.pparams.protocol_version == {12, 0}
+    assert st102.accounts[a1].rewards == gov_dep
+    assert st102.snapshots.mark.stake[a1] == 1_000 + gov_dep
+
+    st103 = EpochBoundary.apply_new_epoch(st102, 103)
+    assert st103.snapshots.set.stake[a1] == 1_000 + gov_dep
+  end
+
+  test "Dijkstra epoch order runs POOLREAP then SNAP then POOLUPDATE" do
+    a1 = {0, :binary.copy(<<0x01>>, 28)}
+    a2 = {0, :binary.copy(<<0x02>>, 28)}
+    p1 = :binary.copy(<<0x51>>, 28)
+    p2 = :binary.copy(<<0x52>>, 28)
+    old_vrf1 = :binary.copy(<<0x81>>, 32)
+    new_vrf1 = :binary.copy(<<0x82>>, 32)
+    vrf2 = :binary.copy(<<0x83>>, 32)
+    bls2 = {:binary.copy(<<0x91>>, 48), :binary.copy(<<0x92>>, 96)}
+    pool2_dep = 500_000_000
+
+    pool2 = %{
+      id: p2,
+      vrf: vrf2,
+      pledge: 0,
+      cost: 340_000_000,
+      margin: {1, 100},
+      reward_cred: a2,
+      owners: [],
+      deposit: pool2_dep
+    }
+
+    st_base =
+      base_gov_state(%{era: :dijkstra, pparams: full_pparams(%{protocol_version: {12, 0}})})
+
+    pool1_updated = %{st_base.pools[p1] | cost: 999_000_000, vrf: new_vrf1}
+
+    st = %{
+      st_base
+      | prev_pparams: full_pparams(%{protocol_version: {12, 0}}),
+        deposited: pool2_dep,
+        stake_distr: %{a1 => 1_000, a2 => 2_000},
+        accounts:
+          Map.put(
+            st_base.accounts,
+            a2,
+            %{deposit: 2_000_000, rewards: 0, pool: p2, drep: nil}
+          ),
+        pools: Map.put(st_base.pools, p2, pool2),
+        future_pools: %{p1 => pool1_updated},
+        retiring: %{p2 => 101},
+        vrf_key_hashes: %{old_vrf1 => 1, new_vrf1 => 1, vrf2 => 1},
+        pool_bls_keys: %{p2 => bls2}
+    }
+
+    st101 = EpochBoundary.apply_new_epoch(st, 101)
+
+    refute Map.has_key?(st101.snapshots.mark.pools, p2)
+    refute Map.has_key?(st101.pools, p2)
+    refute Map.has_key?(st101.pool_bls_keys, p2)
+    assert st101.accounts[a2].pool == nil
+    assert st101.accounts[a2].rewards == pool2_dep
+
+    assert st101.snapshots.mark.pools[p1].cost == 340_000_000
+    assert st101.snapshots.mark.pools[p1].vrf == old_vrf1
+    assert st101.pools[p1].cost == 999_000_000
+    assert st101.pools[p1].vrf == new_vrf1
+    assert st101.future_pools == %{}
+    refute Map.has_key?(st101.vrf_key_hashes, old_vrf1)
+    refute Map.has_key?(st101.vrf_key_hashes, vrf2)
+    assert st101.vrf_key_hashes[new_vrf1] == 1
+  end
+
+  test "Pre-Dijkstra Conway hardfork keeps SNAP before proposal deposit refund" do
+    h1 = {0, :binary.copy(<<0xA1>>, 28)}
+    h2 = {0, :binary.copy(<<0xA2>>, 28)}
+    d1 = {0, :binary.copy(<<0xD1>>, 28)}
+    a1 = {0, :binary.copy(<<0x01>>, 28)}
+    p1 = :binary.copy(<<0x51>>, 28)
+    gov_dep = 100_000_000_000
+
+    prop =
+      mk_prop(gaid(41), {:hard_fork, nil, {11, 0}},
+        deposit: gov_dep,
+        cc: %{h1 => 1, h2 => 1},
+        drep: %{d1 => 1},
+        spo: %{p1 => 1}
+      )
+
+    st100 =
+      base_gov_state(%{
+        pparams: full_pparams(%{protocol_version: {10, 0}}),
+        prev_pparams: full_pparams(%{protocol_version: {10, 0}}),
+        deposited: gov_dep,
+        proposals: [prop]
+      })
+
+    st101 = EpochBoundary.apply_new_epoch(st100, 101)
+    st102 = EpochBoundary.apply_new_epoch(st101, 102)
+    assert st102.pparams.protocol_version == {11, 0}
+    assert st102.accounts[a1].rewards == gov_dep
+    assert st102.snapshots.mark.stake[a1] == 1_000
   end
 end

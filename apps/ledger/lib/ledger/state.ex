@@ -54,7 +54,11 @@ defmodule Ledger.State do
             active_slot_coeff: {1, 20},
             slots_per_epoch: 432_000,
             reward_update: nil,
-            drep_pulser_ratify: nil
+            drep_pulser_ratify: nil,
+            pool_bls_keys: %{},
+            leios_set_seats: [],
+            leios_seen_txs: MapSet.new(),
+            leios_pending_ebs: %{}
 
   @type t :: %__MODULE__{}
 
@@ -70,7 +74,8 @@ defmodule Ledger.State do
   def era_for_pv_major(4), do: :mary
   def era_for_pv_major(maj) when maj in [5, 6], do: :alonzo
   def era_for_pv_major(maj) when maj in [7, 8], do: :babbage
-  def era_for_pv_major(maj) when maj >= 9, do: :conway
+  def era_for_pv_major(maj) when maj in [9, 10, 11], do: :conway
+  def era_for_pv_major(maj) when maj >= 12, do: :dijkstra
 
   @spec from_byron_handoff(Byron.State.t(), map(), keyword()) :: {:ok, t()} | {:error, term()}
   def from_byron_handoff(%Byron.State{} = byron_state, shelley_genesis, opts \\ [])

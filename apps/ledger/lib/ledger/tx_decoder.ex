@@ -1,27 +1,50 @@
 defmodule Ledger.TxDecoder do
   alias Cbor.Annotated
   alias Codec.Conway.{Address, Certificates, Transaction}
+  alias Codec.Dijkstra.Block, as: DijkstraBlock
   alias Ledger.Value
 
   @spec decode_tx(binary()) :: {:ok, map()} | {:error, term()}
   def decode_tx(raw) when is_binary(raw) do
-    with {:ok, %Annotated{term: {arr_kind, [body_a, wits_a, _valid_a, aux_a]}} = ann}
+    with {:ok, %Annotated{term: {arr_kind, [body_a, wits_a, third_a, fourth_a]}} = ann}
          when arr_kind in [:array, :array_indef] <-
-           Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
-         {:ok, tx} <- Transaction.decode_transaction(ann) do
-      aux_raw = if tx.auxiliary_data == nil, do: nil, else: aux_a.raw
+           Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+      cond do
+        third_a.term in [{:simple, 20}, {:simple, 21}] ->
+          with {:ok, tx} <- Transaction.decode_transaction(ann) do
+            aux_raw = if tx.auxiliary_data == nil, do: nil, else: fourth_a.raw
 
-      {:ok,
-       build_tx_from_parts(
-         tx.body,
-         body_a,
-         tx.witness_set,
-         wits_a,
-         tx.is_valid,
-         tx.auxiliary_data,
-         aux_raw,
-         raw
-       )}
+            {:ok,
+             build_tx_from_parts(
+               tx.body,
+               body_a,
+               tx.witness_set,
+               wits_a,
+               tx.is_valid,
+               tx.auxiliary_data,
+               aux_raw,
+               raw
+             )}
+          end
+
+        fourth_a.term in [{:simple, 20}, {:simple, 21}] ->
+          with {:ok, tx} <- DijkstraBlock.decode_tx(ann) do
+            {:ok,
+             build_tx_from_parts(
+               tx.body,
+               body_a,
+               tx.witness_set,
+               wits_a,
+               tx.is_valid,
+               tx.auxiliary_data,
+               tx.aux_raw,
+               raw
+             )}
+          end
+
+        true ->
+          {:error, :invalid_transaction}
+      end
     else
       {:error, reason} -> {:error, reason}
       _ -> {:error, :invalid_transaction}
@@ -48,10 +71,32 @@ defmodule Ledger.TxDecoder do
         {out, out_ann} -> normalize_output(out, out_ann)
       end
 
+    sub_txs_norm =
+      body
+      |> Map.get(:sub_transactions)
+      |> unwrap_set()
+      |> Enum.map(fn sub ->
+        build_tx_from_parts(
+          sub.body,
+          sub.body_ann,
+          sub.witness_set,
+          sub.wits_ann,
+          true,
+          sub.auxiliary_data,
+          sub.aux_raw,
+          sub.raw
+        )
+      end)
+
     %{
       tx_id: tx_id,
       raw: raw,
-      body: Map.merge(body, %{outputs_norm: outputs, collateral_return_norm: coll_return}),
+      body:
+        Map.merge(body, %{
+          outputs_norm: outputs,
+          collateral_return_norm: coll_return,
+          sub_transactions_norm: sub_txs_norm
+        }),
       witness_set:
         Map.merge(wits, %{
           datums_raw: datums_raw,
@@ -61,6 +106,23 @@ defmodule Ledger.TxDecoder do
       auxiliary_data: aux_data,
       aux_raw: aux_raw
     }
+  end
+
+  @spec all_referenced_tx_ins(map()) :: [{<<_::256>>, non_neg_integer()}]
+  def all_referenced_tx_ins(tx) do
+    top_ins =
+      unwrap_set(tx.body.inputs) ++
+        unwrap_set(tx.body.reference_inputs) ++
+        unwrap_set(tx.body.collateral)
+
+    sub_ins =
+      tx.body
+      |> Map.get(:sub_transactions_norm, [])
+      |> Enum.flat_map(fn sub ->
+        unwrap_set(sub.body.inputs) ++ unwrap_set(sub.body.reference_inputs)
+      end)
+
+    top_ins ++ sub_ins
   end
 
   @spec decode_utxo_input(binary()) :: {:ok, {<<_::256>>, non_neg_integer()}} | {:error, term()}
@@ -73,7 +135,7 @@ defmodule Ledger.TxDecoder do
   @spec decode_utxo_output(binary()) :: {:ok, map()} | {:error, term()}
   def decode_utxo_output(raw) when is_binary(raw) do
     with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
-         {:ok, out} <- Transaction.decode_transaction_output(ann) do
+         {:ok, out} <- Transaction.decode_transaction_output(ann, :dijkstra) do
       {:ok, normalize_output(out, ann)}
     end
   end
@@ -97,6 +159,7 @@ defmodule Ledger.TxDecoder do
   def script_hash({:plutus_v1, bytes}), do: Crypto.blake2b_224(<<1>> <> bytes)
   def script_hash({:plutus_v2, bytes}), do: Crypto.blake2b_224(<<2>> <> bytes)
   def script_hash({:plutus_v3, bytes}), do: Crypto.blake2b_224(<<3>> <> bytes)
+  def script_hash({:plutus_v4, bytes}), do: Crypto.blake2b_224(<<4>> <> bytes)
 
   @spec parse_address(term()) :: map()
   def parse_address({:byron, raw, _canonical}) do

@@ -2,7 +2,16 @@ defmodule Consensus.HeaderValidatorTest do
   use ExUnit.Case, async: true
 
   alias Codec.Conway.Block
-  alias Consensus.Praos.{HeaderValidator, InvalidHeaderCorpus, Nonce, SnapshotExtractor, State, Vrf}
+
+  alias Consensus.Praos.{
+    HeaderValidator,
+    InvalidHeaderCorpus,
+    Nonce,
+    SnapshotExtractor,
+    State,
+    Vrf
+  }
+
   alias Consensus.SlotClock
 
   defp make_keys(seed_byte) do
@@ -179,7 +188,10 @@ defmodule Consensus.HeaderValidatorTest do
     assert st2.candidate_nonce == st1.candidate_nonce
 
     ticked_329 = State.tick(st2, next_epoch_first, clock)
-    assert ticked_329.epoch_nonce == Nonce.combine(st2.candidate_nonce, st2.last_epoch_block_nonce)
+
+    assert ticked_329.epoch_nonce ==
+             Nonce.combine(st2.candidate_nonce, st2.last_epoch_block_nonce)
+
     assert ticked_329.previous_epoch_nonce == st2.epoch_nonce
     assert ticked_329.last_epoch_block_nonce == st2.lab_nonce
 
@@ -226,7 +238,8 @@ defmodule Consensus.HeaderValidatorTest do
            {:uint, 1},
            {:array,
             [
-              {:array, [{:array, [{:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}]}, {:array, []}]}]},
+              {:array,
+               [{:array, [{:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}]}, {:array, []}]}]},
               {:array, [{:array, []}, {:array, []}]}
             ]}
          ]}
@@ -362,6 +375,106 @@ defmodule Consensus.HeaderValidatorTest do
                %{body: %{block_body_size: expected_size, block_body_hash: flip(expected_hash)}},
                parts
              )
+  end
+
+  test "SnapshotExtractor parses 8-era Dijkstra snapshots with pool BLS keys and set_seats" do
+    pool_id = :binary.copy(<<0x11>>, 28)
+    vrf_hash = :binary.copy(<<0x22>>, 32)
+    bls_pk = :binary.copy(<<0x33>>, 192)
+    zero_bound = {:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}, {:uint, 0}]}
+
+    dijkstra_bound =
+      {:array, [{:uint, 194_400_000_000_000_000}, {:uint, 194_400}, {:uint, 9}, {:uint, 0}]}
+
+    empty_past =
+      List.duplicate({:array, [zero_bound, zero_bound]}, 6) ++
+        [{:array, [zero_bound, dijkstra_bound]}]
+
+    tip =
+      {:array,
+       [
+         {:array,
+          [{:uint, 1_084_318}, {:uint, 51_796}, :binary.copy(<<0x44>>, 32) |> then(&{:bytes, &1})]}
+       ]}
+
+    cur_pp =
+      List.duplicate({:uint, 0}, 31)
+      |> List.replace_at(2, {:uint, 90_112})
+      |> List.replace_at(4, {:uint, 1_100})
+      |> List.replace_at(12, {:array, [{:uint, 12}, {:uint, 0}]})
+
+    gov = [{:array, []}, {:array, []}, {:array, []}, {:array, cur_pp}]
+    utxo_st = [{:map, []}, {:uint, 0}, {:uint, 0}, {:array, gov}, {:map, []}, {:uint, 0}]
+    ls_in = {:array, [{:array, []}, {:array, utxo_st}, {:array, []}]}
+
+    pool_entry =
+      {:array,
+       [
+         {:uint, 500},
+         {:tag, 30, {:array, [{:uint, 1}, {:uint, 2}]}},
+         {:tag, 258, {:array, []}},
+         {:uint, 500},
+         {:bytes, vrf_hash},
+         {:array, [{:array, [{:bytes, bls_pk}, {:uint, 10}]}]},
+         {:uint, 0},
+         {:uint, 170_000_000},
+         {:tag, 30, {:array, [{:uint, 0}, {:uint, 1}]}},
+         {:uint, 1},
+         {:array, [{:uint, 0}, {:bytes, :binary.copy(<<0x55>>, 28)}]}
+       ]}
+
+    pool_map = {:map, [{{:bytes, pool_id}, pool_entry}]}
+    ss = {:array, [{:map, []}, pool_map]}
+
+    seat =
+      {:array, [{:tag, 30, {:array, [{:uint, 1}, {:uint, 2}]}}, {:array, [{:bytes, bls_pk}]}]}
+
+    snaps =
+      {:array,
+       [{:array, [ss, {:uint, 50}]}, {:array, [ss, {:array, [seat]}]}, {:array, [ss]}, {:uint, 0}]}
+
+    es = {:array, [{:array, [{:uint, 0}, {:uint, 0}]}, ls_in, snaps, {:array, []}]}
+
+    nes =
+      {:array,
+       [
+         {:uint, 1_084_318},
+         {:uint, 50},
+         {:map, []},
+         {:map, []},
+         es,
+         {:array, []},
+         {:simple, 22}
+       ]}
+
+    ls = {:array, empty_past ++ [{:array, [dijkstra_bound, {:array, [tip, nes, {:uint, 0}]}]}]}
+
+    ps_fields = [
+      {:array, [{:uint, 1_084_318}]},
+      {:map, []},
+      {:array, [{:uint, 0}]},
+      {:array, [{:uint, 0}]},
+      {:array, [{:uint, 0}]},
+      {:array, [{:uint, 0}]},
+      {:array, [{:uint, 0}]},
+      {:array, [{:uint, 0}]},
+      {:array, []}
+    ]
+
+    cds_tele =
+      List.duplicate({:array, []}, 7) ++ [{:array, [dijkstra_bound, {:array, ps_fields}]}]
+
+    hs = {:array, [{:array, []}, {:array, cds_tele}]}
+    ext_bin = Cbor.encode({:array, [{:uint, 2}, {:array, [ls, hs, {:array, []}]}]})
+
+    assert {:ok, ext} = SnapshotExtractor.extract_binary(ext_bin)
+    assert ext.era == :dijkstra
+    assert ext.epoch == 50
+    assert ext.tip.slot == 1_084_318
+    assert ext.praos_state.last_slot == {:at, 1_084_318}
+    assert ext.ledger_view.protocol_version_major == 12
+    assert ext.pool_bls_keys[pool_id] == %{vkey: bls_pk, registered_epoch: 10}
+    assert ext.set_seats == [%{weight: {1, 2}, bls_vkey: bls_pk}]
   end
 
   defp flip(<<b::8, rest::binary>>), do: <<Bitwise.bxor(b, 0xFF)::8, rest::binary>>

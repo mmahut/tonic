@@ -35,6 +35,8 @@ defmodule Codec.Conway.Governance do
                  33
                ])
 
+  @dijkstra_pparam_keys MapSet.union(@pparam_keys, MapSet.new(34..56))
+
   def decode_anchor(%Annotated{} = ann) do
     with {:ok, [url_ann, hash_ann]} <- Helpers.decode_definite_array(ann),
          {:ok, url} <- Helpers.decode_bounded_text(url_ann, 128),
@@ -266,8 +268,10 @@ defmodule Codec.Conway.Governance do
   defp decode_legacy_pparam_value(15, ann), do: Helpers.decode_uint(ann)
   defp decode_legacy_pparam_value(k, ann), do: decode_pparam_value(k, ann)
 
-  def decode_protocol_param_update(%Annotated{} = ann) do
-    with {:ok, fields} <- Helpers.decode_uint_map(ann, @pparam_keys) do
+  def decode_protocol_param_update(%Annotated{} = ann, era \\ :conway) do
+    allowed = if era == :dijkstra, do: @dijkstra_pparam_keys, else: @pparam_keys
+
+    with {:ok, fields} <- Helpers.decode_uint_map(ann, allowed) do
       decode_pparam_fields(Map.to_list(fields), [])
     end
   end
@@ -281,45 +285,109 @@ defmodule Codec.Conway.Governance do
     end
   end
 
-  defp decode_pparam_value(k, ann) when k in [0, 1, 5, 6, 16, 17, 30, 31],
+  defp decode_pparam_value(k, ann) when k in [0, 1, 5, 6, 16, 17, 30, 31, 55, 56],
     do: Helpers.decode_uint(ann)
 
-  defp decode_pparam_value(k, ann) when k in [2, 3, 7, 22, 28, 29, 32],
-    do: Helpers.decode_uint_range(ann, 0, Helpers.max_uint32())
+  defp decode_pparam_value(k, ann)
+       when k in [2, 3, 7, 22, 28, 29, 32, 34, 35, 40, 41, 42, 45, 46, 48, 49],
+       do: Helpers.decode_uint_range(ann, 0, Helpers.max_uint32())
 
-  defp decode_pparam_value(k, ann) when k in [4, 8, 23, 24, 27],
+  defp decode_pparam_value(36, ann),
+    do: Helpers.decode_uint_range(ann, 1, Helpers.max_uint32())
+
+  defp decode_pparam_value(k, ann) when k in [4, 8, 23, 24, 27, 43, 51, 52],
     do: Helpers.decode_uint_range(ann, 0, Helpers.max_uint16())
 
   defp decode_pparam_value(k, ann) when k in [9, 33], do: Helpers.decode_nonnegative_interval(ann)
-  defp decode_pparam_value(k, ann) when k in [10, 11], do: Helpers.decode_unit_interval(ann)
+
+  defp decode_pparam_value(k, ann) when k in [37, 50] do
+    case Helpers.decode_nonnegative_interval(ann) do
+      {:ok, {num, den}} when num > 0 -> {:ok, {num, den}}
+      _ -> {:error, :invalid_positive_interval}
+    end
+  end
+
+  defp decode_pparam_value(38, ann),
+    do: Helpers.decode_nullable(ann, &Helpers.decode_nonnegative_interval/1)
+
+  defp decode_pparam_value(k, ann) when k in [10, 11, 39, 44, 54],
+    do: Helpers.decode_unit_interval(ann)
+
   defp decode_pparam_value(18, ann), do: decode_cost_models(ann)
   defp decode_pparam_value(19, ann), do: decode_ex_unit_prices(ann)
-  defp decode_pparam_value(k, ann) when k in [20, 21], do: Plutus.decode_ex_units(ann)
+  defp decode_pparam_value(k, ann) when k in [20, 21, 47], do: Plutus.decode_ex_units(ann)
   defp decode_pparam_value(25, ann), do: decode_pool_voting_thresholds(ann)
   defp decode_pparam_value(26, ann), do: decode_drep_voting_thresholds(ann)
+
+  defp decode_pparam_value(53, ann),
+    do: Helpers.decode_nullable(ann, &Helpers.decode_uint_range(&1, 0, Helpers.max_uint32()))
 
   def encode_protocol_param_update(entries) do
     {:map, Enum.map(entries, fn {k, v} -> {{:uint, k}, encode_pparam_value(k, v)} end)}
   end
 
   defp encode_pparam_value(k, v)
-       when k in [0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 17, 22, 23, 24, 27, 28, 29, 30, 31, 32],
+       when k in [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8,
+              16,
+              17,
+              22,
+              23,
+              24,
+              27,
+              28,
+              29,
+              30,
+              31,
+              32,
+              34,
+              35,
+              36,
+              40,
+              41,
+              42,
+              43,
+              45,
+              46,
+              48,
+              49,
+              51,
+              52,
+              55,
+              56
+            ],
        do: {:uint, v}
 
-  defp encode_pparam_value(k, v) when k in [9, 10, 11, 33], do: Helpers.encode_rational(v)
+  defp encode_pparam_value(k, v) when k in [9, 10, 11, 33, 37, 39, 44, 50, 54],
+    do: Helpers.encode_rational(v)
+
+  defp encode_pparam_value(38, v),
+    do: Helpers.encode_nullable(v, &Helpers.encode_rational/1)
+
+  defp encode_pparam_value(53, v),
+    do: Helpers.encode_nullable(v, &{:uint, &1})
+
   defp encode_pparam_value(18, v), do: encode_cost_models(v)
   defp encode_pparam_value(19, v), do: encode_ex_unit_prices(v)
-  defp encode_pparam_value(k, v) when k in [20, 21], do: Plutus.encode_ex_units(v)
+  defp encode_pparam_value(k, v) when k in [20, 21, 47], do: Plutus.encode_ex_units(v)
   defp encode_pparam_value(25, v), do: encode_pool_voting_thresholds(v)
   defp encode_pparam_value(26, v), do: encode_drep_voting_thresholds(v)
 
-  def decode_gov_action(%Annotated{} = ann) do
+  def decode_gov_action(%Annotated{} = ann, era \\ :conway) do
     with {:ok, [tag_ann | rest]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint(tag_ann) do
       case {tag, rest} do
         {0, [gaid_a, ppu_a, guard_a]} ->
           with {:ok, gaid} <- Helpers.decode_nullable(gaid_a, &decode_gov_action_id/1),
-               {:ok, ppu} <- decode_protocol_param_update(ppu_a),
+               {:ok, ppu} <- decode_protocol_param_update(ppu_a, era),
                {:ok, guard} <-
                  Helpers.decode_nullable(guard_a, &Helpers.decode_fixed_bytes(&1, 28)) do
             {:ok, {:parameter_change, gaid, ppu, guard}}
@@ -439,11 +507,11 @@ defmodule Codec.Conway.Governance do
 
   def encode_gov_action(:info_action), do: {:array, [{:uint, 6}]}
 
-  def decode_proposal_procedure(%Annotated{} = ann) do
+  def decode_proposal_procedure(%Annotated{} = ann, era \\ :conway) do
     with {:ok, [dep_a, acct_a, act_a, anc_a]} <- Helpers.decode_definite_array(ann),
          {:ok, dep} <- Helpers.decode_uint(dep_a),
          {:ok, acct} <- Address.decode_reward_account(acct_a),
-         {:ok, act} <- decode_gov_action(act_a),
+         {:ok, act} <- decode_gov_action(act_a, era),
          {:ok, anc} <- decode_anchor(anc_a) do
       {:ok, {dep, acct, act, anc}}
     else
@@ -461,8 +529,8 @@ defmodule Codec.Conway.Governance do
      ]}
   end
 
-  def decode_proposal_procedures(%Annotated{} = ann) do
-    Helpers.decode_set(ann, &decode_proposal_procedure/1,
+  def decode_proposal_procedures(%Annotated{} = ann, era \\ :conway) do
+    Helpers.decode_set(ann, &decode_proposal_procedure(&1, era),
       nonempty: true,
       key_fn: &proposal_unique_key/1
     )

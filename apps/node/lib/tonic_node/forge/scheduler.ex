@@ -4,6 +4,7 @@ defmodule TonicNode.Forge.Scheduler do
   alias Consensus.SlotClock
   alias TonicNode.{ChainDB, Config, Log, Metrics}
   alias TonicNode.Forge.{BlockBuilder, Cip0203, Credentials, DoubleSignGuard, SchedulePrinter}
+  alias TonicNode.Leios.VotePool
 
   @default_max_public_forge_lag_slots 300
   @default_max_forge_slot_age_ms 5_000
@@ -40,6 +41,7 @@ defmodule TonicNode.Forge.Scheduler do
     producer_id = Keyword.get(opts, :producer_id, 0)
     cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
     allow_preview? = Keyword.get(opts, :allow_preview_forging, false) == true
+    allow_musashi? = Keyword.get(opts, :allow_musashi_forging, false) == true
     allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, false) == true
     shadow_forge? = Keyword.get(opts, :shadow_forge, false) == true
     print_schedule? = Keyword.get(opts, :print_leader_schedule, false) == true
@@ -49,6 +51,7 @@ defmodule TonicNode.Forge.Scheduler do
     with :ok <-
            Config.validate_forge_allowed(network, clock.network_magic, network_id, true,
              allow_preview_forging: allow_preview?,
+             allow_musashi_forging: allow_musashi?,
              allow_mainnet_forging: allow_mainnet?,
              shadow_forge: shadow_forge?
            ),
@@ -63,6 +66,7 @@ defmodule TonicNode.Forge.Scheduler do
         guard: Keyword.fetch!(opts, :guard),
         chain_db: Keyword.fetch!(opts, :chain_db),
         mempool: Keyword.get(opts, :mempool),
+        vote_pool: Keyword.get(opts, :vote_pool),
         metrics: Keyword.get(opts, :metrics),
         clock: clock,
         network: network,
@@ -119,6 +123,14 @@ defmodule TonicNode.Forge.Scheduler do
         end
       end
 
+      if state.vote_pool != nil and creds.bls_keys != [] do
+        try do
+          VotePool.set_bls_keys(state.vote_pool, creds.bls_keys)
+        catch
+          _, _ -> :ok
+        end
+      end
+
       if state.print_leader_schedule or state.shadow_forge do
         send(self(), :refresh_startup_schedule)
       end
@@ -159,6 +171,14 @@ defmodule TonicNode.Forge.Scheduler do
               ocert_seq_no: reloaded.ocert_seq_no,
               start_kes_period: reloaded.start_kes_period
             })
+
+            if state.vote_pool != nil and reloaded.bls_keys != [] do
+              try do
+                VotePool.set_bls_keys(state.vote_pool, reloaded.bls_keys)
+              catch
+                _, _ -> :ok
+              end
+            end
 
             {:reply, :ok, %{state | creds: reloaded}}
         end
@@ -576,6 +596,8 @@ defmodule TonicNode.Forge.Scheduler do
         nil
       end
 
+    leios_cert = resolve_forged_leios_cert(state, ctx)
+
     build_params = %{
       credentials: state.creds,
       slot: slot,
@@ -591,6 +613,7 @@ defmodule TonicNode.Forge.Scheduler do
       mempool_entries: entries,
       producer_id: state.producer_id,
       cip0203_payload: state.cip0203_payload,
+      leios_cert: leios_cert,
       verify_bbody: false,
       deadline_ms: build_deadline_ms
     }
@@ -638,6 +661,18 @@ defmodule TonicNode.Forge.Scheduler do
           Metrics.inc_counter(state.metrics, :tonic_forge_blocks_adopted_total, 1)
           Metrics.observe_forge_latency(state.metrics, latency_ms)
           Log.info("forge", "block_forged", Map.put(log_fields, :status, status))
+
+          if Map.get(ctx.ledger_state, :era) == :dijkstra and state.vote_pool != nil and
+               is_binary(Map.get(built, :raw_header)) and
+               match?({eb_h, _sz} when is_binary(eb_h), Map.get(built, :eb_announcement)) do
+            {eb_hash, _eb_size} = built.eb_announcement
+
+            VotePool.broadcast_event(
+              state.vote_pool,
+              {:block_announcement,
+               %{era_tag: 7, raw: built.raw_header, hash: built.header_hash, eb_hash: eb_hash}}
+            )
+          end
 
           next_pending =
             if state.shadow_forge do
@@ -707,6 +742,31 @@ defmodule TonicNode.Forge.Scheduler do
         })
 
         {{:error, reason}, %{state | blocks_failed: state.blocks_failed + 1}}
+    end
+  end
+
+  defp resolve_forged_leios_cert(%{vote_pool: nil}, _ctx), do: nil
+
+  defp resolve_forged_leios_cert(state, %{ledger_state: %{era: :dijkstra}, tip: %{hash: prev_hash}})
+       when is_binary(prev_hash) do
+    with {:ok, cert} <- VotePool.cert_for(state.vote_pool, prev_hash),
+         {:ok, %{eb_hash: eb_hash}} <- ChainDB.get_leios_announcement(state.chain_db, prev_hash),
+         true <- eb_ready_for_certification?(state.chain_db, eb_hash) do
+      cert
+    else
+      _ -> nil
+    end
+  end
+
+  defp resolve_forged_leios_cert(_state, _ctx), do: nil
+
+  defp eb_ready_for_certification?(chain_db, eb_hash) do
+    case ChainDB.get_leios_eb(chain_db, eb_hash) do
+      {:ok, %{refs: refs}} when is_list(refs) ->
+        Enum.all?(refs, fn {tx_hash, _sz} -> ChainDB.has_leios_tx?(chain_db, tx_hash) end)
+
+      _ ->
+        false
     end
   end
 
@@ -1250,6 +1310,7 @@ defmodule TonicNode.Forge.Scheduler do
           kes_path: Map.fetch!(forge, :kes_path),
           vrf_path: Map.fetch!(forge, :vrf_path),
           ocert_path: Map.fetch!(forge, :ocert_path),
+          bls_path: Map.get(forge, :bls_path),
           max_kes_evolutions: clock.max_kes_evolutions
         )
     end

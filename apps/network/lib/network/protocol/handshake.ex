@@ -6,19 +6,26 @@ defmodule Network.Protocol.Handshake do
   @default_timeout_ms 10_000
   @supported_versions [14, 15]
   @supported_responder_versions [14, 15, 16]
+  @leios_versions [14, 15, 16, 17]
 
   def max_msg_size, do: @max_msg_size
   def default_timeout_ms, do: @default_timeout_ms
   def supported_versions, do: @supported_versions
   def supported_responder_versions, do: @supported_responder_versions
+  def leios_versions, do: @leios_versions
 
   def version_data(opts \\ []) do
-    %{
+    base = %{
       network_magic: Keyword.get(opts, :network_magic, 1),
       initiator_only: Keyword.get(opts, :initiator_only, true),
       peer_sharing: Keyword.get(opts, :peer_sharing, 0),
       query: Keyword.get(opts, :query, false)
     }
+
+    case Keyword.fetch(opts, :peras_support) do
+      {:ok, peras} -> Map.put(base, :peras_support, peras == true)
+      :error -> base
+    end
   end
 
   def encode_propose_versions(version_table) when is_map(version_table) do

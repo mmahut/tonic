@@ -124,6 +124,25 @@ defmodule Network.HandshakeAndKeepAliveTest do
     assert {:ok, {:accept_version, 16, ^vd15}} = Handshake.decode_message(acc_ann_4)
   end
 
+  test "Handshake v17 negotiates 5-element version data with peras_support" do
+    vd17 =
+      Handshake.version_data(
+        network_magic: 164,
+        initiator_only: false,
+        peer_sharing: 1,
+        peras_support: false
+      )
+
+    encoded =
+      Handshake.encode_propose_versions(%{
+        16 => Handshake.version_data(network_magic: 164),
+        17 => vd17
+      })
+
+    {:ok, ann} = Cbor.decode(encoded)
+    assert {:ok, {:propose_versions, %{16 => _, 17 => ^vd17}}} = Handshake.decode_message(ann)
+  end
+
   test "KeepAlive transition table rejects every illegal state/event pair" do
     assert {:ok, :st_server, 7} = KeepAlive.transition(:st_client, {:send, {:keep_alive, 7}}, nil)
     assert {:ok, :st_done, nil} = KeepAlive.transition(:st_client, {:send, :done}, nil)

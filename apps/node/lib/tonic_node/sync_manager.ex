@@ -2,8 +2,11 @@ defmodule TonicNode.SyncManager do
   use GenServer
 
   alias Consensus.{Genesis, SlotClock}
+  alias Ledger.Rules.Bbody
   alias Network.{Peer, Point}
+  alias Network.Protocol.{Handshake, LeiosFetch}
   alias TonicNode.{ChainDB, Log, Metrics}
+  alias TonicNode.Leios.VotePool
 
   @default_batch_size 32
   @flush_interval_ms 50
@@ -109,9 +112,13 @@ defmodule TonicNode.SyncManager do
       config: config,
       chain_db: chain_db,
       mempool: mempool,
+      vote_pool: Keyword.get(opts, :vote_pool),
       metrics: metrics,
       genesis: genesis,
       genesis_tick_ms: genesis_tick_ms,
+      rb_by_eb: %{},
+      rb_by_eb_queue: :queue.new(),
+      rb_by_eb_count: 0,
       batch_size: batch_size,
       initiator_only: initiator_only,
       shadow_forge: shadow_forge,
@@ -491,6 +498,10 @@ defmodule TonicNode.SyncManager do
     {:noreply, flush_pending_peer(state, peer_pid)}
   end
 
+  def handle_info({:leios_notify, _ln_pid, event}, state) do
+    {:noreply, handle_leios_notify(event, state)}
+  end
+
   def handle_info({:network_peer, _peer_pid, _other}, state) do
     {:noreply, state}
   end
@@ -720,33 +731,47 @@ defmodule TonicNode.SyncManager do
         pts -> pts
       end
 
-    peer_opts = [
-      host: p.host,
-      port: p.port,
-      network_magic: state.config.network_magic,
-      trusted: Map.get(p, :trusted, false),
-      start_from: :points,
-      start_points: start_points,
-      points_fn: state.points_fn,
-      fetch_blocks: false,
-      initiator_only: state.initiator_only,
-      shadow_forge: state.shadow_forge,
-      peer_sharing: if(peer_sharing_enabled?(state), do: 1, else: 0),
-      peer_sharing_provider: {__MODULE__, self()},
-      chain_provider: {ChainDB, state.chain_db},
-      on_headers_served: state.on_headers_served,
-      on_blocks_served: state.on_blocks_served,
-      on_peers_shared: fn count ->
-        Metrics.inc_counter(state.metrics, :tonic_peer_sharing_requests_total, 1)
-        Metrics.inc_counter(state.metrics, :tonic_peer_sharing_peers_shared_total, count)
+    extra_leios_opts =
+      if state.config.network == :musashi do
+        base = [versions: Handshake.leios_versions(), leios: true, leios_subscriber: self()]
 
-        if is_function(state.on_peers_shared, 1) do
-          state.on_peers_shared.(count)
+        if state.vote_pool != nil do
+          Keyword.put(base, :leios_notify_provider, {VotePool, state.vote_pool})
+        else
+          base
         end
-      end,
-      mempool_provider: if(state.mempool, do: {Mempool, state.mempool}, else: nil),
-      subscriber: self()
-    ]
+      else
+        []
+      end
+
+    peer_opts =
+      [
+        host: p.host,
+        port: p.port,
+        network_magic: state.config.network_magic,
+        trusted: Map.get(p, :trusted, false),
+        start_from: :points,
+        start_points: start_points,
+        points_fn: state.points_fn,
+        fetch_blocks: false,
+        initiator_only: state.initiator_only,
+        shadow_forge: state.shadow_forge,
+        peer_sharing: if(peer_sharing_enabled?(state), do: 1, else: 0),
+        peer_sharing_provider: {__MODULE__, self()},
+        chain_provider: {ChainDB, state.chain_db},
+        on_headers_served: state.on_headers_served,
+        on_blocks_served: state.on_blocks_served,
+        on_peers_shared: fn count ->
+          Metrics.inc_counter(state.metrics, :tonic_peer_sharing_requests_total, 1)
+          Metrics.inc_counter(state.metrics, :tonic_peer_sharing_peers_shared_total, count)
+
+          if is_function(state.on_peers_shared, 1) do
+            state.on_peers_shared.(count)
+          end
+        end,
+        mempool_provider: if(state.mempool, do: {Mempool, state.mempool}, else: nil),
+        subscriber: self()
+      ] ++ extra_leios_opts
 
     case Peer.start_link(peer_opts) do
       {:ok, pid} ->
@@ -1046,6 +1071,7 @@ defmodule TonicNode.SyncManager do
     if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
 
     mgr = self()
+    musashi? = state.config.network == :musashi
     chain_db = state.chain_db
     validate_opts = state.validate_opts
     metrics = state.metrics
@@ -1056,6 +1082,18 @@ defmodule TonicNode.SyncManager do
           Peer.fetch_range(peer_pid, from_pt, to_pt, 120_000)
         catch
           :exit, reason -> {:error, {:exit, reason}}
+        end
+
+      res =
+        if musashi? and match?({:ok, blocks} when is_list(blocks), res) do
+          {:ok, blocks} = res
+
+          case prefetch_batch_ebs(blocks, peer_pid, chain_db, metrics) do
+            :ok -> {:ok, blocks}
+            {:error, _} = err -> err
+          end
+        else
+          res
         end
 
       case res do
@@ -1298,6 +1336,9 @@ defmodule TonicNode.SyncManager do
   defp cacheable_invalid_reason?({:prev_hash_mismatch, _, _}), do: true
   defp cacheable_invalid_reason?({:block_number_mismatch, _, _}), do: true
   defp cacheable_invalid_reason?({:slot_not_strictly_increasing, _, _}), do: true
+  defp cacheable_invalid_reason?(:invalid_bls_signature), do: true
+  defp cacheable_invalid_reason?(:insufficient_quorum), do: true
+  defp cacheable_invalid_reason?(:trailing_bitmap_bits_set), do: true
   defp cacheable_invalid_reason?(reason) when is_binary(reason), do: true
   defp cacheable_invalid_reason?(_reason), do: false
 
@@ -1729,4 +1770,314 @@ defmodule TonicNode.SyncManager do
   defp extract_block_hash(%{hash: h}) when is_binary(h), do: h
   defp extract_block_hash(%{header_hash: h}) when is_binary(h), do: h
   defp extract_block_hash(_), do: nil
+
+  defp handle_leios_notify({:block_announcement, hdr}, state) do
+    Metrics.inc_counter(state.metrics, :tonic_leios_announcements_total, 1)
+
+    with %{hash: rb_hash, slot: slot} when is_binary(rb_hash) and is_integer(slot) <- hdr,
+         {eb_hash, eb_size} <- Map.get(hdr, :eb_announcement) do
+      ChainDB.put_leios_announcement(state.chain_db, rb_hash, %{
+        slot: slot,
+        eb_hash: eb_hash,
+        size: eb_size
+      })
+
+      track_rb_by_eb(state, eb_hash, rb_hash)
+    else
+      _ -> state
+    end
+  end
+
+  defp handle_leios_notify({:block_offer, {_slot, eb_hash} = pt, _size}, state) do
+    if not ChainDB.has_leios_eb?(state.chain_db, eb_hash) do
+      case Map.keys(state.peers) do
+        [peer_pid | _] ->
+          chain_db = state.chain_db
+          metrics = state.metrics
+
+          spawn(fn ->
+            ensure_eb_stored(peer_pid, pt, eb_hash, chain_db, metrics, false)
+          end)
+
+        [] ->
+          :ok
+      end
+    end
+
+    state
+  end
+
+  defp handle_leios_notify({:block_txs_offer, {_slot, eb_hash} = pt}, state) do
+    case Map.keys(state.peers) do
+      [peer_pid | _] ->
+        chain_db = state.chain_db
+        metrics = state.metrics
+        vote_pool = state.vote_pool
+        rb_hash = Map.get(state.rb_by_eb, eb_hash)
+
+        spawn(fn ->
+          if ensure_eb_stored(peer_pid, pt, eb_hash, chain_db, metrics, true) == :ok and
+               vote_pool != nil and is_binary(rb_hash) do
+            VotePool.maybe_vote(vote_pool, rb_hash)
+          end
+        end)
+
+      [] ->
+        :ok
+    end
+
+    state
+  end
+
+  defp handle_leios_notify({:votes, votes}, state) when is_list(votes) do
+    Metrics.inc_counter(state.metrics, :tonic_leios_votes_received_total, length(votes))
+
+    if state.vote_pool != nil do
+      vote_pool = state.vote_pool
+      spawn(fn -> VotePool.record_votes(vote_pool, votes) end)
+    end
+
+    state
+  end
+
+  defp handle_leios_notify(_event, state), do: state
+
+  defp track_rb_by_eb(state, eb_hash, rb_hash) do
+    if Map.has_key?(state.rb_by_eb, eb_hash) do
+      %{state | rb_by_eb: Map.put(state.rb_by_eb, eb_hash, rb_hash)}
+    else
+      q = :queue.in(eb_hash, state.rb_by_eb_queue)
+      count = state.rb_by_eb_count + 1
+
+      if count > 128 do
+        {{:value, oldest}, q2} = :queue.out(q)
+
+        %{
+          state
+          | rb_by_eb: state.rb_by_eb |> Map.delete(oldest) |> Map.put(eb_hash, rb_hash),
+            rb_by_eb_queue: q2,
+            rb_by_eb_count: 128
+        }
+      else
+        %{
+          state
+          | rb_by_eb: Map.put(state.rb_by_eb, eb_hash, rb_hash),
+            rb_by_eb_queue: q,
+            rb_by_eb_count: count
+        }
+      end
+    end
+  end
+
+  @doc false
+  def prefetch_batch_ebs(blocks, peer_pid, chain_db, metrics) do
+    Enum.reduce_while(blocks, {:ok, %{}}, fn raw_wrapped, {:ok, local_anns} ->
+      case decode_dijkstra_batch_item(raw_wrapped) do
+        {:ok, dw, bbody} ->
+          next_anns =
+            case Map.get(bbody.header.body, :eb_announcement) do
+              {eb_hash, eb_size} when is_binary(eb_hash) ->
+                ann = %{slot: dw.slot, eb_hash: eb_hash, size: eb_size}
+                ChainDB.put_leios_announcement(chain_db, dw.hash, ann)
+                Map.put(local_anns, dw.hash, ann)
+
+              _ ->
+                local_anns
+            end
+
+          if bbody.leios_cert != nil do
+            case resolve_announcement(dw.prev_hash, next_anns, chain_db, peer_pid) do
+              {:ok, %{slot: eb_slot, eb_hash: eb_hash}} ->
+                case ensure_eb_stored(
+                       peer_pid,
+                       {eb_slot, eb_hash},
+                       eb_hash,
+                       chain_db,
+                       metrics,
+                       true
+                     ) do
+                  :ok -> {:cont, {:ok, next_anns}}
+                  {:error, _} = err -> {:halt, err}
+                end
+
+              :not_found ->
+                {:cont, {:ok, next_anns}}
+
+              {:error, _} = err ->
+                {:halt, err}
+            end
+          else
+            {:cont, {:ok, next_anns}}
+          end
+
+        :skip ->
+          {:cont, {:ok, local_anns}}
+      end
+    end)
+    |> case do
+      {:ok, _} -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp decode_dijkstra_batch_item(%{era: :dijkstra, raw_wrapped: raw_wrapped})
+       when is_binary(raw_wrapped) do
+    decode_dijkstra_batch_item(raw_wrapped)
+  end
+
+  defp decode_dijkstra_batch_item(raw_wrapped) when is_binary(raw_wrapped) do
+    with {:ok, %{era: :dijkstra} = dw} <- Point.decode_wrapped_block(raw_wrapped),
+         {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped) do
+      {:ok, dw, bbody}
+    else
+      _ -> :skip
+    end
+  end
+
+  defp decode_dijkstra_batch_item(_), do: :skip
+
+  defp resolve_announcement(rb_hash, local_anns, chain_db, peer_pid) do
+    case Map.get(local_anns, rb_hash) do
+      %{} = ann ->
+        {:ok, ann}
+
+      nil ->
+        case ChainDB.get_leios_announcement(chain_db, rb_hash) do
+          {:ok, _} = ok -> ok
+          :not_found -> backfill_snapshot_announcement(rb_hash, chain_db, peer_pid)
+        end
+    end
+  end
+
+  defp backfill_snapshot_announcement(rb_hash, chain_db, peer_pid) do
+    case ChainDB.initial_cursor(chain_db) do
+      {snap_slot, ^rb_hash} when is_integer(snap_slot) and snap_slot >= 0 ->
+        pt = {snap_slot, rb_hash}
+
+        case retry_if_busy(fn -> Peer.fetch_range(peer_pid, pt, pt, 30_000) end) do
+          {:ok, [raw_prev]} ->
+            with {:ok, _prev_dw, prev_bbody} <- decode_dijkstra_batch_item(raw_prev),
+                 {eb_hash, eb_size} when is_binary(eb_hash) and is_integer(eb_size) <-
+                   Map.get(prev_bbody.header.body, :eb_announcement) do
+              ann = %{slot: snap_slot, eb_hash: eb_hash, size: eb_size}
+              :ok = ChainDB.put_leios_announcement(chain_db, rb_hash, ann)
+              {:ok, ann}
+            else
+              _ -> :not_found
+            end
+
+          {:ok, []} ->
+            {:error, :snapshot_anchor_block_missing}
+
+          {:error, _} = err ->
+            err
+        end
+
+      _ ->
+        :not_found
+    end
+  end
+
+  defp ensure_eb_stored(peer_pid, pt, eb_hash, chain_db, metrics, fetch_txs?) do
+    eb_meta_res =
+      case ChainDB.get_leios_eb(chain_db, eb_hash) do
+        {:ok, meta} ->
+          {:ok, meta}
+
+        :not_found ->
+          case safe_fetch_eb(peer_pid, pt) do
+            {:ok, %{refs: refs, raw_eb: raw_eb}} ->
+              meta = %{slot: elem(pt, 0), eb_hash: eb_hash, refs: refs, raw_eb: raw_eb}
+              :ok = ChainDB.put_leios_eb(chain_db, eb_hash, meta)
+              Metrics.inc_counter(metrics, :tonic_leios_ebs_fetched_total, 1)
+              {:ok, meta}
+
+            {:error, _} = err ->
+              err
+          end
+      end
+
+    with {:ok, %{refs: refs}} <- eb_meta_res do
+      if fetch_txs? and refs != [] do
+        missing =
+          refs
+          |> Enum.with_index()
+          |> Enum.reject(fn {{tx_hash, _sz}, _idx} -> ChainDB.has_leios_tx?(chain_db, tx_hash) end)
+
+        if missing == [] do
+          :ok
+        else
+          fetch_missing_eb_txs(peer_pid, pt, missing, length(refs), chain_db, metrics)
+        end
+      else
+        :ok
+      end
+    end
+  end
+
+  defp fetch_missing_eb_txs(peer_pid, pt, missing, tx_count, chain_db, metrics) do
+    missing
+    |> Enum.chunk_every(512)
+    |> Enum.reduce_while(:ok, fn chunk, :ok ->
+      indices = Enum.map(chunk, &elem(&1, 1))
+      expected = Enum.map(chunk, fn {{h, _sz}, _idx} -> h end)
+
+      case safe_fetch_eb_txs(peer_pid, pt, indices, tx_count) do
+        {:ok, raw_txs} when length(raw_txs) == length(expected) ->
+          pairs_res =
+            Enum.zip(expected, raw_txs)
+            |> Enum.reduce_while({:ok, []}, fn {exp_hash, raw_tx}, {:ok, acc} ->
+              case LeiosFetch.tx_hash(raw_tx) do
+                {:ok, ^exp_hash} -> {:cont, {:ok, [{exp_hash, raw_tx} | acc]}}
+                {:ok, actual} -> {:halt, {:error, {:eb_tx_hash_mismatch, exp_hash, actual}}}
+              end
+            end)
+
+          case pairs_res do
+            {:ok, rev_pairs} ->
+              pairs = Enum.reverse(rev_pairs)
+              :ok = ChainDB.put_leios_txs(chain_db, pairs)
+              Metrics.inc_counter(metrics, :tonic_leios_eb_txs_fetched_total, length(pairs))
+              {:cont, :ok}
+
+            {:error, _} = err ->
+              {:halt, err}
+          end
+
+        {:ok, raw_txs} ->
+          {:halt, {:error, {:eb_tx_count_mismatch, length(expected), length(raw_txs)}}}
+
+        {:error, _} = err ->
+          {:halt, err}
+      end
+    end)
+  end
+
+  defp safe_fetch_eb(peer_pid, pt) do
+    retry_if_busy(fn -> Peer.fetch_eb(peer_pid, pt, 30_000) end)
+  end
+
+  defp safe_fetch_eb_txs(peer_pid, pt, indices, tx_count) do
+    retry_if_busy(fn -> Peer.fetch_eb_txs(peer_pid, pt, indices, tx_count, 30_000) end)
+  end
+
+  defp retry_if_busy(fun, attempts_left \\ 50)
+
+  defp retry_if_busy(fun, attempts_left) do
+    res =
+      try do
+        fun.()
+      catch
+        :exit, reason -> {:error, {:exit, reason}}
+      end
+
+    case res do
+      {:error, :busy} when attempts_left > 0 ->
+        Process.sleep(100)
+        retry_if_busy(fun, attempts_left - 1)
+
+      other ->
+        other
+    end
+  end
 end

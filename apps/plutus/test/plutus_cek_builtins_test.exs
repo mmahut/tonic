@@ -255,4 +255,21 @@ defmodule Plutus.CekBuiltinsTest do
       assert {:error, :invalid_constr_tag} = Plutus.Data.from_cbor(cbor)
     end
   end
+
+  test "UPLC 1.2.0 case on Data.Constr requires pv >= 12 and version >= 1.2.0" do
+    src_12 =
+      "(program 1.2.0 (case [(builtin constrData) (con integer 0) [(builtin mkNilData) (con unit ())]] (lam xs (con unit ()))))"
+
+    src_11 =
+      "(program 1.1.0 (case [(builtin constrData) (con integer 0) [(builtin mkNilData) (con unit ())]] (lam xs (con unit ()))))"
+
+    assert {:ok, {:program, {1, 2, 0}, {:con, :unit, :unit}}, _spent, _logs} =
+             Plutus.evaluate_text(src_12, :v4, 12)
+
+    assert {:error, {:parse_error, :unsupported_program_version}} =
+             Plutus.evaluate_text(src_12, :v3, 11)
+
+    assert {:error, {:evaluation_error, :non_constr_scrutinized}} =
+             Plutus.evaluate_text(src_11, :v4, 12)
+  end
 end

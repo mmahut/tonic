@@ -1,0 +1,20 @@
+{
+  "localRoots": [
+    {
+      "accessPoints": [
+        {
+          "address": "127.0.0.1",
+          "port": 3010
+        },
+        {
+          "address": "leios-node.play.dev.cardano.org",
+          "port": 3001
+        }
+      ],
+      "advertise": false,
+      "valency": 2
+    }
+  ],
+  "publicRoots": [],
+  "useLedgerAfterSlot": -1
+}

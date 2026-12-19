@@ -10,6 +10,10 @@ defmodule Network.Peer.Connection do
     ChainSyncServer,
     KeepAlive,
     KeepAliveServer,
+    LeiosFetch,
+    LeiosFetchServer,
+    LeiosNotify,
+    LeiosNotifyServer,
     PeerSharing,
     PeerSharingServer,
     TxSubmission2
@@ -32,6 +36,10 @@ defmodule Network.Peer.Connection do
       chain_sync_server: find_child(children, ChainSyncServer),
       block_fetch: find_child(children, BlockFetch),
       block_fetch_server: find_child(children, BlockFetchServer),
+      leios_notify: find_child(children, LeiosNotify),
+      leios_notify_server: find_child(children, LeiosNotifyServer),
+      leios_fetch: find_child(children, LeiosFetch),
+      leios_fetch_server: find_child(children, LeiosFetchServer),
       tx_submission_client: find_child(children, TxSubmission2.Client),
       tx_submission_server: find_child(children, TxSubmission2.Server)
     }
@@ -260,7 +268,73 @@ defmodule Network.Peer.Connection do
         []
       end
 
-    Supervisor.init(children ++ chain_server_children ++ tx_children,
+    handshake_ver =
+      case Keyword.get(opts, :handshake) do
+        %{version: v} when is_integer(v) -> v
+        _ -> 0
+      end
+
+    leios_children =
+      if Keyword.get(opts, :leios, false) == true and handshake_ver >= 17 do
+        ln_opts = [
+          mux: mux_name,
+          subscriber: Keyword.get(opts, :leios_subscriber),
+          auto_request: true
+        ]
+
+        lf_opts = [mux: mux_name]
+
+        leios_client_children = [
+          %{
+            id: LeiosNotify,
+            start: {LeiosNotify, :start_link, [ln_opts]},
+            restart: :temporary,
+            significant: true
+          },
+          %{
+            id: LeiosFetch,
+            start: {LeiosFetch, :start_link, [lf_opts]},
+            restart: :temporary,
+            significant: true
+          }
+        ]
+
+        leios_server_children =
+          if not effective_initiator_only do
+            ln_srv_opts = [
+              mux: mux_name,
+              provider: Keyword.get(opts, :leios_notify_provider)
+            ]
+
+            lf_srv_opts = [
+              mux: mux_name,
+              provider: chain_provider
+            ]
+
+            [
+              %{
+                id: LeiosNotifyServer,
+                start: {LeiosNotifyServer, :start_link, [ln_srv_opts]},
+                restart: :temporary,
+                significant: true
+              },
+              %{
+                id: LeiosFetchServer,
+                start: {LeiosFetchServer, :start_link, [lf_srv_opts]},
+                restart: :temporary,
+                significant: true
+              }
+            ]
+          else
+            []
+          end
+
+        leios_client_children ++ leios_server_children
+      else
+        []
+      end
+
+    Supervisor.init(children ++ leios_children ++ chain_server_children ++ tx_children,
       strategy: :rest_for_one,
       max_restarts: 0,
       auto_shutdown: :any_significant

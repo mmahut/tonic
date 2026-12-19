@@ -1028,6 +1028,8 @@ defmodule Plutus.CostModelParams do
     ]
   end
 
+  def param_names(:v4), do: param_names(:v3)
+
   def default_values(:a, :v1) do
     [
       205_665,
@@ -3759,4 +3761,6 @@ defmodule Plutus.CostModelParams do
       29
     ]
   end
+
+  def default_values(:e, :v4), do: default_values(:e, :v3)
 end

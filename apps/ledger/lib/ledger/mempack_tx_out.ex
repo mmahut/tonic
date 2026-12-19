@@ -374,18 +374,19 @@ defmodule Ledger.MemPackTxOut do
   defp read_script(<<0, rest::binary>>) do
     with {:ok, native_raw, tail} <- read_sbs(rest),
          {:ok, ann} <- Cbor.decode(native_raw),
-         {:ok, native} <- Plutus.decode_native_script(ann) do
+         {:ok, native} <- Plutus.decode_native_script(ann, :dijkstra) do
       {:ok, {{:native, native}, Cbor.encode({:array, [{:uint, 0}, {:raw, native_raw}]})}, tail}
     end
   end
 
-  defp read_script(<<1, lang::8, rest::binary>>) when lang in [0, 1, 2] do
+  defp read_script(<<1, lang::8, rest::binary>>) when lang in [0, 1, 2, 3] do
     with {:ok, bytes, tail} <- read_sbs(rest) do
       tag =
         case lang do
           0 -> :plutus_v1
           1 -> :plutus_v2
           2 -> :plutus_v3
+          3 -> :plutus_v4
         end
 
       {:ok, {{tag, bytes}, Cbor.encode({:array, [{:uint, lang + 1}, {:bytes, bytes}]})}, tail}
@@ -398,4 +399,5 @@ defmodule Ledger.MemPackTxOut do
   defp write_script({{:plutus_v1, bytes}, _}), do: <<1, 0>> <> write_sbs(bytes)
   defp write_script({{:plutus_v2, bytes}, _}), do: <<1, 1>> <> write_sbs(bytes)
   defp write_script({{:plutus_v3, bytes}, _}), do: <<1, 2>> <> write_sbs(bytes)
+  defp write_script({{:plutus_v4, bytes}, _}), do: <<1, 3>> <> write_sbs(bytes)
 end

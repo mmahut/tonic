@@ -2,7 +2,7 @@ defmodule Ledger.TxRulesTest do
   use ExUnit.Case, async: true
 
   alias Codec.Conway.Plutus, as: CodecPlutus
-  alias Ledger.{PParams, PlutusEval, State, TxDecoder}
+  alias Ledger.{MemPackTxOut, NativeScript, PParams, PlutusEval, State, TxDecoder}
   alias Ledger.Rules.{Certs, Gov, Ledger, Utxo}
   alias Plutus.Flat
 
@@ -677,5 +677,531 @@ defmodule Ledger.TxRulesTest do
 
     assert {:ok, false} =
              PlutusEval.evaluate_scripts(tx_ttl_only, base_state.({9, 0}), %{slot: 0}, purposes, scripts, %{}, redeemers)
+  end
+
+  test "Dijkstra RequireGuard native scripts validate against guards and round-trip through MemPackTxOut" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    guard_kh = Crypto.blake2b_224(pub)
+    guard_cred = {0, guard_kh}
+    require_guard_raw = Cbor.encode({:array, [{:uint, 6}, {:array, [{:uint, 0}, {:bytes, guard_kh}]}]})
+    native_script = %{script: {:require_guard, guard_cred}, raw: require_guard_raw}
+    guard_sh = Crypto.blake2b_224(<<0>> <> require_guard_raw)
+
+    assert NativeScript.evaluate(native_script, MapSet.new(), {nil, nil}, MapSet.new([guard_cred]))
+    refute NativeScript.evaluate(native_script, MapSet.new([guard_kh]), {nil, nil}, MapSet.new())
+
+    script_cbor = Cbor.encode({:array, [{:uint, 0}, {:raw, require_guard_raw}]})
+    guard_addr = key_addr(0, guard_kh)
+
+    out_with_guard_ref =
+      mk_out(guard_addr, 3_000_000, %{
+        address_raw: guard_addr.raw,
+        script_ref: {{:native, native_script}, script_cbor}
+      })
+    encoded = MemPackTxOut.encode(out_with_guard_ref)
+    assert {:ok, decoded} = MemPackTxOut.decode(encoded)
+    assert {{:native, %{script: {:require_guard, ^guard_cred}}}, ^script_cbor} = decoded.script_ref
+
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    ref_in = {:binary.copy(<<2>>, 32), 0}
+    in_ref = {:binary.copy(<<1>>, 32), 0}
+
+    ref_out =
+      mk_out(key_addr(0, guard_kh), 2_000_000, %{script_ref: {{:native, native_script}, script_cbor}})
+
+    tx =
+      mk_signed_tx(%{
+        guards: {true, [{0, pkh}, {1, guard_sh}]},
+        required_signers: {true, [pkh]},
+        reference_inputs: [ref_in]
+      })
+
+    state = %State{
+      utxo: %{
+        in_ref => mk_out(key_addr(0, pkh), 5_000_000),
+        ref_in => ref_out
+      },
+      pparams: base_pparams(%{protocol_version: {12, 0}})
+    }
+
+    assert {:ok, _next_state} = Ledger.apply_tx(tx, state, %{slot: 0, epoch: 10, network_id: 0})
+
+    tx_missing_guard_cred =
+      mk_signed_tx(%{
+        guards: {true, [{1, guard_sh}]},
+        required_signers: {true, []}
+      }, %{native_scripts: [native_script]})
+
+    assert {:error, "ScriptWitnessNotValidatingUTXOW"} =
+             Ledger.apply_tx(tx_missing_guard_cred, state, %{slot: 0, epoch: 10, network_id: 0})
+  end
+
+  test "Dijkstra subtransactions execute before top tx, share batch value conservation, and check requiredTopLevelGuards" do
+    seed1 = :binary.copy(<<0x11>>, 32)
+    {:ok, pub1} = Crypto.ed25519_derive_public(seed1)
+    pkh1 = Crypto.blake2b_224(pub1)
+
+    seed2 = :binary.copy(<<0x22>>, 32)
+    {:ok, pub2} = Crypto.ed25519_derive_public(seed2)
+    pkh2 = Crypto.blake2b_224(pub2)
+
+    guard_script_raw = Cbor.encode({:array, [{:uint, 0}, {:bytes, pkh2}]})
+    guard_native = %{script: {:pubkey, pkh2}, raw: guard_script_raw}
+    guard_sh = Crypto.blake2b_224(<<0>> <> guard_script_raw)
+
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    in2 = {:binary.copy(<<2>>, 32), 0}
+    policy = :binary.copy(<<0xCA>>, 28)
+    token_val = %{coin: 3_000_000, multiasset: %{policy => %{"babel" => 10}}}
+
+    sub_body_raw = :binary.copy(<<0xA1>>, 40)
+    sub_id = Crypto.blake2b_256(sub_body_raw)
+    {:ok, sub_sig} = Crypto.ed25519_sign(seed2, sub_id)
+
+    sub_tx = %{
+      tx_id: sub_id,
+      raw: <<>>,
+      body: %{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh2), 3_000_000)],
+        fee: 0,
+        ttl: nil,
+        certs: nil,
+        withdrawals: nil,
+        aux_data_hash: nil,
+        validity_start: nil,
+        mint: nil,
+        script_data_hash: nil,
+        collateral: nil,
+        guards: nil,
+        required_signers: nil,
+        required_top_level_guards: [{{0, pkh1}, nil}, {{1, guard_sh}, nil}],
+        direct_deposits: nil,
+        network_id: nil,
+        collateral_return_norm: nil,
+        total_collateral: nil,
+        reference_inputs: nil,
+        voting_procedures: nil,
+        proposal_procedures: nil,
+        current_treasury: nil,
+        donation: nil,
+        sub_transactions_norm: [],
+        raw: sub_body_raw
+      },
+      witness_set: %{
+        raw: <<0xA0>>,
+        vkeys: [{pub2, sub_sig}],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1: [],
+        plutus_data: [],
+        datums_raw: nil,
+        redeemers: nil,
+        redeemers_raw: nil,
+        plutus_v2: [],
+        plutus_v3: []
+      },
+      is_valid: true,
+      auxiliary_data: nil,
+      aux_raw: nil
+    }
+
+    top_tx =
+      mk_signed_tx(
+        %{
+          inputs: [in1],
+          outputs_norm: [
+            mk_out(key_addr(0, pkh1), 4_800_000, %{value: %{coin: 4_800_000, multiasset: token_val.multiasset}})
+          ],
+          fee: 200_000,
+          guards: {true, [{0, pkh1}, {1, guard_sh}]},
+          required_signers: {true, [pkh1]},
+          sub_transactions_norm: [sub_tx]
+        },
+        %{native_scripts: [guard_native]}
+      )
+
+    top_tx =
+      put_in(top_tx.witness_set.vkeys, top_tx.witness_set.vkeys ++ [{pub2, Crypto.ed25519_sign(seed2, top_tx.tx_id) |> elem(1)}])
+
+    state = %State{
+      utxo: %{
+        in1 => mk_out(key_addr(0, pkh1), 5_000_000),
+        in2 => mk_out(key_addr(0, pkh2), 3_000_000, %{value: token_val})
+      },
+      pparams: base_pparams(%{protocol_version: {12, 0}})
+    }
+
+    assert {:ok, next_state} = Ledger.apply_tx(top_tx, state, %{slot: 0, epoch: 10, network_id: 0})
+    refute Map.has_key?(next_state.utxo, in1)
+    refute Map.has_key?(next_state.utxo, in2)
+    assert Map.has_key?(next_state.utxo, {sub_id, 0})
+    assert Map.has_key?(next_state.utxo, {top_tx.tx_id, 0})
+    assert next_state.fees == 200_000
+
+    bad_sub = put_in(sub_tx.body.required_top_level_guards, [{{0, :binary.copy(<<0x99>>, 28)}, nil}])
+    bad_top = put_in(top_tx.body.sub_transactions_norm, [bad_sub])
+
+    assert {:error, "MissingRequiredGuards"} =
+             Ledger.apply_tx(bad_top, state, %{slot: 0, epoch: 10, network_id: 0})
+  end
+
+  test "CIP-0181 allows undelegated reward withdrawal at pv_major >= 12 while rejecting in Conway" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    reward_acct = <<0xE0>> <> pkh
+
+    tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 5_800_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 1_000_000}]
+      })
+
+    base_state = %State{
+      utxo: %{in1 => mk_out(key_addr(0, pkh), 5_000_000)},
+      accounts: %{{0, pkh} => %{rewards: 1_000_000, deposit: 2_000_000, pool: nil, drep: nil}}
+    }
+
+    assert {:error, "ConwayWdrlNotDelegatedToDRep"} =
+             Ledger.apply_tx(
+               tx,
+               %{base_state | pparams: base_pparams(%{protocol_version: {11, 0}})},
+               %{slot: 0, epoch: 10, network_id: 0}
+             )
+
+    assert {:ok, next_state} =
+             Ledger.apply_tx(
+               tx,
+               %{base_state | pparams: base_pparams(%{protocol_version: {12, 0}})},
+               %{slot: 0, epoch: 10, network_id: 0}
+             )
+
+    assert next_state.accounts[{0, pkh}].rewards == 0
+  end
+
+  test "CIP-0159 partial withdrawals require pv_major >= 12 and track remaining rewards" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    reward_acct = <<0xE0>> <> pkh
+
+    tx1 =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 24_800_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 20_000_000}]
+      })
+
+    base_state = %State{
+      utxo: %{in1 => mk_out(key_addr(0, pkh), 5_000_000)},
+      accounts: %{{0, pkh} => %{rewards: 50_000_000, deposit: 2_000_000, pool: nil, drep: nil}}
+    }
+
+    assert {:error, "WithdrawalsNotInRewardsCERTS"} =
+             Ledger.apply_tx(
+               tx1,
+               %{base_state | pparams: base_pparams(%{protocol_version: {11, 0}})},
+               %{slot: 0, epoch: 10, network_id: 0}
+             )
+
+    assert {:ok, state_after_first} =
+             Ledger.apply_tx(
+               tx1,
+               %{base_state | pparams: base_pparams(%{protocol_version: {12, 0}})},
+               %{slot: 0, epoch: 10, network_id: 0}
+             )
+
+    assert state_after_first.accounts[{0, pkh}].rewards == 30_000_000
+
+    in2 = {tx1.tx_id, 0}
+
+    tx_overdraw =
+      mk_signed_tx(%{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh), 59_600_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 35_000_000}]
+      })
+
+    assert {:error, "WithdrawalsNotInRewardsCERTS"} =
+             Ledger.apply_tx(tx_overdraw, state_after_first, %{slot: 0, epoch: 10, network_id: 0})
+
+    tx_drain =
+      mk_signed_tx(%{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh), 54_600_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 30_000_000}]
+      })
+
+    assert {:ok, final_state} =
+             Ledger.apply_tx(tx_drain, state_after_first, %{slot: 0, epoch: 10, network_id: 0})
+
+    assert final_state.accounts[{0, pkh}].rewards == 0
+  end
+
+  test "Dijkstra direct_deposits apply after certs for reg_deposit and unreg_deposit" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    cred = {0, pkh}
+    reward_acct = <<0xE0>> <> pkh
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    in2 = {:binary.copy(<<2>>, 32), 0}
+
+    reg_tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 7_800_000)],
+        fee: 200_000,
+        certs: [{:reg_deposit, cred, 2_000_000}],
+        direct_deposits: [{reward_acct, 50_000_000}]
+      })
+
+    state_empty = %State{
+      utxo: %{in1 => mk_out(key_addr(0, pkh), 60_000_000)},
+      accounts: %{},
+      pparams: base_pparams(%{protocol_version: {12, 0}, key_deposit: 2_000_000})
+    }
+
+    assert {:ok, state_registered} =
+             Ledger.apply_tx(reg_tx, state_empty, %{slot: 0, epoch: 10, network_id: 0})
+
+    assert state_registered.accounts[cred].rewards == 50_000_000
+
+    unreg_tx =
+      mk_signed_tx(%{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh), 11_800_000)],
+        fee: 200_000,
+        certs: [{:unreg_deposit, cred, 2_000_000}],
+        direct_deposits: [{reward_acct, 50_000_000}]
+      })
+
+    state_zero = %State{
+      utxo: %{in2 => mk_out(key_addr(0, pkh), 60_000_000)},
+      accounts: %{cred => %{rewards: 0, deposit: 2_000_000, pool: nil, drep: nil}},
+      pparams: base_pparams(%{protocol_version: {12, 0}, key_deposit: 2_000_000})
+    }
+
+    assert {:error, "DirectDepositUnregisteredAccount"} =
+             Ledger.apply_tx(unreg_tx, state_zero, %{slot: 0, epoch: 10, network_id: 0})
+  end
+
+  test "Dijkstra batch withdrawal cap uses original accounts and validates account balance intervals" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    cred = {0, pkh}
+    reward_acct = <<0xE0>> <> pkh
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    in2 = {:binary.copy(<<2>>, 32), 0}
+
+    sub_body_raw = :binary.copy(<<0xB1>>, 40)
+    sub_id = Crypto.blake2b_256(sub_body_raw)
+    {:ok, sub_sig} = Crypto.ed25519_sign(seed, sub_id)
+
+    sub_tx = %{
+      tx_id: sub_id,
+      raw: <<>>,
+      body: %{
+        inputs: [in2],
+        outputs_norm: [mk_out(key_addr(0, pkh), 10_000_000)],
+        fee: 0,
+        ttl: nil,
+        certs: nil,
+        withdrawals: nil,
+        aux_data_hash: nil,
+        validity_start: nil,
+        mint: nil,
+        script_data_hash: nil,
+        collateral: nil,
+        guards: nil,
+        required_signers: nil,
+        required_top_level_guards: nil,
+        direct_deposits: [{reward_acct, 50_000_000}],
+        network_id: nil,
+        collateral_return_norm: nil,
+        total_collateral: nil,
+        reference_inputs: nil,
+        voting_procedures: nil,
+        proposal_procedures: nil,
+        current_treasury: nil,
+        donation: nil,
+        sub_transactions_norm: [],
+        raw: sub_body_raw
+      },
+      witness_set: %{
+        raw: <<0xA0>>,
+        vkeys: [{pub, sub_sig}],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1: [],
+        plutus_data: [],
+        datums_raw: nil,
+        redeemers: nil,
+        redeemers_raw: nil,
+        plutus_v2: [],
+        plutus_v3: []
+      },
+      is_valid: true,
+      auxiliary_data: nil,
+      aux_raw: nil
+    }
+
+    batch_tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 79_800_000)],
+        fee: 200_000,
+        withdrawals: [{reward_acct, 20_000_000}],
+        sub_transactions_norm: [sub_tx]
+      })
+
+    batch_state = %State{
+      utxo: %{
+        in1 => mk_out(key_addr(0, pkh), 60_000_000),
+        in2 => mk_out(key_addr(0, pkh), 60_000_000)
+      },
+      accounts: %{cred => %{rewards: 10_000_000, deposit: 2_000_000, pool: nil, drep: nil}},
+      pparams: base_pparams(%{protocol_version: {12, 0}})
+    }
+
+    assert {:error, "WithdrawalsNotInRewardsCERTS"} =
+             Ledger.apply_tx(batch_tx, batch_state, %{slot: 0, epoch: 10, network_id: 0})
+
+    interval_state = %State{
+      utxo: %{in1 => mk_out(key_addr(0, pkh), 5_000_000)},
+      accounts: %{cred => %{rewards: 50_000_000, deposit: 2_000_000, pool: nil, drep: nil}},
+      pparams: base_pparams(%{protocol_version: {12, 0}})
+    }
+
+    interval_ok_tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 4_800_000)],
+        fee: 200_000,
+        account_balance_intervals: [{reward_acct, {:both_bounds, 10_000_000, 60_000_000}}]
+      })
+
+    assert {:ok, _} =
+             Ledger.apply_tx(interval_ok_tx, interval_state, %{slot: 0, epoch: 10, network_id: 0})
+
+    interval_bad_tx =
+      mk_signed_tx(%{
+        inputs: [in1],
+        outputs_norm: [mk_out(key_addr(0, pkh), 4_800_000)],
+        fee: 200_000,
+        account_balance_intervals: [{reward_acct, {:upper_bound, 50_000_000}}]
+      })
+
+    assert {:error, "BalancesOutsideAccountBalanceIntervals"} =
+             Ledger.apply_tx(interval_bad_tx, interval_state, %{slot: 0, epoch: 10, network_id: 0})
+  end
+
+  test "Dijkstra Plutus V4 minting and guarding transaction validates UPLC 1.2.0 case-on-data" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    coll1 = {:binary.copy(<<2>>, 32), 0}
+
+    mint_prog =
+      {:program, {1, 2, 0},
+       {:lam,
+        {:case,
+         {:apply, {:apply, {:builtin, :constr_data}, {:con, :integer, 0}},
+          {:con, {:list, :data}, []}}, {{:lam, {:con, :unit, :unit}}}}}}
+
+    guard_prog = {:program, {1, 2, 0}, {:lam, {:con, :unit, :unit}}}
+
+    {:ok, mint_flat} = Flat.encode(mint_prog)
+    {:ok, guard_flat} = Flat.encode(guard_prog)
+    mint_cbor = Cbor.encode({:bytes, mint_flat})
+    guard_cbor = Cbor.encode({:bytes, guard_flat})
+
+    policy_id = Crypto.blake2b_224(<<4>> <> mint_cbor)
+    guard_sh = Crypto.blake2b_224(<<4>> <> guard_cbor)
+
+    redeemer_data = %{value: %{constr: {0, []}, raw: <<0xD8, 0x79, 0x80>>}, raw: <<0xD8, 0x79, 0x80>>}
+
+    redeemers = %{
+      format: :map,
+      entries: [
+        {{1, 0}, {redeemer_data, {10_000_000, 100_000_000}}},
+        {{6, 0}, {redeemer_data, {10_000_000, 100_000_000}}}
+      ]
+    }
+
+    redeemers_cbor =
+      Cbor.encode(
+        {:map,
+         [
+           {{:array, [{:uint, 1}, {:uint, 0}]},
+            {:array, [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}},
+           {{:array, [{:uint, 6}, {:uint, 0}]},
+            {:array, [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}}
+         ]}
+      )
+
+    v4_cm = List.duplicate(1, 251)
+
+    cm_cbor =
+      Cbor.encode({:map, [{{:uint, 3}, {:array, Enum.map(v4_cm, &{:uint, &1})}}]})
+
+    sdh = Crypto.blake2b_256(redeemers_cbor <> cm_cbor)
+
+    token_out =
+      mk_out(key_addr(0, pkh), 3_000_000, %{
+        value: %{coin: 3_000_000, multiasset: %{policy_id => %{"v4tok" => 1}}}
+      })
+
+    tx =
+      mk_signed_tx(
+        %{
+          inputs: [in1],
+          collateral: [coll1],
+          outputs_norm: [token_out],
+          fee: 2_000_000,
+          mint: [{policy_id, [{"v4tok", 1}]}],
+          guards: {true, [{1, guard_sh}]},
+          script_data_hash: sdh
+        },
+        %{
+          plutus_v4: [mint_cbor, guard_cbor],
+          redeemers: redeemers,
+          redeemers_raw: redeemers_cbor
+        }
+      )
+
+    pp =
+      base_pparams(%{
+        protocol_version: {12, 0},
+        cost_models: %{v4: v4_cm},
+        max_tx_ex_units: %{mem: 50_000_000, steps: 50_000_000_000}
+      })
+
+    state = %State{
+      era: :dijkstra,
+      epoch: 10,
+      network_id: 0,
+      utxo: %{
+        in1 => mk_out(key_addr(0, pkh), 5_000_000),
+        coll1 => mk_out(key_addr(0, pkh), 5_000_000)
+      },
+      pparams: pp
+    }
+
+    assert {:ok, next_state} = Ledger.apply_tx(tx, state, %{slot: 0, epoch: 10, network_id: 0})
+    assert next_state.utxo[{tx.tx_id, 0}].value.multiasset == %{policy_id => %{"v4tok" => 1}}
   end
 end

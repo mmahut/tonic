@@ -3,7 +3,7 @@ defmodule Network.Peer do
 
   alias Network.Mux
   alias Network.Peer.Connection
-  alias Network.Protocol.{BlockFetch, ChainSync, Handshake, PeerSharing}
+  alias Network.Protocol.{BlockFetch, ChainSync, Handshake, LeiosFetch, PeerSharing}
   alias Network.Protocol.ChainSync.Pipeline
 
   @default_reconnect_min_ms 1_000
@@ -25,6 +25,20 @@ defmodule Network.Peer do
 
   def fetch_range(peer, from_point, to_point, timeout \\ 125_000) do
     GenServer.call(peer, {:fetch_range, from_point, to_point, timeout}, timeout + 5_000)
+  end
+
+  def fetch_eb(peer, point, timeout \\ 60_000) do
+    case GenServer.call(peer, :leios_fetch_pid) do
+      {:ok, lf_pid} -> LeiosFetch.fetch_eb(lf_pid, point, timeout)
+      {:error, _} = err -> err
+    end
+  end
+
+  def fetch_eb_txs(peer, point, indices, tx_count \\ nil, timeout \\ 60_000) do
+    case GenServer.call(peer, :leios_fetch_pid) do
+      {:ok, lf_pid} -> LeiosFetch.fetch_eb_txs(lf_pid, point, indices, tx_count, timeout)
+      {:error, _} = err -> err
+    end
   end
 
   def reset_sync(peer) do
@@ -76,6 +90,8 @@ defmodule Network.Peer do
       chain_sync: nil,
       block_fetch: nil,
       keep_alive: nil,
+      leios_notify: nil,
+      leios_fetch: nil,
       peer_sharing: nil,
       peer_sharing_enabled: false,
       negotiated_version: nil,
@@ -149,6 +165,14 @@ defmodule Network.Peer do
   def handle_call({:fetch_block, point, timeout}, from, state) do
     next = enqueue_fetch(state, {:single, point, timeout, from})
     {:noreply, maybe_start_fetch_worker(next)}
+  end
+
+  def handle_call(:leios_fetch_pid, _from, %{leios_fetch: nil} = state) do
+    {:reply, {:error, :not_connected}, state}
+  end
+
+  def handle_call(:leios_fetch_pid, _from, %{leios_fetch: lf} = state) do
+    {:reply, {:ok, lf}, state}
   end
 
   def handle_call({:fetch_range, _from_pt, _to_pt, _timeout}, _from, %{block_fetch: nil} = state) do
@@ -248,6 +272,8 @@ defmodule Network.Peer do
         chain_sync: conn_info.pids.chain_sync,
         block_fetch: conn_info.pids.block_fetch,
         keep_alive: conn_info.pids.keep_alive,
+        leios_notify: conn_info.pids.leios_notify,
+        leios_fetch: conn_info.pids.leios_fetch,
         peer_sharing: conn_info.pids.peer_sharing,
         peer_sharing_enabled: conn_info.peer_sharing_enabled,
         negotiated_version: conn_info.version,
@@ -682,6 +708,8 @@ defmodule Network.Peer do
         chain_sync: nil,
         block_fetch: nil,
         keep_alive: nil,
+        leios_notify: nil,
+        leios_fetch: nil,
         peer_sharing: nil,
         peer_sharing_enabled: false,
         in_flight: 0,

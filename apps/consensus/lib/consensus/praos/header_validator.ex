@@ -1,6 +1,7 @@
 defmodule Consensus.Praos.HeaderValidator do
   alias Cbor.Annotated
   alias Codec.Conway.Block
+  alias Codec.Dijkstra.Block, as: DijkstraBlock
   alias Codec.MultiEra.Block, as: MultiEraBlock
   alias Consensus.Praos.{LeaderThreshold, State, Vrf}
   alias Consensus.SlotClock
@@ -55,8 +56,23 @@ defmodule Consensus.Praos.HeaderValidator do
           end
 
         {:ok, _era, [hdr_a, bodies_a, wits_a, aux_a, invalid_a]} ->
-          with {:ok, header} <- Block.decode_header(hdr_a) do
+          with {:ok, header} <- decode_conway_or_dijkstra_header(hdr_a) do
             {:ok, header, [bodies_a, wits_a, aux_a, invalid_a]}
+          end
+
+        {:ok, _era, [hdr_a, body_a]} ->
+          with {:ok, header} <- DijkstraBlock.decode_header(hdr_a) do
+            {:ok, header, [body_a]}
+          end
+
+        {:ok, [hdr_a, bodies_a, wits_a, aux_a, invalid_a]} ->
+          with {:ok, header} <- decode_conway_or_dijkstra_header(hdr_a) do
+            {:ok, header, [bodies_a, wits_a, aux_a, invalid_a]}
+          end
+
+        {:ok, [hdr_a, body_a]} ->
+          with {:ok, header} <- DijkstraBlock.decode_header(hdr_a) do
+            {:ok, header, [body_a]}
           end
 
         _ ->
@@ -66,6 +82,11 @@ defmodule Consensus.Praos.HeaderValidator do
   end
 
   @spec header_hash(header()) :: <<_::256>>
+  def header_hash(%{body: %{has_leios_cert: _}, body_raw: body_raw, body_signature: sig})
+      when is_binary(body_raw) and is_binary(sig) do
+    Crypto.blake2b_256(body_raw <> sig)
+  end
+
   def header_hash(%{raw: raw}) when is_binary(raw) do
     Crypto.blake2b_256(raw)
   end
@@ -99,7 +120,8 @@ defmodule Consensus.Praos.HeaderValidator do
          ticked = State.tick(state, slot, clock),
          {:ok, pool_distr} <- resolve_pool_distr(pool_distr_source, epoch),
          :ok <- check_kes_period(clock, slot, start_kes_period),
-         :ok <- check_ocert_signature(body.issuer_vkey, hot_vk, seq_no, start_kes_period, ocert_sig),
+         :ok <-
+           check_ocert_signature(body.issuer_vkey, hot_vk, seq_no, start_kes_period, ocert_sig),
          :ok <-
            check_kes_signature(
              hot_vk,
@@ -141,6 +163,25 @@ defmodule Consensus.Praos.HeaderValidator do
   end
 
   @spec validate_block_body(map(), [Annotated.t()]) :: :ok | {:error, term()}
+  def validate_block_body(
+        %{body: %{block_body_size: expected_size, block_body_hash: expected_hash}},
+        [%Annotated{raw: body_raw}]
+      ) do
+    actual_size = byte_size(body_raw)
+
+    if actual_size != expected_size do
+      {:error, {:block_body_size_mismatch, expected_size, actual_size}}
+    else
+      actual_hash = Crypto.blake2b_256(body_raw)
+
+      if actual_hash == expected_hash do
+        :ok
+      else
+        {:error, {:block_body_hash_mismatch, expected_hash, actual_hash}}
+      end
+    end
+  end
+
   def validate_block_body(
         %{body: %{block_body_size: expected_size, block_body_hash: expected_hash}},
         [
@@ -231,28 +272,44 @@ defmodule Consensus.Praos.HeaderValidator do
         MultiEraBlock.decode_tpraos_header(hdr_a)
 
       %Annotated{term: {:array, [hdr_a, _b, _w, _a, _i]}} when era in [6, 7] ->
-        Block.decode_header(hdr_a)
+        decode_conway_or_dijkstra_header(hdr_a)
 
       %Annotated{term: {:array, [_, _]}} when era in [1, 2, 3, 4] ->
         MultiEraBlock.decode_tpraos_header(inner_a)
 
       %Annotated{term: {:array, [_, _]}} when era in [5, 6] ->
-        Block.decode_header(inner_a)
+        decode_conway_or_dijkstra_header(inner_a)
+
+      %Annotated{term: {:array, [hdr_a, _body_a]}} when era == 8 ->
+        DijkstraBlock.decode_header(hdr_a)
 
       _ ->
         {:error, :invalid_header}
     end
   end
 
-  defp decode_header_annotated(%Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}}) do
+  defp decode_header_annotated(%Annotated{
+         term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}
+       }) do
     decode_header(hdr_bytes)
   end
 
   defp decode_header_annotated(%Annotated{term: {:array, [hdr_a, _b, _w, _a, _i]}}) do
-    Block.decode_header(hdr_a)
+    decode_conway_or_dijkstra_header(hdr_a)
   end
 
   defp decode_header_annotated(%Annotated{} = ann) do
+    decode_conway_or_dijkstra_header(ann)
+  end
+
+  defp decode_conway_or_dijkstra_header(
+         %Annotated{term: {:array, [%Annotated{term: {:array, hb}}, _sig]}} = ann
+       )
+       when length(hb) == 12 do
+    DijkstraBlock.decode_header(ann)
+  end
+
+  defp decode_conway_or_dijkstra_header(%Annotated{} = ann) do
     Block.decode_header(ann)
   end
 
@@ -263,8 +320,27 @@ defmodule Consensus.Praos.HeaderValidator do
     {:ok, era, items}
   end
 
+  defp unwrap_era_block(%Annotated{
+         term:
+           {:array, [%Annotated{term: {:uint, 8}}, %Annotated{term: {:array, [_, _] = items}}]}
+       }) do
+    {:ok, items}
+  end
+
   defp unwrap_era_block(%Annotated{term: {:array, items}}) when length(items) == 5 do
     {:ok, 7, items}
+  end
+
+  defp unwrap_era_block(%Annotated{
+         term:
+           {:array,
+            [
+              %Annotated{term: {:array, [%Annotated{term: {:array, hb}}, _]}},
+              %Annotated{term: {:array, [_, _, _]}}
+            ] = items}
+       })
+       when length(hb) == 12 do
+    {:ok, items}
   end
 
   defp unwrap_era_block(_), do: {:error, :not_a_conway_block}

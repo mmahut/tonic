@@ -284,4 +284,139 @@ defmodule TonicNode.ConfigTest do
     assert length(cfg.era_history.eras) == 5
     assert Enum.all?(cfg.era_history.eras, &(&1.start_slot != nil))
   end
+
+  test "loads musashi config, dijkstra genesis, and leios params" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-musashi-cfg-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    shelley_path = Path.join(tmp, "shelley-genesis.json")
+    dijkstra_path = Path.join(tmp, "dijkstra-genesis.json")
+    config_path = Path.join(tmp, "config.json")
+
+    File.write!(
+      shelley_path,
+      JSON.encode!(%{
+        "networkMagic" => 164,
+        "networkId" => "Testnet",
+        "systemStart" => "2026-12-03T00:00:00Z",
+        "securityParam" => 108,
+        "epochLength" => 21_600,
+        "slotsPerKESPeriod" => 129_600,
+        "maxKESEvolutions" => 62
+      })
+    )
+
+    File.write!(
+      dijkstra_path,
+      JSON.encode!(%{
+        "leiosAnnouncementPeriodLength" => 1_000,
+        "leiosVotePeriodLength" => 4_000,
+        "leiosDiffusionPeriodLength" => 7_000,
+        "leiosCommitteeSize" => 900,
+        "leiosQuorumStakeThreshold" => 0.75,
+        "maxEndorserBlockTxsSize" => 260_000,
+        "maxEndorserBlockReferencesSize" => 40_000
+      })
+    )
+
+    File.write!(
+      config_path,
+      JSON.encode!(%{
+        "Protocol" => "Cardano",
+        "ShelleyGenesisFile" => "shelley-genesis.json",
+        "DijkstraGenesisFile" => "dijkstra-genesis.json"
+      })
+    )
+
+    assert {:ok, cfg} = Config.load(config_path: config_path, data_dir: Path.join(tmp, "db"))
+    assert cfg.network == :musashi
+    assert cfg.network_magic == 164
+    assert cfg.network_id == 0
+    assert cfg.rupd_offset == 8_640
+    assert cfg.leios_params.committee_size == 900
+    assert cfg.leios_params.max_eb_txs_size == 260_000
+
+    assert {:error, {:public_network_forging_forbidden, 164}} =
+             Config.load(
+               network: :musashi,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+
+    assert {:ok, forge_cfg} =
+             Config.load(
+               network: :musashi,
+               allow_musashi_forging: true,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+
+    assert forge_cfg.network == :musashi
+  end
+
+  test "loads dijkstra v2 config, infers network, forbids forging for magic 6, and filters nil era" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-dijkstra-cfg-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    shelley_path = Path.join(tmp, "shelley-genesis.json")
+    dijkstra_path = Path.join(tmp, "dijkstra-genesis.json")
+    config_path = Path.join(tmp, "config.json")
+
+    File.write!(
+      shelley_path,
+      JSON.encode!(%{
+        "networkMagic" => 6,
+        "networkId" => "Testnet",
+        "systemStart" => "2026-10-18T00:00:00Z",
+        "securityParam" => 432,
+        "epochLength" => 86_400,
+        "slotsPerKESPeriod" => 129_600,
+        "maxKESEvolutions" => 62
+      })
+    )
+
+    File.write!(
+      dijkstra_path,
+      JSON.encode!(%{
+        "leiosCommitteeSize" => 900,
+        "plutusV4CostModel" => [1, 2, 3]
+      })
+    )
+
+    File.write!(
+      config_path,
+      JSON.encode!(%{
+        "Version" => 2,
+        "Configuration" => %{
+          "Protocol" => %{
+            "ShelleyGenesisFile" => "shelley-genesis.json"
+          },
+          "Testing" => %{
+            "DijkstraGenesisFile" => "dijkstra-genesis.json"
+          }
+        }
+      })
+    )
+
+    assert {:ok, cfg} = Config.load(config_path: config_path, data_dir: Path.join(tmp, "db"))
+    assert cfg.network == :dijkstra
+    assert cfg.network_magic == 6
+    assert cfg.config_dir == tmp
+    assert cfg.rupd_offset == 34_560
+    assert cfg.leios_params.plutus_v4_cost_model == [1, 2, 3]
+    assert length(cfg.era_history.eras) == 7
+    assert Enum.all?(cfg.era_history.eras, &(&1.start_slot != nil))
+
+    assert {:error, {:public_network_forging_forbidden, 6}} =
+             Config.load(
+               network: :dijkstra,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+  end
 end

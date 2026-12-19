@@ -53,7 +53,7 @@ defmodule Storage.Snapshot do
          {:array, telescope} when telescope != [] <- unwrap(ls_a),
          {:array, [_bound_a, era_wrap_a]} <- unwrap(List.last(telescope)),
          {:ok, tip, nes_a} <- extract_era_state(era_wrap_a),
-         {:ok, parsed_nes} <- parse_new_epoch_state(nes_a) do
+         {:ok, parsed_nes} <- parse_new_epoch_state(nes_a, length(telescope)) do
       {:ok,
        Map.merge(parsed_nes, %{
          version: version,
@@ -597,8 +597,27 @@ defmodule Storage.Snapshot do
     end
   end
 
-  defp parse_new_epoch_state(nes_a) do
+  defp parse_new_epoch_state(nes_a, telescope_len) do
     case unwrap(nes_a) do
+      {:array, nes_fields} when telescope_len >= 8 and length(nes_fields) >= 5 ->
+        with {:uint, epoch} <- unwrap(Enum.at(nes_fields, 1)),
+             {:array, es_fields} when length(es_fields) >= 3 <- unwrap(Enum.at(nes_fields, 4)),
+             {:ok, account} <- parse_account_state(Enum.at(es_fields, 0)),
+             {:ok, cert} <- parse_cert_state(Enum.at(es_fields, 1)),
+             {:ok, stakes} <- parse_snapshots(Enum.at(es_fields, 2)) do
+          {:ok,
+           %{
+             epoch: epoch,
+             account: account,
+             pools: cert.pools,
+             dreps: cert.dreps,
+             accounts: cert.accounts,
+             stakes: stakes
+           }}
+        else
+          _ -> {:error, :invalid_new_epoch_state}
+        end
+
       {:array, nes_fields} when length(nes_fields) >= 4 ->
         with {:uint, epoch} <- unwrap(Enum.at(nes_fields, 0)),
              {:array, es_fields} when length(es_fields) >= 3 <- unwrap(Enum.at(nes_fields, 3)),
@@ -697,8 +716,14 @@ defmodule Storage.Snapshot do
 
   defp extract_snapshot_stakes(snap_a) do
     case unwrap(snap_a) do
-      {:array, [stake_map_a | _]} -> extract_raw_map(stake_map_a)
-      _ -> []
+      {:array, [first_a | _]} ->
+        case unwrap(first_a) do
+          {:array, [stake_map_a | _]} -> extract_raw_map(stake_map_a)
+          _ -> extract_raw_map(first_a)
+        end
+
+      _ ->
+        []
     end
   end
 

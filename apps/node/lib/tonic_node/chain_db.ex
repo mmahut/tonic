@@ -3,15 +3,16 @@ defmodule TonicNode.ChainDB do
 
   alias Consensus.{ChainSelection, SlotClock}
   alias Consensus.Byron.Pbft, as: ByronPbft
+  alias Consensus.Leios.{BlsCert, Committee}
   alias Consensus.Praos.HeaderValidator
   alias Consensus.Praos.State, as: PraosState
   alias Consensus.Tpraos.Overlay
   alias Ledger.Byron.Rules, as: ByronRules
   alias Ledger.Byron.Update, as: ByronUpdate
   alias Ledger.{EpochBoundary, MemPackTxOut, PParams, State, TxDecoder}
-  alias Ledger.Rules.Bbody
+  alias Ledger.Rules.{Bbody, LeiosEb}
   alias Network.Point
-  alias Storage.{FileLock, Immutable, LedgerStore, Snapshot, Volatile}
+  alias Storage.{FileLock, Immutable, LedgerStore, LeiosStore, Snapshot, Volatile}
   alias TonicNode.{DevnetGenesis, Log, Metrics, PublicGenesis, SnapshotUtil, StoreAccess}
 
   @extra_ledger_state "node:ledger_state"
@@ -116,6 +117,54 @@ defmodule TonicNode.ChainDB do
   def unsubscribe(db, pid \\ self()), do: GenServer.call(db, {:unsubscribe, pid}, 30_000)
   def sync_mempool(db), do: GenServer.call(db, :sync_mempool, 30_000)
 
+  def put_leios_eb(db, eb_hash, metadata) do
+    GenServer.call(db, {:put_leios_eb, eb_hash, metadata}, 30_000)
+  end
+
+  def put_leios_txs(db, pairs) do
+    GenServer.call(db, {:put_leios_txs, pairs}, 30_000)
+  end
+
+  def put_leios_announcement(db, rb_hash, announcement) do
+    GenServer.call(db, {:put_leios_announcement, rb_hash, announcement}, 30_000)
+  end
+
+  def has_leios_eb?(db, eb_hash) do
+    GenServer.call(db, {:has_leios_eb, eb_hash}, 30_000)
+  catch
+    :exit, _ -> false
+  end
+
+  def has_leios_tx?(db, tx_hash) do
+    GenServer.call(db, {:has_leios_tx, tx_hash}, 30_000)
+  catch
+    :exit, _ -> false
+  end
+
+  def get_leios_eb(db, eb_hash) do
+    GenServer.call(db, {:get_leios_eb, eb_hash}, 30_000)
+  catch
+    :exit, _ -> :not_found
+  end
+
+  def get_leios_tx(db, tx_hash) do
+    GenServer.call(db, {:get_leios_tx, tx_hash}, 30_000)
+  catch
+    :exit, _ -> :not_found
+  end
+
+  def get_leios_announcement(db, rb_hash) do
+    GenServer.call(db, {:get_leios_announcement, rb_hash}, 30_000)
+  catch
+    :exit, _ -> :not_found
+  end
+
+  def leios_committee(db) do
+    GenServer.call(db, :leios_committee, 30_000)
+  catch
+    :exit, _ -> {:ok, nil, []}
+  end
+
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
@@ -126,6 +175,7 @@ defmodule TonicNode.ChainDB do
     imm_dir = Path.join(data_dir, "immutable")
     vol_dir = Path.join(data_dir, "volatile")
     ledger_dir = Path.join(data_dir, "ledger")
+    leios_dir = Path.join(data_dir, "leios")
 
     File.mkdir_p!(data_dir)
     ledger_store_opts = Keyword.get(opts, :ledger_store_opts, [])
@@ -147,8 +197,23 @@ defmodule TonicNode.ChainDB do
             with {:ok, imm} <- Immutable.open(imm_dir, index_hashes: true, recover: true),
                  {:ok, vol} <- Volatile.open(vol_dir, recover_corrupt_files: true),
                  {:ok, store} <- open_ledger_store(ledger_dir, config, ledger_store_opts),
+                 {:ok, initial_leios_store} <- maybe_open_leios_store_early(leios_dir, config),
                  {:ok, boot} <-
-                   bootstrap_state(store, imm, vol, config, opts, imm_by_slot, imm_by_hash) do
+                   bootstrap_state(
+                     store,
+                     imm,
+                     vol,
+                     config,
+                     opts,
+                     imm_by_slot,
+                     imm_by_hash,
+                     initial_leios_store
+                   ),
+                 {:ok, leios_store} <-
+                   ensure_leios_store(initial_leios_store, leios_dir, config, boot.ledger_state) do
+              {leios_comm, leios_seats} =
+                build_leios_committee(boot.ledger_state.leios_set_seats, nil, nil)
+
               chain =
                 rebuild_chain_selection(
                   boot.clock,
@@ -197,6 +262,9 @@ defmodule TonicNode.ChainDB do
                 imm_by_hash: imm_by_hash,
                 imm_tip_entry: boot.imm_tip_entry,
                 imm_overlay: nil,
+                leios_store: leios_store,
+                leios_committee: leios_comm,
+                leios_committee_seats: leios_seats,
                 ledger_state: %{boot.ledger_state | utxo: %{}},
                 byron_state: Map.get(boot, :byron_state),
                 byron_pbft: Map.get(boot, :byron_pbft),
@@ -315,6 +383,7 @@ defmodule TonicNode.ChainDB do
       end
     end
 
+    if Map.get(state, :leios_store), do: LeiosStore.close(state.leios_store)
     LedgerStore.close(state.store)
     FileLock.release(Map.get(state, :lock_port))
     :ok
@@ -454,6 +523,74 @@ defmodule TonicNode.ChainDB do
 
   def handle_call({:set_mempool, pid}, _from, state) do
     {:reply, :ok, %{state | mempool: pid}}
+  end
+
+  def handle_call({:put_leios_eb, _eb_hash, _metadata}, _from, %{leios_store: nil} = state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:put_leios_eb, eb_hash, metadata}, _from, state) do
+    {:reply, LeiosStore.put_eb(state.leios_store, eb_hash, metadata), state}
+  end
+
+  def handle_call({:put_leios_txs, _pairs}, _from, %{leios_store: nil} = state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:put_leios_txs, pairs}, _from, state) do
+    {:reply, LeiosStore.put_txs(state.leios_store, pairs), state}
+  end
+
+  def handle_call({:put_leios_announcement, _rb_hash, _ann}, _from, %{leios_store: nil} = state) do
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:put_leios_announcement, rb_hash, ann}, _from, state) do
+    {:reply, LeiosStore.put_announcement(state.leios_store, rb_hash, ann), state}
+  end
+
+  def handle_call({:has_leios_eb, _eb_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, false, state}
+  end
+
+  def handle_call({:has_leios_eb, eb_hash}, _from, state) do
+    {:reply, LeiosStore.has_eb?(state.leios_store, eb_hash), state}
+  end
+
+  def handle_call({:has_leios_tx, _tx_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, false, state}
+  end
+
+  def handle_call({:has_leios_tx, tx_hash}, _from, state) do
+    {:reply, LeiosStore.has_tx?(state.leios_store, tx_hash), state}
+  end
+
+  def handle_call({:get_leios_eb, _eb_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, :not_found, state}
+  end
+
+  def handle_call({:get_leios_eb, eb_hash}, _from, state) do
+    {:reply, LeiosStore.get_eb(state.leios_store, eb_hash), state}
+  end
+
+  def handle_call({:get_leios_tx, _tx_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, :not_found, state}
+  end
+
+  def handle_call({:get_leios_tx, tx_hash}, _from, state) do
+    {:reply, LeiosStore.get_tx(state.leios_store, tx_hash), state}
+  end
+
+  def handle_call({:get_leios_announcement, _rb_hash}, _from, %{leios_store: nil} = state) do
+    {:reply, :not_found, state}
+  end
+
+  def handle_call({:get_leios_announcement, rb_hash}, _from, state) do
+    {:reply, LeiosStore.get_announcement(state.leios_store, rb_hash), state}
+  end
+
+  def handle_call(:leios_committee, _from, state) do
+    {:reply, {:ok, state.leios_committee, state.leios_committee_seats}, state}
   end
 
   def handle_call({:get_utxo, tx_in}, _from, state) do
@@ -708,7 +845,13 @@ defmodule TonicNode.ChainDB do
     slot_epoch = SlotClock.slot_to_epoch(state.clock, slot)
 
     {st1, pds1, clock1} =
-      advance_epochs_distrs_and_clock(ledger_state, pool_distrs, slot_epoch, state.clock)
+      advance_epochs_distrs_and_clock(
+        ledger_state,
+        pool_distrs,
+        slot_epoch,
+        state.clock,
+        state.config.dijkstra_genesis
+      )
 
     era_history1 =
       if clock1 == state.clock,
@@ -762,7 +905,8 @@ defmodule TonicNode.ChainDB do
                 state.ledger_state,
                 state.pool_distrs,
                 slot_epoch,
-                state.clock
+                state.clock,
+                state.config.dijkstra_genesis
               )
 
             era_history1 =
@@ -871,7 +1015,8 @@ defmodule TonicNode.ChainDB do
                state.config,
                imm_persist,
                state.tip,
-               state.imm_overlay
+               state.imm_overlay,
+               state.leios_store
              ) do
           {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} ->
             {:noreply,
@@ -958,7 +1103,16 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp bootstrap_state(store, imm, vol, config, opts, imm_by_slot, imm_by_hash) do
+  defp bootstrap_state(
+         store,
+         imm,
+         vol,
+         config,
+         opts,
+         imm_by_slot,
+         imm_by_hash,
+         leios_store
+       ) do
     case {StoreAccess.get_extra(store, @extra_ledger_state),
           StoreAccess.get_extra(store, @extra_praos_state)} do
       {{:ok, ls_bin}, {:ok, ps_bin}} ->
@@ -1028,7 +1182,8 @@ defmodule TonicNode.ChainDB do
                 store_tip,
                 clock,
                 era_history,
-                config
+                config,
+                leios_store
               )
 
             with ckpt_praos_decoded =
@@ -1076,7 +1231,8 @@ defmodule TonicNode.ChainDB do
                      r_tip,
                      r_ls,
                      r_ps,
-                     r_pds
+                     r_pds,
+                     leios_store
                    ),
                  {:ok, rec2, reconciled?} <-
                    reconcile_store_with_immutable(
@@ -1089,7 +1245,8 @@ defmodule TonicNode.ChainDB do
                      snapshot_tip,
                      imm_by_slot,
                      imm_by_hash,
-                     rec
+                     rec,
+                     leios_store
                    ) do
               final_imm_entry =
                 if reconciled? do
@@ -1104,7 +1261,8 @@ defmodule TonicNode.ChainDB do
                     rec2.tip,
                     clock,
                     era_history,
-                    config
+                    config,
+                    leios_store
                   )
                 else
                   imm_tip_entry
@@ -1390,6 +1548,24 @@ defmodule TonicNode.ChainDB do
   end
 
   defp recover_from_checkpoint(
+         store,
+         imm,
+         vol,
+         config,
+         clock,
+         era_history,
+         snapshot_tip,
+         imm_by_slot,
+         imm_by_hash,
+         store_tip,
+         ckpt_tip,
+         ledger_state,
+         praos_state,
+         pool_distrs,
+         leios_store
+       )
+
+  defp recover_from_checkpoint(
          _store,
          _imm,
          _vol,
@@ -1403,7 +1579,8 @@ defmodule TonicNode.ChainDB do
          ckpt_tip,
          ledger_state,
          praos_state,
-         pool_distrs
+         pool_distrs,
+         _leios_store
        )
        when ckpt_tip == store_tip do
     {:ok,
@@ -1441,7 +1618,8 @@ defmodule TonicNode.ChainDB do
          ckpt_tip,
          ledger_state,
          praos_state,
-         pool_distrs
+         pool_distrs,
+         leios_store
        ) do
     with {:ok, tail_raws} <-
            collect_blocks_between(
@@ -1464,7 +1642,8 @@ defmodule TonicNode.ChainDB do
              pool_distrs,
              clock,
              era_history,
-             config
+             config,
+             leios_store
            ) do
       {:ok,
        %{
@@ -1491,7 +1670,8 @@ defmodule TonicNode.ChainDB do
          snapshot_tip,
          imm_by_slot,
          imm_by_hash,
-         rec
+         rec,
+         leios_store
        ) do
     with %{header_hash: imm_hash} <- Immutable.tip(imm),
          [{^imm_hash, imm_slot, imm_bno}] <- :ets.lookup(imm_by_hash, imm_hash),
@@ -1524,7 +1704,8 @@ defmodule TonicNode.ChainDB do
                rec.pool_distrs,
                clock,
                era_history,
-               config
+               config,
+               leios_store
              ),
            :ok <-
              LedgerStore.set_metadata(
@@ -1562,7 +1743,8 @@ defmodule TonicNode.ChainDB do
          pool_distrs,
          clock,
          era_history,
-         config
+         config,
+         leios_store
        ) do
     clean_base = %{ledger_state | utxo: %{}}
 
@@ -1590,7 +1772,13 @@ defmodule TonicNode.ChainDB do
           slot_epoch = SlotClock.slot_to_epoch(cur_clock, dw.slot)
 
           {st1, pds1, next_clock} =
-            advance_epochs_distrs_and_clock(cur_ls, cur_pds, slot_epoch, cur_clock)
+            advance_epochs_distrs_and_clock(
+              cur_ls,
+              cur_pds,
+              slot_epoch,
+              cur_clock,
+              config.dijkstra_genesis
+            )
 
           next_eh =
             if next_clock == cur_clock,
@@ -1603,11 +1791,17 @@ defmodule TonicNode.ChainDB do
           {:ok, chain2} =
             validate_and_step_chain(chain_tmp, hdr, %{}, st2, pds1, false, [])
 
-          fetched = fetch_needed_utxos(store, bbody.txs)
           ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh)
 
-          case Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx) do
-            {:ok, next_ls} ->
+          case apply_replay_block(
+                 bbody,
+                 dw,
+                 st2,
+                 ctx,
+                 leios_store,
+                 &fetch_needed_utxos(store, &1)
+               ) do
+            {:ok, next_ls, fetched} ->
               clean_ls = %{next_ls | utxo: %{}}
               {dels, ins} = compute_utxo_delta(fetched, next_ls.utxo)
               next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
@@ -1677,7 +1871,14 @@ defmodule TonicNode.ChainDB do
   defp bootstrap_fresh(store, config, opts) do
     case config.snapshot_dir do
       nil ->
-        case config.genesis_dir do
+        effective_genesis_dir =
+          cond do
+            is_binary(config.genesis_dir) -> config.genesis_dir
+            config.network == :dijkstra and is_binary(config.config_dir) -> config.config_dir
+            true -> nil
+          end
+
+        case effective_genesis_dir do
           nil ->
             bootstrap_from_opts_or_origin(store, config, opts)
 
@@ -1690,17 +1891,20 @@ defmodule TonicNode.ChainDB do
                        k: config.k,
                        network_magic: config.network_magic,
                        forging?: config.forge != nil,
-                       config_json: config.config_json
+                       config_json: config.config_json,
+                       max_major_pv: config.clock.max_major_pv
                      ) do
+                clock = if config.network == :dijkstra, do: config.clock, else: gen.clock
+
                 rupd_offset =
                   if config.network == :devnet,
-                    do: TonicNode.Config.default_rupd_offset(config.network, gen.clock),
+                    do: TonicNode.Config.default_rupd_offset(config.network, clock),
                     else: config.rupd_offset
 
                 next_cfg = %{
                   config
-                  | clock: gen.clock,
-                    era_history: TonicNode.Config.build_era_history(gen.clock),
+                  | clock: clock,
+                    era_history: TonicNode.Config.build_era_history(clock),
                     rupd_offset: rupd_offset
                 }
 
@@ -1806,26 +2010,31 @@ defmodule TonicNode.ChainDB do
         Keyword.has_key?(opts, :initial_tip) or
         Keyword.get(opts, :allow_empty_origin, false) == true
 
-    if config.network in [:mainnet, :preprod, :preview, :sanchonet] and not has_initial_opt? do
-      if is_binary(config.config_path) or is_binary(config.genesis_dir) do
-        with {:ok, gen} <- PublicGenesis.load(config) do
-          gen_opts =
-            opts
-            |> Keyword.put(:initial_ledger_state, gen.ledger_state)
-            |> Keyword.put(:initial_praos_state, gen.praos_state)
-            |> Keyword.put(:initial_pool_distrs, gen.pool_distrs)
-            |> Keyword.put(:initial_utxos, gen.utxos)
-            |> Keyword.put(:initial_byron_state, gen.byron_state)
-            |> Keyword.put(:initial_byron_pbft, gen.byron_pbft)
-            |> Keyword.put(:initial_genesis_bundle, gen.genesis_bundle)
+    cond do
+      config.network in [:mainnet, :preprod, :preview, :sanchonet] and not has_initial_opt? ->
+        if is_binary(config.config_path) or is_binary(config.genesis_dir) do
+          with {:ok, gen} <- PublicGenesis.load(config) do
+            gen_opts =
+              opts
+              |> Keyword.put(:initial_ledger_state, gen.ledger_state)
+              |> Keyword.put(:initial_praos_state, gen.praos_state)
+              |> Keyword.put(:initial_pool_distrs, gen.pool_distrs)
+              |> Keyword.put(:initial_utxos, gen.utxos)
+              |> Keyword.put(:initial_byron_state, gen.byron_state)
+              |> Keyword.put(:initial_byron_pbft, gen.byron_pbft)
+              |> Keyword.put(:initial_genesis_bundle, gen.genesis_bundle)
 
-          do_bootstrap_from_opts_or_origin(store, config, gen_opts)
+            do_bootstrap_from_opts_or_origin(store, config, gen_opts)
+          end
+        else
+          {:error, {:snapshot_required_for_public_network, config.network}}
         end
-      else
+
+      config.network == :musashi and not has_initial_opt? ->
         {:error, {:snapshot_required_for_public_network, config.network}}
-      end
-    else
-      do_bootstrap_from_opts_or_origin(store, config, opts)
+
+      true ->
+        do_bootstrap_from_opts_or_origin(store, config, opts)
     end
   end
 
@@ -2241,7 +2450,8 @@ defmodule TonicNode.ChainDB do
                     state.config,
                     imm_persist,
                     new_tip,
-                    state.imm_overlay
+                    state.imm_overlay,
+                    state.leios_store
                   )
                 else
                   {:ok, vol2, state.imm, state.imm_tip_entry, state.imm_blocks_since_persist,
@@ -2399,7 +2609,13 @@ defmodule TonicNode.ChainDB do
       %{tip: parent_tip, praos_state: parent_ps, ledger_state: parent_ls, pool_distrs: parent_pd}
       when parent_ps != nil ->
         {ls_for_slot, pd_for_slot, clock_for_slot} =
-          advance_epochs_distrs_and_clock(parent_ls, parent_pd, slot_epoch, state.clock)
+          advance_epochs_distrs_and_clock(
+            parent_ls,
+            parent_pd,
+            slot_epoch,
+            state.clock,
+            state.config.dijkstra_genesis
+          )
 
         val_opts = [
           clock: clock_for_slot,
@@ -2429,7 +2645,8 @@ defmodule TonicNode.ChainDB do
               state.ledger_state,
               state.pool_distrs,
               slot_epoch,
-              state.clock
+              state.clock,
+              state.config.dijkstra_genesis
             )
 
           val_opts = [
@@ -2677,7 +2894,8 @@ defmodule TonicNode.ChainDB do
              state.ledger_state,
              state.pool_distrs,
              slot_epoch,
-             state.clock
+             state.clock,
+             state.config.dijkstra_genesis
            ),
          era_history1 =
            if(clock1 == state.clock,
@@ -2685,6 +2903,20 @@ defmodule TonicNode.ChainDB do
              else: TonicNode.Config.build_era_history(clock1)
            ),
          st2 = maybe_compute_rupd(st1, clock1, slot, state.config.rupd_offset),
+         {comm, comm_seats} =
+           build_leios_committee(
+             st2.leios_set_seats,
+             state.leios_committee,
+             state.leios_committee_seats
+           ),
+         :ok <-
+           verify_leios_cert(
+             validate_hdr?,
+             bbody_decoded,
+             decoded_wrap.prev_hash,
+             comm,
+             state.config
+           ),
          chain1 = %{state.chain | clock: clock1},
          {:ok, chain2} <-
            validate_and_step_chain(
@@ -2696,9 +2928,10 @@ defmodule TonicNode.ChainDB do
              validate_hdr?,
              opts
            ),
-         {:ok, clean_ledger, utxo_deletes, utxo_inserts, tip_undo} <-
+         {:ok, clean_ledger, utxo_deletes, utxo_inserts, tip_undo, eb_applied_ids, eb_applied?} <-
            apply_or_reuse_bbody(
              bbody_decoded,
+             decoded_wrap,
              st2,
              slot,
              %{state | clock: clock1, era_history: era_history1},
@@ -2768,7 +3001,8 @@ defmodule TonicNode.ChainDB do
                   state.config,
                   imm_persist,
                   new_tip,
-                  imm_overlay_after_tip
+                  imm_overlay_after_tip,
+                  state.leios_store
                 )
               else
                 {:ok, state.vol, state.imm, state.imm_tip_entry, state.imm_blocks_since_persist,
@@ -2776,6 +3010,17 @@ defmodule TonicNode.ChainDB do
               end) do
         pruned_vol_ledgers = Map.take(all_vol_ledgers, MapSet.to_list(chain2.history_hashes))
         pruned_pds = prune_pool_distrs(pool_distrs1, clean_ledger.epoch)
+
+        persist_leios_block_effects(
+          state.leios_store,
+          slot,
+          hash,
+          bbody_decoded,
+          eb_applied_ids
+        )
+
+        {next_comm, next_comm_seats} =
+          build_leios_committee(clean_ledger.leios_set_seats, comm, comm_seats)
 
         next_state = %{
           state
@@ -2789,6 +3034,8 @@ defmodule TonicNode.ChainDB do
             imm_overlay: next_imm_overlay,
             imm_blocks_since_persist: next_imm_since,
             imm_persisted_epoch: next_imm_ep,
+            leios_committee: next_comm,
+            leios_committee_seats: next_comm_seats,
             ledger_state: clean_ledger,
             pool_distrs: pruned_pds,
             volatile_ledgers: pruned_vol_ledgers,
@@ -2798,7 +3045,21 @@ defmodule TonicNode.ChainDB do
         }
 
         Metrics.inc_counter(state.metrics, :tonic_blocks_applied_total, 1)
-        Metrics.inc_counter(state.metrics, :tonic_txs_applied_total, length(bbody_decoded.txs))
+
+        Metrics.inc_counter(
+          state.metrics,
+          :tonic_txs_applied_total,
+          length(bbody_decoded.txs) + length(eb_applied_ids)
+        )
+
+        if validate_hdr? and Map.get(bbody_decoded, :leios_cert) != nil do
+          Metrics.inc_counter(state.metrics, :tonic_leios_certs_verified_total, 1)
+        end
+
+        if eb_applied? do
+          Metrics.inc_counter(state.metrics, :tonic_leios_ebs_applied_total, 1)
+        end
+
         update_tip_metrics(next_state)
         broadcast_chain_update(next_state)
         if Keyword.get(opts, :sync_mempool, true), do: do_sync_mempool(next_state)
@@ -2808,7 +3069,7 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp apply_or_reuse_bbody(bbody_decoded, st2, slot, state, opts) do
+  defp apply_or_reuse_bbody(bbody_decoded, decoded_wrap, st2, slot, state, opts) do
     case Keyword.get(opts, :prevalidated) do
       %{
         header_hash: hdr_hash,
@@ -2824,28 +3085,177 @@ defmodule TonicNode.ChainDB do
         undo = compute_utxo_undo(initial_fetched, final_utxo, hdr_hash)
 
         {:ok, %{next_ledger | utxo: %{}, snapshots: st2.snapshots}, utxo_deletes, utxo_inserts,
-         undo}
+         undo, [], false}
 
       _ ->
-        fetched_utxos = fetch_needed_utxos(state.store, bbody_decoded.txs)
+        with {:ok, eb_txs, eb_present?} <-
+               load_certified_eb_txs(state.leios_store, decoded_wrap.prev_hash, bbody_decoded) do
+          all_txs = eb_txs ++ bbody_decoded.txs
+          fetched_utxos = fetch_needed_utxos(state.store, all_txs)
 
-        ctx =
-          build_block_ctx(
-            slot,
-            state.tip,
-            st2,
-            state.clock,
-            state.config.network_id,
-            state.era_history
-          )
+          ctx =
+            build_block_ctx(
+              slot,
+              state.tip,
+              st2,
+              state.clock,
+              state.config.network_id,
+              state.era_history
+            )
 
-        with {:ok, next_ledger} <-
-               Bbody.apply_block(bbody_decoded, %{st2 | utxo: fetched_utxos}, ctx) do
-          {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
-          undo = compute_utxo_undo(fetched_utxos, next_ledger.utxo, bbody_decoded.header_hash)
-          {:ok, %{next_ledger | utxo: %{}}, utxo_deletes, utxo_inserts, undo}
+          seen_fn =
+            if state.leios_store != nil do
+              fn tx_id -> LeiosStore.seen_tx?(state.leios_store, tx_id) end
+            else
+              fn _ -> false end
+            end
+
+          with {:ok, st_after_eb, eb_applied_ids} <-
+                 apply_loaded_eb_txs(eb_txs, %{st2 | utxo: fetched_utxos}, ctx, seen_fn),
+               {:ok, next_ledger} <- Bbody.apply_block(bbody_decoded, st_after_eb, ctx) do
+            {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
+            undo = compute_utxo_undo(fetched_utxos, next_ledger.utxo, bbody_decoded.header_hash)
+            {:ok, %{next_ledger | utxo: %{}}, utxo_deletes, utxo_inserts, undo, eb_applied_ids, eb_present?}
+          end
         end
     end
+  end
+
+  defp maybe_open_leios_store_early(leios_dir, config) do
+    if config.network == :musashi or File.dir?(leios_dir) do
+      LeiosStore.open(leios_dir)
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp ensure_leios_store(nil, leios_dir, config, ledger_state) do
+    maybe_open_leios_store(leios_dir, config, ledger_state)
+  end
+
+  defp ensure_leios_store(leios_store, _leios_dir, _config, _ledger_state) do
+    {:ok, leios_store}
+  end
+
+  defp maybe_open_leios_store(leios_dir, config, ledger_state) do
+    if config.network == :musashi or ledger_state.era == :dijkstra do
+      LeiosStore.open(leios_dir)
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp apply_replay_block(bbody, dw, st2, ctx, leios_store, fetch_fn) do
+    with {:ok, eb_txs, _eb_present?} <-
+           load_certified_eb_txs(leios_store, dw.prev_hash, bbody),
+         fetched = fetch_fn.(eb_txs ++ bbody.txs),
+         {:ok, st_after_eb, _eb_ids} <-
+           apply_loaded_eb_txs(eb_txs, %{st2 | utxo: fetched}, ctx, fn _ -> false end),
+         {:ok, next_ls} <- Bbody.apply_block(bbody, st_after_eb, ctx) do
+      {:ok, next_ls, fetched}
+    end
+  end
+
+  defp build_leios_committee(nil, cached_comm, cached_seats), do: {cached_comm, cached_seats}
+  defp build_leios_committee([], cached_comm, cached_seats), do: {cached_comm, cached_seats}
+
+  defp build_leios_committee(seats, cached_comm, cached_seats)
+       when is_list(seats) and seats == cached_seats and cached_comm != nil do
+    {cached_comm, cached_seats}
+  end
+
+  defp build_leios_committee(seats, cached_comm, cached_seats) when is_list(seats) do
+    case Committee.from_seats(seats) do
+      {:ok, comm} -> {comm, seats}
+      {:error, _} -> {cached_comm, cached_seats}
+    end
+  end
+
+  defp build_leios_committee(_, cached_comm, cached_seats), do: {cached_comm, cached_seats}
+
+  defp verify_leios_cert(false, _bbody, _prev_hash, _comm, _config), do: :ok
+  defp verify_leios_cert(true, %{leios_cert: nil}, _prev_hash, _comm, _config), do: :ok
+  defp verify_leios_cert(true, _bbody, _prev_hash, nil, _config), do: :ok
+
+  defp verify_leios_cert(true, %{leios_cert: cert}, prev_hash, %Committee{} = comm, config) do
+    BlsCert.verify(prev_hash, cert, comm, tau: leios_tau(config))
+  end
+
+  defp verify_leios_cert(true, _bbody, _prev_hash, _comm, _config), do: :ok
+
+  defp leios_tau(config) do
+    case get_in(config.leios_params || %{}, [:quorum_stake_threshold]) do
+      {n, d} when is_integer(n) and is_integer(d) and d > 0 -> {n, d}
+      v when is_float(v) and v > 0.0 and v <= 1.0 -> {round(v * 10_000), 10_000}
+      _ -> {3, 4}
+    end
+  end
+
+  defp load_certified_eb_txs(nil, _prev_hash, _bbody), do: {:ok, [], false}
+  defp load_certified_eb_txs(_leios_store, _prev_hash, %{leios_cert: nil}), do: {:ok, [], false}
+
+  defp load_certified_eb_txs(leios_store, prev_hash, %{leios_cert: _cert}) do
+    case LeiosStore.get_announcement(leios_store, prev_hash) do
+      :not_found ->
+        {:ok, [], false}
+
+      {:ok, %{eb_hash: eb_hash}} ->
+        with {:ok, %{refs: refs}} <- fetch_eb_from_store(leios_store, eb_hash),
+             {:ok, raw_txs} <- fetch_eb_raw_txs(leios_store, eb_hash, refs),
+             {:ok, decoded_txs} <- LeiosEb.decode_eb_txs(raw_txs) do
+          {:ok, decoded_txs, true}
+        end
+    end
+  end
+
+  defp load_certified_eb_txs(_leios_store, _prev_hash, _bbody), do: {:ok, [], false}
+
+  defp fetch_eb_from_store(leios_store, eb_hash) do
+    case LeiosStore.get_eb(leios_store, eb_hash) do
+      {:ok, _} = ok -> ok
+      :not_found -> {:error, {:missing_leios_eb, eb_hash}}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp fetch_eb_raw_txs(leios_store, eb_hash, refs) do
+    refs
+    |> Enum.reduce_while({:ok, []}, fn {tx_hash, _sz}, {:ok, acc} ->
+      case LeiosStore.get_tx(leios_store, tx_hash) do
+        {:ok, raw_tx} -> {:cont, {:ok, [raw_tx | acc]}}
+        :not_found -> {:halt, {:error, {:missing_leios_eb_tx, eb_hash, tx_hash}}}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+    |> case do
+      {:ok, rev} -> {:ok, Enum.reverse(rev)}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp apply_loaded_eb_txs([], state, _ctx, _seen_fn), do: {:ok, state, []}
+
+  defp apply_loaded_eb_txs(eb_txs, state, ctx, seen_fn) do
+    LeiosEb.apply_eb(eb_txs, state, ctx, seen_fn: seen_fn)
+  end
+
+  defp persist_leios_block_effects(nil, _slot, _hash, _bbody, _eb_applied_ids), do: :ok
+
+  defp persist_leios_block_effects(leios_store, slot, hash, bbody, eb_applied_ids) do
+    case get_in(bbody, [:header, :body, :eb_announcement]) do
+      {eb_hash, eb_size} when is_binary(eb_hash) and is_integer(eb_size) ->
+        LeiosStore.put_announcement(leios_store, hash, %{
+          slot: slot,
+          eb_hash: eb_hash,
+          size: eb_size
+        })
+
+      _ ->
+        :ok
+    end
+
+    seen_ids = eb_applied_ids ++ Enum.map(bbody.txs, & &1.tx_id)
+    LeiosStore.mark_seen_txs(leios_store, slot, seen_ids)
   end
 
   defp compute_utxo_undo(initial_utxos, final_utxo, tip_hash) do
@@ -2904,7 +3314,8 @@ defmodule TonicNode.ChainDB do
                 base_ls,
                 base_pd,
                 max(max_fork_epoch, base_ls.epoch),
-                state.clock
+                state.clock,
+                state.config.dijkstra_genesis
               )
 
             val_opts = [
@@ -3004,6 +3415,11 @@ defmodule TonicNode.ChainDB do
           vl_praos,
           imm_anchor_praos(state.imm_tip_entry, state.imm, state.snapshot_tip)
         )
+
+      if state.leios_store != nil do
+        rb_slot = if rollback_tip == :origin, do: 0, else: rollback_tip.slot
+        LeiosStore.rollback_seen(state.leios_store, rb_slot)
+      end
 
       rolled_state = %{
         state
@@ -3108,7 +3524,8 @@ defmodule TonicNode.ChainDB do
                    switched_state.config,
                    imm_persist,
                    switched_state.tip,
-                   switched_state.imm_overlay
+                   switched_state.imm_overlay,
+                   switched_state.leios_store
                  ) do
             pruned_vl =
               Map.take(
@@ -3583,22 +4000,31 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp advance_epochs_distrs_and_clock(st, pool_distrs, slot_epoch, clock)
+  defp advance_epochs_distrs_and_clock(st, pool_distrs, slot_epoch, clock, _dijkstra_gen)
        when slot_epoch <= st.epoch do
     {st, pool_distrs, clock}
   end
 
-  defp advance_epochs_distrs_and_clock(st, pool_distrs, slot_epoch, clock) do
+  defp advance_epochs_distrs_and_clock(st, pool_distrs, slot_epoch, clock, dijkstra_gen) do
     Enum.reduce((st.epoch + 1)..slot_epoch, {st, pool_distrs, clock}, fn next_ep,
                                                                          {cur_st, cur_pds,
                                                                           cur_clock} ->
-      next_st = EpochBoundary.apply_new_epoch(cur_st, next_ep)
+      raw_next_st = EpochBoundary.apply_new_epoch(cur_st, next_ep)
 
       next_clock =
-        if next_st.era != cur_st.era do
-          SlotClock.transition_era(cur_clock, next_st.era, next_ep)
+        if raw_next_st.era != cur_st.era do
+          SlotClock.transition_era(cur_clock, raw_next_st.era, next_ep)
         else
           cur_clock
+        end
+
+      next_st =
+        if raw_next_st.era != cur_st.era and raw_next_st.era == :dijkstra do
+          raw_next_st
+          |> ensure_dijkstra_v4_cost_model(dijkstra_gen)
+          |> ensure_dijkstra_min_pool_margin(dijkstra_gen)
+        else
+          raw_next_st
         end
 
       updated_pds = Map.merge(cur_pds, SnapshotUtil.pool_distrs_from_ledger_state(next_st))
@@ -3626,11 +4052,7 @@ defmodule TonicNode.ChainDB do
 
   defp fetch_needed_utxos(store, txs) do
     txs
-    |> Enum.flat_map(fn tx ->
-      TxDecoder.unwrap_set(tx.body.inputs) ++
-        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
-        TxDecoder.unwrap_set(tx.body.collateral)
-    end)
+    |> Enum.flat_map(&TxDecoder.all_referenced_tx_ins/1)
     |> Enum.uniq()
     |> Enum.reduce(%{}, fn tx_in, acc ->
       case StoreAccess.get_utxo_decoded(store, tx_in) do
@@ -3680,7 +4102,8 @@ defmodule TonicNode.ChainDB do
          config,
          imm_persist,
          store_tip,
-         imm_overlay
+         imm_overlay,
+         leios_store
        ) do
     anchor = current_anchor_hash(imm, snap_tip)
 
@@ -3757,7 +4180,8 @@ defmodule TonicNode.ChainDB do
                    config,
                    imm_persist,
                    store_tip,
-                   imm_overlay
+                   imm_overlay,
+                   leios_store
                  ) do
             {:ok, vol2, imm2, next_imm_tip_entry, next_blocks_since, next_persisted_epoch,
              next_imm_overlay}
@@ -3783,7 +4207,8 @@ defmodule TonicNode.ChainDB do
          config,
          imm_persist,
          store_tip,
-         imm_overlay
+         imm_overlay,
+         leios_store
        ) do
     entry_res =
       case Map.get(vol_ledgers, last_promoted.hash) do
@@ -3810,7 +4235,8 @@ defmodule TonicNode.ChainDB do
             era_history,
             config,
             store_tip,
-            imm_overlay
+            imm_overlay,
+            leios_store
           )
       end
 
@@ -3874,8 +4300,9 @@ defmodule TonicNode.ChainDB do
          clock,
          era_history,
          config,
-         store_tip \\ nil,
-         cached_imm_overlay \\ nil
+         store_tip,
+         cached_imm_overlay,
+         leios_store
        )
 
   defp reconstruct_promoted_imm_entry(
@@ -3887,7 +4314,8 @@ defmodule TonicNode.ChainDB do
          _era_history,
          _config,
          _store_tip,
-         _cached_imm_overlay
+         _cached_imm_overlay,
+         _leios_store
        ),
        do: :error
 
@@ -3900,7 +4328,8 @@ defmodule TonicNode.ChainDB do
          era_history,
          config,
          store_tip,
-         cached_imm_overlay
+         cached_imm_overlay,
+         leios_store
        ) do
     init_overlay_res =
       case cached_imm_overlay do
@@ -3934,7 +4363,13 @@ defmodule TonicNode.ChainDB do
              {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
              slot_epoch = SlotClock.slot_to_epoch(cur_clock, dw.slot),
              {st1, pds1, next_clock} =
-               advance_epochs_distrs_and_clock(cur_ls, cur_pds, slot_epoch, cur_clock),
+               advance_epochs_distrs_and_clock(
+                 cur_ls,
+                 cur_pds,
+                 slot_epoch,
+                 cur_clock,
+                 config.dijkstra_genesis
+               ),
              next_eh =
                if(next_clock == cur_clock,
                  do: cur_eh,
@@ -3942,9 +4377,16 @@ defmodule TonicNode.ChainDB do
                ),
              st2 = maybe_compute_rupd(st1, next_clock, dw.slot, config.rupd_offset),
              next_ps = if(cur_ps != nil, do: step_praos_state(cur_ps, hdr, next_clock), else: nil),
-             fetched = fetch_needed_utxos_with_overlay(store, ov, bbody.txs),
              ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh),
-             {:ok, next_ls} <- Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx) do
+             {:ok, next_ls, fetched} <-
+               apply_replay_block(
+                 bbody,
+                 dw,
+                 st2,
+                 ctx,
+                 leios_store,
+                 &fetch_needed_utxos_with_overlay(store, ov, &1)
+               ) do
           next_ov = apply_utxo_delta_to_overlay(ov, fetched, next_ls.utxo)
           next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
           clean_next_ls = %{next_ls | utxo: %{}}
@@ -4021,11 +4463,7 @@ defmodule TonicNode.ChainDB do
     restored = ov.restored
 
     txs
-    |> Enum.flat_map(fn tx ->
-      TxDecoder.unwrap_set(tx.body.inputs) ++
-        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
-        TxDecoder.unwrap_set(tx.body.collateral)
-    end)
+    |> Enum.flat_map(&TxDecoder.all_referenced_tx_ins/1)
     |> Enum.uniq()
     |> Enum.reduce(%{}, fn tx_in, acc ->
       raw_k = StoreAccess.encode_tx_in_key(tx_in)
@@ -5360,6 +5798,21 @@ defmodule TonicNode.ChainDB do
 
   defp maybe_catch_up_imm_tip_entry(
          imm_tip_entry,
+         store,
+         imm,
+         vol,
+         imm_by_slot,
+         imm_by_hash,
+         snapshot_tip,
+         store_tip,
+         clock,
+         era_history,
+         config,
+         leios_store
+       )
+
+  defp maybe_catch_up_imm_tip_entry(
+         imm_tip_entry,
          _store,
          _imm,
          _vol,
@@ -5369,7 +5822,8 @@ defmodule TonicNode.ChainDB do
          :origin,
          _clock,
          _era_history,
-         _config
+         _config,
+         _leios_store
        ),
        do: imm_tip_entry
 
@@ -5384,7 +5838,8 @@ defmodule TonicNode.ChainDB do
          _store_tip,
          clock,
          era_history,
-         config
+         config,
+         leios_store
        ) do
     anchor_hash = current_anchor_hash(imm, snapshot_tip)
 
@@ -5421,7 +5876,10 @@ defmodule TonicNode.ChainDB do
                        store,
                        clock,
                        era_history,
-                       config
+                       config,
+                       nil,
+                       nil,
+                       leios_store
                      ),
                    :ok <-
                      StoreAccess.put_extra_batch(
@@ -5594,17 +6052,75 @@ defmodule TonicNode.ChainDB do
         ls.active_slot_coeff != params.active_slot_coeff or
         ls.max_lovelace_supply != params.max_lovelace_supply
 
-    next_ls = %{
-      ls
-      | slots_per_epoch: params.slots_per_epoch,
-        active_slot_coeff: params.active_slot_coeff,
-        max_lovelace_supply: params.max_lovelace_supply
-    }
+    next_ls =
+      %{
+        ls
+        | slots_per_epoch: params.slots_per_epoch,
+          active_slot_coeff: params.active_slot_coeff,
+          max_lovelace_supply: params.max_lovelace_supply
+      }
+      |> ensure_dijkstra_v4_cost_model(config.dijkstra_genesis)
 
     if recompute_rupd? and changed? and next_ls.reward_update != nil do
       %{next_ls | reward_update: EpochBoundary.compute_reward_update(next_ls)}
     else
       next_ls
+    end
+  end
+
+  defp ensure_dijkstra_v4_cost_model(%State{era: :dijkstra} = st, dijkstra_gen) do
+    case Map.get(dijkstra_gen || %{}, "plutusV4CostModel") do
+      v4_cm when is_list(v4_cm) ->
+        update_dijkstra_pparams(st, fn pp ->
+          if Map.has_key?(pp.cost_models, :v4) do
+            pp
+          else
+            %{pp | cost_models: Map.put(pp.cost_models, :v4, v4_cm)}
+          end
+        end)
+
+      _ ->
+        st
+    end
+  end
+
+  defp ensure_dijkstra_v4_cost_model(%State{} = st, _dijkstra_gen), do: st
+
+  defp ensure_dijkstra_min_pool_margin(%State{era: :dijkstra} = st, dijkstra_gen) do
+    case PParams.min_pool_margin_from_genesis(dijkstra_gen) do
+      nil ->
+        st
+
+      margin ->
+        update_dijkstra_pparams(st, fn pp ->
+          if pp.min_pool_margin == {0, 1} do
+            %{pp | min_pool_margin: margin}
+          else
+            pp
+          end
+        end)
+    end
+  end
+
+  defp ensure_dijkstra_min_pool_margin(%State{} = st, _dijkstra_gen), do: st
+
+  defp update_dijkstra_pparams(%State{} = st, fun) do
+    st_pp = %{st | pparams: fun.(st.pparams)}
+
+    case st_pp.drep_pulser_ratify do
+      %{ratify_state: %{enact_state: %{cur_pparams: cur_pp} = es} = rs} = dp ->
+        next_cur_pp = fun.(cur_pp)
+
+        if next_cur_pp == cur_pp do
+          st_pp
+        else
+          next_es = %{es | cur_pparams: next_cur_pp}
+          next_rs = %{rs | enact_state: next_es}
+          %{st_pp | drep_pulser_ratify: %{dp | ratify_state: next_rs}}
+        end
+
+      _ ->
+        st_pp
     end
   end
 

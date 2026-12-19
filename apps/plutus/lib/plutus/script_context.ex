@@ -13,11 +13,16 @@ defmodule Plutus.ScriptContext do
     with {:ok, pv} <- parse_plutus_version(version),
          {:ok, proto} <- parse_protocol_version(tx),
          {:ok, tx_id} <- fetch_tx_id(tx),
-         {:ok, valid_range} <- encode_valid_range(Map.get(tx, :valid_range, %{})) do
+         {:ok, valid_range} <-
+           if(pv == :v4,
+             do: encode_valid_range_v4(Map.get(tx, :valid_range, %{})),
+             else: encode_valid_range(Map.get(tx, :valid_range, %{}))
+           ) do
       case pv do
         :v1 -> build_tx_info_v1(tx, tx_id, valid_range, proto)
         :v2 -> build_tx_info_v2(tx, tx_id, valid_range)
         :v3 -> build_tx_info_v3(tx, tx_id, valid_range, proto)
+        :v4 -> build_tx_info_v4(tx, tx_id, valid_range, proto)
       end
     end
   end
@@ -41,6 +46,13 @@ defmodule Plutus.ScriptContext do
           with {:ok, script_info} <- encode_script_info_v3(purpose, proto) do
             {:ok, {:constr, 0, [tx_info, redeemer, script_info]}}
           end
+
+        :v4 ->
+          {script_hash, raw_purpose, top_tx_info} = unwrap_v4_purpose(purpose)
+
+          with {:ok, script_info} <- encode_script_info_v4(raw_purpose, top_tx_info) do
+            {:ok, {:list, [tx_info, redeemer, script_info, {:b, script_hash}]}}
+          end
       end
     end
   end
@@ -48,15 +60,19 @@ defmodule Plutus.ScriptContext do
   defp parse_plutus_version(:v1), do: {:ok, :v1}
   defp parse_plutus_version(:v2), do: {:ok, :v2}
   defp parse_plutus_version(:v3), do: {:ok, :v3}
+  defp parse_plutus_version(:v4), do: {:ok, :v4}
   defp parse_plutus_version(1), do: {:ok, :v1}
   defp parse_plutus_version(2), do: {:ok, :v2}
   defp parse_plutus_version(3), do: {:ok, :v3}
+  defp parse_plutus_version(4), do: {:ok, :v4}
   defp parse_plutus_version("V1"), do: {:ok, :v1}
   defp parse_plutus_version("V2"), do: {:ok, :v2}
   defp parse_plutus_version("V3"), do: {:ok, :v3}
+  defp parse_plutus_version("V4"), do: {:ok, :v4}
   defp parse_plutus_version("v1"), do: {:ok, :v1}
   defp parse_plutus_version("v2"), do: {:ok, :v2}
   defp parse_plutus_version("v3"), do: {:ok, :v3}
+  defp parse_plutus_version("v4"), do: {:ok, :v4}
   defp parse_plutus_version(other), do: {:error, {:unsupported_plutus_version, other}}
 
   defp parse_protocol_version(tx) do
@@ -789,4 +805,571 @@ defmodule Plutus.ScriptContext do
       {:error, _} = err -> err
     end
   end
+
+  def build_top_tx_info_v4(top_tx, sub_txs \\ []) when is_map(top_tx) do
+    with {:ok, _top_tx_info} <- build_tx_info(:v4, top_tx),
+         {:ok, sub_tx_infos} <- map_ok(sub_txs, &build_tx_info(:v4, &1)),
+         {:ok, simplified} <- build_top_tx_info_simplified_v4(top_tx, sub_txs) do
+      batch_datums =
+        sub_txs
+        |> Enum.concat([top_tx])
+        |> Enum.flat_map(fn t ->
+          case Map.get(t, :guard_datum) do
+            nil -> []
+            datum -> [{Map.fetch!(t, :id), datum}]
+          end
+        end)
+        |> Enum.sort_by(&elem(&1, 0))
+        |> Enum.map(fn {tx_id, datum} -> {{:b, tx_id}, datum} end)
+
+      start_abi =
+        encode_account_balance_intervals_v4(
+          Map.get(top_tx, :starting_account_balance_intervals, [])
+        )
+
+      {:ok,
+       {:list,
+        [
+          {:list, sub_tx_infos},
+          {:map, batch_datums},
+          {:map, start_abi},
+          simplified
+        ]}}
+    else
+      err -> err
+    end
+  end
+
+  defp build_top_tx_info_simplified_v4(top_tx, sub_txs) do
+    all_txs = sub_txs ++ [top_tx]
+
+    with {:ok, inputs} <-
+           all_txs
+           |> Enum.flat_map(&Map.get(&1, :inputs, []))
+           |> sort_inputs()
+           |> encode_tx_in_infos_v4(),
+         {:ok, ref_inputs} <-
+           all_txs
+           |> Enum.flat_map(&Map.get(&1, :reference_inputs, []))
+           |> sort_inputs()
+           |> encode_tx_in_infos_v4(),
+         {:ok, outputs} <-
+           all_txs
+           |> Enum.flat_map(&Map.get(&1, :outputs, []))
+           |> encode_tx_outs_v4(),
+         {:ok, certs} <-
+           all_txs
+           |> Enum.flat_map(&Map.get(&1, :certificates, []))
+           |> encode_certs_v4(),
+         {:ok, valid_range} <- merge_valid_ranges_v4(all_txs) do
+      ids = Enum.map(all_txs, fn t -> {:b, Map.fetch!(t, :id)} end)
+
+      {mints, burns} =
+        all_txs
+        |> Enum.reduce(%{}, fn t, acc -> merge_mint_maps(acc, Map.get(t, :mint, %{})) end)
+        |> split_positive_negative_mints()
+
+      withdrawals =
+        all_txs
+        |> Enum.flat_map(&Map.get(&1, :withdrawals, []))
+        |> sum_coin_by_cred()
+        |> encode_withdrawals_v3()
+
+      direct_deposits =
+        all_txs
+        |> Enum.flat_map(&Map.get(&1, :direct_deposits, []))
+        |> sum_coin_by_cred()
+        |> encode_withdrawals_v3()
+
+      guards =
+        all_txs
+        |> Enum.flat_map(&Map.get(&1, :guards, []))
+        |> Enum.map(&encode_credential/1)
+
+      req_top_guards =
+        all_txs
+        |> Enum.flat_map(&Map.get(&1, :required_top_level_guards, []))
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.sort_by(& &1)
+        |> Enum.uniq()
+        |> Enum.map(&encode_credential/1)
+
+      redeemer_hashes =
+        all_txs
+        |> Enum.flat_map(&Map.get(&1, :redeemers_v4, []))
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.uniq()
+        |> Enum.sort()
+        |> Enum.map(&{:b, &1})
+
+      datums =
+        all_txs
+        |> Enum.flat_map(&Map.get(&1, :datums, []))
+        |> Map.new()
+        |> Enum.to_list()
+        |> encode_datums_v2()
+
+      votes =
+        all_txs
+        |> Enum.flat_map(&Map.get(&1, :votes, []))
+        |> Map.new()
+        |> Enum.sort_by(fn {v, _} -> voter_sort_key_sc(v) end)
+        |> encode_votes_v4()
+
+      proposals =
+        all_txs
+        |> Enum.flat_map(&Map.get(&1, :proposal_procedures, []))
+        |> Enum.map(&encode_proposal_v4/1)
+
+      current_treasury =
+        case Enum.find_value(all_txs, &Map.get(&1, :current_treasury_amount)) do
+          nil -> encode_maybe(nil)
+          n -> encode_maybe({:i, n})
+        end
+
+      donations =
+        Enum.reduce(all_txs, 0, fn t, acc -> acc + (Map.get(t, :treasury_donation, 0) || 0) end)
+
+      {:ok,
+       {:list,
+        [
+          {:list, ids},
+          {:list, inputs},
+          {:list, ref_inputs},
+          {:list, outputs},
+          encode_mint_v3(mints),
+          encode_mint_v3(burns),
+          {:list, certs},
+          {:map, withdrawals},
+          {:map, direct_deposits},
+          valid_range,
+          {:list, guards},
+          {:list, req_top_guards},
+          {:list, redeemer_hashes},
+          {:map, datums},
+          {:map, votes},
+          {:list, proposals},
+          current_treasury,
+          {:i, donations}
+        ]}}
+    end
+  end
+
+  defp merge_valid_ranges_v4(txs) do
+    lower =
+      txs
+      |> Enum.map(&get_in(&1, [:valid_range, :lower]))
+      |> Enum.reject(&is_nil/1)
+      |> case do
+        [] -> nil
+        list -> Enum.max_by(list, &elem(&1, 0))
+      end
+
+    upper =
+      txs
+      |> Enum.map(&get_in(&1, [:valid_range, :upper]))
+      |> Enum.reject(&is_nil/1)
+      |> case do
+        [] -> nil
+        list -> Enum.min_by(list, &elem(&1, 0))
+      end
+
+    encode_valid_range_v4(%{lower: lower, upper: upper})
+  end
+
+  defp merge_mint_maps(acc, mint) do
+    Enum.reduce(mint, acc, fn {pid, assets}, pacc ->
+      existing = Map.get(pacc, pid, %{})
+      merged = Map.merge(existing, assets, fn _k, a, b -> a + b end)
+      Map.put(pacc, pid, merged)
+    end)
+  end
+
+  defp split_positive_negative_mints(mint_map) do
+    Enum.reduce(mint_map, {%{}, %{}}, fn {pid, assets}, {pos_acc, neg_acc} ->
+      pos_assets = Enum.filter(assets, fn {_k, v} -> v > 0 end) |> Map.new()
+      neg_assets = Enum.filter(assets, fn {_k, v} -> v < 0 end) |> Map.new()
+
+      next_pos = if map_size(pos_assets) > 0, do: Map.put(pos_acc, pid, pos_assets), else: pos_acc
+      next_neg = if map_size(neg_assets) > 0, do: Map.put(neg_acc, pid, neg_assets), else: neg_acc
+      {next_pos, next_neg}
+    end)
+  end
+
+  defp sum_coin_by_cred(entries) do
+    Enum.reduce(entries, %{}, fn {cred, coin}, acc ->
+      Map.update(acc, cred, coin, &(&1 + coin))
+    end)
+    |> Enum.to_list()
+  end
+
+  defp voter_sort_key_sc({:committee, {:script_hash, h}}), do: {0, 0, h}
+  defp voter_sort_key_sc({:committee, {:key_hash, h}}), do: {0, 1, h}
+  defp voter_sort_key_sc({:drep, {:script_hash, h}}), do: {1, 0, h}
+  defp voter_sort_key_sc({:drep, {:key_hash, h}}), do: {1, 1, h}
+  defp voter_sort_key_sc({:stake_pool, h}), do: {2, 0, h}
+
+  defp build_tx_info_v4(tx, tx_id, valid_range, proto) do
+    with :ok <- guard_disjoint_refs(tx, proto),
+         {:ok, inputs} <- encode_tx_in_infos_v4(sort_inputs(Map.get(tx, :inputs, []))),
+         {:ok, ref_inputs} <-
+           encode_tx_in_infos_v4(sort_inputs(Map.get(tx, :reference_inputs, []))),
+         {:ok, outputs} <- encode_tx_outs_v4(Map.get(tx, :outputs, [])),
+         {:ok, certs} <- encode_certs_v4(Map.get(tx, :certificates, [])),
+         {:ok, redeemers} <- encode_redeemers_v4(Map.get(tx, :redeemers_v4, [])) do
+      sub_tx_ix =
+        case Map.get(tx, :sub_tx_ix) do
+          nil -> encode_maybe(nil)
+          ix -> encode_maybe({:i, ix})
+        end
+
+      donation = Map.get(tx, :treasury_donation, 0) || 0
+
+      current_treasury =
+        case Map.get(tx, :current_treasury_amount) do
+          nil -> encode_maybe(nil)
+          n -> encode_maybe({:i, n})
+        end
+
+      guards = Enum.map(Map.get(tx, :guards, []), &encode_credential/1)
+
+      req_top_guards =
+        encode_required_top_level_guards_v4(Map.get(tx, :required_top_level_guards, []))
+
+      acct_intervals =
+        encode_account_balance_intervals_v4(Map.get(tx, :account_balance_intervals, []))
+
+      {:ok,
+       {:list,
+        [
+          {:b, tx_id},
+          sub_tx_ix,
+          {:list, inputs},
+          {:list, ref_inputs},
+          {:list, outputs},
+          encode_mint_v3(Map.get(tx, :mint, %{})),
+          {:list, certs},
+          {:map, encode_withdrawals_v3(Map.get(tx, :withdrawals, []))},
+          {:map, encode_withdrawals_v3(Map.get(tx, :direct_deposits, []))},
+          {:map, acct_intervals},
+          valid_range,
+          {:list, guards},
+          {:map, req_top_guards},
+          {:map, redeemers},
+          {:map, encode_datums_v2(Map.get(tx, :datums, []))},
+          {:map, encode_votes_v4(Map.get(tx, :votes, []))},
+          {:list, Enum.map(Map.get(tx, :proposal_procedures, []), &encode_proposal_v4/1)},
+          current_treasury,
+          {:i, donation}
+        ]}}
+    end
+  end
+
+  defp encode_valid_range_v4(range) when is_map(range) do
+    with {:ok, lower} <- encode_time_bound_v4(Map.get(range, :lower)),
+         {:ok, upper} <- encode_time_bound_v4(Map.get(range, :upper)) do
+      {:ok, {:list, [lower, upper]}}
+    end
+  end
+
+  defp encode_valid_range_v4(other), do: {:error, {:invalid_valid_range, other}}
+
+  defp encode_time_bound_v4(nil), do: {:ok, encode_maybe(nil)}
+  defp encode_time_bound_v4({ms, _inc}) when is_integer(ms), do: {:ok, encode_maybe({:i, ms})}
+  defp encode_time_bound_v4(ms) when is_integer(ms), do: {:ok, encode_maybe({:i, ms})}
+  defp encode_time_bound_v4(other), do: {:error, {:invalid_time_bound, other}}
+
+  defp encode_tx_in_infos_v4(inputs) do
+    map_ok(inputs, fn %{ref: ref, output: out} ->
+      with {:ok, encoded_out} <- encode_tx_out_v4(out) do
+        {:ok, {:list, [encode_tx_out_ref_v4(ref), encoded_out]}}
+      end
+    end)
+  end
+
+  defp encode_tx_outs_v4(outputs), do: map_ok(outputs, &encode_tx_out_v4/1)
+
+  defp encode_tx_out_v4(%{address: addr, value: val} = out) do
+    with {:ok, encoded_addr} <- encode_address_v4(addr),
+         {:ok, encoded_datum} <- encode_output_datum(Map.get(out, :datum, :none)) do
+      encoded_script =
+        case Map.get(out, :reference_script) do
+          nil -> encode_maybe(nil)
+          hash -> encode_maybe({:b, hash})
+        end
+
+      {:ok, {:list, [encoded_addr, encode_value(val, true), encoded_datum, encoded_script]}}
+    end
+  end
+
+  defp encode_tx_out_ref_v4({tx_id, idx}) do
+    {:list, [{:b, tx_id}, {:i, idx}]}
+  end
+
+  defp encode_address_v4({:byron, _}), do: {:error, :byron_address_in_context}
+
+  defp encode_address_v4({:shelley, payment, stake}) do
+    with {:ok, encoded_stake} <- encode_stake_v4(stake) do
+      {:ok, {:list, [encode_credential(payment), encoded_stake]}}
+    end
+  end
+
+  defp encode_stake_v4(nil), do: {:ok, encode_maybe(nil)}
+  defp encode_stake_v4({:credential, cred}), do: {:ok, encode_maybe(encode_credential(cred))}
+  defp encode_stake_v4({:pointer, _, _, _}), do: {:error, :pointer_present_in_output}
+
+  defp encode_certs_v4(certs), do: map_ok(certs, &encode_cert_v4/1)
+
+  defp encode_cert_v4({:stake_registration, cred}) do
+    {:ok, {:constr, 0, [encode_credential(cred), {:i, 0}]}}
+  end
+
+  defp encode_cert_v4({:reg_deposit, cred, deposit}) do
+    {:ok, {:constr, 0, [encode_credential(cred), {:i, deposit}]}}
+  end
+
+  defp encode_cert_v4({:stake_deregistration, cred}) do
+    {:ok, {:constr, 1, [encode_credential(cred), {:i, 0}]}}
+  end
+
+  defp encode_cert_v4({:unreg_deposit, cred, refund}) do
+    {:ok, {:constr, 1, [encode_credential(cred), {:i, refund}]}}
+  end
+
+  defp encode_cert_v4({:stake_delegation, cred, pool_id}) do
+    {:ok, {:constr, 2, [encode_credential(cred), {:constr, 0, [{:b, pool_id}]}]}}
+  end
+
+  defp encode_cert_v4({:vote_deleg, cred, drep}) do
+    {:ok, {:constr, 2, [encode_credential(cred), {:constr, 1, [encode_drep(drep)]}]}}
+  end
+
+  defp encode_cert_v4({:stake_vote_deleg, cred, pool_id, drep}) do
+    {:ok,
+     {:constr, 2, [encode_credential(cred), {:constr, 2, [{:b, pool_id}, encode_drep(drep)]}]}}
+  end
+
+  defp encode_cert_v4({:stake_reg_deleg, cred, pool_id, deposit}) do
+    {:ok, {:constr, 3, [encode_credential(cred), {:constr, 0, [{:b, pool_id}]}, {:i, deposit}]}}
+  end
+
+  defp encode_cert_v4({:vote_reg_deleg, cred, drep, deposit}) do
+    {:ok,
+     {:constr, 3, [encode_credential(cred), {:constr, 1, [encode_drep(drep)]}, {:i, deposit}]}}
+  end
+
+  defp encode_cert_v4({:stake_vote_reg_deleg, cred, pool_id, drep, deposit}) do
+    {:ok,
+     {:constr, 3,
+      [encode_credential(cred), {:constr, 2, [{:b, pool_id}, encode_drep(drep)]}, {:i, deposit}]}}
+  end
+
+  defp encode_cert_v4({:reg_drep, cred, deposit}) do
+    {:ok, {:constr, 4, [encode_credential(cred), {:i, deposit}]}}
+  end
+
+  defp encode_cert_v4({:update_drep, cred}) do
+    {:ok, {:constr, 5, [encode_credential(cred)]}}
+  end
+
+  defp encode_cert_v4({:unreg_drep, cred, refund}) do
+    {:ok, {:constr, 6, [encode_credential(cred), {:i, refund}]}}
+  end
+
+  defp encode_cert_v4({:pool_registration, pool_id, vrf_hash}) do
+    {:ok, {:constr, 7, [{:b, pool_id}, {:b, vrf_hash}]}}
+  end
+
+  defp encode_cert_v4({:pool_retirement, pool_id, epoch}) do
+    {:ok, {:constr, 8, [{:b, pool_id}, {:i, epoch}]}}
+  end
+
+  defp encode_cert_v4({:auth_committee_hot, cold_cred, hot_cred}) do
+    {:ok, {:constr, 9, [encode_credential(cold_cred), encode_credential(hot_cred)]}}
+  end
+
+  defp encode_cert_v4({:resign_committee_cold, cold_cred}) do
+    {:ok, {:constr, 10, [encode_credential(cold_cred)]}}
+  end
+
+  defp encode_cert_v4(_), do: {:error, :certificate_not_supported}
+
+  defp encode_account_balance_intervals_v4(intervals) do
+    intervals
+    |> Enum.sort_by(fn {cred, _interval} -> ledger_credential_sort_key(cred) end)
+    |> Enum.map(fn {cred, interval} ->
+      {encode_credential(cred), encode_abi_v4(interval)}
+    end)
+  end
+
+  defp encode_abi_v4({:lower_bound, lo}), do: {:constr, 0, [{:i, lo}]}
+  defp encode_abi_v4({:upper_bound, hi}), do: {:constr, 1, [{:i, hi}]}
+  defp encode_abi_v4({:both_bounds, lo, hi}), do: {:constr, 2, [{:i, lo}, {:i, hi}]}
+  defp encode_abi_v4({:exact, n}), do: {:constr, 3, [{:i, n}]}
+
+  defp encode_required_top_level_guards_v4(guards) do
+    guards
+    |> Enum.sort_by(fn {cred, _datum} -> ledger_credential_sort_key(cred) end)
+    |> Enum.map(fn {cred, datum} ->
+      {encode_credential(cred), encode_maybe(datum)}
+    end)
+  end
+
+  defp encode_votes_v4(votes) do
+    Enum.map(votes, fn {voter, action_votes} ->
+      inner =
+        Enum.map(action_votes, fn {{tx_id, ix}, vote} ->
+          {{:list, [{:b, tx_id}, {:i, ix}]}, encode_vote(vote)}
+        end)
+
+      {encode_voter(voter), {:map, inner}}
+    end)
+  end
+
+  defp encode_proposal_v4(%{deposit: deposit, return_addr: cred, gov_action: action}) do
+    {:list, [{:i, deposit}, encode_credential(cred), encode_gov_action_v4(action)]}
+  end
+
+  defp encode_gov_action_v4({:parameter_change, prev, changed_params, guardrail}) do
+    {:constr, 0,
+     [
+       encode_prev_gov_action_id_v4(prev),
+       changed_params,
+       encode_maybe_bytes(guardrail)
+     ]}
+  end
+
+  defp encode_gov_action_v4({:hard_fork_initiation, prev, {major, minor}}) do
+    {:constr, 1, [encode_prev_gov_action_id_v4(prev), {:list, [{:i, major}, {:i, minor}]}]}
+  end
+
+  defp encode_gov_action_v4({:treasury_withdrawals, withdrawals, guardrail}) do
+    wdrl =
+      withdrawals
+      |> Enum.sort_by(fn {cred, _} -> ledger_credential_sort_key(cred) end)
+      |> Enum.map(fn {cred, amount} ->
+        {encode_credential(cred), {:i, amount}}
+      end)
+
+    {:constr, 2, [{:map, wdrl}, encode_maybe_bytes(guardrail)]}
+  end
+
+  defp encode_gov_action_v4({:no_confidence, prev}) do
+    {:constr, 3, [encode_prev_gov_action_id_v4(prev)]}
+  end
+
+  defp encode_gov_action_v4({:update_committee, prev, removed, added, {num, den}}) do
+    rem_list = Enum.map(removed, &encode_credential/1)
+    add_map = Enum.map(added, fn {cred, epoch} -> {encode_credential(cred), {:i, epoch}} end)
+    {r_num, r_den} = reduce_rational({num, den})
+
+    {:constr, 4,
+     [
+       encode_prev_gov_action_id_v4(prev),
+       {:list, rem_list},
+       {:map, add_map},
+       {:list, [{:i, r_num}, {:i, r_den}]}
+     ]}
+  end
+
+  defp encode_gov_action_v4({:new_constitution, prev, guardrail}) do
+    {:constr, 5, [encode_prev_gov_action_id_v4(prev), {:list, [encode_maybe_bytes(guardrail)]}]}
+  end
+
+  defp encode_gov_action_v4(:info_action), do: {:constr, 6, []}
+
+  defp encode_prev_gov_action_id_v4(nil), do: encode_maybe(nil)
+
+  defp encode_prev_gov_action_id_v4({tx_id, ix}) do
+    encode_maybe({:list, [{:b, tx_id}, {:i, ix}]})
+  end
+
+  defp encode_redeemers_v4(redeemers) do
+    map_ok(redeemers, fn {sh, purpose, data} ->
+      with {:ok, key} <- encode_purpose_v4(sh, purpose) do
+        {:ok, {key, data}}
+      end
+    end)
+  end
+
+  defp encode_purpose_v4(sh, {:minting, policy_id}) do
+    {:ok, {:constr, 0, [{:b, sh}, {:b, policy_id}]}}
+  end
+
+  defp encode_purpose_v4(sh, {:spending, ref}) do
+    {:ok, {:constr, 1, [{:b, sh}, encode_tx_out_ref_v4(ref)]}}
+  end
+
+  defp encode_purpose_v4(sh, {:spending, ref, _datum}) do
+    {:ok, {:constr, 1, [{:b, sh}, encode_tx_out_ref_v4(ref)]}}
+  end
+
+  defp encode_purpose_v4(sh, {:rewarding, cred}) do
+    {:ok, {:constr, 2, [{:b, sh}, encode_credential(cred)]}}
+  end
+
+  defp encode_purpose_v4(sh, {:certifying, ix, cert}) when is_integer(ix) do
+    with {:ok, encoded_cert} <- encode_cert_v4(cert) do
+      {:ok, {:constr, 3, [{:b, sh}, {:i, ix}, encoded_cert]}}
+    end
+  end
+
+  defp encode_purpose_v4(sh, {:voting, voter}) do
+    {:ok, {:constr, 4, [{:b, sh}, encode_voter(voter)]}}
+  end
+
+  defp encode_purpose_v4(sh, {:proposing, ix, proposal}) when is_integer(ix) do
+    {:ok, {:constr, 5, [{:b, sh}, {:i, ix}, encode_proposal_v4(proposal)]}}
+  end
+
+  defp encode_purpose_v4(sh, {:guarding, ix, _guard_sh}) when is_integer(ix) do
+    {:ok, {:constr, 6, [{:b, sh}, {:i, ix}]}}
+  end
+
+  defp encode_purpose_v4(_sh, other), do: {:error, {:invalid_purpose, other}}
+
+  defp unwrap_v4_purpose({:v4_purpose, sh, purpose, top_tx_info}),
+    do: {sh, purpose, top_tx_info}
+
+  defp unwrap_v4_purpose({:v4_purpose, sh, purpose}),
+    do: {sh, purpose, nil}
+
+  defp unwrap_v4_purpose(other),
+    do: {<<>>, other, nil}
+
+  defp encode_script_info_v4({:minting, policy_id}, _top_tx_info) do
+    {:ok, {:constr, 0, [{:b, policy_id}]}}
+  end
+
+  defp encode_script_info_v4({:spending, ref}, _top_tx_info) do
+    {:ok, {:constr, 1, [encode_tx_out_ref_v4(ref), encode_maybe(nil)]}}
+  end
+
+  defp encode_script_info_v4({:spending, ref, datum}, _top_tx_info) do
+    {:ok, {:constr, 1, [encode_tx_out_ref_v4(ref), encode_maybe(datum)]}}
+  end
+
+  defp encode_script_info_v4({:rewarding, cred}, _top_tx_info) do
+    {:ok, {:constr, 2, [encode_credential(cred)]}}
+  end
+
+  defp encode_script_info_v4({:certifying, ix, cert}, _top_tx_info) when is_integer(ix) do
+    with {:ok, encoded_cert} <- encode_cert_v4(cert) do
+      {:ok, {:constr, 3, [{:i, ix}, encoded_cert]}}
+    end
+  end
+
+  defp encode_script_info_v4({:voting, voter}, _top_tx_info) do
+    {:ok, {:constr, 4, [encode_voter(voter)]}}
+  end
+
+  defp encode_script_info_v4({:proposing, ix, proposal}, _top_tx_info) when is_integer(ix) do
+    {:ok, {:constr, 5, [{:i, ix}, encode_proposal_v4(proposal)]}}
+  end
+
+  defp encode_script_info_v4({:guarding, ix, _guard_sh}, top_tx_info) when is_integer(ix) do
+    {:ok, {:constr, 6, [{:i, ix}, encode_maybe(top_tx_info)]}}
+  end
+
+  defp encode_script_info_v4(other, _top_tx_info), do: {:error, {:invalid_purpose, other}}
 end

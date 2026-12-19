@@ -97,6 +97,12 @@ defmodule Ledger.ScriptIntegrity do
     {key_raw, val_raw}
   end
 
+  defp encode_lang_entry(:v4, params) do
+    key_raw = <<0x03>>
+    val_raw = encode_def_int_list(params)
+    {key_raw, val_raw}
+  end
+
   defp encode_def_int_list(params) do
     IO.iodata_to_binary([
       encode_cbor_major(4, length(params)),

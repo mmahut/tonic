@@ -64,6 +64,8 @@ defmodule Network.N2N.Server do
          max_handshakes: max_handshakes,
          connections: %{},
          handshakes: %{},
+         child_monitors: %{},
+         conn_causes: %{},
          by_ip: %{},
          by_subnet: %{},
          total_accepted: 0,
@@ -181,10 +183,27 @@ defmodule Network.N2N.Server do
         Process.demonitor(hs_ref, [:flush])
         conn_ref = Process.monitor(conn_sup)
 
+        child_pids =
+          try do
+            InboundConnection.pids(conn_sup)
+          catch
+            :exit, _ -> %{}
+          end
+
+        child_monitors =
+          Enum.reduce(child_pids, state.child_monitors, fn
+            {child_name, pid}, acc when is_pid(pid) ->
+              Map.put(acc, Process.monitor(pid), {conn_sup, child_name})
+
+            _, acc ->
+              acc
+          end)
+
         next = %{
           state
           | handshakes: handshakes,
             connections: Map.put(state.connections, conn_ref, {token, conn_sup, ip}),
+            child_monitors: child_monitors,
             total_accepted: state.total_accepted + 1
         }
 
@@ -199,31 +218,59 @@ defmodule Network.N2N.Server do
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.connections, ref) do
-      {{_token, _conn_sup, ip}, rest} ->
+      {{_token, conn_sup, ip}, rest} ->
+        {cause, next_causes} = Map.pop(state.conn_causes, conn_sup)
+        effective_reason = if reason == :shutdown and cause != nil, do: cause, else: reason
+
+        remaining_child_monitors =
+          Enum.reduce(state.child_monitors, %{}, fn
+            {mon_ref, {^conn_sup, _child_name}}, acc ->
+              Process.demonitor(mon_ref, [:flush])
+              acc
+
+            {mon_ref, val}, acc ->
+              Map.put(acc, mon_ref, val)
+          end)
+
         maybe_notify_peer_count(state.opts, map_size(rest))
-        maybe_notify_peer_disconnect(state.opts, ip, reason)
+        maybe_notify_peer_disconnect(state.opts, ip, effective_reason)
 
         {:noreply,
          %{
            state
            | connections: rest,
+             child_monitors: remaining_child_monitors,
+             conn_causes: next_causes,
              by_ip: dec_ip(state.by_ip, ip),
              by_subnet: dec_subnet(state.by_subnet, ip)
          }}
 
       {nil, _} ->
-        case Enum.find(state.handshakes, fn {_t, {hs_ref, _ip}} -> hs_ref == ref end) do
-          {token, {_hs_ref, ip}} ->
-            {:noreply,
-             %{
-               state
-               | handshakes: Map.delete(state.handshakes, token),
-                 by_ip: dec_ip(state.by_ip, ip),
-                 by_subnet: dec_subnet(state.by_subnet, ip)
-             }}
+        case Map.pop(state.child_monitors, ref) do
+          {{conn_sup, child_name}, rest_child_mons} ->
+            next_causes =
+              if reason != :shutdown do
+                Map.put_new(state.conn_causes, conn_sup, {child_name, reason})
+              else
+                state.conn_causes
+              end
 
-          nil ->
-            {:noreply, state}
+            {:noreply, %{state | child_monitors: rest_child_mons, conn_causes: next_causes}}
+
+          {nil, _} ->
+            case Enum.find(state.handshakes, fn {_t, {hs_ref, _ip}} -> hs_ref == ref end) do
+              {token, {_hs_ref, ip}} ->
+                {:noreply,
+                 %{
+                   state
+                   | handshakes: Map.delete(state.handshakes, token),
+                     by_ip: dec_ip(state.by_ip, ip),
+                     by_subnet: dec_subnet(state.by_subnet, ip)
+                 }}
+
+              nil ->
+                {:noreply, state}
+            end
         end
     end
   end
