@@ -313,4 +313,67 @@ defmodule TonicNode.ConfigTest do
 
     assert forge_cfg.network == :musashi
   end
+
+  test "loads dijkstra v2 config, infers network, forbids forging for magic 6, and filters nil era" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-dijkstra-cfg-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    shelley_path = Path.join(tmp, "shelley-genesis.json")
+    dijkstra_path = Path.join(tmp, "dijkstra-genesis.json")
+    config_path = Path.join(tmp, "config.json")
+
+    File.write!(
+      shelley_path,
+      JSON.encode!(%{
+        "networkMagic" => 6,
+        "networkId" => "Testnet",
+        "systemStart" => "2026-10-18T00:00:00Z",
+        "securityParam" => 432,
+        "epochLength" => 86_400,
+        "slotsPerKESPeriod" => 129_600,
+        "maxKESEvolutions" => 62
+      })
+    )
+
+    File.write!(
+      dijkstra_path,
+      JSON.encode!(%{
+        "leiosCommitteeSize" => 900,
+        "plutusV4CostModel" => [1, 2, 3]
+      })
+    )
+
+    File.write!(
+      config_path,
+      JSON.encode!(%{
+        "Version" => 2,
+        "Configuration" => %{
+          "Protocol" => %{
+            "ShelleyGenesisFile" => "shelley-genesis.json"
+          },
+          "Testing" => %{
+            "DijkstraGenesisFile" => "dijkstra-genesis.json"
+          }
+        }
+      })
+    )
+
+    assert {:ok, cfg} = Config.load(config_path: config_path, data_dir: Path.join(tmp, "db"))
+    assert cfg.network == :dijkstra
+    assert cfg.network_magic == 6
+    assert cfg.config_dir == tmp
+    assert cfg.rupd_offset == 34_560
+    assert cfg.leios_params.plutus_v4_cost_model == [1, 2, 3]
+    assert length(cfg.era_history.eras) == 7
+    assert Enum.all?(cfg.era_history.eras, &(&1.start_slot != nil))
+
+    assert {:error, {:public_network_forging_forbidden, 6}} =
+             Config.load(
+               network: :dijkstra,
+               kes_path: "/tmp/kes.skey",
+               vrf_path: "/tmp/vrf.skey",
+               ocert_path: "/tmp/opcert.cert"
+             )
+  end
 end

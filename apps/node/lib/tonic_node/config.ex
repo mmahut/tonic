@@ -8,7 +8,7 @@ defmodule TonicNode.Config do
   @musashi_rupd_offset 8_640
   @mainnet_rupd_offset 172_800
   @allowed_devnet_forge_magics [42]
-  @public_network_magics [1, 2, 4, 164, 764_824_073]
+  @public_network_magics [1, 2, 4, 6, 164, 764_824_073]
 
   defstruct [
     :network,
@@ -34,6 +34,7 @@ defmodule TonicNode.Config do
     :k,
     :forge,
     :genesis_dir,
+    :config_dir,
     :producer_id,
     :cip0203_payload,
     :header_minor_version,
@@ -188,6 +189,7 @@ defmodule TonicNode.Config do
            k: k,
            forge: forge,
            genesis_dir: genesis_dir,
+           config_dir: if(is_binary(config_path), do: Path.dirname(config_path), else: nil),
            producer_id: producer_id,
            cip0203_payload: cip0203_payload,
            header_minor_version: header_minor_version,
@@ -354,7 +356,8 @@ defmodule TonicNode.Config do
 
   defp maybe_load_config_json(path, _genesis_dir) when is_binary(path) do
     with {:ok, raw} <- File.read(path),
-         {:ok, cfg} <- decode_json(raw) do
+         {:ok, raw_cfg} <- decode_json(raw) do
+      cfg = unwrap_v2_config(raw_cfg)
       base_dir = Path.dirname(path)
       shelley_rel = Map.get(cfg, "ShelleyGenesisFile")
       dijkstra_rel = Map.get(cfg, "DijkstraGenesisFile")
@@ -365,6 +368,14 @@ defmodule TonicNode.Config do
       end
     end
   end
+
+  defp unwrap_v2_config(%{"Version" => 2, "Configuration" => %{} = inner} = raw_cfg) do
+    protocol = Map.get(inner, "Protocol", %{})
+    testing = Map.get(inner, "Testing", %{})
+    raw_cfg |> Map.merge(protocol) |> Map.merge(testing)
+  end
+
+  defp unwrap_v2_config(cfg), do: cfg
 
   defp load_optional_json_ref(rel, base_dir) when is_binary(rel) do
     with {:ok, raw} <- File.read(Path.expand(rel, base_dir)) do
@@ -417,7 +428,7 @@ defmodule TonicNode.Config do
 
   defp infer_network(opts, shelley_json) do
     case Keyword.get(opts, :network) do
-      net when net in [:preprod, :preview, :sanchonet, :musashi, :mainnet, :devnet] ->
+      net when net in [:preprod, :preview, :sanchonet, :dijkstra, :musashi, :mainnet, :devnet] ->
         net
 
       nil ->
@@ -436,6 +447,9 @@ defmodule TonicNode.Config do
 
           magic == 4 ->
             :sanchonet
+
+          magic == 6 ->
+            :dijkstra
 
           magic == 164 ->
             :musashi
@@ -474,6 +488,7 @@ defmodule TonicNode.Config do
   defp base_clock_for(:preview), do: SlotClock.preview()
   defp base_clock_for(:preprod), do: SlotClock.preprod()
   defp base_clock_for(:sanchonet), do: SlotClock.preview()
+  defp base_clock_for(:dijkstra), do: SlotClock.dijkstra()
   defp base_clock_for(:musashi), do: SlotClock.musashi()
   defp base_clock_for(:devnet), do: SlotClock.devnet()
   defp base_clock_for(:mainnet), do: SlotClock.mainnet()
@@ -554,7 +569,9 @@ defmodule TonicNode.Config do
 
   def build_era_history(%SlotClock{} = clock) do
     eras =
-      Enum.map(clock.eras, fn e ->
+      clock.eras
+      |> Enum.filter(&(&1.start_slot != nil))
+      |> Enum.map(fn e ->
         %{
           start_slot: e.start_slot,
           start_epoch: e.start_epoch,
@@ -575,6 +592,7 @@ defmodule TonicNode.Config do
   def default_rupd_offset(:preprod, _clock), do: @preprod_rupd_offset
   def default_rupd_offset(:preview, _clock), do: @preview_rupd_offset
   def default_rupd_offset(:sanchonet, _clock), do: @preview_rupd_offset
+  def default_rupd_offset(:dijkstra, _clock), do: @preview_rupd_offset
   def default_rupd_offset(:musashi, _clock), do: @musashi_rupd_offset
   def default_rupd_offset(:mainnet, _clock), do: @mainnet_rupd_offset
 

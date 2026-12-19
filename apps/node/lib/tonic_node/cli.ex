@@ -305,7 +305,7 @@ defmodule TonicNode.CLI do
     Usage: tonic run [options]
 
     Common options:
-      --network <mainnet|preview|preprod|sanchonet|musashi|devnet>
+      --network <mainnet|preview|preprod|sanchonet|dijkstra|musashi|devnet>
       --config <path>
       --topology <path>
       --database-path <dir>
@@ -335,7 +335,7 @@ defmodule TonicNode.CLI do
     Usage: tonic leader-schedule [options]
 
     Common options:
-      --network <mainnet|preview|preprod|sanchonet|musashi|devnet>
+      --network <mainnet|preview|preprod|sanchonet|dijkstra|musashi|devnet>
       --config <path>
       --topology <path>
       --database-path <dir>
@@ -399,6 +399,7 @@ defmodule TonicNode.CLI do
   defp parse_network("preprod", _on_error), do: :preprod
   defp parse_network("preview", _on_error), do: :preview
   defp parse_network("sanchonet", _on_error), do: :sanchonet
+  defp parse_network("dijkstra", _on_error), do: :dijkstra
   defp parse_network("musashi", _on_error), do: :musashi
   defp parse_network("mainnet", _on_error), do: :mainnet
   defp parse_network("devnet", _on_error), do: :devnet

@@ -596,6 +596,7 @@ defmodule Ledger.EpochBoundary do
       case cur_pp.protocol_version do
         {10, _} -> update_drep_delegations(state)
         {11, _} -> populate_vrf_key_hashes(state)
+        {12, _} -> %{state | era: :dijkstra}
         _ -> state
       end
     end

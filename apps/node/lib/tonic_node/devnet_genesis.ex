@@ -16,7 +16,11 @@ defmodule TonicNode.DevnetGenesis do
          {:ok, _sys_start_ms} <- validate_system_start(sj),
          clock = clock_from_shelley(sj, opts),
          network_id = parse_network_id(Map.get(sj, "networkId")),
-         :ok <- Config.validate_forge_allowed(:devnet, clock.network_magic, network_id, true),
+         :ok <-
+           if(Keyword.get(opts, :forging?, true),
+             do: Config.validate_forge_allowed(:devnet, clock.network_magic, network_id, true),
+             else: :ok
+           ),
          {:ok, pparams} <- build_pparams(sj, aj, cj, opts),
          {:ok, {byron_utxos, byron_total}} <- parse_byron_non_avvm_balances(bj),
          {:ok, {comm_present, comm_members, comm_quorum}} <- parse_conway_committee(cj),
