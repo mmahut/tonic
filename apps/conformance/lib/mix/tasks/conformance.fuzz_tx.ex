@@ -10,6 +10,7 @@ defmodule Mix.Tasks.Conformance.FuzzTx do
         strict: [
           seed: :integer,
           chaos_iterations: :integer,
+          semantic_iterations: :integer,
           work_dir: :string,
           skip_live_phase: :boolean,
           keep_work_dir: :boolean

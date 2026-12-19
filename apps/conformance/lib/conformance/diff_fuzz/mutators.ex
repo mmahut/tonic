@@ -1,6 +1,8 @@
 defmodule Conformance.DiffFuzz.Mutators do
   alias Codec.Conway.Certificates
   alias Conformance.DiffFuzz.CborMutator
+  alias Ledger.{Fee, TxDecoder}
+  alias Ledger.Rules.Utxo
 
   def boundary_cases(seeds, devnet) do
     pparams = devnet.pparams
@@ -835,6 +837,310 @@ defmodule Conformance.DiffFuzz.Mutators do
     (parity_wrong_hash_cases ++ cek_cliff_cases ++ gov_cases ++ collateral_ma_cases)
     |> Enum.filter(fn c -> Map.has_key?(seeds.by_name, c.seed_key) end)
   end
+
+  def semantic_boundary_cases(seeds, devnet) do
+    pparams = devnet.pparams
+    tip_slot = Map.get(devnet.frozen_tip || %{}, "slot", 10)
+    plain_extra = [seed_name: :plain_ada]
+
+    _ = plain_extra
+
+    fee_cliff_cases =
+      Enum.flat_map([:plain_ada, :multi_asset, :conway_treasury_donation], fn skey ->
+        [
+          case_raw("sem_minfee_#{skey}_exact", skey, fn ast, seed ->
+            build_exact_fee_raw(ast, seed, pparams, 0)
+          end),
+          case_raw("sem_minfee_#{skey}_minus_1", skey, fn ast, seed ->
+            build_exact_fee_raw(ast, seed, pparams, -1)
+          end),
+          case_raw("sem_minfee_#{skey}_plus_1", skey, fn ast, seed ->
+            build_exact_fee_raw(ast, seed, pparams, 1)
+          end)
+        ]
+      end)
+
+    min_utxo_cases = [
+      case_raw("sem_minutxo_plain_exact", :plain_ada, fn ast, seed ->
+        build_exact_min_utxo_raw(ast, seed, pparams, 0)
+      end),
+      case_raw("sem_minutxo_plain_minus_1", :plain_ada, fn ast, seed ->
+        build_exact_min_utxo_raw(ast, seed, pparams, -1)
+      end),
+      case_raw("sem_minutxo_inline_datum_exact", :plutus_v3_spend, fn ast, seed ->
+        build_exact_min_utxo_raw(ast, seed, pparams, 0,
+          recompute_sdh: true,
+          used_langs: [:v3],
+          pparams: pparams
+        )
+      end),
+      case_raw("sem_minutxo_inline_datum_minus_1", :plutus_v3_spend, fn ast, seed ->
+        build_exact_min_utxo_raw(ast, seed, pparams, -1,
+          recompute_sdh: true,
+          used_langs: [:v3],
+          pparams: pparams
+        )
+      end)
+    ]
+
+    wire_noncanon_cases = [
+      case_ast("sem_plutus_wire_3elem_valid", :plutus_v3_spend, fn ast ->
+        {ast, [wire_mode: :three, recompute_sdh: true, used_langs: [:v3], pparams: pparams]}
+      end),
+      case_ast("sem_plutus_indef_outer_valid", :plutus_v3_spend, fn ast ->
+        {ast, [indef_outer: true, recompute_sdh: true, used_langs: [:v3], pparams: pparams]}
+      end),
+      case_ast("sem_plutus_indef_body_valid", :plutus_v3_spend, fn ast ->
+        {ast, [indef_body: true, recompute_sdh: true, used_langs: [:v3], pparams: pparams]}
+      end),
+      case_ast("sem_plain_untagged_all_sets_valid", :plain_ada, fn ast ->
+        ast2 =
+          CborMutator.update_body_uint(ast, 0, fn t ->
+            {_, items} = CborMutator.unwrap_set_items(t)
+            {:array, items}
+          end)
+
+        {ast2, []}
+      end)
+    ]
+
+    collateral_cases =
+      case Enum.take(devnet.utxos.coll_utxos, 3) do
+        [c1, c2, c3] ->
+          c_tuples =
+            Enum.map([c1, c2, c3], fn s ->
+              CborMutator.txin_cbor(CborMutator.parse_txin_tuple(s))
+            end)
+
+          [
+            case_ast("sem_max_collateral_3_valid", :plutus_v3_spend, fn ast ->
+              {:tag, 258, {:array, existing}} = CborMutator.get_body_uint(ast, 13)
+              unique_three = Enum.uniq(existing ++ c_tuples) |> Enum.take(3)
+
+              ast2 =
+                ast
+                |> CborMutator.update_body_uint(13, fn _ ->
+                  {:tag, 258, {:array, unique_three}}
+                end)
+
+              {ast2, [recompute_sdh: true, used_langs: [:v3], pparams: pparams]}
+            end),
+            case_ast("sem_max_collateral_4_too_many", :plutus_v3_spend, fn ast ->
+              {:tag, 258, {:array, existing}} = CborMutator.get_body_uint(ast, 13)
+              four = Enum.uniq(existing ++ c_tuples) |> Enum.take(4)
+
+              ast2 =
+                ast
+                |> CborMutator.update_body_uint(13, fn _ -> {:tag, 258, {:array, four}} end)
+
+              {ast2, [recompute_sdh: true, used_langs: [:v3], pparams: pparams]}
+            end)
+          ]
+
+        _ ->
+          []
+      end
+
+    razor_interval_cases = [
+      case_ast("sem_validity_start_eq_tip_plus_1_valid", :plain_ada, fn ast ->
+        {CborMutator.update_body_uint(ast, 8, fn _ -> {:uint, tip_slot + 1} end), []}
+      end),
+      case_ast("sem_validity_start_eq_tip_plus_2_invalid", :plain_ada, fn ast ->
+        {CborMutator.update_body_uint(ast, 8, fn _ -> {:uint, tip_slot + 2} end), []}
+      end),
+      case_ast("sem_ttl_eq_tip_plus_1_expired", :plain_ada, fn ast ->
+        {CborMutator.update_body_uint(ast, 3, fn _ -> {:uint, tip_slot + 1} end), []}
+      end),
+      case_ast("sem_ttl_eq_tip_plus_2_valid", :plain_ada, fn ast ->
+        {CborMutator.update_body_uint(ast, 3, fn _ -> {:uint, tip_slot + 2} end), []}
+      end),
+      case_ast("sem_mint_zero_qty_invalid", :multi_asset, fn ast ->
+        pid = Base.decode16!(devnet.scripts.native_pid, case: :lower)
+        aname = Base.decode16!(devnet.utxos.token_name_hex, case: :lower)
+        mint = {:map, [{{:bytes, pid}, {:map, [{{:bytes, aname}, {:uint, 0}}]}}]}
+        {CborMutator.update_body_uint(ast, 9, fn _ -> mint end), []}
+      end)
+    ]
+
+    (fee_cliff_cases ++
+       min_utxo_cases ++ wire_noncanon_cases ++ collateral_cases ++ razor_interval_cases)
+    |> Enum.filter(fn c -> Map.has_key?(seeds.by_name, c.seed_key) end)
+  end
+
+  def random_semantic_case(seeds, devnet, rand_state) do
+    pool_keys =
+      [:plain_ada, :multi_asset, :conway_treasury_donation, :plutus_v3_spend, :gov_vote_drep_yes]
+      |> Enum.filter(&Map.has_key?(seeds.by_name, &1))
+
+    {k_idx, r1} = :rand.uniform_s(length(pool_keys), rand_state)
+    seed_key = Enum.at(pool_keys, k_idx - 1)
+    seed = Map.fetch!(seeds.by_name, seed_key)
+    pparams = devnet.pparams
+    tip_slot = Map.get(devnet.frozen_tip || %{}, "slot", 10)
+    used_langs = Map.get(seed, :used_langs, [])
+
+    sdh_opts =
+      if used_langs == [],
+        do: [],
+        else: [recompute_sdh: true, used_langs: used_langs, pparams: pparams]
+
+    {op_idx, r2} = :rand.uniform_s(9, r1)
+
+    {raw_tx, op_name, r_final} =
+      case op_idx do
+        1 ->
+          {delta_idx, r3} = :rand.uniform_s(5, r2)
+          delta = Enum.at([-2, -1, 0, 1, 500], delta_idx - 1)
+          {:ok, raw} = build_exact_fee_raw(seed.ast, seed, pparams, delta, sdh_opts)
+          {raw, "fee_delta_#{delta}", r3}
+
+        2 ->
+          {mode_idx, r3} = :rand.uniform_s(3, r2)
+
+          mode_opts =
+            Enum.at([[wire_mode: :three], [indef_outer: true], [indef_body: true]], mode_idx - 1)
+
+          {raw, _} =
+            CborMutator.encode_and_resign(seed.ast, seed.skey_seeds, sdh_opts ++ mode_opts)
+
+          {raw, "wire_mode_#{mode_idx}", r3}
+
+        3 ->
+          {delta_idx, r3} = :rand.uniform_s(3, r2)
+          delta = Enum.at([-1, 0, 1], delta_idx - 1)
+          {:ok, raw} = build_exact_min_utxo_raw(seed.ast, seed, pparams, delta, sdh_opts)
+          {raw, "min_utxo_#{delta}", r3}
+
+        4 ->
+          {ttl_delta, r3} = :rand.uniform_s(3, r2)
+          ttl = tip_slot + ttl_delta - 1
+          ast2 = CborMutator.update_body_uint(seed.ast, 3, fn _ -> {:uint, ttl} end)
+          {:ok, raw} = build_exact_fee_raw(ast2, seed, pparams, 25_000, sdh_opts)
+          {raw, "ttl_#{ttl_delta - 1}", r3}
+
+        5 ->
+          {vs_delta, r3} = :rand.uniform_s(3, r2)
+          vs = tip_slot + vs_delta - 1
+          ast2 = CborMutator.update_body_uint(seed.ast, 8, fn _ -> {:uint, vs} end)
+          {:ok, raw} = build_exact_fee_raw(ast2, seed, pparams, 25_000, sdh_opts)
+          {raw, "vstart_#{vs_delta - 1}", r3}
+
+        6 ->
+          ast2 =
+            case CborMutator.get_body_uint(seed.ast, 17) do
+              {:uint, tc} ->
+                {d_idx, _} = :rand.uniform_s(3, r2)
+                delta = Enum.at([-1, 0, 1], d_idx - 1)
+
+                seed.ast
+                |> CborMutator.update_body_uint(17, fn _ -> {:uint, max(tc + delta, 0)} end)
+                |> CborMutator.update_body_uint(16, fn out ->
+                  CborMutator.adjust_output_lovelace(out, -delta)
+                end)
+
+              _ ->
+                seed.ast
+            end
+
+          {_, r3} = :rand.uniform_s(3, r2)
+          {raw, _} = CborMutator.encode_and_resign(ast2, seed.skey_seeds, sdh_opts)
+          {raw, "coll_nudge", r3}
+
+        7 ->
+          ast2 = CborMutator.adjust_last_output_lovelace(seed.ast, -1_000)
+          {:ok, raw} = build_exact_fee_raw(ast2, seed, pparams, 50_000, sdh_opts)
+          {raw, "overpay_fee_balanced", r2}
+
+        8 ->
+          {:uint, out_delta} = {:uint, 1}
+          _ = out_delta
+
+          ast2 =
+            CborMutator.update_body_uint(seed.ast, 14, fn _ ->
+              {:tag, 258, {:array, [{:bytes, :binary.copy(<<0xAA>>, 28)}]}}
+            end)
+
+          {raw, _} = CborMutator.encode_and_resign(ast2, seed.skey_seeds, sdh_opts)
+          {raw, "extra_req_signer", r2}
+
+        _ ->
+          {raw, _} = CborMutator.encode_and_resign(seed.ast, seed.skey_seeds, sdh_opts)
+          {raw, "clean_resign", r2}
+      end
+
+    {%{name: "sem_#{seed_key}_#{op_name}", seed_key: seed_key, op: op_name}, raw_tx, r_final}
+  end
+
+  defp build_exact_fee_raw(ast, seed, pparams, delta, opts \\ []) do
+    resigned_ast =
+      Enum.reduce(1..3, ast, fn _, cur_ast ->
+        {draft_raw, _} = CborMutator.encode_and_resign(cur_ast, seed.skey_seeds, opts)
+        {:ok, tx} = TxDecoder.decode_tx(draft_raw)
+
+        ex_units =
+          tx.witness_set.redeemers
+          |> TxDecoder.normalize_redeemers()
+          |> Utxo.total_ex_units()
+
+        min_f = Fee.min_fee(byte_size(draft_raw), ex_units, 0, pparams) + max(delta, 0)
+        target_f = max(Fee.min_fee(byte_size(draft_raw), ex_units, 0, pparams) + delta, 0)
+        _ = min_f
+        {:uint, old_f} = CborMutator.get_body_uint(cur_ast, 2)
+        diff = target_f - old_f
+
+        if diff == 0 do
+          cur_ast
+        else
+          cur_ast
+          |> CborMutator.update_body_uint(2, fn _ -> {:uint, target_f} end)
+          |> CborMutator.adjust_last_output_lovelace(-diff)
+        end
+      end)
+
+    {final_raw, _} = CborMutator.encode_and_resign(resigned_ast, seed.skey_seeds, opts)
+    {:ok, final_raw}
+  end
+
+  defp build_exact_min_utxo_raw(ast, seed, pparams, delta, opts \\ []) do
+    mut_ast =
+      Enum.reduce(1..2, ast, fn _, cur_ast ->
+        {:array, [first | rest]} = CborMutator.get_body_uint(cur_ast, 1)
+        first_cbor = Cbor.encode(first)
+        req_min = Fee.min_utxo(byte_size(first_cbor), pparams)
+        target_coin = max(req_min + delta, 0)
+        cur_coin = get_output_lovelace(first)
+        coin_diff = target_coin - cur_coin
+
+        if coin_diff == 0 do
+          cur_ast
+        else
+          updated_first = set_output_lovelace(first, target_coin)
+
+          next_ast =
+            CborMutator.update_body_uint(cur_ast, 1, fn _ -> {:array, [updated_first | rest]} end)
+
+          if length(rest) > 0 do
+            CborMutator.adjust_last_output_lovelace(next_ast, -coin_diff)
+          else
+            next_ast
+          end
+        end
+      end)
+
+    build_exact_fee_raw(mut_ast, seed, pparams, 25_000, opts)
+  end
+
+  defp get_output_lovelace({:map, kvs}) do
+    case List.keyfind(kvs, {:uint, 1}, 0) do
+      {{:uint, 1}, {:uint, coin}} -> coin
+      {{:uint, 1}, {:array, [{:uint, coin} | _]}} -> coin
+      _ -> 0
+    end
+  end
+
+  defp get_output_lovelace({:array, [_addr, {:uint, coin}]}), do: coin
+  defp get_output_lovelace({:array, [_addr, {:array, [{:uint, coin} | _]}]}), do: coin
+  defp get_output_lovelace(_), do: 0
 
   def apply_case(case_def, seed) do
     case case_def.kind do

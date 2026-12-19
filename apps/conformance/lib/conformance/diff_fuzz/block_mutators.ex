@@ -233,6 +233,42 @@ defmodule Conformance.DiffFuzz.BlockMutators do
       mut_case("body_trailing_garbage_bytes", false, fn st ->
         {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
         forge_cand(st, cand, trailing_bytes: <<0x01>>)
+      end),
+      mut_case("body_phase2_passing_tx_marked_invalid", false, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        {synced_ls, _} = sync_epochs_view(st, cand.slot)
+
+        tx =
+          ChainForge.build_phase2_mint_tx(st, synced_ls.pparams,
+            fail_script?: false,
+            mark_is_valid?: false
+          )
+
+        forge_cand_with_txs(st, cand, [tx])
+      end),
+      mut_case("body_phase2_failing_tx_marked_valid", false, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        {synced_ls, _} = sync_epochs_view(st, cand.slot)
+
+        tx =
+          ChainForge.build_phase2_mint_tx(st, synced_ls.pparams,
+            fail_script?: true,
+            mark_is_valid?: true
+          )
+
+        forge_cand_with_txs(st, cand, [tx])
+      end),
+      mut_case("body_valid_phase2_failing_tx_is_valid_false", true, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        {synced_ls, _} = sync_epochs_view(st, cand.slot)
+
+        tx =
+          ChainForge.build_phase2_mint_tx(st, synced_ls.pparams,
+            fail_script?: true,
+            mark_is_valid?: false
+          )
+
+        ChainForge.forge_next(st, txs: [tx])
       end)
     ]
   end

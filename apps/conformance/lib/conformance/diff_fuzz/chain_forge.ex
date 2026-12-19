@@ -3,8 +3,9 @@ defmodule Conformance.DiffFuzz.ChainForge do
   alias Conformance.DiffFuzz.{CborMutator, Devnet}
   alias Consensus.Praos.{HeaderValidator, LeaderSchedule, State, Vrf}
   alias Consensus.SlotClock
-  alias Ledger.EpochBoundary
+  alias Ledger.{EpochBoundary, ScriptIntegrity}
   alias Ledger.Rules.Bbody
+  alias Plutus.{Flat, Syntax}
   alias TonicNode.{Config, DevnetGenesis, SnapshotUtil}
   alias TonicNode.Forge.Credentials
 
@@ -23,7 +24,8 @@ defmodule Conformance.DiffFuzz.ChainForge do
 
     utxo2_skey = Path.join([genesis_dir, "utxo-keys", "utxo2", "utxo.skey"])
     utxo2_seed = Devnet.read_skey_seed!(utxo2_skey)
-    utxo2_vkh = Crypto.blake2b_224(CborMutator.pub_key!(utxo2_seed))
+    utxo2_vkey = CborMutator.pub_key!(utxo2_seed)
+    utxo2_vkh = Crypto.blake2b_224(utxo2_vkey)
     utxo2_addr = <<0x60>> <> utxo2_vkh
 
     {init_txin, init_coin} = find_addr_utxo!(boot.utxos, utxo1_vkh)
@@ -43,6 +45,9 @@ defmodule Conformance.DiffFuzz.ChainForge do
       utxo1_vkey: utxo1_vkey,
       utxo1_vkh: utxo1_vkh,
       utxo1_addr: utxo1_addr,
+      utxo2_seed: utxo2_seed,
+      utxo2_vkey: utxo2_vkey,
+      utxo2_vkh: utxo2_vkh,
       utxo2_addr: utxo2_addr,
       utxo1_lane: {init_txin, init_coin}
     }
@@ -307,6 +312,92 @@ defmodule Conformance.DiffFuzz.ChainForge do
       is_valid: is_valid?,
       change_output: {{tx_id, 1}, change_coin},
       send_output: {{tx_id, 0}, send_coin}
+    }
+  end
+
+  def build_phase2_mint_tx(state, pparams, opts \\ []) do
+    fail_script? = Keyword.get(opts, :fail_script?, true)
+    mark_is_valid? = Keyword.get(opts, :mark_is_valid?, false)
+
+    [{{in_txid, in_ix}, in_coin}, {{col_txid, col_ix}, col_coin} | _] =
+      state.ledger_state.utxo
+      |> Enum.filter(fn {_k, out} ->
+        out.address_info.payment_cred == {0, state.utxo2_vkh} and out.value.multiasset == %{} and
+          out.datum == nil and out.script_ref == nil and out.value.coin >= 2_000_000
+      end)
+      |> Enum.sort_by(fn {_k, out} -> out.value.coin end, :desc)
+      |> Enum.map(fn {k, out} -> {k, out.value.coin} end)
+
+    src =
+      if fail_script?,
+        do: "(program 1.1.0 (lam ctx (error)))",
+        else: "(program 1.1.0 (lam ctx (con unit ())))"
+
+    {:ok, prog} = Syntax.parse(src, plutus_version: :v3, protocol_version: 10)
+    {:ok, flat} = Flat.encode(prog)
+    script_bytes = Cbor.encode({:bytes, flat})
+    pid = Crypto.blake2b_224(<<3>> <> script_bytes)
+
+    fee = 350_000
+    coll_pct = Map.get(pparams, :collateral_percentage) || 150
+    total_coll = div(fee * coll_pct + 99, 100)
+    coll_return_coin = col_coin - total_coll
+    send_coin = 1_500_000
+    change_coin = in_coin - send_coin - fee
+
+    outputs = [
+      {:map,
+       [
+         {{:uint, 0}, {:bytes, state.utxo2_addr}},
+         {{:uint, 1},
+          {:array,
+           [
+             {:uint, send_coin},
+             {:map, [{{:bytes, pid}, {:map, [{{:bytes, "p2"}, {:uint, 100}}]}}]}
+           ]}}
+       ]},
+      {:map, [{{:uint, 0}, {:bytes, state.utxo2_addr}}, {{:uint, 1}, {:uint, change_coin}}]}
+    ]
+
+    redeemers_term =
+      {:map,
+       [
+         {{:array, [{:uint, 1}, {:uint, 0}]},
+          {:array, [{:uint, 0}, {:array, [{:uint, 100_000}, {:uint, 50_000_000}]}]}}
+       ]}
+
+    {:ok, sdh} = ScriptIntegrity.compute(Cbor.encode(redeemers_term), nil, [:v3], pparams)
+
+    body_entries = [
+      {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, in_txid}, {:uint, in_ix}]}]}}},
+      {{:uint, 1}, {:array, outputs}},
+      {{:uint, 2}, {:uint, fee}},
+      {{:uint, 9}, {:map, [{{:bytes, pid}, {:map, [{{:bytes, "p2"}, {:uint, 100}}]}}]}},
+      {{:uint, 11}, {:bytes, sdh}},
+      {{:uint, 13}, {:tag, 258, {:array, [{:array, [{:bytes, col_txid}, {:uint, col_ix}]}]}}},
+      {{:uint, 16},
+       {:map, [{{:uint, 0}, {:bytes, state.utxo2_addr}}, {{:uint, 1}, {:uint, coll_return_coin}}]}},
+      {{:uint, 17}, {:uint, total_coll}}
+    ]
+
+    body_raw = Cbor.encode({:map, body_entries})
+    tx_id = Crypto.blake2b_256(body_raw)
+    {:ok, sig} = Crypto.ed25519_sign(state.utxo2_seed, tx_id)
+
+    wits_entries = [
+      {{:uint, 0}, {:array, [{:array, [{:bytes, state.utxo2_vkey}, {:bytes, sig}]}]}},
+      {{:uint, 5}, redeemers_term},
+      {{:uint, 7}, {:tag, 258, {:array, [{:bytes, script_bytes}]}}}
+    ]
+
+    wits_raw = Cbor.encode({:map, wits_entries})
+
+    %{
+      tx_id: tx_id,
+      body_raw: body_raw,
+      wits_raw: wits_raw,
+      aux_raw: nil,
+      is_valid: mark_is_valid?
     }
   end
 

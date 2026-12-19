@@ -4,6 +4,7 @@ defmodule Conformance.DiffFuzz.Runner do
   def run(opts \\ []) do
     seed = Keyword.get(opts, :seed, 20_261_219)
     chaos_iters = Keyword.get(opts, :chaos_iterations, 300)
+    sem_iters = Keyword.get(opts, :semantic_iterations, 0)
     skip_live? = Keyword.get(opts, :skip_live_phase, false)
     keep_work_dir_opt = Keyword.get(opts, :keep_work_dir, nil)
 
@@ -12,9 +13,13 @@ defmodule Conformance.DiffFuzz.Runner do
         "data/fuzz-tx/run_#{System.system_time(:second)}"
 
     work_dir = Path.expand(work_dir)
+    lane_count = if sem_iters > 0 or chaos_iters >= 2000, do: 140, else: 80
 
-    IO.puts("Booting Conway differential fuzzing devnet in #{work_dir} (seed=#{seed})...")
-    devnet = Devnet.setup!(work_dir)
+    IO.puts(
+      "Booting Conway differential fuzzing devnet in #{work_dir} (seed=#{seed}, chaos=#{chaos_iters}, semantic=#{sem_iters})..."
+    )
+
+    devnet = Devnet.setup!(work_dir, lane_count: lane_count)
 
     try do
       {devnet, frozen_tip} = Devnet.freeze!(devnet)
@@ -41,7 +46,22 @@ defmodule Conformance.DiffFuzz.Runner do
       {suite_d_stats, oracle_client, tonic_client, seeds_state} =
         run_mempool_chaining_suite(devnet, seeds_state, oracle_client, tonic_client)
 
-      {suite_b_stats, oracle_client, tonic_client, seeds_state} =
+      {suite_e_stats, oracle_client, tonic_client, seeds_state, devnet} =
+        if sem_iters > 0 do
+          run_semantic_suite(
+            devnet,
+            seeds_state,
+            oracle_client,
+            tonic_client,
+            seed,
+            sem_iters
+          )
+        else
+          {%{skipped: true, counts: %{}, divergences: []}, oracle_client, tonic_client,
+           seeds_state, devnet}
+        end
+
+      {suite_b_stats, oracle_client, tonic_client, _seeds_state, devnet} =
         run_chaos_suite(devnet, seeds_state, oracle_client, tonic_client, seed, chaos_iters)
 
       N2CClient.close(oracle_client)
@@ -51,23 +71,26 @@ defmodule Conformance.DiffFuzz.Runner do
         if skip_live? do
           {%{skipped: true, divergences: [], counts: %{}}, devnet}
         else
-          run_live_forging_suite(devnet, seeds_state)
+          run_live_forging_suite(devnet, devnet.seeds)
         end
 
       total_divergences =
         length(suite_a_stats.divergences) +
           length(suite_a2_stats.divergences) +
           length(suite_d_stats.divergences) +
+          length(suite_e_stats.divergences) +
           length(suite_b_stats.divergences) +
           length(live_stats.divergences)
 
       report = %{
         seed: seed,
         chaos_iterations: chaos_iters,
+        semantic_iterations: sem_iters,
         frozen_tip: frozen_tip,
         suite_a_boundary: suite_a_stats,
         suite_a2_deep: suite_a2_stats,
         suite_d_chaining: suite_d_stats,
+        suite_e_semantic: suite_e_stats,
         suite_b_chaos: suite_b_stats,
         suite_c_live_forging: live_stats,
         total_divergences: total_divergences,
@@ -88,6 +111,16 @@ defmodule Conformance.DiffFuzz.Runner do
 
       if not keep? do
         File.rm_rf(work_dir)
+      end
+
+      if total_divergences == 0 and sem_iters > 0 do
+        if Map.get(suite_e_stats.counts, "both_accept", 0) == 0 do
+          Mix.raise("Suite E accepted 0 transactions — invalid semantic test setup")
+        end
+
+        if Map.get(suite_e_stats.counts, "both_disconnect", 0) > 0 do
+          Mix.raise("Suite E hit both_disconnect (#{suite_e_stats.counts["both_disconnect"]})")
+        end
       end
 
       report
@@ -417,20 +450,128 @@ defmodule Conformance.DiffFuzz.Runner do
     |> CborMutator.update_body_uint(2, fn _ -> {:uint, fee} end)
   end
 
+  defp run_semantic_suite(devnet, _seeds_state, oc, tc, seed, sem_iters) do
+    {oc, tc, devnet, seeds_state} = reset_frozen_for_fresh_lanes(oc, tc, devnet)
+    cases = Mutators.semantic_boundary_cases(seeds_state, devnet)
+
+    IO.puts(
+      "Running Suite E (semantic-preserving ledger cliffs + #{sem_iters} random): #{length(cases)} deterministic + #{sem_iters} random..."
+    )
+
+    init = %{
+      counts: %{},
+      reason_pairs: %{},
+      divergences: [],
+      rotated_lanes: 0,
+      mempool_resets: 1,
+      accepted_since_reset: 0
+    }
+
+    {acc1, oc, tc, ss1, devnet} =
+      Enum.reduce(cases, {init, oc, tc, seeds_state, devnet}, fn c, {acc, o, t, ss, d} ->
+        {o, t, ss, d, acc} = maybe_reset_sem_mempool(o, t, ss, d, acc)
+        seed_map = Map.fetch!(ss.by_name, c.seed_key)
+        {:ok, raw_tx} = Mutators.apply_case(c, seed_map)
+        {res, no, nt} = N2CClient.submit_both(o, t, 6, raw_tx, 15_000)
+        acc = record_result(acc, c.name, c.seed_key, raw_tx, res, d.repros_dir, %{})
+
+        {next_ss, rotated?} =
+          maybe_rotate_seed_lane(ss, c.seed_key, res.oracle_outcome, res.tonic_outcome)
+
+        acc =
+          acc
+          |> then(&if(rotated?, do: %{&1 | rotated_lanes: &1.rotated_lanes + 1}, else: &1))
+          |> then(&bump_accepted_counter(&1, res))
+
+        {acc, no, nt, next_ss, d}
+      end)
+
+    {acc2, oc, tc, ss2, devnet} =
+      if acc1.accepted_since_reset > 0 do
+        {no, nt, nd, nss} = reset_frozen_for_fresh_lanes(oc, tc, devnet)
+
+        {%{acc1 | mempool_resets: acc1.mempool_resets + 1, accepted_since_reset: 0}, no, nt, nss,
+         nd}
+      else
+        {acc1, oc, tc, ss1, devnet}
+      end
+
+    rand0 = :rand.seed(:exsss, {seed + 777, 31, 127})
+
+    {stats, final_o, final_t, final_ss, final_devnet, _} =
+      Enum.reduce(1..sem_iters, {acc2, oc, tc, ss2, devnet, rand0}, fn idx,
+                                                                       {acc, o, t, ss, d, r} ->
+        {o, t, ss, d, acc} = maybe_reset_sem_mempool(o, t, ss, d, acc)
+        {c, raw_tx, r_next} = Mutators.random_semantic_case(ss, d, r)
+        {res, no, nt} = N2CClient.submit_both(o, t, 6, raw_tx, 15_000)
+
+        acc =
+          record_result(acc, "#{c.name}##{idx}", c.seed_key, raw_tx, res, d.repros_dir, %{
+            op: c.op
+          })
+
+        {next_ss, rotated?} =
+          maybe_rotate_seed_lane(ss, c.seed_key, res.oracle_outcome, res.tonic_outcome)
+
+        acc =
+          acc
+          |> then(&if(rotated?, do: %{&1 | rotated_lanes: &1.rotated_lanes + 1}, else: &1))
+          |> then(&bump_accepted_counter(&1, res))
+
+        {acc, no, nt, next_ss, d, r_next}
+      end)
+
+    {finalize_stats(stats), final_o, final_t, final_ss, final_devnet}
+  end
+
+  defp bump_accepted_counter(acc, %{oracle_outcome: o, tonic_outcome: t})
+       when o == :accept or t == :accept do
+    %{acc | accepted_since_reset: acc.accepted_since_reset + 1}
+  end
+
+  defp bump_accepted_counter(acc, _), do: acc
+
+  defp maybe_reset_sem_mempool(oc, tc, ss, devnet, acc) do
+    if length(ss.spare_lanes) < 6 or acc.accepted_since_reset >= 40 do
+      {no, nt, nd, nss} = reset_frozen_for_fresh_lanes(oc, tc, devnet)
+      {no, nt, nss, nd, %{acc | mempool_resets: acc.mempool_resets + 1, accepted_since_reset: 0}}
+    else
+      {oc, tc, ss, devnet, acc}
+    end
+  end
+
+  defp reset_frozen_for_fresh_lanes(oc, tc, devnet) do
+    N2CClient.close(oc)
+    N2CClient.close(tc)
+    next_devnet = Devnet.reset_frozen_mempools!(devnet)
+    no = N2CClient.new("oracle", next_devnet.cnode_sock, network_magic: Devnet.testnet_magic())
+    nt = N2CClient.new("tonic", next_devnet.tonic_sock, network_magic: Devnet.testnet_magic())
+    {no, nt, next_devnet, next_devnet.seeds}
+  end
+
   defp run_chaos_suite(devnet, seeds_state, oracle_client, tonic_client, seed, chaos_iters) do
     IO.puts("Running Suite B (seeded chaos CBOR/AST fuzzer): #{chaos_iters} iterations...")
     rand0 = :rand.seed(:exsss, {seed, 17, 99})
-    init = %{counts: %{}, reason_pairs: %{}, divergences: [], rotated_lanes: 0}
 
-    {stats, final_o, final_t, final_seeds, _} =
+    init = %{
+      counts: %{},
+      reason_pairs: %{},
+      divergences: [],
+      rotated_lanes: 0,
+      mempool_resets: 0,
+      accepted_since_reset: 0
+    }
+
+    {stats, final_o, final_t, final_seeds, final_devnet, _} =
       Enum.reduce(
         1..max(chaos_iters, 0)//1,
-        {init, oracle_client, tonic_client, seeds_state, rand0},
-        fn idx, {acc, oc, tc, ss, r} ->
+        {init, oracle_client, tonic_client, seeds_state, devnet, rand0},
+        fn idx, {acc, oc, tc, ss, d, r} ->
           if chaos_iters == 0 do
-            {acc, oc, tc, ss, r}
+            {acc, oc, tc, ss, d, r}
           else
-            {c, raw_tx, r_next} = Mutators.random_chaos_case(ss, devnet, r)
+            {oc, tc, ss, d, acc} = maybe_reset_sem_mempool(oc, tc, ss, d, acc)
+            {c, raw_tx, r_next} = Mutators.random_chaos_case(ss, d, r)
             {res, next_o, next_t} = N2CClient.submit_both(oc, tc, 6, raw_tx, 15_000)
 
             {final_ops, min_raw, min_res, next_o, next_t} =
@@ -438,7 +579,7 @@ defmodule Conformance.DiffFuzz.Runner do
                 shrink_chaos(
                   c.ops,
                   Map.fetch!(ss.by_name, c.seed_key),
-                  devnet,
+                  d,
                   next_o,
                   next_t,
                   res.status,
@@ -456,7 +597,7 @@ defmodule Conformance.DiffFuzz.Runner do
                 c.seed_key,
                 min_raw,
                 min_res,
-                devnet.repros_dir,
+                d.repros_dir,
                 %{
                   ops: inspect(final_ops)
                 }
@@ -465,13 +606,17 @@ defmodule Conformance.DiffFuzz.Runner do
             {next_ss, rotated?} =
               maybe_rotate_seed_lane(ss, c.seed_key, res.oracle_outcome, res.tonic_outcome)
 
-            acc = if rotated?, do: %{acc | rotated_lanes: acc.rotated_lanes + 1}, else: acc
-            {acc, next_o, next_t, next_ss, r_next}
+            acc =
+              acc
+              |> then(&if(rotated?, do: %{&1 | rotated_lanes: &1.rotated_lanes + 1}, else: &1))
+              |> then(&bump_accepted_counter(&1, res))
+
+            {acc, next_o, next_t, next_ss, d, r_next}
           end
         end
       )
 
-    {finalize_stats(stats), final_o, final_t, final_seeds}
+    {finalize_stats(stats), final_o, final_t, final_seeds, final_devnet}
   end
 
   defp shrink_chaos(ops, seed_map, devnet, oc, tc, target_status, best_raw, best_res) do
@@ -841,6 +986,14 @@ defmodule Conformance.DiffFuzz.Runner do
     IO.puts(
       "Suite D (Chain):    #{inspect(report.suite_d_chaining.counts)} (divergences=#{length(report.suite_d_chaining.divergences)})"
     )
+
+    if Map.get(report.suite_e_semantic, :skipped) do
+      IO.puts("Suite E (Semantic): skipped")
+    else
+      IO.puts(
+        "Suite E (Semantic): #{inspect(report.suite_e_semantic.counts)} (divergences=#{length(report.suite_e_semantic.divergences)})"
+      )
+    end
 
     IO.puts(
       "Suite B (Chaos):    #{inspect(report.suite_b_chaos.counts)} (divergences=#{length(report.suite_b_chaos.divergences)})"
