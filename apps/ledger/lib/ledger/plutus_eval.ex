@@ -320,23 +320,19 @@ defmodule Ledger.PlutusEval do
   defp eval_one(:failed, _pv_major), do: false
 
   defp eval_one({plutus_v, program, cost_model, {mem, steps}}, pv_major) do
-    try do
-      case Plutus.evaluate_program_value(program, plutus_v, pv_major,
-             cost_model: cost_model,
-             budget: {steps, mem}
-           ) do
-        {:ok, value, _spent, _logs} ->
-          if plutus_v in [:v3, :v4] do
-            value == {:con, :unit, :unit}
-          else
-            true
-          end
+    case Plutus.evaluate_program_value(program, plutus_v, pv_major,
+           cost_model: cost_model,
+           budget: {steps, mem}
+         ) do
+      {:ok, value, _spent, _logs} ->
+        if plutus_v in [:v3, :v4] do
+          value == {:con, :unit, :unit}
+        else
+          true
+        end
 
-        {:error, _} ->
-          false
-      end
-    rescue
-      _ -> false
+      {:error, _} ->
+        false
     end
   end
 
