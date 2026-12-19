@@ -172,44 +172,43 @@ defmodule Network.Protocol.LocalStateQueryServer do
     end
   end
 
-  defp evaluate_query({:if_current, era_idx, _inner}, _data) when era_idx != @conway_era_idx do
-    {:ok, LocalStateQuery.encode_era_mismatch(era_idx, @conway_era_idx)}
-  end
+  defp evaluate_query({:if_current, era_idx, inner}, data) do
+    ledger_era_idx = current_era_idx(data)
 
-  defp evaluate_query({:if_current, @conway_era_idx, {:unsupported_shelley_query, _tag}}, _data) do
-    {:ok, LocalStateQuery.encode_era_mismatch(@conway_era_idx, @conway_era_idx)}
-  end
+    cond do
+      era_idx != ledger_era_idx ->
+        {:ok, LocalStateQuery.encode_era_mismatch(era_idx, ledger_era_idx)}
 
-  defp evaluate_query(
-         {:if_current, @conway_era_idx, {:get_cbor, {:unsupported_shelley_query, _tag}}},
-         _data
-       ) do
-    {:ok, LocalStateQuery.encode_era_mismatch(@conway_era_idx, @conway_era_idx)}
-  end
+      match?({:unsupported_shelley_query, _}, inner) or
+          match?({:get_cbor, {:unsupported_shelley_query, _}}, inner) ->
+        {:ok, LocalStateQuery.encode_era_mismatch(ledger_era_idx, ledger_era_idx)}
 
-  defp evaluate_query({:if_current, @conway_era_idx, {:get_cbor, inner}}, data) do
-    case evaluate_shelley_inner(inner, data) do
-      {:ok, inner_term} ->
-        {:ok, LocalStateQuery.encode_if_current_ok({:tag, 24, {:bytes, Cbor.encode(inner_term)}})}
+      match?({:get_cbor, _}, inner) ->
+        {:get_cbor, real_inner} = inner
 
-      {:error, :unsupported_query} ->
-        {:ok, LocalStateQuery.encode_era_mismatch(@conway_era_idx, @conway_era_idx)}
+        case evaluate_shelley_inner(real_inner, data) do
+          {:ok, inner_term} ->
+            {:ok,
+             LocalStateQuery.encode_if_current_ok({:tag, 24, {:bytes, Cbor.encode(inner_term)}})}
 
-      {:error, _} = err ->
-        err
-    end
-  end
+          {:error, :unsupported_query} ->
+            {:ok, LocalStateQuery.encode_era_mismatch(ledger_era_idx, ledger_era_idx)}
 
-  defp evaluate_query({:if_current, @conway_era_idx, inner}, data) do
-    case evaluate_shelley_inner(inner, data) do
-      {:ok, inner_term} ->
-        {:ok, LocalStateQuery.encode_if_current_ok(inner_term)}
+          {:error, _} = err ->
+            err
+        end
 
-      {:error, :unsupported_query} ->
-        {:ok, LocalStateQuery.encode_era_mismatch(@conway_era_idx, @conway_era_idx)}
+      true ->
+        case evaluate_shelley_inner(inner, data) do
+          {:ok, inner_term} ->
+            {:ok, LocalStateQuery.encode_if_current_ok(inner_term)}
 
-      {:error, _} = err ->
-        err
+          {:error, :unsupported_query} ->
+            {:ok, LocalStateQuery.encode_era_mismatch(ledger_era_idx, ledger_era_idx)}
+
+          {:error, _} = err ->
+            err
+        end
     end
   end
 
@@ -386,6 +385,17 @@ defmodule Network.Protocol.LocalStateQueryServer do
   end
 
   defp encode_shelley_result(_query, raw_term), do: raw_term
+
+  defp current_era_idx(data) do
+    case data.provider_mod.query_state(data.provider_arg, data.acquired, :get_current_era) do
+      {:ok, idx} when is_integer(idx) and idx >= 0 -> idx
+      _ -> @conway_era_idx
+    end
+  rescue
+    FunctionClauseError -> @conway_era_idx
+  catch
+    :exit, _ -> @conway_era_idx
+  end
 
   defp release_held(%{acquired: nil} = data), do: data
 

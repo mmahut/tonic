@@ -1892,9 +1892,22 @@ defmodule TonicNode.ChainDB do
       nil ->
         effective_genesis_dir =
           cond do
-            is_binary(config.genesis_dir) -> config.genesis_dir
-            config.network == :dijkstra and is_binary(config.config_dir) -> config.config_dir
-            true -> nil
+            is_binary(config.genesis_dir) ->
+              config.genesis_dir
+
+            config.network in [:devnet, :dijkstra] and is_binary(config.config_dir) and
+                File.regular?(
+                  DevnetGenesis.resolve_genesis_path(
+                    config.config_dir,
+                    config.config_json,
+                    "ShelleyGenesisFile",
+                    "shelley-genesis.json"
+                  )
+                ) ->
+              config.config_dir
+
+            true ->
+              nil
           end
 
         case effective_genesis_dir do
@@ -4966,6 +4979,37 @@ defmodule TonicNode.ChainDB do
 
   defp lookup_block_by_no(_state, _), do: :not_found
 
+  defp current_era_idx(acq) do
+    era_from_clock =
+      if acq.tip != :origin and acq.clock != nil do
+        slot = acq.tip.slot
+
+        Enum.find_value(acq.clock.eras, fn era ->
+          if era.start_slot != nil and era.start_slot <= slot and
+               (era.end_slot == nil or slot < era.end_slot) do
+            era.index
+          end
+        end)
+      end
+
+    era_from_clock || era_idx_from_pv(acq.ledger_state.pparams.protocol_version)
+  end
+
+  defp era_idx_from_pv({maj, _min}) when is_integer(maj) do
+    cond do
+      maj <= 1 -> 0
+      maj == 2 -> 1
+      maj == 3 -> 2
+      maj == 4 -> 3
+      maj in [5, 6] -> 4
+      maj in [7, 8] -> 5
+      maj in 9..11 -> 6
+      maj >= 12 -> 7
+    end
+  end
+
+  defp era_idx_from_pv(_), do: 6
+
   defp run_state_query(store, acq, query) do
     case query do
       :get_system_start ->
@@ -4981,7 +5025,7 @@ defmodule TonicNode.ChainDB do
         {:ok, %{eras: acq.clock.eras, stability_window: SlotClock.stability_window(acq.clock)}}
 
       :get_current_era ->
-        {:ok, 6}
+        {:ok, current_era_idx(acq)}
 
       {:get_era_start, era_idx} ->
         case Enum.find(acq.clock.eras, &(&1.index == era_idx)) do
@@ -5071,7 +5115,7 @@ defmodule TonicNode.ChainDB do
     era = SlotClock.era_for_slot(acq.clock, tip_slot)
     slot_in_epoch = SlotClock.slot_in_epoch(acq.clock, tip_slot)
     sw = SlotClock.stability_window(acq.clock)
-    future_pparams_solidified = slot_in_epoch >= era.epoch_size - 2 * sw
+    future_pparams_solidified = ls.epoch == 0 or slot_in_epoch >= era.epoch_size - 2 * sw
 
     {:ok,
      %{

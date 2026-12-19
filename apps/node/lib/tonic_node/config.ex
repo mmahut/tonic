@@ -7,7 +7,6 @@ defmodule TonicNode.Config do
   @preview_rupd_offset 34_560
   @musashi_rupd_offset 8_640
   @mainnet_rupd_offset 172_800
-  @allowed_devnet_forge_magics [42]
   @public_network_magics [1, 2, 4, 6, 164, 764_824_073]
 
   defstruct [
@@ -40,6 +39,7 @@ defmodule TonicNode.Config do
     :producer_id,
     :cip0203_payload,
     :header_minor_version,
+    :allow_preprod_forging,
     :allow_preview_forging,
     :allow_musashi_forging,
     :allow_mainnet_forging,
@@ -60,6 +60,7 @@ defmodule TonicNode.Config do
     forge = resolve_forge(opts)
     producer_id = Keyword.get(opts, :producer_id, 0)
     cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
+    allow_preprod_forging = Keyword.get(opts, :allow_preprod_forging, false) == true
     allow_preview_forging = Keyword.get(opts, :allow_preview_forging, false) == true
     allow_musashi_forging = Keyword.get(opts, :allow_musashi_forging, false) == true
     allow_mainnet_forging = Keyword.get(opts, :allow_mainnet_forging, false) == true
@@ -69,7 +70,7 @@ defmodule TonicNode.Config do
 
     listen_host =
       Keyword.get(opts, :listen_host) ||
-        if(shadow_forge or forging?, do: {127, 0, 0, 1}, else: {0, 0, 0, 0})
+        if(shadow_forge, do: {127, 0, 0, 1}, else: {0, 0, 0, 0})
 
     with {:ok, cfg_json, shelley_json, dijkstra_json} <-
            maybe_load_config_json(config_path, genesis_dir),
@@ -97,6 +98,7 @@ defmodule TonicNode.Config do
                network_magic,
                network_id,
                forging?,
+               allow_preprod_forging: allow_preprod_forging,
                allow_preview_forging: allow_preview_forging,
                allow_musashi_forging: allow_musashi_forging,
                allow_mainnet_forging: allow_mainnet_forging,
@@ -199,6 +201,7 @@ defmodule TonicNode.Config do
            producer_id: producer_id,
            cip0203_payload: cip0203_payload,
            header_minor_version: header_minor_version,
+           allow_preprod_forging: allow_preprod_forging,
            allow_preview_forging: allow_preview_forging,
            allow_musashi_forging: allow_musashi_forging,
            allow_mainnet_forging: allow_mainnet_forging,
@@ -215,6 +218,7 @@ defmodule TonicNode.Config do
   @spec validate_config_forging(t(), keyword()) :: :ok | {:error, term()}
   def validate_config_forging(%__MODULE__{} = cfg, opts \\ []) when is_list(opts) do
     forging? = cfg.forge != nil or Keyword.has_key?(opts, :credentials)
+    allow_preprod? = Keyword.get(opts, :allow_preprod_forging, cfg.allow_preprod_forging == true)
     allow_preview? = Keyword.get(opts, :allow_preview_forging, cfg.allow_preview_forging == true)
     allow_musashi? = Keyword.get(opts, :allow_musashi_forging, cfg.allow_musashi_forging == true)
     allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, cfg.allow_mainnet_forging == true)
@@ -227,6 +231,7 @@ defmodule TonicNode.Config do
              cfg.network_magic,
              cfg.network_id,
              forging?,
+             allow_preprod_forging: allow_preprod?,
              allow_preview_forging: allow_preview?,
              allow_musashi_forging: allow_musashi?,
              allow_mainnet_forging: allow_mainnet?,
@@ -255,6 +260,7 @@ defmodule TonicNode.Config do
   def validate_forge_allowed(_network, _network_magic, _network_id, false, _opts), do: :ok
 
   def validate_forge_allowed(network, network_magic, network_id, true, opts) do
+    allow_preprod? = Keyword.get(opts, :allow_preprod_forging, false) == true
     allow_preview? = Keyword.get(opts, :allow_preview_forging, false) == true
     allow_musashi? = Keyword.get(opts, :allow_musashi_forging, false) == true
     allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, false) == true
@@ -268,6 +274,10 @@ defmodule TonicNode.Config do
       network == :mainnet or network_id == 1 or network_magic == 764_824_073 ->
         {:error, :mainnet_forging_forbidden}
 
+      network == :preprod and network_magic == 1 and network_id == 0 and
+          (allow_preprod? or shadow_forge?) ->
+        :ok
+
       network == :preview and network_magic == 2 and network_id == 0 and
           (allow_preview? or shadow_forge?) ->
         :ok
@@ -278,9 +288,6 @@ defmodule TonicNode.Config do
 
       network_magic in @public_network_magics or network != :devnet ->
         {:error, {:public_network_forging_forbidden, network_magic}}
-
-      network_magic not in @allowed_devnet_forge_magics ->
-        {:error, {:devnet_magic_not_allowlisted, network_magic}}
 
       true ->
         :ok

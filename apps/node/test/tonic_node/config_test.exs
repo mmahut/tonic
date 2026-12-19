@@ -152,7 +152,7 @@ defmodule TonicNode.ConfigTest do
     assert cfg.network == :mainnet
     assert cfg.network_magic == 764_824_073
     assert cfg.network_id == 1
-    assert cfg.listen_host == {127, 0, 0, 1}
+    assert cfg.listen_host == {0, 0, 0, 0}
     assert cfg.allow_mainnet_forging == true
     assert cfg.header_minor_version == 264_514
     assert :ok = Config.validate_config_forging(cfg)
@@ -511,5 +511,92 @@ defmodule TonicNode.ConfigTest do
 
     assert {:ok, cfg} = Config.load(config_path: config_path, data_dir: Path.join(tmp, "db"))
     assert cfg.dijkstra_genesis == %{}
+  end
+
+  test "Config and ChainDB support empty static topology and auto-resolve custom devnet genesis filenames from config" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_devnet_cfg_auto_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    del_kh = :binary.copy(<<0x44>>, 28) |> Base.encode16(case: :lower)
+
+    File.write!(
+      Path.join(tmp, "custom-shelley.json"),
+      JSON.encode!(%{
+        "networkMagic" => 1337,
+        "networkId" => "Testnet",
+        "systemStart" => "2026-01-01T00:00:00Z",
+        "activeSlotsCoeff" => 0.5,
+        "securityParam" => 12,
+        "epochLength" => 120,
+        "slotLength" => 1,
+        "initialFunds" => %{
+          Base.encode16(<<0::4, 0::4, :binary.copy(<<0x44>>, 28)::binary, :binary.copy(<<0x44>>, 28)::binary>>,
+            case: :lower
+          ) => 50_000_000_000
+        },
+        "staking" => %{"pools" => %{}, "stake" => %{}}
+      })
+    )
+
+    File.write!(
+      Path.join(tmp, "custom-conway.json"),
+      JSON.encode!(%{
+        "constitution" => %{
+          "anchor" => %{
+            "url" => "ipfs://custom-devnet",
+            "dataHash" => Base.encode16(:binary.copy(<<0x11>>, 32), case: :lower)
+          }
+        },
+        "dRepDeposit" => 500_000_000,
+        "initialDReps" => %{
+          "keyHash-#{del_kh}" => %{"expiry" => 99, "deposit" => 500_000_000}
+        }
+      })
+    )
+
+    topo_path = Path.join(tmp, "topology.json")
+
+    File.write!(
+      topo_path,
+      JSON.encode!(%{
+        "localRoots" => [],
+        "publicRoots" => [],
+        "useLedgerAfterSlot" => 0
+      })
+    )
+
+    cfg_path = Path.join(tmp, "config.json")
+
+    File.write!(
+      cfg_path,
+      JSON.encode!(%{
+        "Protocol" => "Cardano",
+        "ShelleyGenesisFile" => "custom-shelley.json",
+        "ConwayGenesisFile" => "custom-conway.json"
+      })
+    )
+
+    db_dir = Path.join(tmp, "db")
+
+    assert {:ok, cfg} =
+             Config.load(config_path: cfg_path, topology_path: topo_path, data_dir: db_dir)
+
+    assert cfg.network == :devnet
+    assert cfg.network_magic == 1337
+    assert cfg.peers == []
+    assert cfg.use_ledger_after_slot == 0
+    assert cfg.genesis_dir == nil
+
+    {:ok, db} = TonicNode.ChainDB.start_link(config: cfg)
+    ls = TonicNode.ChainDB.ledger_state(db)
+    assert {"ipfs://custom-devnet", _} = ls.constitution.anchor
+    assert Map.has_key?(ls.dreps, {0, :binary.copy(<<0x44>>, 28)})
+
+    addr_raw =
+      <<0::4, 0::4, :binary.copy(<<0x44>>, 28)::binary, :binary.copy(<<0x44>>, 28)::binary>>
+
+    assert {:ok, _} = TonicNode.ChainDB.get_utxo(db, {Crypto.blake2b_256(addr_raw), 0})
+    GenServer.stop(db, :normal)
   end
 end

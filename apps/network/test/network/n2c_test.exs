@@ -1439,22 +1439,8 @@ defmodule Network.N2CTest do
                                      term:
                                        {:array,
                                         [
-                                          %{term: {:uint, 0}},
-                                          %{
-                                            term:
-                                              {:array,
-                                               [
-                                                 %{term: {:uint, 0}},
-                                                 %{
-                                                   term:
-                                                     {:array,
-                                                      [
-                                                        %{term: {:uint, 0}},
-                                                        %{term: {:text, "BadInputsUTxO"}}
-                                                      ]}
-                                                 }
-                                               ]}
-                                          }
+                                          %{term: {:uint, 7}},
+                                          %{term: {:text, "BadInputsUTxO"}}
                                         ]}
                                    }
                                  ]}
@@ -1464,5 +1450,94 @@ defmodule Network.N2CTest do
                    ]}
               }
             ]} = rej_ann.term
+  end
+
+  test "LocalStateQueryServer uses dynamic current_era_idx for IfCurrent queries" do
+    defmodule DynamicEraProvider do
+      def acquire_state(era_idx, _target), do: {:ok, era_idx}
+      def release_state(_arg, _handle), do: :ok
+      def query_state(era_idx, _handle, :get_current_era), do: {:ok, era_idx}
+      def query_state(_arg, _handle, {:shelley, :get_epoch_no}), do: {:ok, 42}
+      def query_state(_arg, _handle, _q), do: {:error, :unsupported_query}
+    end
+
+    {:ok, mp} = MockN2CMempoolProvider.start_link()
+    sock_path = "/tmp/tonic-dyn-era-#{System.unique_integer([:positive])}.sock"
+    on_exit(fn -> File.rm(sock_path) end)
+
+    {:ok, server} =
+      Network.N2C.Server.start_link(
+        socket_path: sock_path,
+        network_magic: 1,
+        chain_provider:
+          {MockN2CChainProvider, %{tip: %{point: :origin, block_no: 0}, block: <<>>}},
+        state_provider: {DynamicEraProvider, 7},
+        mempool_provider: {MockN2CMempoolProvider, mp}
+      )
+
+    {:ok, c} = unix_connect(sock_path)
+
+    hs_payload =
+      HandshakeN2C.encode_propose_versions(%{32791 => %{network_magic: 1, query: false}})
+
+    :ok = send_msg(c, 0, hs_payload)
+    {:ok, _, <<>>} = recv_msg(c, 0)
+
+    :ok = send_msg(c, 7, Cbor.encode({:array, [{:uint, 8}]}))
+    {:ok, acq_ann, <<>>} = recv_msg(c, 7)
+    assert {:array, [%{term: {:uint, 1}}]} = acq_ann.term
+
+    q_era_mismatch =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 3},
+           {:array,
+            [
+              {:uint, 0},
+              {:array, [{:uint, 0}, {:array, [{:uint, 6}, {:array, [{:uint, 1}]}]}]}
+            ]}
+         ]}
+      )
+
+    :ok = send_msg(c, 7, q_era_mismatch)
+    {:ok, mm_ann, <<>>} = recv_msg(c, 7)
+
+    assert {:array,
+            [
+              %{term: {:uint, 4}},
+              %{
+                term:
+                  {:array,
+                   [
+                     %{term: {:array, [%{term: {:uint, 6}}, %{term: {:text, "Conway"}}]}},
+                     %{term: {:array, [%{term: {:uint, 7}}, %{term: {:text, "Dijkstra"}}]}}
+                   ]}
+              }
+            ]} = mm_ann.term
+
+    q_era_match =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 3},
+           {:array,
+            [
+              {:uint, 0},
+              {:array, [{:uint, 0}, {:array, [{:uint, 7}, {:array, [{:uint, 1}]}]}]}
+            ]}
+         ]}
+      )
+
+    :ok = send_msg(c, 7, q_era_match)
+    {:ok, ok_ann, <<>>} = recv_msg(c, 7)
+
+    assert {:array, [%{term: {:uint, 4}}, %{term: {:array, [%{term: {:uint, 42}}]}}]} =
+             ok_ann.term
+
+    :ok = send_msg(c, 7, Cbor.encode({:array, [{:uint, 7}]}))
+    :gen_tcp.close(c)
+    GenServer.stop(server)
+    GenServer.stop(mp)
   end
 end

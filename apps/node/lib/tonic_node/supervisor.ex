@@ -191,8 +191,14 @@ defmodule TonicNode.Supervisor do
         {[], nil}
       end
 
+    has_outbound_peers? =
+      config.peers != [] or
+        (config.peer_snapshot_peers || []) != [] or
+        (is_integer(config.use_ledger_after_slot) and config.use_ledger_after_slot >= 0) or
+        (config.target_dynamic_peers || 0) > 0
+
     sync_children =
-      if config.peers != [] do
+      if has_outbound_peers? do
         devnet_sync_opts =
           if config.network == :devnet do
             [max_peer_strikes: 100, max_backoff_ms: 4_000]
@@ -350,6 +356,7 @@ defmodule TonicNode.Supervisor do
             network_id: config.network_id,
             producer_id: config.producer_id,
             cip0203_payload: config.cip0203_payload || false,
+            allow_preprod_forging: config.allow_preprod_forging == true,
             allow_preview_forging: config.allow_preview_forging == true,
             allow_musashi_forging: config.allow_musashi_forging == true,
             allow_mainnet_forging: config.allow_mainnet_forging == true,
@@ -366,6 +373,7 @@ defmodule TonicNode.Supervisor do
              network: config.network,
              network_magic: config.network_magic,
              network_id: config.network_id,
+             allow_preprod_forging: config.allow_preprod_forging == true,
              allow_preview_forging: config.allow_preview_forging == true,
              allow_musashi_forging: config.allow_musashi_forging == true,
              allow_mainnet_forging: config.allow_mainnet_forging == true,

@@ -82,6 +82,16 @@ defmodule Network.PeerAndTopologyTest do
 
     assert {:error, :no_peers_configured} = Topology.parse(%{})
 
+    assert {:ok, detailed_empty} =
+             Topology.parse_detailed(%{
+               "localRoots" => [],
+               "publicRoots" => [],
+               "useLedgerAfterSlot" => 0
+             })
+
+    assert detailed_empty.peers == []
+    assert detailed_empty.use_ledger_after_slot == 0
+
     assert {:error, {:invalid_peer_entry, _}} =
              Topology.parse(%{"peers" => [%{"host" => "", "port" => 0}]})
   end

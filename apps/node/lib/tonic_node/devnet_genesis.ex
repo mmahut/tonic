@@ -4,15 +4,31 @@ defmodule TonicNode.DevnetGenesis do
   alias Ledger.{PParams, State, TxDecoder}
   alias TonicNode.{Config, PlutusCostModelNames, SnapshotUtil}
 
+  @spec resolve_genesis_path(String.t(), map() | nil, String.t(), String.t()) :: String.t()
+  def resolve_genesis_path(genesis_dir, config_json, key, default_filename)
+      when is_binary(genesis_dir) do
+    case is_map(config_json) and Map.get(config_json, key) do
+      rel when is_binary(rel) and byte_size(rel) > 0 ->
+        Path.expand(rel, genesis_dir)
+
+      _ ->
+        Path.join(genesis_dir, default_filename)
+    end
+  end
+
   @spec load(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def load(genesis_dir, opts \\ []) when is_binary(genesis_dir) and is_list(opts) do
-    shelley_path = Path.join(genesis_dir, "shelley-genesis.json")
+    config_json = Keyword.get(opts, :config_json) || %{}
+    shelley_path = resolve_genesis_path(genesis_dir, config_json, "ShelleyGenesisFile", "shelley-genesis.json")
+    byron_path = resolve_genesis_path(genesis_dir, config_json, "ByronGenesisFile", "byron-genesis.json")
+    alonzo_path = resolve_genesis_path(genesis_dir, config_json, "AlonzoGenesisFile", "alonzo-genesis.json")
+    conway_path = resolve_genesis_path(genesis_dir, config_json, "ConwayGenesisFile", "conway-genesis.json")
 
     with {:ok, shelley_raw} <- File.read(shelley_path),
          {:ok, sj} <- decode_json(shelley_raw),
-         {:ok, bj} <- read_optional_json(Path.join(genesis_dir, "byron-genesis.json")),
-         {:ok, aj} <- read_optional_json(Path.join(genesis_dir, "alonzo-genesis.json")),
-         {:ok, cj} <- read_optional_json(Path.join(genesis_dir, "conway-genesis.json")),
+         {:ok, bj} <- read_optional_json(byron_path),
+         {:ok, aj} <- read_optional_json(alonzo_path),
+         {:ok, cj} <- read_optional_json(conway_path),
          {:ok, _sys_start_ms} <- validate_system_start(sj),
          clock = clock_from_shelley(sj, opts),
          network_id = parse_network_id(Map.get(sj, "networkId")),

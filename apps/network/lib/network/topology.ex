@@ -39,7 +39,7 @@ defmodule Network.Topology do
   def parse_peer_snapshot(_), do: {:error, :invalid_peer_snapshot}
 
   def parse_detailed(map) when is_map(map) do
-    with {:ok, peers} <- parse(map) do
+    with {:ok, peers} <- parse_peers(map) do
       {:ok,
        %{
          peers: peers,
@@ -55,6 +55,16 @@ defmodule Network.Topology do
   def parse_detailed(_), do: {:error, :invalid_topology}
 
   def parse(map) when is_map(map) do
+    case parse_peers(map) do
+      {:ok, []} -> {:error, :no_peers_configured}
+      {:ok, list} -> {:ok, list}
+      {:error, _} = err -> err
+    end
+  end
+
+  def parse(_), do: {:error, :invalid_topology}
+
+  defp parse_peers(map) when is_map(map) do
     peers =
       extract_local_roots(map) ++
         extract_public_roots(map) ++
@@ -62,24 +72,19 @@ defmodule Network.Topology do
         extract_producers(map) ++
         extract_simple_peers(map)
 
-    validated =
-      peers
-      |> Enum.uniq_by(fn p -> {p.host, p.port} end)
-      |> Enum.reduce_while({:ok, []}, fn peer, {:ok, acc} ->
-        case validate_peer(peer) do
-          :ok -> {:cont, {:ok, [peer | acc]}}
-          {:error, _} = err -> {:halt, err}
-        end
-      end)
-
-    case validated do
-      {:ok, []} -> {:error, :no_peers_configured}
+    peers
+    |> Enum.uniq_by(fn p -> {p.host, p.port} end)
+    |> Enum.reduce_while({:ok, []}, fn peer, {:ok, acc} ->
+      case validate_peer(peer) do
+        :ok -> {:cont, {:ok, [peer | acc]}}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+    |> case do
       {:ok, list} -> {:ok, Enum.reverse(list)}
       {:error, _} = err -> err
     end
   end
-
-  def parse(_), do: {:error, :invalid_topology}
 
   defp extract_local_roots(%{"localRoots" => roots}) when is_list(roots) do
     Enum.flat_map(roots, fn

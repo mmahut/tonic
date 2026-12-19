@@ -41,6 +41,7 @@ defmodule TonicNode.Forge.Scheduler do
     network_id = Keyword.get(opts, :network_id, 0)
     producer_id = Keyword.get(opts, :producer_id, 0)
     cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
+    allow_preprod? = Keyword.get(opts, :allow_preprod_forging, false) == true
     allow_preview? = Keyword.get(opts, :allow_preview_forging, false) == true
     allow_musashi? = Keyword.get(opts, :allow_musashi_forging, false) == true
     allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, false) == true
@@ -51,6 +52,7 @@ defmodule TonicNode.Forge.Scheduler do
 
     with :ok <-
            Config.validate_forge_allowed(network, clock.network_magic, network_id, true,
+             allow_preprod_forging: allow_preprod?,
              allow_preview_forging: allow_preview?,
              allow_musashi_forging: allow_musashi?,
              allow_mainnet_forging: allow_mainnet?,

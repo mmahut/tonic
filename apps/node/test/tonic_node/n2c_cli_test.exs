@@ -191,13 +191,29 @@ defmodule TonicNode.N2CCliTest do
           initial_pool_distrs: gen.pool_distrs
         )
 
+      {:ok, mp} =
+        Mempool.Server.start_link(
+          clock: cfg.clock,
+          network_id: cfg.network_id,
+          era_history: cfg.era_history,
+          utxo_lookup: fn tx_in -> ChainDB.get_utxo(db, tx_in) end
+        )
+
+      {:ok, _} =
+        Mempool.Server.sync_with_tip(
+          mp,
+          :origin,
+          ChainDB.ledger_state(db),
+          fn tx_in -> ChainDB.get_utxo(db, tx_in) end
+        )
+
       {:ok, n2c} =
         Network.N2C.Server.start_link(
           socket_path: sock_path,
           network_magic: 42,
           chain_provider: {ChainDB, db},
           state_provider: {ChainDB, db},
-          mempool_provider: {ChainDB, db}
+          mempool_provider: {Mempool.Server, mp}
         )
 
       {pools_out, 0} =
@@ -315,8 +331,8 @@ defmodule TonicNode.N2CCliTest do
 
       assert {:ok, snap_json} = JSON.decode(snap_out)
       assert snap_json["total"]["stakeMark"] == 100_000_000_000
-      assert snap_json["total"]["stakeSet"] == 1
-      assert snap_json["total"]["stakeGo"] == 1
+      assert snap_json["total"]["stakeSet"] == 100_000_000_000
+      assert snap_json["total"]["stakeGo"] == 100_000_000_000
 
       {treasury_out, 0} =
         System.cmd(
@@ -417,7 +433,85 @@ defmodule TonicNode.N2CCliTest do
       assert {:ok, pp} = JSON.decode(pp_out)
       assert pp["dRepVotingThresholds"]["ppEconomicGroup"] == 0.67
 
+      vkey_path = Path.join(tmp, "pay.vkey")
+      skey_path = Path.join(tmp, "pay.skey")
+
+      {_kg_out, 0} =
+        System.cmd(
+          cli_bin,
+          [
+            "conway",
+            "address",
+            "key-gen",
+            "--verification-key-file",
+            vkey_path,
+            "--signing-key-file",
+            skey_path
+          ],
+          stderr_to_stdout: true
+        )
+
+      {addr_out, 0} =
+        System.cmd(
+          cli_bin,
+          [
+            "conway",
+            "address",
+            "build",
+            "--payment-verification-key-file",
+            vkey_path,
+            "--testnet-magic",
+            "42"
+          ],
+          stderr_to_stdout: true
+        )
+
+      addr = String.trim(addr_out)
+      tx_raw = Path.join(tmp, "bad.tx")
+
+      {_build_out, 0} =
+        System.cmd(
+          cli_bin,
+          [
+            "conway",
+            "transaction",
+            "build-raw",
+            "--tx-in",
+            "#{String.duplicate("00", 32)}#0",
+            "--tx-out",
+            "#{addr}+1000000",
+            "--fee",
+            "200000",
+            "--out-file",
+            tx_raw
+          ],
+          stderr_to_stdout: true
+        )
+
+      {submit_out, submit_code} =
+        System.cmd(
+          cli_bin,
+          [
+            "conway",
+            "transaction",
+            "submit",
+            "--tx-file",
+            tx_raw,
+            "--testnet-magic",
+            "42",
+            "--socket-path",
+            sock_path
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert submit_code != 0
+      assert String.contains?(submit_out, "ConwayMempoolFailure")
+      refute String.contains?(submit_out, "DeserialiseFailure")
+      refute String.contains?(submit_out, "DecoderFailure")
+
       GenServer.stop(n2c)
+      GenServer.stop(mp)
       GenServer.stop(db)
     end
   end

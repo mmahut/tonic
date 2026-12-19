@@ -210,7 +210,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       })
     )
 
-    assert {:error, {:devnet_magic_not_allowlisted, 99}} =
+    assert {:ok, cfg_other} =
              Config.load(
                network: :devnet,
                genesis_dir: gdir_other,
@@ -218,6 +218,9 @@ defmodule TonicNode.Forge.SchedulerTest do
                vrf_path: "/tmp/vrf.skey",
                ocert_path: "/tmp/opcert.cert"
              )
+
+    assert cfg_other.network == :devnet
+    assert cfg_other.network_magic == 99
 
     gdir_main = Path.join(tmp, "gen_main")
     File.mkdir_p!(gdir_main)

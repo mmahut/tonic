@@ -53,41 +53,7 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
   end
 
   def encode_conway_predicate_failure(reason_text) when is_binary(reason_text) do
-    cond do
-      String.contains?(reason_text, "BadInputsUTxO") ->
-        {:array,
-         [{:uint, 0}, {:array, [{:uint, 0}, {:array, [{:uint, 0}, {:text, reason_text}]}]}]}
-
-      String.contains?(reason_text, "OutsideValidityIntervalUTxO") ->
-        {:array,
-         [{:uint, 0}, {:array, [{:uint, 0}, {:array, [{:uint, 1}, {:text, reason_text}]}]}]}
-
-      String.contains?(reason_text, "MaxTxSizeUTxO") ->
-        {:array,
-         [{:uint, 0}, {:array, [{:uint, 0}, {:array, [{:uint, 2}, {:text, reason_text}]}]}]}
-
-      String.contains?(reason_text, "ValueNotConservedUTxO") ->
-        {:array,
-         [{:uint, 0}, {:array, [{:uint, 0}, {:array, [{:uint, 4}, {:text, reason_text}]}]}]}
-
-      String.contains?(reason_text, "FeeTooSmallUTxO") ->
-        {:array,
-         [{:uint, 0}, {:array, [{:uint, 0}, {:array, [{:uint, 7}, {:text, reason_text}]}]}]}
-
-      String.contains?(reason_text, "InsufficientCollateral") ->
-        {:array,
-         [{:uint, 0}, {:array, [{:uint, 0}, {:array, [{:uint, 13}, {:text, reason_text}]}]}]}
-
-      String.contains?(reason_text, "ExUnitsTooBigUTxO") ->
-        {:array,
-         [{:uint, 0}, {:array, [{:uint, 0}, {:array, [{:uint, 17}, {:text, reason_text}]}]}]}
-
-      String.contains?(reason_text, "ValidationTagMismatch") ->
-        {:array, [{:uint, 0}, {:array, [{:uint, 1}, {:text, reason_text}]}]}
-
-      true ->
-        {:array, [{:uint, 7}, {:text, reason_text}]}
-    end
+    {:array, [{:uint, 7}, {:text, reason_text}]}
   end
 
   def encode_reject_era_mismatch(tx_era_idx, ledger_era_idx \\ @conway_era_idx) do
