@@ -417,10 +417,9 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   end
 
   defp scenario_epoch_rollback(env, acc, cur_chain, cur_state) do
-    epoch_len = cur_state.clock.epoch_size
     cur_slot = cur_state.tip.slot
-    cur_ep = div(cur_slot, epoch_len)
-    target_boundary = (cur_ep + 1) * epoch_len
+    cur_ep = Consensus.SlotClock.slot_to_epoch(cur_state.clock, cur_slot)
+    target_boundary = Consensus.SlotClock.epoch_first_slot(cur_state.clock, cur_ep + 1)
 
     pre_blocks_needed = max(div(max(target_boundary - cur_slot - 4, 0), 2), 1)
     {pre_blks, anchor_state} = forge_until_slot_lt(cur_state, target_boundary, pre_blocks_needed)
