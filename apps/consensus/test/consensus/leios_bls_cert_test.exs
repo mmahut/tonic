@@ -120,4 +120,39 @@ defmodule Consensus.LeiosBlsCertTest do
       assert :ok = BlsCert.verify(ph, blk.leios_cert, comm)
     end
   end
+
+  test "BlsCert derives vkeys, signs single votes, and aggregates quorum certs" do
+    sk1 = 1001
+    sk2 = <<2002::256-big>>
+    sk3 = 3003
+    sk4 = 4004
+
+    seats =
+      Enum.map([sk1, sk2, sk3, sk4], fn sk ->
+        {:ok, pk} = BlsCert.derive_vkey(sk)
+        assert byte_size(pk) == 192
+        %{bls_vkey: pk, weight: {1, 4}}
+      end)
+
+    assert {:ok, comm} = Committee.from_seats(seats)
+    rb_hash = Crypto.blake2b_256("forged-dijkstra-rb")
+
+    {:ok, sig0} = BlsCert.sign_vote(rb_hash, sk1)
+    {:ok, sig1} = BlsCert.sign_vote(rb_hash, sk2)
+    {:ok, sig3} = BlsCert.sign_vote(rb_hash, sk4)
+
+    assert :ok = BlsCert.verify_single_vote(rb_hash, 0, sig0, comm)
+    assert :ok = BlsCert.verify_single_vote(rb_hash, 1, sig1, comm)
+    assert :ok = BlsCert.verify_single_vote(rb_hash, 3, sig3, comm)
+
+    assert {:error, :insufficient_quorum} =
+             BlsCert.aggregate_cert(%{0 => sig0, 1 => sig1}, comm, tau: {3, 4})
+
+    assert {:ok, cert} =
+             BlsCert.aggregate_cert(%{3 => sig3, 0 => sig0, 1 => sig1}, comm, tau: {3, 4})
+
+    assert cert.bitmap == <<0b1101_0000>>
+    assert byte_size(cert.agg_sig) == 48
+    assert :ok = BlsCert.verify(rb_hash, cert, comm, tau: {3, 4})
+  end
 end

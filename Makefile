@@ -52,10 +52,22 @@ MUSASHI_CONFIG ?= data/musashi/config/config.json
 MUSASHI_TOPOLOGY ?= config/musashi-topology.json
 MUSASHI_PORT ?= 3015
 MUSASHI_METRICS_PORT ?= 12815
+ifeq ($(origin MUSASHI_DATA),environment)
+MUSASHI_PRODUCER_DATA ?= $(MUSASHI_DATA)
+else
+MUSASHI_PRODUCER_DATA ?= data/musashi-producer
+endif
+MUSASHI_PRODUCER_LOG ?= $(MUSASHI_PRODUCER_DATA)/producer.log
+MUSASHI_PRODUCER_PORT ?= 3011
+MUSASHI_PRODUCER_METRICS_PORT ?= 12811
+MUSASHI_KEYS ?=
+MUSASHI_PRODUCER_ID ?= 66
+MUSASHI_CIP0203 ?= 1
+MUSASHI_EPOCH ?=
 RELEASE_VERSION ?=
-export PREPROD_DATA PREPROD_LOG PREPROD_CONFIG PREPROD_TOPOLOGY PREPROD_PORT PREPROD_METRICS_PORT MAINNET_DATA MAINNET_PRODUCER_LOG MAINNET_CONFIG MAINNET_TOPOLOGY MAINNET_PORT MAINNET_METRICS_PORT MAINNET_HOST MAINNET_KEYS MAINNET_PRODUCER_ID MAINNET_CIP0203 MAINNET_EPOCH PREVIEW_DATA PREVIEW_LOG PREVIEW_CONFIG PREVIEW_TOPOLOGY PREVIEW_PORT PREVIEW_METRICS_PORT PREVIEW_PRODUCER_ID PREVIEW_CIP0203 PREVIEW_RELAY_DATA PREVIEW_RELAY_LOG PREVIEW_RELAY_PORT PREVIEW_RELAY_METRICS_PORT SNAPSHOT_DIR SOAK_REPORT PREVIEW_SHADOW_DATA PREVIEW_SHADOW_PORT PREVIEW_SHADOW_METRICS_PORT PREVIEW_SHADOW_CNODE_PORT MUSASHI_DATA MUSASHI_LOG MUSASHI_CONFIG MUSASHI_TOPOLOGY MUSASHI_PORT MUSASHI_METRICS_PORT RELEASE_VERSION
+export PREPROD_DATA PREPROD_LOG PREPROD_CONFIG PREPROD_TOPOLOGY PREPROD_PORT PREPROD_METRICS_PORT MAINNET_DATA MAINNET_PRODUCER_LOG MAINNET_CONFIG MAINNET_TOPOLOGY MAINNET_PORT MAINNET_METRICS_PORT MAINNET_HOST MAINNET_KEYS MAINNET_PRODUCER_ID MAINNET_CIP0203 MAINNET_EPOCH PREVIEW_DATA PREVIEW_LOG PREVIEW_CONFIG PREVIEW_TOPOLOGY PREVIEW_PORT PREVIEW_METRICS_PORT PREVIEW_PRODUCER_ID PREVIEW_CIP0203 PREVIEW_RELAY_DATA PREVIEW_RELAY_LOG PREVIEW_RELAY_PORT PREVIEW_RELAY_METRICS_PORT SNAPSHOT_DIR SOAK_REPORT PREVIEW_SHADOW_DATA PREVIEW_SHADOW_PORT PREVIEW_SHADOW_METRICS_PORT PREVIEW_SHADOW_CNODE_PORT MUSASHI_DATA MUSASHI_LOG MUSASHI_CONFIG MUSASHI_TOPOLOGY MUSASHI_PORT MUSASHI_METRICS_PORT MUSASHI_PRODUCER_DATA MUSASHI_PRODUCER_LOG MUSASHI_PRODUCER_PORT MUSASHI_PRODUCER_METRICS_PORT MUSASHI_KEYS MUSASHI_PRODUCER_ID MUSASHI_CIP0203 MUSASHI_EPOCH RELEASE_VERSION
 
-.PHONY: all build release deps compile test format check-format sources conformance validate-reports gate gate-only ci-check clean help oracle-start oracle-stop oracle-status follow-preprod storage-bench run-relay run-preprod-relay run-preview-relay run-musashi-relay musashi-relay mainnet-snapshot run-mainnet-relay mainnet-schedule run-mainnet-producer mainnet-producer preview-snapshot preview-schedule run-preview-producer preview-producer preview-shadow-bootstrap preview-shadow-start preview-shadow-stop preview-shadow-status preview-shadow-verify
+.PHONY: all build release deps compile test format check-format sources conformance validate-reports gate gate-only ci-check clean help oracle-start oracle-stop oracle-status follow-preprod storage-bench run-relay run-preprod-relay run-preview-relay run-musashi-relay musashi-relay musashi-schedule run-musashi-producer musashi-producer mainnet-snapshot run-mainnet-relay mainnet-schedule run-mainnet-producer mainnet-producer preview-snapshot preview-schedule run-preview-producer preview-producer preview-shadow-bootstrap preview-shadow-start preview-shadow-stop preview-shadow-status preview-shadow-verify
 
 all: build test
 
@@ -124,6 +136,14 @@ run-musashi-relay:
 	$(NIX) bash -o pipefail -c 'ulimit -n 65536 2>/dev/null || true; export ERL_CRASH_DUMP_SECONDS=0; export ELIXIR_ERL_OPTIONS="+fnu +P 1048576 +Q 65536"; mkdir -p "$(MUSASHI_DATA)" && set -- --config "$(MUSASHI_CONFIG)" --topology "$(MUSASHI_TOPOLOGY)" --network musashi --database-path "$(MUSASHI_DATA)" --socket-path "$(MUSASHI_DATA)/node.socket" --port "$(MUSASHI_PORT)" --metrics-port "$(MUSASHI_METRICS_PORT)"; if [ -n "$(SNAPSHOT_DIR)" ]; then set -- "$$@" --snapshot-dir "$(SNAPSHOT_DIR)"; fi; SOAK_ARG="$(SOAK_REPORT)"; if [ -z "$$SOAK_ARG" ]; then SOAK_ARG="$(MUSASHI_DATA)/musashi-relay-soak.json"; fi; set -- "$$@" --soak-report "$$SOAK_ARG"; mix node.run "$$@" 2>&1 | tee -a "$(MUSASHI_LOG)"'
 
 musashi-relay: run-musashi-relay
+
+musashi-schedule: compile
+	$(NIX) env MUSASHI_DATA="$(MUSASHI_PRODUCER_DATA)" MUSASHI_LOG="$(MUSASHI_PRODUCER_LOG)" MUSASHI_PORT="$(MUSASHI_PRODUCER_PORT)" MUSASHI_METRICS_PORT="$(MUSASHI_PRODUCER_METRICS_PORT)" bash scripts/musashi_producer.sh schedule
+
+run-musashi-producer: compile
+	$(NIX) env MUSASHI_DATA="$(MUSASHI_PRODUCER_DATA)" MUSASHI_LOG="$(MUSASHI_PRODUCER_LOG)" MUSASHI_PORT="$(MUSASHI_PRODUCER_PORT)" MUSASHI_METRICS_PORT="$(MUSASHI_PRODUCER_METRICS_PORT)" bash scripts/musashi_producer.sh run
+
+musashi-producer: run-musashi-producer
 
 mainnet-snapshot:
 	$(NIX) bash scripts/fetch_mainnet_snapshot.sh
@@ -211,7 +231,10 @@ help:
 	@printf "  make preview-shadow-status     Check preview shadow-forge status\n"
 	@printf "  make preview-shadow-verify     Verify preview shadow-forge results\n\n"
 	@printf "Musashi (Leios):\n"
-	@printf "  make musashi-relay             Run Musashi Dijkstra/Leios relay node\n\n"
+	@printf "  make musashi-relay             Run Musashi Dijkstra/Leios relay node\n"
+	@printf "  make musashi-schedule          Print Musashi leader schedule\n"
+	@printf "  make musashi-producer          Run Musashi Dijkstra/Leios block producer\n"
+	@printf "  make run-musashi-producer      Alias for musashi-producer\n\n"
 	@printf "Common Variables:\n"
 	@printf "  MAINNET_KEYS=/path/to/keys     Path containing kes.skey, vrf.skey, opcert.cert\n"
 	@printf "  MAINNET_TOPOLOGY=path.json     Topology JSON (required for mainnet-producer)\n"
