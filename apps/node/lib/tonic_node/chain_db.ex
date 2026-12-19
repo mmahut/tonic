@@ -5062,6 +5062,17 @@ defmodule TonicNode.ChainDB do
   defp run_shelley_query(_store, acq, :get_gov_state) do
     ls = acq.ledger_state
 
+    tip_slot =
+      case acq.tip.point do
+        {s, _} when is_integer(s) -> s
+        _ -> 0
+      end
+
+    era = SlotClock.era_for_slot(acq.clock, tip_slot)
+    slot_in_epoch = SlotClock.slot_in_epoch(acq.clock, tip_slot)
+    sw = SlotClock.stability_window(acq.clock)
+    future_pparams_solidified = slot_in_epoch >= era.epoch_size - 2 * sw
+
     {:ok,
      %{
        proposals_roots: ls.proposals_roots,
@@ -5073,6 +5084,7 @@ defmodule TonicNode.ChainDB do
        cur_pparams: ls.pparams,
        prev_pparams: ls.prev_pparams,
        drep_pulser_ratify: ls.drep_pulser_ratify,
+       future_pparams_solidified: future_pparams_solidified,
        dreps: ls.dreps,
        treasury: ls.treasury
      }}

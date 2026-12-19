@@ -999,12 +999,22 @@ defmodule Network.Protocol.LocalStateQuery do
   defp encode_pool_reward_account(_), do: {:bytes, <<0xE0, 0::224>>}
 
   defp encode_future_pparams(gs) do
+    solidified? = Map.get(gs, :future_pparams_solidified, true)
+
     case Map.get(gs, :drep_pulser_ratify) do
       %{ratify_state: %{enact_state: %{cur_pparams: next_pp}}} when not is_nil(next_pp) ->
-        if next_pp != gs.cur_pparams do
-          {:array, [{:uint, 2}, encode_pparams(next_pp)]}
-        else
-          {:array, [{:uint, 0}]}
+        cond do
+          solidified? and next_pp != gs.cur_pparams ->
+            {:array, [{:uint, 2}, encode_pparams(next_pp)]}
+
+          solidified? ->
+            {:array, [{:uint, 0}]}
+
+          next_pp != gs.cur_pparams ->
+            {:array, [{:uint, 1}, encode_pparams(next_pp)]}
+
+          true ->
+            {:array, [{:uint, 1}, {:simple, 22}]}
         end
 
       _ ->

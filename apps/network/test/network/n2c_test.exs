@@ -1395,6 +1395,22 @@ defmodule Network.N2CTest do
     assert {:array, [_, _, _, _, _, {:array, [{:uint, 2}, _]}, _]} =
              LocalStateQuery.encode_gov_state(gov_def_upd)
 
+    gov_pot_none =
+      put_in(
+        gov_def_upd,
+        [:drep_pulser_ratify, :ratify_state, :enact_state, :cur_pparams],
+        base_pp
+      )
+      |> Map.put(:future_pparams_solidified, false)
+
+    gov_pot_some = Map.put(gov_def_upd, :future_pparams_solidified, false)
+
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 1}, {:simple, 22}]}, _]} =
+             LocalStateQuery.encode_gov_state(gov_pot_none)
+
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 1}, _]}, _]} =
+             LocalStateQuery.encode_gov_state(gov_pot_some)
+
     assert {:ok, rej_ann} =
              LocalTxSubmissionServer.encode_reject_conway("BadInputsUTxO") |> Cbor.decode()
 
