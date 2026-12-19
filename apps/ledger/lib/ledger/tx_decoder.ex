@@ -4,8 +4,10 @@ defmodule Ledger.TxDecoder do
   alias Codec.Dijkstra.Block, as: DijkstraBlock
   alias Ledger.Value
 
-  @spec decode_tx(binary()) :: {:ok, map()} | {:error, term()}
-  def decode_tx(raw) when is_binary(raw) do
+  @spec decode_tx(binary(), keyword()) :: {:ok, map()} | {:error, term()}
+  def decode_tx(raw, opts \\ []) when is_binary(raw) do
+    era = Keyword.get(opts, :era, :conway)
+
     case Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
       {:ok, %Annotated{term: {arr_kind, [body_a, wits_a, third_a, fourth_a]}} = ann}
       when arr_kind in [:array, :array_indef] ->
@@ -27,7 +29,7 @@ defmodule Ledger.TxDecoder do
                )}
             end
 
-          fourth_a.term in [{:simple, 20}, {:simple, 21}] ->
+          era == :dijkstra and fourth_a.term in [{:simple, 20}, {:simple, 21}] ->
             with {:ok, tx} <- DijkstraBlock.decode_tx(ann) do
               {:ok,
                build_tx_from_parts(
@@ -166,10 +168,12 @@ defmodule Ledger.TxDecoder do
     end
   end
 
-  @spec decode_utxo_output(binary()) :: {:ok, map()} | {:error, term()}
-  def decode_utxo_output(raw) when is_binary(raw) do
+  @spec decode_utxo_output(binary(), keyword()) :: {:ok, map()} | {:error, term()}
+  def decode_utxo_output(raw, opts \\ []) when is_binary(raw) do
+    era = Keyword.get(opts, :era, :conway)
+
     with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
-         {:ok, out} <- Transaction.decode_transaction_output(ann, :dijkstra) do
+         {:ok, out} <- Transaction.decode_transaction_output(ann, era) do
       {:ok, normalize_output(out, ann)}
     end
   end
@@ -286,8 +290,9 @@ defmodule Ledger.TxDecoder do
 
   @spec bootstrap_address_root(binary(), binary(), binary()) :: <<_::224>>
   def bootstrap_address_root(vkey, chain_code, attrs_raw)
-      when byte_size(vkey) == 32 and byte_size(chain_code) == 32 and is_binary(attrs_raw) do
-    addr_root_cbor = <<0x83, 0x00, 0x82, 0x00, 0x58, 0x40>> <> vkey <> chain_code <> attrs_raw
+      when byte_size(vkey) == 32 and is_binary(chain_code) and is_binary(attrs_raw) do
+    key_bytes = Cbor.encode({:bytes, vkey <> chain_code})
+    addr_root_cbor = <<0x83, 0x00, 0x82, 0x00>> <> key_bytes <> attrs_raw
     Crypto.blake2b_224(Crypto.sha3_256(addr_root_cbor))
   end
 

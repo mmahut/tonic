@@ -39,7 +39,7 @@ defmodule Codec.Conway.Governance do
 
   def decode_anchor(%Annotated{} = ann) do
     with {:ok, [url_ann, hash_ann]} <- Helpers.decode_definite_array(ann),
-         {:ok, url} <- Helpers.decode_bounded_text(url_ann, 128),
+         {:ok, url} <- Helpers.decode_ascii_text(url_ann, 128),
          {:ok, hash} <- Helpers.decode_fixed_bytes(hash_ann, 32) do
       {:ok, {url, hash}}
     else
@@ -225,7 +225,7 @@ defmodule Codec.Conway.Governance do
   def decode_protocol_version(%Annotated{} = ann) do
     with {:ok, [maj_ann, min_ann]} <- Helpers.decode_array(ann),
          {:ok, maj} <- Helpers.decode_uint_range(maj_ann, 0, 12),
-         {:ok, min} <- Helpers.decode_uint_range(min_ann, 0, Helpers.max_uint32()) do
+         {:ok, min} <- Helpers.decode_uint(min_ann) do
       {:ok, {maj, min}}
     else
       _ -> {:error, :invalid_protocol_version}

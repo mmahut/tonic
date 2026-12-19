@@ -76,7 +76,7 @@ defmodule Codec.Conway.Certificates do
 
   def decode_pool_metadata(%Annotated{} = ann) do
     with {:ok, [url_ann, hash_ann]} <- Helpers.decode_array(ann),
-         {:ok, url} <- Helpers.decode_bounded_text(url_ann, 128),
+         {:ok, url} <- Helpers.decode_ascii_text(url_ann, 128),
          {:ok, hash} <- Helpers.decode_bytes(hash_ann) do
       {:ok, {url, hash}}
     else
@@ -150,6 +150,39 @@ defmodule Codec.Conway.Certificates do
     end
   end
 
+  defp decode_cert_variant(
+         3,
+         [
+           op_a,
+           vrf_a,
+           leios_key_a,
+           pledge_a,
+           cost_a,
+           margin_a,
+           reward_a,
+           owners_a,
+           relays_a,
+           meta_a
+         ],
+         :dijkstra
+       ) do
+    with {:ok, op} <- Helpers.decode_fixed_bytes(op_a, 28),
+         {:ok, vrf} <- Helpers.decode_fixed_bytes(vrf_a, 32),
+         {:ok, leios_key} <- Helpers.decode_nullable(leios_key_a, &decode_leios_key/1),
+         {:ok, pledge} <- Helpers.decode_uint(pledge_a),
+         {:ok, cost} <- Helpers.decode_uint(cost_a),
+         {:ok, margin} <- Helpers.decode_unit_interval(margin_a),
+         {:ok, reward} <- Address.decode_reward_account(reward_a),
+         {:ok, owners} <-
+           Helpers.decode_set(owners_a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: false),
+         {:ok, relays} <- Helpers.decode_list(relays_a, &decode_relay/1),
+         {:ok, meta} <- Helpers.decode_nullable(meta_a, &decode_pool_metadata/1) do
+      {:ok,
+       {:pool_reg_dijkstra, op, vrf, leios_key, pledge, cost, margin, reward, owners, relays,
+        meta}}
+    end
+  end
+
   defp decode_cert_variant(tag, rest, _era), do: decode_cert_variant(tag, rest)
 
   defp decode_mir_target(%Annotated{term: {:uint, coin}}), do: {:ok, {:other_pot, coin}}
@@ -199,35 +232,6 @@ defmodule Codec.Conway.Certificates do
          {:ok, relays} <- Helpers.decode_list(relays_a, &decode_relay/1),
          {:ok, meta} <- Helpers.decode_nullable(meta_a, &decode_pool_metadata/1) do
       {:ok, {:pool_reg, op, vrf, pledge, cost, margin, reward, owners, relays, meta}}
-    end
-  end
-
-  defp decode_cert_variant(3, [
-         op_a,
-         vrf_a,
-         leios_key_a,
-         pledge_a,
-         cost_a,
-         margin_a,
-         reward_a,
-         owners_a,
-         relays_a,
-         meta_a
-       ]) do
-    with {:ok, op} <- Helpers.decode_fixed_bytes(op_a, 28),
-         {:ok, vrf} <- Helpers.decode_fixed_bytes(vrf_a, 32),
-         {:ok, leios_key} <- Helpers.decode_nullable(leios_key_a, &decode_leios_key/1),
-         {:ok, pledge} <- Helpers.decode_uint(pledge_a),
-         {:ok, cost} <- Helpers.decode_uint(cost_a),
-         {:ok, margin} <- Helpers.decode_unit_interval(margin_a),
-         {:ok, reward} <- Address.decode_reward_account(reward_a),
-         {:ok, owners} <-
-           Helpers.decode_set(owners_a, &Helpers.decode_fixed_bytes(&1, 28), nonempty: false),
-         {:ok, relays} <- Helpers.decode_list(relays_a, &decode_relay/1),
-         {:ok, meta} <- Helpers.decode_nullable(meta_a, &decode_pool_metadata/1) do
-      {:ok,
-       {:pool_reg_dijkstra, op, vrf, leios_key, pledge, cost, margin, reward, owners, relays,
-        meta}}
     end
   end
 

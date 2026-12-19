@@ -340,7 +340,7 @@ defmodule Crypto.Pure.Ripemd160 do
 
   def hash(data) when is_binary(data) do
     bit_len = byte_size(data) * 8
-    pad_zeros = rem(55 - byte_size(data) + 64, 64)
+    pad_zeros = Integer.mod(55 - byte_size(data), 64)
     padded = <<data::binary, 0x80, 0::size(pad_zeros * 8), bit_len::64-little>>
     init = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0}
     {h0, h1, h2, h3, h4} = process_blocks(padded, init)

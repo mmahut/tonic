@@ -53,4 +53,21 @@ defmodule Ledger.TxDecoderTest do
 
     assert {:error, :invalid_transaction} = TxDecoder.decode_tx(raw)
   end
+
+  test "guards Dijkstra transaction order unless era: :dijkstra and handles arbitrary BootstrapWitness chain_code" do
+    txin_id = :binary.copy(<<0x12>>, 32)
+    body_term = base_body_term([{:array, [{:bytes, txin_id}, {:uint, 0}]}])
+    dijkstra_raw = Cbor.encode({:array, [body_term, {:map, []}, {:simple, 22}, {:simple, 21}]})
+
+    assert {:error, :invalid_transaction} = TxDecoder.decode_tx(dijkstra_raw)
+    assert {:ok, _tx} = TxDecoder.decode_tx(dijkstra_raw, era: :dijkstra)
+
+    vkey = :binary.copy(<<0xAA>>, 32)
+    attrs_raw = <<0xA0>>
+
+    for cc <- [<<>>, <<1, 2, 3>>, :binary.copy(<<0xBB>>, 32)] do
+      root = TxDecoder.bootstrap_address_root(vkey, cc, attrs_raw)
+      assert byte_size(root) == 28
+    end
+  end
 end

@@ -211,7 +211,7 @@ defmodule TonicNode.DijkstraForgeTest do
     dijkstra_tx_raw =
       Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, {:simple, 22}, {:simple, 21}]})
 
-    {:ok, decoded_tx} = TxDecoder.decode_tx(dijkstra_tx_raw)
+    {:ok, decoded_tx} = TxDecoder.decode_tx(dijkstra_tx_raw, era: :dijkstra)
 
     ledger_state =
       State.new(

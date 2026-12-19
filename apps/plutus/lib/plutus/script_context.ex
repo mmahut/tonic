@@ -517,6 +517,9 @@ defmodule Plutus.ScriptContext do
     {:ok, {:constr, 4, [{:b, pool_id}, {:i, epoch}]}}
   end
 
+  defp encode_cert_v1_v2(:genesis_deleg), do: {:ok, {:constr, 5, []}}
+  defp encode_cert_v1_v2(:mir), do: {:ok, {:constr, 6, []}}
+
   defp encode_cert_v1_v2(_), do: {:error, :certificate_not_supported}
 
   defp encode_certs_v3(certs, proto), do: map_ok(certs, &encode_cert_v3(&1, proto))

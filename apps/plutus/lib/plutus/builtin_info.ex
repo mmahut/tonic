@@ -130,7 +130,7 @@ defmodule Plutus.BuiltinInfo do
           :v2 ->
             case batch do
               :batch2 -> true
-              :batch3 -> true
+              :batch3 -> protocol_version >= 8
               :batch4b -> protocol_version >= 10
               _ -> protocol_version >= 11
             end

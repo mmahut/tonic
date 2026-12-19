@@ -19,7 +19,19 @@ defmodule Codec.Conway.Plutus do
 
   def decode_big_int(_), do: {:error, :expected_big_int}
 
-  def encode_big_int(n) when is_integer(n), do: {:int, n}
+  def encode_big_int(n) when is_integer(n) and n >= 0 and n <= 18_446_744_073_709_551_615,
+    do: {:uint, n}
+
+  def encode_big_int(n) when is_integer(n) and n > 18_446_744_073_709_551_615 do
+    {:tag, 2, encode_bounded_bytes(:binary.encode_unsigned(n, :big))}
+  end
+
+  def encode_big_int(n) when is_integer(n) and n < 0 and -1 - n <= 18_446_744_073_709_551_615,
+    do: {:nint, n}
+
+  def encode_big_int(n) when is_integer(n) and n < 0 do
+    {:tag, 3, encode_bounded_bytes(:binary.encode_unsigned(-1 - n, :big))}
+  end
 
   def decode_bounded_bytes(%Annotated{term: {:bytes, b}}) when byte_size(b) <= 64, do: {:ok, b}
 

@@ -263,7 +263,7 @@ defmodule Plutus.Data do
         {:tag, 1280 + (tag - 7), encoded_fields}
 
       true ->
-        {:tag, 102, {:array, [to_cbor_term({:i, tag}), encoded_fields]}}
+        {:tag, 102, {:array, [{:int, tag}, encoded_fields]}}
     end
   end
 

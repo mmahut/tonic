@@ -205,5 +205,12 @@ defmodule CryptoPureTest do
       assert Base.encode16(Crypto.Pure.Ripemd160.hash(input), case: :lower) == expected_hex
       assert Crypto.Pure.Ripemd160.hash(input) == Crypto.Pure.ripemd_160(input)
     end
+
+    for size <- [119, 120, 128, 256] do
+      input = :binary.copy(<<0x61>>, size)
+      expected = :crypto.hash(:ripemd160, input)
+      assert Crypto.Pure.Ripemd160.hash(input) == expected
+      assert Crypto.Pure.ripemd_160(input) == expected
+    end
   end
 end

@@ -298,6 +298,58 @@ defmodule Plutus.ScriptContextTest do
                %{tx_babbage_ref_script | protocol_version: 10},
                purpose
              )
+
+    byron_ref_in = %{
+      ref: {tx.id, 10},
+      output: %{address: {:byron, <<1, 2, 3>>}, value: 1_000_000, datum: :none}
+    }
+
+    inline_ref_in = %{
+      ref: {tx.id, 11},
+      output: %{shelley_out | datum: {:inline, {:i, 42}}}
+    }
+
+    tx_conway_byron_ref = %{
+      tx
+      | protocol_version: 10,
+        reference_inputs: [byron_ref_in]
+    }
+
+    assert {:error, :byron_address_in_context} =
+             Plutus.build_script_context(:v1, tx_conway_byron_ref, purpose)
+
+    tx_conway_inline_ref = %{
+      tx
+      | protocol_version: 10,
+        reference_inputs: [inline_ref_in]
+    }
+
+    assert {:error, :inline_datums_not_supported} =
+             Plutus.build_script_context(:v1, tx_conway_inline_ref, purpose)
+
+    assert {:error, :reference_inputs_not_supported} =
+             Plutus.build_script_context(
+               :v1,
+               %{tx_conway_byron_ref | protocol_version: 8},
+               purpose
+             )
+
+    tx_v1_v2_certs = %{
+      tx
+      | protocol_version: 10,
+        reference_inputs: [],
+        certificates: [:genesis_deleg, :mir]
+    }
+
+    assert {:ok, {:constr, 0, [{:constr, 0, v1_cert_fields}, _]}} =
+             Plutus.build_script_context(:v1, tx_v1_v2_certs, purpose)
+
+    assert Enum.at(v1_cert_fields, 4) == {:list, [{:constr, 5, []}, {:constr, 6, []}]}
+
+    assert {:ok, {:constr, 0, [{:constr, 0, v2_cert_fields}, _]}} =
+             Plutus.build_script_context(:v2, tx_v1_v2_certs, purpose)
+
+    assert Enum.at(v2_cert_fields, 5) == {:list, [{:constr, 5, []}, {:constr, 6, []}]}
   end
 
   test "build_top_tx_info_v4 preserves SubTxInfo fields, batch order, mint/burn split, guard ordering, and vote merge" do

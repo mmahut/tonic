@@ -229,4 +229,18 @@ defmodule Ledger.LeiosEbTest do
       assert s57_calc.proposals_roots == s57.proposals_roots
     end
   end
+
+  test "rejects pool_reg_dijkstra below protocol version 12" do
+    st = base_state()
+    conway_st = %{st | era: :conway, pparams: %{st.pparams | protocol_version: {10, 0}}}
+    pool_id = :binary.copy(<<1>>, 28)
+    vrf = :binary.copy(<<2>>, 32)
+    reward_acct = <<0xE0>> <> :binary.copy(<<3>>, 28)
+
+    cert =
+      {:pool_reg_dijkstra, pool_id, vrf, nil, 1_000_000, 340_000_000, {1, 20}, reward_acct,
+       {true, []}, [], nil}
+
+    assert {:error, "InvalidCertificate"} = Certs.apply_certs(conway_st, [cert])
+  end
 end

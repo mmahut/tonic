@@ -890,6 +890,8 @@ defmodule Ledger.PlutusEval do
   end
 
   defp to_sc_cert({:pool_retire, pool, epoch}), do: {:pool_retirement, pool, epoch}
+  defp to_sc_cert({:gen_deleg, _gen, _del, _vrf}), do: :genesis_deleg
+  defp to_sc_cert({:mir, _pot, _target}), do: :mir
   defp to_sc_cert({:reg_deposit, cred, dep}), do: {:reg_deposit, to_sc_cred(cred), dep}
   defp to_sc_cert({:unreg_deposit, cred, ref}), do: {:unreg_deposit, to_sc_cred(cred), ref}
 

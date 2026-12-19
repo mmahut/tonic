@@ -68,29 +68,32 @@ defmodule Codec.Conway.Helpers do
     end
   end
 
+  def decode_ascii_text(%Annotated{} = ann, max_bytes) do
+    with {:ok, t} <- decode_bounded_text(ann, max_bytes) do
+      if ascii_only?(t), do: {:ok, t}, else: {:error, :non_ascii_text}
+    end
+  end
+
+  defp ascii_only?(<<>>), do: true
+  defp ascii_only?(<<b, rest::binary>>) when b < 128, do: ascii_only?(rest)
+  defp ascii_only?(_), do: false
+
   def decode_integer(%Annotated{term: {:uint, n}}), do: {:ok, n}
   def decode_integer(%Annotated{term: {:nint, n}}), do: {:ok, n}
 
   def decode_integer(%Annotated{term: {:tag, 2, inner}, raw: <<0xC2, _::binary>>}) do
-    with {:ok, bytes} <- decode_any_bytes(inner) do
+    with {:ok, bytes} <- decode_bytes(inner) do
       {:ok, bytes_to_uint(bytes)}
     end
   end
 
   def decode_integer(%Annotated{term: {:tag, 3, inner}, raw: <<0xC3, _::binary>>}) do
-    with {:ok, bytes} <- decode_any_bytes(inner) do
+    with {:ok, bytes} <- decode_bytes(inner) do
       {:ok, -1 - bytes_to_uint(bytes)}
     end
   end
 
   def decode_integer(_), do: {:error, :expected_integer}
-
-  defp decode_any_bytes(%Annotated{term: {:bytes, b}}), do: {:ok, b}
-
-  defp decode_any_bytes(%Annotated{term: {:bytes_indef, chunks}}),
-    do: {:ok, IO.iodata_to_binary(chunks)}
-
-  defp decode_any_bytes(_), do: {:error, :expected_bytes}
 
   defp bytes_to_uint(<<>>), do: 0
   defp bytes_to_uint(bin), do: :binary.decode_unsigned(bin, :big)
@@ -233,7 +236,7 @@ defmodule Codec.Conway.Helpers do
   end
 
   def decode_unit_interval(%Annotated{term: {:tag, 30, inner}}) do
-    with {:ok, [n_ann, d_ann]} <- decode_array(inner),
+    with {:ok, [n_ann, d_ann]} <- decode_definite_array(inner),
          {:ok, n} <- decode_integer(n_ann),
          {:ok, d} <- decode_integer(d_ann),
          true <- d != 0,
@@ -248,7 +251,7 @@ defmodule Codec.Conway.Helpers do
   def decode_unit_interval(_), do: {:error, :expected_tag_30}
 
   def decode_nonnegative_interval(%Annotated{term: {:tag, 30, inner}}) do
-    with {:ok, [n_ann, d_ann]} <- decode_array(inner),
+    with {:ok, [n_ann, d_ann]} <- decode_definite_array(inner),
          {:ok, n} <- decode_integer(n_ann),
          {:ok, d} <- decode_integer(d_ann),
          true <- d != 0,

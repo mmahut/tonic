@@ -40,14 +40,16 @@ defmodule Codec.DijkstraBlockTest do
 
     bin = Cbor.encode(Certificates.encode_certificate(cert_with_key))
     {:ok, ann} = Cbor.decode(bin)
-    assert {:ok, ^cert_with_key} = Certificates.decode_certificate(ann)
+    assert {:error, :invalid_certificate_variant} = Certificates.decode_certificate(ann)
+    assert {:ok, ^cert_with_key} = Certificates.decode_certificate(ann, era: :dijkstra)
 
     cert_nil_key =
       {:pool_reg_dijkstra, op, vrf, nil, 100, 170_000_000, {1, 20}, reward, {true, []}, [], nil}
 
     bin_nil = Cbor.encode(Certificates.encode_certificate(cert_nil_key))
     {:ok, ann_nil} = Cbor.decode(bin_nil)
-    assert {:ok, ^cert_nil_key} = Certificates.decode_certificate(ann_nil)
+    assert {:error, :invalid_certificate_variant} = Certificates.decode_certificate(ann_nil)
+    assert {:ok, ^cert_nil_key} = Certificates.decode_certificate(ann_nil, era: :dijkstra)
   end
 
   test "decodes Dijkstra guards (credentials & legacy keyhashes) and RequireGuard native scripts while Conway rejects them" do

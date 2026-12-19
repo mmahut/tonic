@@ -272,4 +272,28 @@ defmodule Plutus.CekBuiltinsTest do
     assert {:error, {:evaluation_error, :non_constr_scrutinized}} =
              Plutus.evaluate_text(src_11, :v4, 12)
   end
+
+  test "encodes huge Constr tags via definite tag 2/3 bytes and gates V2 batch3 to PV >= 8" do
+    pos_tag = Bitwise.bsl(1, 520) + 9
+    neg_tag = -pos_tag
+
+    pos_bin = Plutus.Data.to_cbor({:constr, pos_tag, []})
+
+    {:ok, %{term: {:tag, 102, %{term: {:array, [pos_int_ann, %{term: {:array, []}}]}}}}} =
+      Cbor.decode(pos_bin)
+
+    assert {:tag, 2, %{term: {:bytes, _}}} = pos_int_ann.term
+
+    neg_bin = Plutus.Data.to_cbor({:constr, neg_tag, []})
+
+    {:ok, %{term: {:tag, 102, %{term: {:array, [neg_int_ann, %{term: {:array, []}}]}}}}} =
+      Cbor.decode(neg_bin)
+
+    assert {:tag, 3, %{term: {:bytes, _}}} = neg_int_ann.term
+
+    refute Plutus.BuiltinInfo.available?(:verify_ecdsa_secp256k1_signature, :v2, 7)
+    refute Plutus.BuiltinInfo.available?(:verify_schnorr_secp256k1_signature, :v2, 7)
+    assert Plutus.BuiltinInfo.available?(:verify_ecdsa_secp256k1_signature, :v2, 8)
+    assert Plutus.BuiltinInfo.available?(:verify_schnorr_secp256k1_signature, :v2, 8)
+  end
 end
