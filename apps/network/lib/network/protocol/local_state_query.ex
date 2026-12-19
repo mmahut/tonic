@@ -1011,10 +1011,10 @@ defmodule Network.Protocol.LocalStateQuery do
             {:array, [{:uint, 0}]}
 
           next_pp != gs.cur_pparams ->
-            {:array, [{:uint, 1}, encode_pparams(next_pp)]}
+            {:array, [{:uint, 1}, {:array, [encode_pparams(next_pp)]}]}
 
           true ->
-            {:array, [{:uint, 1}, {:simple, 22}]}
+            {:array, [{:uint, 1}, {:array, []}]}
         end
 
       _ ->
