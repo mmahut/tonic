@@ -1,6 +1,6 @@
 defmodule Network.Protocol.LocalStateQuery do
   alias Cbor.Annotated
-  alias Codec.Conway.Governance
+  alias Codec.Conway.{Certificates, Governance}
   alias Network.Point
 
   @conway_era_idx 6
@@ -218,6 +218,14 @@ defmodule Network.Protocol.LocalStateQuery do
   end
 
   def decode_shelley_query(%Annotated{
+        term: {:array, [%Annotated{term: {:uint, 19}}, maybe_set_ann]}
+      }) do
+    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_bytes/1) do
+      {:ok, {:get_pool_state, pool_ids}}
+    end
+  end
+
+  def decode_shelley_query(%Annotated{
         term: {:array, [%Annotated{term: {:uint, 20}}, maybe_set_ann]}
       }) do
     with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_bytes/1) do
@@ -258,6 +266,14 @@ defmodule Network.Protocol.LocalStateQuery do
   end
 
   def decode_shelley_query(%Annotated{
+        term: {:array, [%Annotated{term: {:uint, 26}}, set_ann]}
+      }) do
+    with {:ok, dreps} <- decode_set_items(set_ann, &decode_drep/1) do
+      {:ok, {:get_drep_stake_distr, dreps}}
+    end
+  end
+
+  def decode_shelley_query(%Annotated{
         term: {:array, [%Annotated{term: {:uint, 27}}, cold_ann, hot_ann, status_ann]}
       }) do
     with {:ok, cold_creds} <- decode_set_items(cold_ann, &decode_credential/1),
@@ -277,6 +293,14 @@ defmodule Network.Protocol.LocalStateQuery do
 
   def decode_shelley_query(%Annotated{term: {:array, [%Annotated{term: {:uint, 29}}]}}) do
     {:ok, :get_account_state}
+  end
+
+  def decode_shelley_query(%Annotated{
+        term: {:array, [%Annotated{term: {:uint, 30}}, set_ann]}
+      }) do
+    with {:ok, pool_ids} <- decode_set_items(set_ann, &decode_bytes/1) do
+      {:ok, {:get_spo_stake_distr, pool_ids}}
+    end
   end
 
   def decode_shelley_query(%Annotated{
@@ -597,7 +621,7 @@ defmodule Network.Protocol.LocalStateQuery do
     const_term = encode_gov_constitution(gs.constitution)
     cur_pp_term = encode_pparams(gs.cur_pparams)
     prev_pp_term = encode_pparams(gs.prev_pparams)
-    future_pp_term = {:array, [{:uint, 0}]}
+    future_pp_term = encode_future_pparams(gs)
     pulser_term = encode_drep_pulsing_state(gs.drep_pulser_ratify, gs)
 
     {:array,
@@ -878,6 +902,116 @@ defmodule Network.Protocol.LocalStateQuery do
      ]}
   end
 
+  def encode_pool_state(%{pools: pools, future_pools: future_pools, retiring: retiring}) do
+    encode_pools_map = fn m ->
+      entries =
+        m
+        |> Enum.sort_by(fn {pid, _} -> pid end)
+        |> Enum.map(fn {pid, params} -> {{:bytes, pid}, encode_pool_params(pid, params)} end)
+
+      {:map, entries}
+    end
+
+    retiring_entries =
+      retiring
+      |> Enum.sort_by(fn {pid, _} -> pid end)
+      |> Enum.map(fn {pid, epoch} -> {{:bytes, pid}, {:uint, epoch}} end)
+
+    {:array,
+     [
+       encode_pools_map.(pools),
+       encode_pools_map.(future_pools),
+       {:map, retiring_entries}
+     ]}
+  end
+
+  def encode_pool_params(pid, pool) when is_map(pool) do
+    vrf = Map.get(pool, :vrf) || Map.get(pool, :vrf_key_hash, <<0::256>>)
+    pledge = Map.get(pool, :pledge, 0)
+    cost = Map.get(pool, :cost, 0)
+    margin = Map.get(pool, :margin, {0, 1})
+
+    reward_acct_term = encode_pool_reward_account(Map.get(pool, :reward_account))
+
+    owners =
+      pool
+      |> Map.get(:owners, [])
+      |> Enum.to_list()
+      |> Enum.sort()
+      |> Enum.map(&{:bytes, &1})
+
+    relays =
+      pool
+      |> Map.get(:relays, [])
+      |> Enum.map(&Certificates.encode_relay/1)
+
+    meta_term =
+      case Map.get(pool, :metadata) do
+        {url, hash} when is_binary(url) and is_binary(hash) ->
+          Certificates.encode_pool_metadata({url, hash})
+
+        _ ->
+          nil
+      end
+
+    {:array,
+     [
+       {:bytes, pid},
+       {:bytes, vrf},
+       {:uint, pledge},
+       {:uint, cost},
+       encode_rational(margin),
+       reward_acct_term,
+       {:tag, 258, {:array, owners}},
+       {:array, relays},
+       meta_term
+     ]}
+  end
+
+  def encode_drep_stake_distr(distr) when is_map(distr) do
+    entries =
+      distr
+      |> Enum.sort_by(fn {drep, _} -> drep_sort_key(drep) end)
+      |> Enum.map(fn {drep, coin} -> {encode_drep(drep), {:uint, coin}} end)
+
+    {:map, entries}
+  end
+
+  def encode_spo_stake_distr(distr) when is_map(distr) do
+    entries =
+      distr
+      |> Enum.sort_by(fn {pid, _} -> pid end)
+      |> Enum.map(fn {pid, coin} -> {{:bytes, pid}, {:uint, coin}} end)
+
+    {:map, entries}
+  end
+
+  defp encode_pool_reward_account(bin) when is_binary(bin), do: {:bytes, bin}
+
+  defp encode_pool_reward_account({net, {0, kh}}) when is_integer(net) and is_binary(kh) do
+    {:bytes, <<0xE::4, net::4, kh::binary>>}
+  end
+
+  defp encode_pool_reward_account({net, {1, sh}}) when is_integer(net) and is_binary(sh) do
+    {:bytes, <<0xF::4, net::4, sh::binary>>}
+  end
+
+  defp encode_pool_reward_account(_), do: {:bytes, <<0xE0, 0::224>>}
+
+  defp encode_future_pparams(gs) do
+    case Map.get(gs, :drep_pulser_ratify) do
+      %{ratify_state: %{enact_state: %{cur_pparams: next_pp}}} when not is_nil(next_pp) ->
+        if next_pp != gs.cur_pparams do
+          {:array, [{:uint, 2}, encode_pparams(next_pp)]}
+        else
+          {:array, [{:uint, 0}]}
+        end
+
+      _ ->
+        {:array, [{:uint, 0}]}
+    end
+  end
+
   defp cred_sort_key({1, hash}), do: {0, hash}
   defp cred_sort_key({0, hash}), do: {1, hash}
 
@@ -954,6 +1088,30 @@ defmodule Network.Protocol.LocalStateQuery do
   end
 
   defp decode_credential(_), do: {:error, :invalid_credential}
+
+  defp decode_drep(%Annotated{
+         term: {:array, [%Annotated{term: {:uint, 0}}, %Annotated{term: {:bytes, hash}}]}
+       })
+       when byte_size(hash) == 28 do
+    {:ok, {0, hash}}
+  end
+
+  defp decode_drep(%Annotated{
+         term: {:array, [%Annotated{term: {:uint, 1}}, %Annotated{term: {:bytes, hash}}]}
+       })
+       when byte_size(hash) == 28 do
+    {:ok, {1, hash}}
+  end
+
+  defp decode_drep(%Annotated{term: {:array, [%Annotated{term: {:uint, 2}}]}}) do
+    {:ok, :always_abstain}
+  end
+
+  defp decode_drep(%Annotated{term: {:array, [%Annotated{term: {:uint, 3}}]}}) do
+    {:ok, :always_no_confidence}
+  end
+
+  defp decode_drep(_), do: {:error, :invalid_drep}
 
   defp decode_tx_in(%Annotated{
          term: {:array, [%Annotated{term: {:bytes, tx_id}}, %Annotated{term: {:uint, idx}}]}

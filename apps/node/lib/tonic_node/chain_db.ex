@@ -4420,6 +4420,73 @@ defmodule TonicNode.ChainDB do
     {:ok, %{treasury: acq.ledger_state.treasury, reserves: acq.ledger_state.reserves}}
   end
 
+  defp run_shelley_query(_store, acq, {:get_pool_state, filter_ids}) do
+    ls = acq.ledger_state
+
+    filter_map = fn m ->
+      case filter_ids do
+        nil -> m
+        [] -> %{}
+        ids -> Map.take(m, ids)
+      end
+    end
+
+    {:ok,
+     %{
+       pools: filter_map.(ls.pools),
+       future_pools: filter_map.(ls.future_pools),
+       retiring: filter_map.(ls.retiring)
+     }}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_drep_stake_distr, filter_dreps}) do
+    ls = acq.ledger_state
+
+    all_distr =
+      Enum.reduce(ls.accounts, %{}, fn {cred, acct}, acc ->
+        case Map.get(acct, :drep) do
+          nil ->
+            acc
+
+          drep ->
+            stake = Map.get(ls.stake_distr, cred, 0) + Map.get(acct, :rewards, 0)
+            Map.update(acc, drep, stake, &(&1 + stake))
+        end
+      end)
+
+    filtered =
+      case filter_dreps do
+        [] -> all_distr
+        list -> Map.take(all_distr, list)
+      end
+
+    {:ok, filtered}
+  end
+
+  defp run_shelley_query(_store, acq, {:get_spo_stake_distr, filter_pools}) do
+    ls = acq.ledger_state
+
+    mark_pd = SnapshotUtil.pool_distr_from_snapshot(ls.snapshots.mark)
+
+    base_pd =
+      if map_size(mark_pd) > 0 do
+        mark_pd
+      else
+        {cur_pd, _total} = build_current_stake_distribution(ls)
+        cur_pd
+      end
+
+    all_distr = Map.new(base_pd, fn {pid, info} -> {pid, info.stake} end)
+
+    filtered =
+      case filter_pools do
+        [] -> all_distr
+        list -> Map.take(all_distr, list)
+      end
+
+    {:ok, filtered}
+  end
+
   defp run_shelley_query(_store, _acq, _unsupported) do
     {:error, :unsupported_query}
   end
