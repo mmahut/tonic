@@ -184,8 +184,8 @@ defmodule TonicNode.ChainDB do
             imm_by_slot = :ets.new(:tonic_imm_by_slot, [:ordered_set, :protected])
             imm_by_hash = :ets.new(:tonic_imm_by_hash, [:set, :protected])
 
-            with {:ok, imm} <- Immutable.open(imm_dir, index_hashes: true),
-                 {:ok, vol} <- Volatile.open(vol_dir),
+            with {:ok, imm} <- Immutable.open(imm_dir, index_hashes: true, recover: true),
+                 {:ok, vol} <- Volatile.open(vol_dir, recover_corrupt_files: true),
                  {:ok, store} <- open_ledger_store(ledger_dir, config, ledger_store_opts),
                  {:ok, boot} <-
                    bootstrap_state(store, imm, vol, config, opts, imm_by_slot, imm_by_hash),
@@ -929,6 +929,25 @@ defmodule TonicNode.ChainDB do
     end
   end
 
+  def handle_info({port, {:exit_status, status}}, %{lock_port: port} = state)
+      when is_port(port) do
+    Log.error("chain_db", "data_dir_lock_lost", %{
+      status: status,
+      data_dir: state.config.data_dir
+    })
+
+    {:stop, {:data_dir_lock_lost, {:exit_status, status}}, %{state | lock_port: nil}}
+  end
+
+  def handle_info({:EXIT, port, reason}, %{lock_port: port} = state) when is_port(port) do
+    Log.error("chain_db", "data_dir_lock_lost", %{
+      reason: inspect(reason),
+      data_dir: state.config.data_dir
+    })
+
+    {:stop, {:data_dir_lock_lost, reason}, %{state | lock_port: nil}}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   defp acquire_with_snapshot(state, tip, ledger_state, pool_distrs, caller_pid) do
@@ -1090,8 +1109,40 @@ defmodule TonicNode.ChainDB do
                      r_ls,
                      r_ps,
                      r_pds
+                   ),
+                 {:ok, rec2, reconciled?} <-
+                   reconcile_store_with_immutable(
+                     store,
+                     imm,
+                     vol,
+                     config,
+                     clock,
+                     era_history,
+                     snapshot_tip,
+                     imm_by_slot,
+                     imm_by_hash,
+                     rec
                    ) do
-              {:ok, Map.put(rec, :imm_tip_entry, imm_tip_entry)}
+              final_imm_entry =
+                if reconciled? do
+                  maybe_catch_up_imm_tip_entry(
+                    imm_tip_entry,
+                    store,
+                    imm,
+                    vol,
+                    imm_by_slot,
+                    imm_by_hash,
+                    snapshot_tip,
+                    rec2.tip,
+                    clock,
+                    era_history,
+                    config
+                  )
+                else
+                  imm_tip_entry
+                end
+
+              {:ok, Map.put(rec2, :imm_tip_entry, final_imm_entry)}
             end
           end
         end
@@ -1423,106 +1474,209 @@ defmodule TonicNode.ChainDB do
              ckpt_tip,
              store_tip
            ),
-         {:ok, ^ckpt_tip} <- rollback_store_to(store, tip_hash_or_origin(ckpt_tip)) do
-      init_vl = %{
-        tip_map_key(ckpt_tip) => %{
-          tip: ckpt_tip,
-          ledger_state: %{ledger_state | utxo: %{}},
-          praos_state: praos_state,
-          pool_distrs: pool_distrs
-        }
-      }
-
-      init_praos = %{tip_map_key(ckpt_tip) => praos_state}
-      last_idx = length(tail_raws) - 1
-
-      replay_res =
-        tail_raws
-        |> Enum.with_index()
-        |> Enum.reduce_while(
-          {:ok,
-           {ckpt_tip, %{ledger_state | utxo: %{}}, praos_state, pool_distrs, init_vl, init_praos}},
-          fn {raw_wrapped, idx}, {:ok, {cur_tip, cur_ls, cur_ps, cur_pds, acc_vl, acc_ps}} ->
-            {:ok, dw} = Point.decode_wrapped_block(raw_wrapped)
-            {:ok, hdr, _body_parts} = Consensus.decode_block_header(raw_wrapped)
-            {:ok, bbody} = Bbody.decode_block_raw(raw_wrapped)
-            slot_epoch = SlotClock.slot_to_epoch(clock, dw.slot)
-            {st1, pds1} = advance_epochs_and_distrs(cur_ls, cur_pds, slot_epoch)
-            st2 = maybe_compute_rupd(st1, clock, dw.slot, config.rupd_offset)
-            chain_tmp = ChainSelection.new(clock, cur_tip, cur_ps)
-
-            {:ok, chain2} =
-              validate_and_step_chain(chain_tmp, hdr, %{}, st2.pparams, pds1, false, [])
-
-            fetched = fetch_needed_utxos(store, bbody.txs)
-            ctx = build_block_ctx(dw.slot, cur_tip, st2.epoch, config.network_id, era_history)
-            {:ok, next_ls} = Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx)
-            clean_ls = %{next_ls | utxo: %{}}
-            {dels, ins} = compute_utxo_delta(fetched, next_ls.utxo)
-            next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
-            final_step? = idx == last_idx
-
-            step_puts =
-              [{@extra_praos_state, :erlang.term_to_binary(chain2.praos_state)}]
-              |> maybe_prepend_checkpoint_puts(
-                final_step?,
-                clean_ls,
-                next_tip,
-                chain2.praos_state
-              )
-              |> maybe_prepend_epoch_puts(
-                final_step? or clean_ls.epoch != cur_ls.epoch,
-                clean_ls.snapshots,
-                pds1
-              )
-
-            case LedgerStore.apply_block(
-                   store,
-                   next_tip,
-                   %{
-                     utxo_deletes: dels,
-                     utxo_inserts: ins,
-                     extra_puts: step_puts,
-                     epoch: clean_ls.epoch
-                   },
-                   sync: final_step?
-                 )
-                 |> check_storage_write(:apply_block, store.path) do
-              :ok ->
-                next_vl =
-                  Map.put(acc_vl, dw.hash, %{
-                    tip: next_tip,
-                    ledger_state: clean_ls,
-                    praos_state: chain2.praos_state,
-                    pool_distrs: pds1
-                  })
-
-                next_ps_map = Map.put(acc_ps, dw.hash, chain2.praos_state)
-
-                {:cont,
-                 {:ok, {next_tip, clean_ls, chain2.praos_state, pds1, next_vl, next_ps_map}}}
-
-              {:error, _} = err ->
-                {:halt, err}
-            end
-          end
-        )
-
-      with {:ok, {final_tip, final_ls, final_ps, final_pds, vol_ledgers, praos_map}} <- replay_res do
-        {:ok,
-         %{
-           clock: clock,
-           era_history: era_history,
-           tip: final_tip,
-           snapshot_tip: snapshot_tip,
-           ledger_state: final_ls,
-           praos_state: final_ps,
-           pool_distrs: final_pds,
-           replayed_vol_ledgers: vol_ledgers,
-           replayed_praos: praos_map
-         }}
-      end
+         {:ok, ^ckpt_tip} <- rollback_store_to(store, tip_hash_or_origin(ckpt_tip)),
+         {:ok, {final_tip, final_ls, final_ps, final_pds, vol_ledgers, praos_map}} <-
+           replay_tail_blocks(
+             store,
+             tail_raws,
+             ckpt_tip,
+             ledger_state,
+             praos_state,
+             pool_distrs,
+             clock,
+             era_history,
+             config
+           ) do
+      {:ok,
+       %{
+         clock: clock,
+         era_history: era_history,
+         tip: final_tip,
+         snapshot_tip: snapshot_tip,
+         ledger_state: final_ls,
+         praos_state: final_ps,
+         pool_distrs: final_pds,
+         replayed_vol_ledgers: vol_ledgers,
+         replayed_praos: praos_map
+       }}
     end
+  end
+
+  defp reconcile_store_with_immutable(
+         store,
+         imm,
+         vol,
+         config,
+         clock,
+         era_history,
+         snapshot_tip,
+         imm_by_slot,
+         imm_by_hash,
+         rec
+       ) do
+    with %{header_hash: imm_hash} <- Immutable.tip(imm),
+         [{^imm_hash, imm_slot, imm_bno}] <- :ets.lookup(imm_by_hash, imm_hash),
+         true <- rec.tip == :origin or rec.tip.slot < imm_slot do
+      imm_tip = %{slot: imm_slot, block_no: imm_bno, hash: imm_hash}
+
+      Log.warning("chain_db", "reconciling_store_behind_immutable", %{
+        store_tip: inspect(rec.tip),
+        imm_tip: inspect(imm_tip)
+      })
+
+      with {:ok, tail_raws} <-
+             collect_blocks_between(
+               imm,
+               vol,
+               imm_by_slot,
+               imm_by_hash,
+               snapshot_tip,
+               rec.tip,
+               imm_tip
+             ),
+           true <- tail_raws != [],
+           {:ok, {final_tip, final_ls, final_ps, final_pds, vol_ledgers, praos_map}} <-
+             replay_tail_blocks(
+               store,
+               tail_raws,
+               rec.tip,
+               rec.ledger_state,
+               rec.praos_state,
+               rec.pool_distrs,
+               clock,
+               era_history,
+               config
+             ),
+           :ok <-
+             LedgerStore.set_metadata(
+               store,
+               %{immutable_floor: %{slot: imm_slot, block_no: imm_bno}},
+               sync: true
+             )
+             |> check_storage_write(:set_metadata, store.path) do
+        updated = %{
+          rec
+          | tip: final_tip,
+            ledger_state: final_ls,
+            praos_state: final_ps,
+            pool_distrs: final_pds,
+            replayed_vol_ledgers: Map.merge(rec.replayed_vol_ledgers || %{}, vol_ledgers),
+            replayed_praos: Map.merge(rec.replayed_praos || %{}, praos_map)
+        }
+
+        {:ok, updated, true}
+      else
+        false -> {:ok, rec, false}
+        {:error, _} = err -> err
+      end
+    else
+      _ -> {:ok, rec, false}
+    end
+  end
+
+  defp replay_tail_blocks(
+         store,
+         tail_raws,
+         base_tip,
+         ledger_state,
+         praos_state,
+         pool_distrs,
+         clock,
+         era_history,
+         config
+       ) do
+    clean_base = %{ledger_state | utxo: %{}}
+
+    init_vl = %{
+      tip_map_key(base_tip) => %{
+        tip: base_tip,
+        ledger_state: clean_base,
+        praos_state: praos_state,
+        pool_distrs: pool_distrs
+      }
+    }
+
+    init_praos = %{tip_map_key(base_tip) => praos_state}
+    last_idx = length(tail_raws) - 1
+
+    tail_raws
+    |> Enum.with_index()
+    |> Enum.reduce_while(
+      {:ok, {base_tip, clean_base, praos_state, pool_distrs, init_vl, init_praos}},
+      fn {raw_wrapped, idx}, {:ok, {cur_tip, cur_ls, cur_ps, cur_pds, acc_vl, acc_ps}} ->
+        with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
+             {:ok, hdr, _body_parts} <- Consensus.decode_block_header(raw_wrapped),
+             {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped) do
+          slot_epoch = SlotClock.slot_to_epoch(clock, dw.slot)
+          {st1, pds1} = advance_epochs_and_distrs(cur_ls, cur_pds, slot_epoch)
+          st2 = maybe_compute_rupd(st1, clock, dw.slot, config.rupd_offset)
+          chain_tmp = ChainSelection.new(clock, cur_tip, cur_ps)
+
+          {:ok, chain2} =
+            validate_and_step_chain(chain_tmp, hdr, %{}, st2.pparams, pds1, false, [])
+
+          fetched = fetch_needed_utxos(store, bbody.txs)
+          ctx = build_block_ctx(dw.slot, cur_tip, st2.epoch, config.network_id, era_history)
+
+          case Bbody.apply_block(bbody, %{st2 | utxo: fetched}, ctx) do
+            {:ok, next_ls} ->
+              clean_ls = %{next_ls | utxo: %{}}
+              {dels, ins} = compute_utxo_delta(fetched, next_ls.utxo)
+              next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
+              final_step? = idx == last_idx
+
+              step_puts =
+                [{@extra_praos_state, :erlang.term_to_binary(chain2.praos_state)}]
+                |> maybe_prepend_checkpoint_puts(
+                  final_step?,
+                  clean_ls,
+                  next_tip,
+                  chain2.praos_state
+                )
+                |> maybe_prepend_epoch_puts(
+                  final_step? or clean_ls.epoch != cur_ls.epoch,
+                  clean_ls.snapshots,
+                  pds1
+                )
+
+              case LedgerStore.apply_block(
+                     store,
+                     next_tip,
+                     %{
+                       utxo_deletes: dels,
+                       utxo_inserts: ins,
+                       extra_puts: step_puts,
+                       epoch: clean_ls.epoch
+                     },
+                     sync: final_step?
+                   )
+                   |> check_storage_write(:apply_block, store.path) do
+                :ok ->
+                  next_vl =
+                    Map.put(acc_vl, dw.hash, %{
+                      tip: next_tip,
+                      ledger_state: clean_ls,
+                      praos_state: chain2.praos_state,
+                      pool_distrs: pds1
+                    })
+
+                  next_ps_map = Map.put(acc_ps, dw.hash, chain2.praos_state)
+
+                  {:cont,
+                   {:ok, {next_tip, clean_ls, chain2.praos_state, pds1, next_vl, next_ps_map}}}
+
+                {:error, _} = err ->
+                  {:halt, err}
+              end
+
+            {:error, reason} ->
+              {:halt, {:error, reason}}
+          end
+        else
+          {:error, reason} -> {:halt, {:error, reason}}
+        end
+      end
+    )
   end
 
   defp bootstrap_fresh(store, config, opts) do
@@ -1574,7 +1728,8 @@ defmodule TonicNode.ChainDB do
                Snapshot.import_snapshot(store, snap_dir,
                  batch_size: 16_384,
                  wipe: true,
-                 verify_meta: Keyword.get(opts, :verify_meta, true)
+                 verify_meta: Keyword.get(opts, :verify_meta, true),
+                 defer_commit: true
                ),
              {:ok, extracted} <-
                SnapshotUtil.extract_praos_and_bounds(Path.join(snap_dir, "state")),
@@ -1602,26 +1757,26 @@ defmodule TonicNode.ChainDB do
             pool_distrs: pool_distrs
           }
 
+          extra_puts =
+            checkpoint_extra_puts(
+              ledger_state,
+              import_stats.tip,
+              extracted.praos_state,
+              pool_distrs,
+              true
+            ) ++
+              [
+                {@extra_era_bounds, :erlang.term_to_binary(extracted.era_bounds)},
+                {@extra_snapshot_tip, :erlang.term_to_binary(import_stats.tip)}
+                | imm_entry_extra_puts(imm_entry)
+              ]
+
           with :ok <-
-                 persist_checkpoint(
+                 LedgerStore.commit_import(
                    store,
-                   ledger_state,
-                   import_stats.tip,
-                   extracted.praos_state,
-                   pool_distrs,
-                   true
-                 ),
-               :ok <-
-                 StoreAccess.put_extra_batch(
-                   store,
-                   [
-                     {@extra_era_bounds, :erlang.term_to_binary(extracted.era_bounds)},
-                     {@extra_snapshot_tip, :erlang.term_to_binary(import_stats.tip)}
-                     | imm_entry_extra_puts(imm_entry)
-                   ],
-                   sync: true
+                   Map.put(import_stats.commit_meta, :extra_puts, extra_puts)
                  )
-                 |> check_storage_write(:put_extra_batch, store.path) do
+                 |> check_storage_write(:commit_import, store.path) do
             _ = File.write(Path.join(store.path, ".import_complete"), "ok\n")
 
             Log.info("chain_db", "snapshot_imported", %{
@@ -1692,6 +1847,9 @@ defmodule TonicNode.ChainDB do
     }
 
     with :ok <-
+           LedgerStore.begin_import(store)
+           |> check_storage_write(:begin_import, store.path),
+         :ok <-
            (if map_size(init_utxos) > 0 do
               entries =
                 Enum.map(init_utxos, fn {tx_in, out} ->
@@ -1704,24 +1862,17 @@ defmodule TonicNode.ChainDB do
             else
               :ok
             end),
+         commit_meta = %{
+           tip: if(init_tip == :origin, do: nil, else: init_tip),
+           epoch: init_ls.epoch,
+           account: %{treasury: init_ls.treasury, reserves: init_ls.reserves},
+           extra_puts:
+             checkpoint_extra_puts(clean_ls, init_tip, init_ps, pool_distrs, true) ++
+               [{@extra_snapshot_tip, :erlang.term_to_binary(init_tip)} | imm_entry_extra_puts(imm_entry)]
+         },
          :ok <-
-           LedgerStore.set_metadata(store, %{
-             tip: if(init_tip == :origin, do: nil, else: init_tip),
-             epoch: init_ls.epoch,
-             account: %{treasury: init_ls.treasury, reserves: init_ls.reserves}
-           })
-           |> check_storage_write(:set_metadata, store.path),
-         :ok <- persist_checkpoint(store, clean_ls, init_tip, init_ps, pool_distrs, true),
-         :ok <-
-           StoreAccess.put_extra_batch(
-             store,
-             [
-               {@extra_snapshot_tip, :erlang.term_to_binary(init_tip)}
-               | imm_entry_extra_puts(imm_entry)
-             ],
-             sync: true
-           )
-           |> check_storage_write(:put_extra_batch, store.path) do
+           LedgerStore.commit_import(store, commit_meta)
+           |> check_storage_write(:commit_import, store.path) do
       {:ok,
        %{
          clock: config.clock,
@@ -2145,7 +2296,7 @@ defmodule TonicNode.ChainDB do
                  extra_puts: extra_puts,
                  epoch: clean_ls_epoch(clean_ledger)
                },
-               sync: Keyword.get(opts, :sync, false)
+               sync: Keyword.get(opts, :sync, true)
              )
              |> check_storage_write(:apply_block, state.store.path),
            {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} <-
@@ -2543,6 +2694,7 @@ defmodule TonicNode.ChainDB do
             |> Keyword.put(:checkpoint, idx == last_idx)
             |> Keyword.put(:promote_immutable, false)
             |> Keyword.put(:sync_mempool, false)
+            |> Keyword.put(:sync, idx == last_idx)
 
           with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
                {:ok, _hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
@@ -3007,25 +3159,11 @@ defmodule TonicNode.ChainDB do
   end
 
   defp rollback_store_to(store, :origin) do
-    case LedgerStore.tip(store) do
-      {:ok, :origin} ->
-        {:ok, :origin}
-
-      {:ok, %{block_no: _}} ->
-        rollback_to_origin_loop(store)
-    end
+    LedgerStore.rollback_to_origin(store, sync: true)
   end
 
   defp rollback_store_to(store, target_hash) when is_binary(target_hash) do
-    LedgerStore.rollback_to_hash(store, target_hash)
-  end
-
-  defp rollback_to_origin_loop(store) do
-    case LedgerStore.rollback_one(store) do
-      {:ok, :origin} -> {:ok, :origin}
-      {:ok, _tip} -> rollback_to_origin_loop(store)
-      {:error, _} = err -> err
-    end
+    LedgerStore.rollback_to_hash(store, target_hash, sync: true)
   end
 
   defp build_fork_candidate(vol, history_hashes, hash, acc) do
@@ -3217,11 +3355,11 @@ defmodule TonicNode.ChainDB do
                        block_no: last_promoted.block_no
                      }
                    },
-                   sync: false
+                   sync: true
                  )
                  |> check_storage_write(:set_metadata, store.path),
                :ok <-
-                 persist_imm_entries(store, imm_by_slot, imm_by_hash, ordered_entries, false),
+                 persist_imm_entries(store, imm_by_slot, imm_by_hash, ordered_entries, true),
                {:ok, next_imm_tip_entry, next_blocks_since, next_persisted_epoch,
                 next_imm_overlay} <-
                  persist_promoted_imm_entry(
@@ -4550,6 +4688,13 @@ defmodule TonicNode.ChainDB do
   end
 
   defp persist_checkpoint(store, ls, tip, praos_state, pool_distrs, write_snapshots?) do
+    puts = checkpoint_extra_puts(ls, tip, praos_state, pool_distrs, write_snapshots?)
+
+    StoreAccess.put_extra_batch(store, puts, sync: true)
+    |> check_storage_write(:persist_checkpoint, store.path)
+  end
+
+  defp checkpoint_extra_puts(ls, tip, praos_state, pool_distrs, write_snapshots?) do
     stripped_ls = %{ls | utxo: %{}, snapshots: %{}}
 
     base_puts = [
@@ -4559,19 +4704,15 @@ defmodule TonicNode.ChainDB do
       {@extra_praos_state, :erlang.term_to_binary(praos_state)}
     ]
 
-    puts =
-      if write_snapshots? do
-        base_puts ++
-          [
-            {@extra_snapshots, :erlang.term_to_binary(ls.snapshots)},
-            {@extra_pool_distrs, :erlang.term_to_binary(pool_distrs)}
-          ]
-      else
-        base_puts
-      end
-
-    StoreAccess.put_extra_batch(store, puts, sync: true)
-    |> check_storage_write(:persist_checkpoint, store.path)
+    if write_snapshots? do
+      base_puts ++
+        [
+          {@extra_snapshots, :erlang.term_to_binary(ls.snapshots)},
+          {@extra_pool_distrs, :erlang.term_to_binary(pool_distrs)}
+        ]
+    else
+      base_puts
+    end
   end
 
   defp check_shadow_marker(data_dir, shadow_forge?) do
@@ -4906,19 +5047,26 @@ defmodule TonicNode.ChainDB do
 
     with {:ok, imm_part, vol_part} <-
            resolve_between_parts(imm_by_slot, vol_chain, from_after_imm_slot, from_tip, to_tip) do
-      raws =
-        (imm_part ++ vol_part)
-        |> Enum.map(fn
-          {:imm, h} ->
-            {:ok, bytes, _} = Immutable.get_by_hash(imm, h)
-            bytes
+      (imm_part ++ vol_part)
+      |> Enum.reduce_while({:ok, []}, fn
+        {:imm, h}, {:ok, acc} ->
+          case Immutable.get_by_hash(imm, h) do
+            {:ok, bytes, _} -> {:cont, {:ok, [bytes | acc]}}
+            :not_found -> {:halt, {:error, {:missing_block, :imm, h}}}
+            {:error, reason} -> {:halt, {:error, reason}}
+          end
 
-          {:vol, h} ->
-            {:ok, bytes, _} = Volatile.get_block(vol, h)
-            bytes
-        end)
-
-      {:ok, raws}
+        {:vol, h}, {:ok, acc} ->
+          case Volatile.get_block(vol, h) do
+            {:ok, bytes, _} -> {:cont, {:ok, [bytes | acc]}}
+            :not_found -> {:halt, {:error, {:missing_block, :vol, h}}}
+            {:error, reason} -> {:halt, {:error, reason}}
+          end
+      end)
+      |> case do
+        {:ok, rev} -> {:ok, Enum.reverse(rev)}
+        {:error, _} = err -> err
+      end
     end
   end
 

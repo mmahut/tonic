@@ -128,4 +128,18 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
 
     GenServer.stop(pid_fail, :normal)
   end
+
+  test "stops when its flock port exits unexpectedly" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_dsg_lock_lost_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp)
+    Process.flag(:trap_exit, true)
+    ref = Process.monitor(pid)
+    %{lock_port: port} = :sys.get_state(pid)
+
+    send(pid, {port, {:exit_status, 1}})
+    assert_receive {:DOWN, ^ref, :process, ^pid, {:lock_lost, {:exit_status, 1}}}, 1_000
+    Storage.FileLock.release(port)
+  end
 end

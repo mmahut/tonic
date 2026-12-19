@@ -679,16 +679,35 @@ defmodule TonicNode.ChainDBTest do
     assert {:ok, :kept_fork, _} = ChainDB.add_block(db2, f3.raw_wrapped, validate_header: false)
     :sys.replace_state(db2, fn s -> %{s | volatile_ledgers: %{}} end)
 
+    assert {:ok, :fork_rollback_unavailable, _} =
+             ChainDB.add_block(db2, f4.raw_wrapped, validate_header: false)
+
+    {:ok, db3} = ChainDB.start_link(config: cfg |> Map.put(:data_dir, Path.join(tmp, "n5_db_restore")), checkpoint_interval: 2, initial_ledger_state: ls, initial_utxos: init_utxos)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db3, b1.raw_wrapped, validate_header: false, checkpoint: true)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db3, b2.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db3, b3.raw_wrapped, validate_header: false)
+    assert {:ok, :kept_fork, _} = ChainDB.add_block(db3, f2.raw_wrapped, validate_header: false)
+    assert {:ok, :kept_fork, _} = ChainDB.add_block(db3, f3.raw_wrapped, validate_header: false)
+
+    :sys.replace_state(db3, fn s ->
+      %{
+        s
+        | volatile_ledgers: %{},
+          vol: %{s.vol | by_hash: Map.update!(s.vol.by_hash, b3.hash, &%{&1 | offset: 999_999})}
+      }
+    end)
+
     Process.flag(:trap_exit, true)
 
     log =
       ExUnit.CaptureLog.capture_log(fn ->
         assert {:error, {:storage_inconsistent, _reason}} =
-                 ChainDB.add_block(db2, f4.raw_wrapped, validate_header: false)
+                 ChainDB.add_block(db3, f4.raw_wrapped, validate_header: false)
       end)
 
     assert log =~ "storage_inconsistent_abort"
-    assert_receive {:EXIT, ^db2, {:shutdown, {:storage_inconsistent, _}}}, 2_000
+    assert_receive {:EXIT, ^db3, {:shutdown, {:storage_inconsistent, _}}}, 2_000
+    GenServer.stop(db2)
   end
 
   test "N6/N7/N13a: avoids tip Praos fallback in history, migrates legacy checkpoints, and checks checkpoint hash",
@@ -1615,5 +1634,61 @@ defmodule TonicNode.ChainDBTest do
     distr = TonicNode.SnapshotUtil.pool_distr_from_snapshot(snap)
     assert Map.keys(distr) == [p_active]
     assert distr[p_active] == %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_active}
+  end
+
+  test "recovers truncated immutable tail on restart, reconciles store behind immutable, and stops on lock port loss" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_cdb_crash_rec_#{System.unique_integer([:positive])}")
+    backup_ledger = Path.join(tmp, "ledger_origin_backup")
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 40, b3.hash, [])
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db0} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    GenServer.stop(db0)
+    File.cp_r!(Path.join(tmp, "ledger"), backup_ledger)
+
+    {:ok, db1} = ChainDB.start_link(config: cfg)
+
+    for b <- [b1, b2, b3, b4] do
+      assert {:ok, :adopted, _} = ChainDB.add_block(db1, b.raw_wrapped, validate_header: false)
+    end
+
+    assert %{immutable_tip: %{header_hash: h2}, tip: %{hash: h4}} = ChainDB.state_summary(db1)
+    assert h2 == b2.hash
+    assert h4 == b4.hash
+    GenServer.stop(db1)
+
+    chunk_path = Path.join([tmp, "immutable", "00000.chunk"])
+    File.write!(chunk_path, <<"truncated-tail-junk">>, [:append])
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+    assert {:ok, %{point: {40, ^h4}, block_no: 4}} = ChainDB.tip(db2)
+    GenServer.stop(db2)
+
+    File.rm_rf!(Path.join(tmp, "ledger"))
+    File.cp_r!(backup_ledger, Path.join(tmp, "ledger"))
+
+    {:ok, db3} = ChainDB.start_link(config: cfg)
+    assert %{immutable_tip: %{header_hash: ^h2}, tip: %{slot: 20, block_no: 2, hash: ^h2}} =
+             ChainDB.state_summary(db3)
+
+    Process.flag(:trap_exit, true)
+    ref = Process.monitor(db3)
+    %{lock_port: port} = :sys.get_state(db3)
+    send(db3, {port, {:exit_status, 1}})
+    assert_receive {:DOWN, ^ref, :process, ^db3, {:data_dir_lock_lost, {:exit_status, 1}}}, 1_000
+    Storage.FileLock.release(port)
   end
 end
