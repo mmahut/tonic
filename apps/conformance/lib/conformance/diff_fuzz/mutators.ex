@@ -1,4 +1,5 @@
 defmodule Conformance.DiffFuzz.Mutators do
+  alias Codec.Conway.Certificates
   alias Conformance.DiffFuzz.CborMutator
 
   def boundary_cases(seeds, devnet) do
@@ -567,12 +568,281 @@ defmodule Conformance.DiffFuzz.Mutators do
     |> Enum.filter(fn c -> Map.has_key?(seeds.by_name, c.seed_key) end)
   end
 
+  def deep_cases(seeds, devnet) do
+    pparams = devnet.pparams
+    utxo1_seed = devnet.keys.utxo1_seed
+    extra_vkh = devnet.keys.extra_skey.vkh
+    extra_seed = devnet.keys.extra_skey.seed
+    active_stake = devnet.keys.active_stake
+    active_drep = devnet.keys.active_drep
+    fresh_stake = devnet.keys.fresh_stake
+    pool1_id_bytes = devnet.pool1.id_bytes
+    key_dep = devnet.pparams_json["stakeAddressDeposit"] || 2_000_000
+    drep_dep = devnet.pparams_json["dRepDeposit"] || 500_000_000
+
+    parity_wrong_hash_cases =
+      [
+        {:plutus_v1_ctx_parity, :v1},
+        {:plutus_v2_ctx_parity, :v2},
+        {:plutus_v3_ctx_parity, :v3}
+      ]
+      |> Enum.flat_map(fn {seed_key, ver} ->
+        if Map.has_key?(seeds.by_name, seed_key) do
+          wrong_data =
+            case ver do
+              :v1 -> {:uint, 999_999}
+              _ -> {:bytes, :binary.copy(<<0xEE>>, 32)}
+            end
+
+          [
+            case_ast("#{seed_key}_wrong_hash", seed_key, fn ast ->
+              ast = replace_first_redeemer_data(ast, wrong_data)
+              {ast, [recompute_sdh: true, used_langs: [ver], pparams: pparams]}
+            end)
+          ]
+        else
+          []
+        end
+      end)
+
+    cek_cliff_cases =
+      [
+        :plutus_v3_ref_spend,
+        :plutus_v2_ref_spend,
+        :plutus_v1_spend,
+        :plutus_v3_mint,
+        :plutus_v1_ctx_parity,
+        :plutus_v2_ctx_parity,
+        :plutus_v3_ctx_parity,
+        :collateral_return_ma,
+        :plutus_v3_spend
+      ]
+      |> Enum.flat_map(fn seed_key ->
+        case Map.get(seeds.by_name, seed_key) do
+          %{exact_ex_units: %{mem: mem, steps: steps}, used_langs: langs} ->
+            base_opts = [recompute_sdh: true, used_langs: langs, pparams: pparams]
+
+            cliffs = [
+              case_ast("#{seed_key}_cek_mem_minus_1", seed_key, fn ast ->
+                {replace_first_redeemer_ex_units(ast, max(mem - 1, 0), steps), base_opts}
+              end),
+              case_ast("#{seed_key}_cek_steps_minus_1", seed_key, fn ast ->
+                {replace_first_redeemer_ex_units(ast, mem, max(steps - 1, 0)), base_opts}
+              end)
+            ]
+
+            if seed_key == :collateral_return_ma do
+              cliffs
+            else
+              cliffs ++
+                [
+                  case_ast("#{seed_key}_cek_exact", seed_key, fn ast ->
+                    {replace_first_redeemer_ex_units(ast, mem, steps), base_opts}
+                  end)
+                ]
+            end
+
+          _ ->
+            []
+        end
+      end)
+
+    gov_cases = [
+      case_ast("gov_proposal_deposit_minus_1", :gov_proposal_info, fn ast ->
+        {update_first_proposal(ast, fn {:array, [{:uint, dep}, ret, act, anc]} ->
+           {:array, [{:uint, max(dep - 1, 0)}, ret, act, anc]}
+         end)
+         |> CborMutator.adjust_last_output_lovelace(1), []}
+      end),
+      case_ast("gov_proposal_deposit_plus_1", :gov_proposal_info, fn ast ->
+        {update_first_proposal(ast, fn {:array, [{:uint, dep}, ret, act, anc]} ->
+           {:array, [{:uint, dep + 1}, ret, act, anc]}
+         end)
+         |> CborMutator.adjust_last_output_lovelace(-1), []}
+      end),
+      case_ast("gov_proposal_unregistered_return_account", :gov_proposal_info, fn ast ->
+        unreg_reward = <<0xE0>> <> extra_vkh
+
+        {update_first_proposal(ast, fn {:array, [dep, _ret, act, anc]} ->
+           {:array, [dep, {:bytes, unreg_reward}, act, anc]}
+         end), []}
+      end),
+      case_ast("gov_proposal_bad_anchor_hash", :gov_proposal_info, fn ast ->
+        {update_first_proposal(ast, fn {:array, [dep, ret, act, {:array, [url, _hash]}]} ->
+           {:array, [dep, ret, act, {:array, [url, {:bytes, :binary.copy(<<0xAA>>, 31)}]}]}
+         end), []}
+      end),
+      case_ast("gov_proposal_info_valid", :gov_proposal_info, fn ast ->
+        {ast, []}
+      end),
+      case_ast("gov_vote_nonexistent_proposal", :gov_vote_drep_yes, fn ast ->
+        fake_gaid = {:array, [{:bytes, :binary.copy(<<0x55>>, 32)}, {:uint, 0}]}
+
+        {update_first_vote(ast, fn voter, _gaid, proc -> {voter, fake_gaid, proc} end), []}
+      end),
+      case_ast("gov_vote_unregistered_drep", :gov_vote_drep_yes, fn ast ->
+        unreg_voter = {:array, [{:uint, 2}, {:bytes, extra_vkh}]}
+
+        {update_first_vote(ast, fn _voter, gaid, proc -> {unreg_voter, gaid, proc} end),
+         [sign_seeds: [utxo1_seed, extra_seed]]}
+      end),
+      case_ast("gov_vote_drep_missing_witness", :gov_vote_drep_yes, fn ast ->
+        {ast, [sign_seeds: [utxo1_seed]]}
+      end),
+      case_ast("gov_vote_spo_missing_witness", :gov_vote_spo_yes, fn ast ->
+        {ast, [sign_seeds: [utxo1_seed]]}
+      end),
+      case_ast("gov_vote_drep_yes_valid", :gov_vote_drep_yes, fn ast ->
+        {ast, []}
+      end),
+      case_ast("gov_vote_spo_yes_valid", :gov_vote_spo_yes, fn ast ->
+        {ast, []}
+      end),
+      case_ast("gov_vote_drep_overwrite_no", :gov_vote_drep_yes, fn ast ->
+        {update_first_vote(ast, fn voter, gaid, {:array, [_v, anc]} ->
+           {voter, gaid, {:array, [{:uint, 0}, anc]}}
+         end), []}
+      end),
+      case_ast("gov_vote_drep_overwrite_abstain", :gov_vote_drep_yes, fn ast ->
+        {update_first_vote(ast, fn voter, gaid, {:array, [_v, anc]} ->
+           {voter, gaid, {:array, [{:uint, 2}, anc]}}
+         end), []}
+      end),
+      case_ast("cert_reregister_active_stake", :plain_ada, fn ast ->
+        cert = Certificates.encode_certificate({:reg_deposit, {0, active_stake.vkh}, key_dep})
+
+        {with_certs(ast, [cert], 20_000, key_dep), [sign_seeds: [utxo1_seed, active_stake.seed]]}
+      end),
+      case_ast("cert_active_stake_deleg_drep_and_pool", :plain_ada, fn ast ->
+        cert =
+          Certificates.encode_certificate(
+            {:deleg_pool_drep, {0, active_stake.vkh}, pool1_id_bytes,
+             {:key_hash, active_drep.vkh}}
+          )
+
+        {with_certs(ast, [cert], 20_000, 0), [sign_seeds: [utxo1_seed, active_stake.seed]]}
+      end),
+      case_ast("cert_deleg_unregistered_fresh_stake_fail", :plain_ada, fn ast ->
+        cert =
+          Certificates.encode_certificate(
+            {:deleg_drep, {0, fresh_stake.vkh}, {:key_hash, active_drep.vkh}}
+          )
+
+        {with_certs(ast, [cert], 20_000, 0), [sign_seeds: [utxo1_seed, fresh_stake.seed]]}
+      end),
+      case_ast("cert_multicert_wrong_order_fail", :plain_ada, fn ast ->
+        certs = [
+          Certificates.encode_certificate(
+            {:deleg_drep, {0, fresh_stake.vkh}, {:key_hash, active_drep.vkh}}
+          ),
+          Certificates.encode_certificate({:reg_deposit, {0, fresh_stake.vkh}, key_dep})
+        ]
+
+        {with_certs(ast, certs, 25_000, key_dep), [sign_seeds: [utxo1_seed, fresh_stake.seed]]}
+      end),
+      case_ast("cert_multicert_reg_then_vote_deleg_valid", :plain_ada, fn ast ->
+        certs = [
+          Certificates.encode_certificate({:reg_deposit, {0, fresh_stake.vkh}, key_dep}),
+          Certificates.encode_certificate(
+            {:deleg_drep, {0, fresh_stake.vkh}, {:key_hash, active_drep.vkh}}
+          )
+        ]
+
+        {with_certs(ast, certs, 25_000, key_dep), [sign_seeds: [utxo1_seed, fresh_stake.seed]]}
+      end),
+      case_ast("cert_update_drep_missing_witness_fail", :plain_ada, fn ast ->
+        cert = Certificates.encode_certificate({:update_drep, {0, active_drep.vkh}, nil})
+        {with_certs(ast, [cert], 20_000, 0), [sign_seeds: [utxo1_seed]]}
+      end),
+      case_ast("cert_update_drep_valid", :plain_ada, fn ast ->
+        cert =
+          Certificates.encode_certificate(
+            {:update_drep, {0, active_drep.vkh},
+             {"https://tonic.invalid/drep.json", :binary.copy(<<0x22>>, 32)}}
+          )
+
+        {with_certs(ast, [cert], 20_000, 0), [sign_seeds: [utxo1_seed, active_drep.seed]]}
+      end),
+      case_ast("cert_drep_retire_wrong_refund_fail", :plain_ada, fn ast ->
+        bad_refund = max(drep_dep - 1, 0)
+        cert = Certificates.encode_certificate({:unreg_drep, {0, active_drep.vkh}, bad_refund})
+
+        {with_certs(ast, [cert], 20_000, -bad_refund),
+         [sign_seeds: [utxo1_seed, active_drep.seed]]}
+      end),
+      case_ast("cert_drep_retire_active_drep_valid", :plain_ada, fn ast ->
+        cert = Certificates.encode_certificate({:unreg_drep, {0, active_drep.vkh}, drep_dep})
+
+        {with_certs(ast, [cert], 20_000, -drep_dep), [sign_seeds: [utxo1_seed, active_drep.seed]]}
+      end),
+      case_ast("cert_active_stake_dereg_wrong_refund_fail", :plain_ada, fn ast ->
+        bad_refund = max(key_dep - 1, 0)
+
+        cert =
+          Certificates.encode_certificate({:unreg_deposit, {0, active_stake.vkh}, bad_refund})
+
+        {with_certs(ast, [cert], 20_000, -bad_refund),
+         [sign_seeds: [utxo1_seed, active_stake.seed]]}
+      end),
+      case_ast("cert_active_stake_dereg_with_zero_withdrawal_valid", :plain_ada, fn ast ->
+        reward_addr = <<0xE0>> <> active_stake.vkh
+        cert = Certificates.encode_certificate({:unreg_deposit, {0, active_stake.vkh}, key_dep})
+
+        ast =
+          ast
+          |> with_certs([cert], 25_000, -key_dep)
+          |> CborMutator.update_body_uint(5, fn _ ->
+            {:map, [{{:bytes, reward_addr}, {:uint, 0}}]}
+          end)
+
+        {ast, [sign_seeds: [utxo1_seed, active_stake.seed]]}
+      end)
+    ]
+
+    collateral_ma_cases = [
+      case_ast("collateral_return_ma_missing_return_output", :collateral_return_ma, fn ast ->
+        {%{ast | body: CborMutator.delete_map_entry(ast.body, {:uint, 16})}, []}
+      end),
+      case_ast("collateral_return_ma_missing_asset_in_return", :collateral_return_ma, fn ast ->
+        ast =
+          CborMutator.update_body_uint(ast, 16, fn out ->
+            strip_output_multiasset(out)
+          end)
+
+        {ast, []}
+      end),
+      case_ast("collateral_return_ma_below_min_utxo", :collateral_return_ma, fn ast ->
+        ast =
+          CborMutator.update_body_uint(ast, 16, fn out ->
+            set_output_lovelace(out, 100)
+          end)
+
+        {ast, []}
+      end),
+      case_ast("collateral_return_ma_total_plus_1", :collateral_return_ma, fn ast ->
+        {:uint, total} = CborMutator.get_body_uint(ast, 17)
+        {CborMutator.update_body_uint(ast, 17, fn _ -> {:uint, total + 1} end), []}
+      end),
+      case_ast("collateral_return_ma_total_minus_1", :collateral_return_ma, fn ast ->
+        {:uint, total} = CborMutator.get_body_uint(ast, 17)
+        {CborMutator.update_body_uint(ast, 17, fn _ -> {:uint, max(total - 1, 0)} end), []}
+      end),
+      case_ast("collateral_return_ma_valid", :collateral_return_ma, fn ast ->
+        {ast, []}
+      end)
+    ]
+
+    (parity_wrong_hash_cases ++ cek_cliff_cases ++ gov_cases ++ collateral_ma_cases)
+    |> Enum.filter(fn c -> Map.has_key?(seeds.by_name, c.seed_key) end)
+  end
+
   def apply_case(case_def, seed) do
     case case_def.kind do
       :ast ->
         {mut_ast, opts} = case_def.fun.(seed.ast)
         extra_signers = Keyword.get(opts, :extra_signers, [])
-        {raw, _txid} = encode_with_extras(mut_ast, seed.skey_seeds, extra_signers, opts)
+        base_seeds = Keyword.get(opts, :sign_seeds, seed.skey_seeds)
+        {raw, _txid} = encode_with_extras(mut_ast, base_seeds, extra_signers, opts)
         {:ok, raw}
 
       :raw ->
@@ -874,5 +1144,44 @@ defmodule Conformance.DiffFuzz.Mutators do
 
   defp set_output_multiasset({:array, [addr, {:array, [coin | _]}]}, ma) do
     {:array, [addr, {:array, [coin, ma]}]}
+  end
+
+  defp strip_output_multiasset({:map, kvs}) do
+    {:map,
+     Enum.map(kvs, fn
+       {{:uint, 1}, {:array, [coin | _]}} -> {{:uint, 1}, coin}
+       other -> other
+     end)}
+  end
+
+  defp strip_output_multiasset({:array, [addr, {:array, [coin | _]}]}), do: {:array, [addr, coin]}
+  defp strip_output_multiasset(other), do: other
+
+  defp update_first_proposal(ast, fun) do
+    CborMutator.update_body_uint(ast, 20, fn props_term ->
+      {tagged?, [first | rest]} = CborMutator.unwrap_set_items(props_term)
+      items = [fun.(first) | rest]
+      if tagged?, do: {:tag, 258, {:array, items}}, else: {:array, items}
+    end)
+  end
+
+  defp update_first_vote(ast, fun) do
+    CborMutator.update_body_uint(ast, 19, fn {:map,
+                                              [
+                                                {voter, {:map, [{gaid, proc} | r_votes]}}
+                                                | r_voters
+                                              ]} ->
+      {new_voter, new_gaid, new_proc} = fun.(voter, gaid, proc)
+      {:map, [{new_voter, {:map, [{new_gaid, new_proc} | r_votes]}} | r_voters]}
+    end)
+  end
+
+  defp with_certs(ast, certs, fee_delta, delta_deposit) do
+    {:uint, cur_fee} = CborMutator.get_body_uint(ast, 2)
+
+    ast
+    |> CborMutator.update_body_uint(4, fn _ -> {:tag, 258, {:array, certs}} end)
+    |> CborMutator.update_body_uint(2, fn _ -> {:uint, cur_fee + fee_delta} end)
+    |> CborMutator.adjust_last_output_lovelace(-(fee_delta + delta_deposit))
   end
 end

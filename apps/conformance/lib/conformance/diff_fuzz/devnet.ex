@@ -1,7 +1,8 @@
 defmodule Conformance.DiffFuzz.Devnet do
-  alias Conformance.DiffFuzz.CborMutator
+  alias Conformance.DiffFuzz.{CborMutator, PlutusProbes}
   alias Ledger.PParams
   alias Plutus.{Flat, Syntax}
+  alias TonicNode.{ChainDB, Config}
   alias TonicNode.Forge.Credentials
 
   @testnet_magic 42
@@ -52,6 +53,8 @@ defmodule Conformance.DiffFuzz.Devnet do
     pool1_kes = Path.join([genesis_dir, "pools-keys", "pool1", "kes.skey"])
     pool1_vrf = Path.join([genesis_dir, "pools-keys", "pool1", "vrf.skey"])
     pool1_ocert = Path.join([genesis_dir, "pools-keys", "pool1", "opcert.cert"])
+    pool1_cold_skey = Path.join([genesis_dir, "pools-keys", "pool1", "cold.skey"])
+    pool1_cold_vkey = Path.join([genesis_dir, "pools-keys", "pool1", "cold.vkey"])
 
     pool2_kes = Path.join([genesis_dir, "pools-keys", "pool2", "kes.skey"])
     pool2_vrf = Path.join([genesis_dir, "pools-keys", "pool2", "vrf.skey"])
@@ -65,7 +68,20 @@ defmodule Conformance.DiffFuzz.Devnet do
     stake2_skey = Path.join([genesis_dir, "stake-delegators", "delegator2", "staking.skey"])
     stake2_vkey = Path.join([genesis_dir, "stake-delegators", "delegator2", "staking.vkey"])
 
-    chmod_keys!([pool1_kes, pool1_vrf, pool2_kes, pool2_vrf, utxo1_skey, utxo2_skey, stake2_skey])
+    chmod_keys!([
+      pool1_kes,
+      pool1_vrf,
+      pool1_cold_skey,
+      pool2_kes,
+      pool2_vrf,
+      utxo1_skey,
+      utxo2_skey,
+      stake2_skey
+    ])
+
+    pool1_cold_seed = read_skey_seed!(pool1_cold_skey)
+    pool1_id_bytes = Crypto.blake2b_224(CborMutator.pub_key!(pool1_cold_seed))
+    pool1_id_hex = Base.encode16(pool1_id_bytes, case: :lower)
 
     utxo1_seed = read_skey_seed!(utxo1_skey)
     utxo2_seed = read_skey_seed!(utxo2_skey)
@@ -75,6 +91,12 @@ defmodule Conformance.DiffFuzz.Devnet do
 
     fresh_drep =
       generate_keypair!(cli_bin, "conway governance drep", Path.join(tx_work, "fresh_drep"))
+
+    active_stake =
+      generate_keypair!(cli_bin, "conway stake-address", Path.join(tx_work, "active_stake"))
+
+    active_drep =
+      generate_keypair!(cli_bin, "conway governance drep", Path.join(tx_work, "active_drep"))
 
     extra_skey = generate_keypair!(cli_bin, "conway address", Path.join(tx_work, "extra_key"))
 
@@ -136,7 +158,16 @@ defmodule Conformance.DiffFuzz.Devnet do
       cnode_port: cnode_port,
       tonic_port: tonic_port,
       tonic_metrics_port: tonic_metrics_port,
-      pool1: %{kes: pool1_kes, vrf: pool1_vrf, ocert: pool1_ocert},
+      pool1: %{
+        kes: pool1_kes,
+        vrf: pool1_vrf,
+        ocert: pool1_ocert,
+        cold_skey: pool1_cold_skey,
+        cold_vkey: pool1_cold_vkey,
+        cold_seed: pool1_cold_seed,
+        id_bytes: pool1_id_bytes,
+        id_hex: pool1_id_hex
+      },
       pool2: %{kes: pool2_kes, vrf: pool2_vrf, ocert: pool2_ocert},
       keys: %{
         utxo1_skey: utxo1_skey,
@@ -151,6 +182,8 @@ defmodule Conformance.DiffFuzz.Devnet do
         stake2_vkey: stake2_vkey,
         fresh_stake: fresh_stake,
         fresh_drep: fresh_drep,
+        active_stake: active_stake,
+        active_drep: active_drep,
         extra_skey: extra_skey
       },
       cnode_proc: nil,
@@ -168,7 +201,7 @@ defmodule Conformance.DiffFuzz.Devnet do
       scripts = create_scripts!(cli_bin, scripts_dir, env.keys.utxo1_vkh)
       addrs = build_addresses!(cli_bin, env.keys, scripts)
 
-      {lanes, utxos} = deploy_lanes!(env, addrs, scripts, pparams_path)
+      {lanes, utxos} = deploy_lanes!(env, addrs, scripts, pparams_json)
       seeds = build_golden_seeds!(env, addrs, scripts, lanes, utxos, pparams_json, pparams_path)
 
       Map.merge(env, %{
@@ -179,7 +212,8 @@ defmodule Conformance.DiffFuzz.Devnet do
         addrs: addrs,
         lanes: lanes,
         utxos: utxos,
-        seeds: seeds
+        seeds: seeds,
+        active_proposal: utxos.active_proposal
       })
     rescue
       e ->
@@ -212,10 +246,15 @@ defmodule Conformance.DiffFuzz.Devnet do
     stop_proc!(sync_tonic)
     File.rm(env.tonic_sock)
 
+    snapshot = snapshot_frozen_ledger(next_env)
+
     isolated_tonic =
       start_tonic_process!(env, env.tonic_offline_topo_path, nil, append_log?: true)
 
-    next_env = %{next_env | tonic_proc: isolated_tonic}
+    next_env =
+      next_env
+      |> Map.put(:tonic_proc, isolated_tonic)
+      |> Map.merge(snapshot)
 
     wait_tonic_ready!(
       next_env.cli_bin,
@@ -227,6 +266,132 @@ defmodule Conformance.DiffFuzz.Devnet do
 
     tip = assert_tips_match!(next_env.cli_bin, next_env.cnode_sock, next_env.tonic_sock)
     {Map.put(next_env, :frozen_tip, tip), tip}
+  end
+
+  def enrich_frozen_seeds!(env) do
+    tip_slot = Map.get(env.frozen_tip || %{}, "slot", 0)
+    ls = env.frozen_ledger_state
+    clock = env.frozen_clock
+    era_history = env.era_history
+    pparams = env.pparams
+
+    updated_by_name =
+      Map.new(env.seeds.by_name, fn {k, seed} ->
+        enriched =
+          cond do
+            Map.get(seed, :needs_ctx_parity_finalize) ->
+              plutus_v = Map.fetch!(seed, :plutus_v)
+
+              {final_raw, final_ast, final_txid, exact} =
+                PlutusProbes.finalize_ctx_parity_seed!(
+                  seed.raw_tx,
+                  seed.skey_seeds,
+                  plutus_v,
+                  pparams,
+                  ls,
+                  clock,
+                  era_history,
+                  tip_slot
+                )
+
+              seed
+              |> Map.put(:raw_tx, final_raw)
+              |> Map.put(:ast, final_ast)
+              |> Map.put(:txid_bytes, final_txid)
+              |> Map.put(:txid_hex, Base.encode16(final_txid, case: :lower))
+              |> Map.put(:exact_ex_units, exact)
+
+            Map.get(seed, :used_langs, []) != [] ->
+              exact =
+                PlutusProbes.measure_seed_ex_units!(seed.raw_tx, ls, clock, era_history, tip_slot)
+
+              Map.put(seed, :exact_ex_units, exact)
+
+            true ->
+              seed
+          end
+
+        {k, enriched}
+      end)
+
+    put_in(env.seeds.by_name, updated_by_name)
+  end
+
+  defp snapshot_frozen_ledger(env) do
+    {:ok, snap_cfg} =
+      Config.load(
+        network: :devnet,
+        genesis_dir: env.genesis_dir,
+        data_dir: env.tonic_db,
+        topology_path: env.tonic_offline_topo_path
+      )
+
+    {:ok, snap_db} = ChainDB.start_link(config: snap_cfg)
+
+    try do
+      ls = ChainDB.ledger_state(snap_db)
+      clock = ChainDB.clock(snap_db)
+      era_history = Config.build_era_history(clock)
+      tx_ins = collect_env_txins(env)
+
+      hydrated_utxo =
+        Enum.reduce(tx_ins, %{}, fn tx_in, acc ->
+          case ChainDB.get_utxo(snap_db, tx_in) do
+            {:ok, tx_out} -> Map.put(acc, tx_in, tx_out)
+            _ -> acc
+          end
+        end)
+
+      %{
+        frozen_ledger_state: %{ls | utxo: hydrated_utxo},
+        frozen_clock: clock,
+        era_history: era_history
+      }
+    after
+      GenServer.stop(snap_db, :normal, 30_000)
+    end
+  end
+
+  defp collect_env_txins(env) do
+    lane_ins =
+      Enum.map(env.lanes, fn {txin_str, _coin} -> CborMutator.parse_txin_tuple(txin_str) end)
+
+    utxo_ins =
+      env.utxos
+      |> Map.values()
+      |> Enum.flat_map(fn
+        v when is_binary(v) ->
+          if String.contains?(v, "#"), do: [CborMutator.parse_txin_tuple(v)], else: []
+
+        vs when is_list(vs) ->
+          Enum.flat_map(vs, fn
+            s when is_binary(s) ->
+              if String.contains?(s, "#"), do: [CborMutator.parse_txin_tuple(s)], else: []
+
+            _ ->
+              []
+          end)
+
+        _ ->
+          []
+      end)
+
+    seed_ins =
+      env.seeds.by_name
+      |> Map.values()
+      |> Enum.flat_map(fn s ->
+        [0, 13, 18]
+        |> Enum.flat_map(fn k ->
+          {_, items} = CborMutator.unwrap_set_items(CborMutator.get_body_uint(s.ast, k))
+
+          Enum.flat_map(items, fn
+            {:array, [{:bytes, id}, {:uint, ix}]} -> [{id, ix}]
+            _ -> []
+          end)
+        end)
+      end)
+
+    Enum.uniq(lane_ins ++ utxo_ins ++ seed_ins)
   end
 
   def start_live_forging!(env) do
@@ -577,12 +742,18 @@ defmodule Conformance.DiffFuzz.Devnet do
     v3_mint_path = Path.join(scripts_dir, "v3_mint_eq77.plutus")
     v2_spend_path = Path.join(scripts_dir, "v2_datum_eq_redeemer.plutus")
     v1_spend_path = Path.join(scripts_dir, "v1_datum_eq_redeemer.plutus")
+    v1_ctx_path = Path.join(scripts_dir, "v1_ctx_parity.plutus")
+    v2_ctx_path = Path.join(scripts_dir, "v2_ctx_parity.plutus")
+    v3_ctx_path = Path.join(scripts_dir, "v3_ctx_parity.plutus")
     native_path = Path.join(scripts_dir, "native_utxo1.script")
 
     write_plutus_v3_eq_file!(v3_spend_path, 42)
     write_plutus_v3_eq_file!(v3_mint_path, 77)
     write_plutus_datum_eq_redeemer_file!(v2_spend_path, :v2, "PlutusScriptV2")
     write_plutus_datum_eq_redeemer_file!(v1_spend_path, :v1, "PlutusScriptV1")
+    PlutusProbes.write_v1_ctx_parity_file!(v1_ctx_path)
+    PlutusProbes.write_v2_ctx_parity_file!(v2_ctx_path)
+    PlutusProbes.write_v3_ctx_parity_file!(v3_ctx_path)
 
     native_script = %{
       "type" => "all",
@@ -602,6 +773,9 @@ defmodule Conformance.DiffFuzz.Devnet do
       v3_mint_pid: v3_mint_pid,
       v2_spend_path: v2_spend_path,
       v1_spend_path: v1_spend_path,
+      v1_ctx_path: v1_ctx_path,
+      v2_ctx_path: v2_ctx_path,
+      v3_ctx_path: v3_ctx_path,
       native_path: native_path,
       native_pid: native_pid
     }
@@ -691,22 +865,12 @@ defmodule Conformance.DiffFuzz.Devnet do
     v3_addr = build_script_addr!(cli_bin, scripts.v3_spend_path)
     v2_addr = build_script_addr!(cli_bin, scripts.v2_spend_path)
     v1_addr = build_script_addr!(cli_bin, scripts.v1_spend_path)
+    v3_ctx_addr = build_script_addr!(cli_bin, scripts.v3_ctx_path)
+    v2_ctx_addr = build_script_addr!(cli_bin, scripts.v2_ctx_path)
+    v1_ctx_addr = build_script_addr!(cli_bin, scripts.v1_ctx_path)
     native_addr = build_script_addr!(cli_bin, scripts.native_path)
-
-    {fresh_stake_addr, 0} =
-      System.cmd(
-        cli_bin,
-        [
-          "conway",
-          "stake-address",
-          "build",
-          "--stake-verification-key-file",
-          keys.fresh_stake.vkey_path,
-          "--testnet-magic",
-          Integer.to_string(@testnet_magic)
-        ],
-        stderr_to_stdout: true
-      )
+    fresh_stake_addr = build_stake_addr!(cli_bin, keys.fresh_stake.vkey_path)
+    active_stake_addr = build_stake_addr!(cli_bin, keys.active_stake.vkey_path)
 
     %{
       addr1: addr1,
@@ -715,19 +879,47 @@ defmodule Conformance.DiffFuzz.Devnet do
       v3_addr: v3_addr,
       v2_addr: v2_addr,
       v1_addr: v1_addr,
+      v3_ctx_addr: v3_ctx_addr,
+      v2_ctx_addr: v2_ctx_addr,
+      v1_ctx_addr: v1_ctx_addr,
       native_addr: native_addr,
-      fresh_stake_addr: String.trim(fresh_stake_addr)
+      fresh_stake_addr: fresh_stake_addr,
+      active_stake_addr: active_stake_addr
     }
   end
 
-  defp deploy_lanes!(env, addrs, scripts, _pparams_path) do
+  defp build_stake_addr!(cli_bin, vkey_path) do
+    {out, 0} =
+      System.cmd(
+        cli_bin,
+        [
+          "conway",
+          "stake-address",
+          "build",
+          "--stake-verification-key-file",
+          vkey_path,
+          "--testnet-magic",
+          Integer.to_string(@testnet_magic)
+        ],
+        stderr_to_stdout: true
+      )
+
+    String.trim(out)
+  end
+
+  defp deploy_lanes!(env, addrs, scripts, pparams_json) do
     {init_utxo, init_coin} = pick_utxo!(env.cli_bin, env.cnode_sock, addrs.addr1)
 
-    if init_coin < 2_000_000_000 do
-      Mix.raise("Insufficient initial utxo1 lovelace: #{init_coin}")
-    end
+    lane_count = 110
+    key_dep = pparams_json["stakeAddressDeposit"] || 2_000_000
+    drep_dep = pparams_json["dRepDeposit"] || 500_000_000
+    gov_dep = pparams_json["govActionDeposit"] || 1_000_000
+    rich_amt = max(max(gov_dep, drep_dep), 500_000_000) + 50_000_000
+    needed = lane_count * 10_000_000 + 4 * rich_amt + 200_000_000
 
-    lane_count = 80
+    if init_coin < needed do
+      Mix.raise("Insufficient initial utxo1 lovelace: #{init_coin} < #{needed}")
+    end
 
     lane_outs =
       Enum.flat_map(0..(lane_count - 1), fn _ ->
@@ -773,6 +965,15 @@ defmodule Conformance.DiffFuzz.Devnet do
         ["--tx-out", "#{addrs.addr1}+5000000"]
       end)
 
+    v3_ctx_out = ["--tx-out", "#{addrs.v3_ctx_addr}+5000000", "--tx-out-inline-datum-value", "42"]
+    v2_ctx_out = ["--tx-out", "#{addrs.v2_ctx_addr}+5000000", "--tx-out-inline-datum-value", "42"]
+    v1_ctx_out = ["--tx-out", "#{addrs.v1_ctx_addr}+5000000", "--tx-out-datum-embed-value", "42"]
+
+    rich_outs =
+      Enum.flat_map(0..3, fn _ ->
+        ["--tx-out", "#{addrs.addr1}+#{rich_amt}"]
+      end)
+
     funding_args =
       ["--tx-in", init_utxo] ++
         lane_outs ++
@@ -783,6 +984,10 @@ defmodule Conformance.DiffFuzz.Devnet do
         v1_outs ++
         native_outs ++
         coll_outs ++
+        v3_ctx_out ++
+        v2_ctx_out ++
+        v1_ctx_out ++
+        rich_outs ++
         ["--change-address", addrs.addr1]
 
     raw1 = Path.join(env.tx_work, "setup_lanes.raw")
@@ -810,7 +1015,11 @@ defmodule Conformance.DiffFuzz.Devnet do
     v1_utxos = Enum.map((lane_count + 12)..(lane_count + 15), fn ix -> "#{txid1}##{ix}" end)
     native_utxos = Enum.map((lane_count + 16)..(lane_count + 19), fn ix -> "#{txid1}##{ix}" end)
     coll_utxos = Enum.map((lane_count + 20)..(lane_count + 25), fn ix -> "#{txid1}##{ix}" end)
-    change_utxo = "#{txid1}##{lane_count + 26}"
+    v3_ctx_utxo = "#{txid1}##{lane_count + 26}"
+    v2_ctx_utxo = "#{txid1}##{lane_count + 27}"
+    v1_ctx_utxo = "#{txid1}##{lane_count + 28}"
+    all_rich_utxos = Enum.map((lane_count + 29)..(lane_count + 32), fn ix -> "#{txid1}##{ix}" end)
+    change_utxo = "#{txid1}##{lane_count + 33}"
 
     token_name_hex = "66757a7a"
     asset_id = "#{scripts.native_pid}.#{token_name_hex}"
@@ -819,9 +1028,13 @@ defmodule Conformance.DiffFuzz.Devnet do
       "--tx-in",
       change_utxo,
       "--mint",
-      "4000 #{asset_id}",
+      "6000 #{asset_id}",
       "--mint-script-file",
       scripts.native_path,
+      "--tx-out",
+      "#{addrs.addr1}+5000000 + 1000 #{asset_id}",
+      "--tx-out",
+      "#{addrs.addr1}+5000000 + 1000 #{asset_id}",
       "--tx-out",
       "#{addrs.addr1}+5000000 + 1000 #{asset_id}",
       "--tx-out",
@@ -851,7 +1064,99 @@ defmodule Conformance.DiffFuzz.Devnet do
     wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid2)
     wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid2)
 
-    ma_utxos = Enum.map(0..3, fn ix -> "#{txid2}##{ix}" end)
+    ma_utxos = Enum.map(0..5, fn ix -> "#{txid2}##{ix}" end)
+
+    active_stake_cert = Path.join(env.tx_work, "active_stake.regcert")
+    active_drep_cert = Path.join(env.tx_work, "active_drep.regcert")
+    active_info_action = Path.join(env.tx_work, "active_info.action")
+
+    {_, 0} =
+      System.cmd(
+        env.cli_bin,
+        [
+          "conway",
+          "stake-address",
+          "registration-certificate",
+          "--stake-verification-key-file",
+          env.keys.active_stake.vkey_path,
+          "--key-reg-deposit-amt",
+          Integer.to_string(key_dep),
+          "--out-file",
+          active_stake_cert
+        ],
+        stderr_to_stdout: true
+      )
+
+    {_, 0} =
+      System.cmd(
+        env.cli_bin,
+        [
+          "conway",
+          "governance",
+          "drep",
+          "registration-certificate",
+          "--drep-verification-key-file",
+          env.keys.active_drep.vkey_path,
+          "--key-reg-deposit-amt",
+          Integer.to_string(drep_dep),
+          "--out-file",
+          active_drep_cert
+        ],
+        stderr_to_stdout: true
+      )
+
+    {_, 0} =
+      System.cmd(
+        env.cli_bin,
+        [
+          "conway",
+          "governance",
+          "action",
+          "create-info",
+          "--testnet",
+          "--governance-action-deposit",
+          Integer.to_string(gov_dep),
+          "--deposit-return-stake-verification-key-file",
+          env.keys.active_stake.vkey_path,
+          "--anchor-url",
+          "https://tonic.invalid/info.json",
+          "--anchor-data-hash",
+          String.duplicate("00", 32),
+          "--out-file",
+          active_info_action
+        ],
+        stderr_to_stdout: true
+      )
+
+    gov_args = [
+      "--tx-in",
+      Enum.at(all_rich_utxos, 0),
+      "--certificate-file",
+      active_stake_cert,
+      "--certificate-file",
+      active_drep_cert,
+      "--proposal-file",
+      active_info_action,
+      "--change-address",
+      addrs.addr1
+    ]
+
+    raw3 = Path.join(env.tx_work, "setup_gov.raw")
+    sig3 = Path.join(env.tx_work, "setup_gov.signed")
+
+    {txid3, _, _} =
+      build_and_sign_cli_tx!(
+        env.cli_bin,
+        env.cnode_sock,
+        gov_args,
+        [env.keys.utxo1_skey, env.keys.active_stake.skey_path, env.keys.active_drep.skey_path],
+        raw3,
+        sig3
+      )
+
+    submit_tx_via_cli!(env.cli_bin, env.cnode_sock, sig3)
+    wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid3)
+    wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid3)
 
     {ada_lanes,
      %{
@@ -860,17 +1165,23 @@ defmodule Conformance.DiffFuzz.Devnet do
        v2_utxos: v2_utxos,
        v2_ref_utxo: v2_ref_utxo,
        v1_utxos: v1_utxos,
+       v3_ctx_utxo: v3_ctx_utxo,
+       v2_ctx_utxo: v2_ctx_utxo,
+       v1_ctx_utxo: v1_ctx_utxo,
        native_utxos: native_utxos,
        coll_utxos: coll_utxos,
        ma_utxos: ma_utxos,
+       rich_utxos: Enum.drop(all_rich_utxos, 1),
+       rich_amt: rich_amt,
        asset_id: asset_id,
        token_name_hex: token_name_hex,
        v3_mint_asset: "#{scripts.v3_mint_pid}.7633",
-       utxo1_rich_change: "#{txid2}#4"
+       utxo1_rich_change: "#{txid2}#6",
+       active_proposal: %{txid_hex: txid3, txid_bytes: Base.decode16!(txid3, case: :mixed), ix: 0}
      }}
   end
 
-  defp build_golden_seeds!(env, addrs, scripts, lanes, utxos, pparams_json, _pparams_path) do
+  defp build_golden_seeds!(env, addrs, scripts, lanes, utxos, pparams_json, pparams_path) do
     {lane_plain, rest} = pop_lane!(lanes)
     {lane_meta, rest} = pop_lane!(rest)
     {lane_v3_fee, rest} = pop_lane!(rest)
@@ -881,6 +1192,13 @@ defmodule Conformance.DiffFuzz.Devnet do
     {lane_reg_cert, rest} = pop_lane!(rest)
     {lane_drep_cert, rest} = pop_lane!(rest)
     {lane_donation, rest} = pop_lane!(rest)
+    {lane_gov_prop, rest} = pop_lane!(rest)
+    {lane_gov_drep_vote, rest} = pop_lane!(rest)
+    {lane_gov_spo_vote, rest} = pop_lane!(rest)
+    {lane_coll_ma, rest} = pop_lane!(rest)
+    {lane_v1_ctx, rest} = pop_lane!(rest)
+    {lane_v2_ctx, rest} = pop_lane!(rest)
+    {lane_v3_ctx, rest} = pop_lane!(rest)
 
     plain_ada =
       build_seed!(
@@ -1132,6 +1450,7 @@ defmodule Conformance.DiffFuzz.Devnet do
 
     key_dep = pparams_json["stakeAddressDeposit"] || 2_000_000
     drep_dep = pparams_json["dRepDeposit"] || 500_000_000
+    gov_dep = pparams_json["govActionDeposit"] || 1_000_000
 
     reg_cert_path = Path.join(env.tx_work, "fresh_stake.regcert")
 
@@ -1197,7 +1516,7 @@ defmodule Conformance.DiffFuzz.Devnet do
           "--tx-in",
           elem(lane_drep_cert, 0),
           "--tx-in",
-          utxos.utxo1_rich_change,
+          Enum.at(utxos.rich_utxos, 0),
           "--certificate-file",
           drep_cert_path,
           "--change-address",
@@ -1226,7 +1545,325 @@ defmodule Conformance.DiffFuzz.Devnet do
         %{primary_lane: lane_donation, used_langs: []}
       )
 
-    {live_lanes, spare_lanes} = Enum.split(rest, 4)
+    new_info_action_path = Path.join(env.tx_work, "seed_info.action")
+
+    {_, 0} =
+      System.cmd(
+        env.cli_bin,
+        [
+          "conway",
+          "governance",
+          "action",
+          "create-info",
+          "--testnet",
+          "--governance-action-deposit",
+          Integer.to_string(gov_dep),
+          "--deposit-return-stake-verification-key-file",
+          env.keys.active_stake.vkey_path,
+          "--anchor-url",
+          "https://tonic.invalid/prop2.json",
+          "--anchor-data-hash",
+          String.duplicate("11", 32),
+          "--out-file",
+          new_info_action_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    gov_proposal_info =
+      build_seed!(
+        env,
+        "gov_proposal_info",
+        [
+          "--tx-in",
+          elem(lane_gov_prop, 0),
+          "--tx-in",
+          Enum.at(utxos.rich_utxos, 1),
+          "--proposal-file",
+          new_info_action_path,
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{primary_lane: lane_gov_prop, used_langs: []}
+      )
+
+    drep_yes_vote_path = Path.join(env.tx_work, "drep_yes.vote")
+
+    {_, 0} =
+      System.cmd(
+        env.cli_bin,
+        [
+          "conway",
+          "governance",
+          "vote",
+          "create",
+          "--yes",
+          "--governance-action-tx-id",
+          utxos.active_proposal.txid_hex,
+          "--governance-action-index",
+          Integer.to_string(utxos.active_proposal.ix),
+          "--drep-verification-key-file",
+          env.keys.active_drep.vkey_path,
+          "--out-file",
+          drep_yes_vote_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    gov_vote_drep_yes =
+      build_seed!(
+        env,
+        "gov_vote_drep_yes",
+        [
+          "--tx-in",
+          elem(lane_gov_drep_vote, 0),
+          "--vote-file",
+          drep_yes_vote_path,
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey, env.keys.active_drep.skey_path],
+        [env.keys.utxo1_seed, env.keys.active_drep.seed],
+        %{primary_lane: lane_gov_drep_vote, used_langs: []}
+      )
+
+    spo_yes_vote_path = Path.join(env.tx_work, "spo_yes.vote")
+
+    {_, 0} =
+      System.cmd(
+        env.cli_bin,
+        [
+          "conway",
+          "governance",
+          "vote",
+          "create",
+          "--yes",
+          "--governance-action-tx-id",
+          utxos.active_proposal.txid_hex,
+          "--governance-action-index",
+          Integer.to_string(utxos.active_proposal.ix),
+          "--cold-verification-key-file",
+          env.pool1.cold_vkey,
+          "--out-file",
+          spo_yes_vote_path
+        ],
+        stderr_to_stdout: true
+      )
+
+    gov_vote_spo_yes =
+      build_seed!(
+        env,
+        "gov_vote_spo_yes",
+        [
+          "--tx-in",
+          elem(lane_gov_spo_vote, 0),
+          "--vote-file",
+          spo_yes_vote_path,
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey, env.pool1.cold_skey],
+        [env.keys.utxo1_seed, env.pool1.cold_seed],
+        %{primary_lane: lane_gov_spo_vote, used_langs: []}
+      )
+
+    coll_ma_utxo = Enum.at(utxos.ma_utxos, 1)
+    v3_coll_ma_spend_utxo = Enum.at(utxos.v3_utxos, 2)
+
+    collateral_return_ma =
+      build_seed!(
+        env,
+        "collateral_return_ma",
+        [
+          "--tx-in",
+          v3_coll_ma_spend_utxo,
+          "--tx-in-script-file",
+          scripts.v3_spend_path,
+          "--tx-in-inline-datum-present",
+          "--tx-in-redeemer-value",
+          "42",
+          "--tx-in",
+          elem(lane_coll_ma, 0),
+          "--tx-in-collateral",
+          coll_ma_utxo,
+          "--tx-out",
+          "#{addrs.addr2}+5000000",
+          "--change-address",
+          addrs.addr1
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{
+          primary_lane: lane_coll_ma,
+          script_txin: v3_coll_ma_spend_utxo,
+          coll_utxo: coll_ma_utxo,
+          used_langs: [:v3]
+        }
+      )
+
+    if CborMutator.get_body_uint(collateral_return_ma.ast, 16) == nil or
+         CborMutator.get_body_uint(collateral_return_ma.ast, 17) == nil do
+      Mix.raise("collateral_return_ma seed missing body keys 16/17")
+    end
+
+    utxo1_vkh_hex = Base.encode16(env.keys.utxo1_vkh, case: :lower)
+
+    treasury_args =
+      case CborMutator.get_body_uint(conway_treasury_donation.ast, 21) do
+        {:uint, val} ->
+          ["--treasury-donation", "1000000", "--current-treasury-value", Integer.to_string(val)]
+
+        _ ->
+          []
+      end
+
+    plutus_v1_ctx_parity =
+      build_raw_seed!(
+        env,
+        "plutus_v1_ctx_parity",
+        [
+          "--protocol-params-file",
+          pparams_path,
+          "--tx-in",
+          utxos.v1_ctx_utxo,
+          "--tx-in-script-file",
+          scripts.v1_ctx_path,
+          "--tx-in-datum-value",
+          "42",
+          "--tx-in-redeemer-value",
+          "0",
+          "--tx-in-execution-units",
+          "(3000000000,10000000)",
+          "--tx-in",
+          elem(lane_v1_ctx, 0),
+          "--tx-in-collateral",
+          coll_utxo,
+          "--required-signer-hash",
+          utxo1_vkh_hex,
+          "--invalid-before",
+          "1",
+          "--invalid-hereafter",
+          "50000",
+          "--tx-out",
+          "#{addrs.addr2}+13500000",
+          "--fee",
+          "1500000"
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{
+          primary_lane: lane_v1_ctx,
+          script_txin: utxos.v1_ctx_utxo,
+          coll_utxo: coll_utxo,
+          used_langs: [:v1],
+          plutus_v: :v1,
+          needs_ctx_parity_finalize: true
+        }
+      )
+
+    plutus_v2_ctx_parity =
+      build_raw_seed!(
+        env,
+        "plutus_v2_ctx_parity",
+        [
+          "--protocol-params-file",
+          pparams_path,
+          "--tx-in",
+          utxos.v2_ctx_utxo,
+          "--tx-in-script-file",
+          scripts.v2_ctx_path,
+          "--tx-in-inline-datum-present",
+          "--tx-in-redeemer-value",
+          "0",
+          "--tx-in-execution-units",
+          "(3000000000,10000000)",
+          "--tx-in",
+          elem(lane_v2_ctx, 0),
+          "--read-only-tx-in-reference",
+          utxos.v2_ref_utxo,
+          "--tx-in-collateral",
+          coll_utxo,
+          "--required-signer-hash",
+          utxo1_vkh_hex,
+          "--invalid-before",
+          "1",
+          "--invalid-hereafter",
+          "50000",
+          "--tx-out",
+          "#{addrs.addr2}+13500000",
+          "--tx-out-inline-datum-value",
+          "99",
+          "--fee",
+          "1500000"
+        ],
+        [env.keys.utxo1_skey],
+        [env.keys.utxo1_seed],
+        %{
+          primary_lane: lane_v2_ctx,
+          script_txin: utxos.v2_ctx_utxo,
+          ref_utxo: utxos.v2_ref_utxo,
+          coll_utxo: coll_utxo,
+          used_langs: [:v2],
+          plutus_v: :v2,
+          needs_ctx_parity_finalize: true
+        }
+      )
+
+    v3_out_coin = if(treasury_args == [], do: 13_500_000, else: 12_500_000)
+
+    plutus_v3_ctx_parity =
+      build_raw_seed!(
+        env,
+        "plutus_v3_ctx_parity",
+        [
+          "--protocol-params-file",
+          pparams_path,
+          "--tx-in",
+          utxos.v3_ctx_utxo,
+          "--tx-in-script-file",
+          scripts.v3_ctx_path,
+          "--tx-in-inline-datum-present",
+          "--tx-in-redeemer-value",
+          "0",
+          "--tx-in-execution-units",
+          "(3000000000,10000000)",
+          "--tx-in",
+          elem(lane_v3_ctx, 0),
+          "--read-only-tx-in-reference",
+          utxos.v3_ref_utxo,
+          "--tx-in-collateral",
+          coll_utxo,
+          "--required-signer-hash",
+          utxo1_vkh_hex,
+          "--invalid-before",
+          "1",
+          "--invalid-hereafter",
+          "50000",
+          "--vote-file",
+          drep_yes_vote_path,
+          "--tx-out",
+          "#{addrs.addr2}+#{v3_out_coin}",
+          "--tx-out-inline-datum-value",
+          "99",
+          "--fee",
+          "1500000"
+        ] ++ treasury_args,
+        [env.keys.utxo1_skey, env.keys.active_drep.skey_path],
+        [env.keys.utxo1_seed, env.keys.active_drep.seed],
+        %{
+          primary_lane: lane_v3_ctx,
+          script_txin: utxos.v3_ctx_utxo,
+          ref_utxo: utxos.v3_ref_utxo,
+          coll_utxo: coll_utxo,
+          used_langs: [:v3],
+          plutus_v: :v3,
+          needs_ctx_parity_finalize: true
+        }
+      )
+
+    {live_lanes, spare_lanes} = Enum.split(rest, 6)
 
     %{
       spare_lanes: spare_lanes,
@@ -1243,7 +1880,14 @@ defmodule Conformance.DiffFuzz.Devnet do
         plutus_v3_mint: plutus_v3_mint,
         conway_reg_cert: conway_reg_cert,
         conway_drep_cert: conway_drep_cert,
-        conway_treasury_donation: conway_treasury_donation
+        conway_treasury_donation: conway_treasury_donation,
+        gov_proposal_info: gov_proposal_info,
+        gov_vote_drep_yes: gov_vote_drep_yes,
+        gov_vote_spo_yes: gov_vote_spo_yes,
+        collateral_return_ma: collateral_return_ma,
+        plutus_v1_ctx_parity: plutus_v1_ctx_parity,
+        plutus_v2_ctx_parity: plutus_v2_ctx_parity,
+        plutus_v3_ctx_parity: plutus_v3_ctx_parity
       }
     }
   end
@@ -1329,6 +1973,61 @@ defmodule Conformance.DiffFuzz.Devnet do
     {txid_hex, txid_bytes, raw_tx}
   end
 
+  defp build_raw_seed!(env, name, tx_args, skey_paths, skey_seeds, extra_meta) do
+    raw_path = Path.join(env.tx_work, "seed_#{name}.raw")
+    signed_path = Path.join(env.tx_work, "seed_#{name}.signed")
+
+    {out, st} =
+      System.cmd(
+        env.cli_bin,
+        ["conway", "transaction", "build-raw"] ++ tx_args ++ ["--out-file", raw_path],
+        stderr_to_stdout: true
+      )
+
+    if st != 0, do: Mix.raise("cardano-cli transaction build-raw failed (#{st}): #{out}")
+
+    sign_args =
+      [
+        "conway",
+        "transaction",
+        "sign",
+        "--tx-body-file",
+        raw_path,
+        "--testnet-magic",
+        Integer.to_string(@testnet_magic),
+        "--out-file",
+        signed_path
+      ] ++ Enum.flat_map(skey_paths, fn p -> ["--signing-key-file", p] end)
+
+    {sign_out, sign_st} = System.cmd(env.cli_bin, sign_args, stderr_to_stdout: true)
+    if sign_st != 0, do: Mix.raise("cardano-cli sign failed (#{sign_st}): #{sign_out}")
+
+    {txid_out, 0} =
+      System.cmd(
+        env.cli_bin,
+        ["conway", "transaction", "txid", "--output-text", "--tx-file", signed_path],
+        stderr_to_stdout: true
+      )
+
+    txid_hex = String.trim(txid_out)
+    txid_bytes = Base.decode16!(txid_hex, case: :mixed)
+    signed_env = signed_path |> File.read!() |> JSON.decode!()
+    raw_tx = signed_env["cborHex"] |> String.trim() |> Base.decode16!(case: :mixed)
+    {:ok, ast} = CborMutator.decode_tx_ast(raw_tx)
+
+    Map.merge(
+      %{
+        name: name,
+        txid_hex: txid_hex,
+        txid_bytes: txid_bytes,
+        raw_tx: raw_tx,
+        ast: ast,
+        skey_seeds: skey_seeds
+      },
+      extra_meta
+    )
+  end
+
   defp submit_tx_via_cli!(cli_bin, sock_path, signed_path) do
     {sub_out, sub_st} =
       System.cmd(
@@ -1363,7 +2062,8 @@ defmodule Conformance.DiffFuzz.Devnet do
     {out, st} = System.cmd(cli_bin, cmd, stderr_to_stdout: true)
     if st != 0, do: Mix.raise("cardano-cli #{group} key-gen failed: #{out}")
     seed = read_skey_seed!(skey_path)
-    %{vkey_path: vkey_path, skey_path: skey_path, seed: seed}
+    vkh = Crypto.blake2b_224(CborMutator.pub_key!(seed))
+    %{vkey_path: vkey_path, skey_path: skey_path, seed: seed, vkh: vkh}
   end
 
   def read_skey_seed!(path) do
@@ -1434,6 +2134,7 @@ defmodule Conformance.DiffFuzz.Devnet do
       key_deposit: Map.get(json, "stakeAddressDeposit", 2_000_000),
       pool_deposit: Map.get(json, "stakePoolDeposit", 500_000_000),
       drep_deposit: Map.get(json, "dRepDeposit", 500_000_000),
+      gov_action_deposit: Map.get(json, "govActionDeposit", 1_000_000),
       collateral_percentage: Map.get(json, "collateralPercentage", 150),
       max_collateral_inputs: Map.get(json, "maxCollateralInputs", 3),
       cost_models: %{

@@ -42,6 +42,41 @@ defmodule Ledger.Rules.Utxow do
     end
   end
 
+  @spec inspect_plutus_scripts(map(), State.t(), map()) :: {:ok, [map()]} | {:error, String.t()}
+  def inspect_plutus_scripts(tx, %State{} = state, ctx \\ %{}) do
+    pv_major = PParams.major_version(state.pparams)
+    inputs_list = TxDecoder.unwrap_set(tx.body.inputs)
+    ref_inputs_list = TxDecoder.unwrap_set(tx.body.reference_inputs)
+
+    with {:ok, witness_scripts} <- collect_witness_scripts(tx, pv_major),
+         {:ok, ref_scripts} <-
+           collect_input_reference_scripts(inputs_list, ref_inputs_list, state.utxo),
+         scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
+         {script_purposes, _needed_vkeys, _needed_byron} <-
+           collect_needed_witnesses(tx, state.utxo, inputs_list, state),
+         {:ok, datums_by_hash, script_purposes} <-
+           check_datums(
+             tx,
+             state.utxo,
+             script_purposes,
+             scripts_by_hash,
+             inputs_list,
+             ref_inputs_list
+           ),
+         {:ok, redeemers_map, _used_plutus_langs} <-
+           check_redeemers(tx, script_purposes, scripts_by_hash) do
+      PlutusEval.inspect_scripts(
+        tx,
+        state,
+        ctx,
+        script_purposes,
+        scripts_by_hash,
+        datums_by_hash,
+        redeemers_map
+      )
+    end
+  end
+
   @spec collect_plutus_witness_data(map(), State.t()) :: {list(), map(), map()}
   def collect_plutus_witness_data(tx, %State{} = state) do
     inputs_list = TxDecoder.unwrap_set(tx.body.inputs)

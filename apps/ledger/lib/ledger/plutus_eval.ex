@@ -121,55 +121,182 @@ defmodule Ledger.PlutusEval do
         redeemers_map
       ) do
     pv_major = PParams.major_version(state.pparams)
+    invocations = collect_plutus_invocations(script_purposes, scripts_by_hash, redeemers_map)
 
-    plutus_invocations =
-      Enum.flat_map(script_purposes, fn {redeemer_key, script_hash, purpose_info} ->
-        case Map.get(scripts_by_hash, script_hash) do
-          {lang, script_bytes} when lang in [:plutus_v1, :plutus_v2, :plutus_v3, :plutus_v4] ->
-            plutus_v = lang_to_version(lang)
-            {redeemer_data, ex_units} = Map.fetch!(redeemers_map, redeemer_key)
-
-            [
-              {plutus_v, script_hash, script_bytes, purpose_info, redeemer_data, ex_units,
-               redeemer_key}
-            ]
-
-          _ ->
-            []
-        end
-      end)
-
-    case plutus_invocations do
+    case invocations do
       [] ->
         {:ok, true}
 
-      invocations ->
-        with :ok <- check_cost_models_present(invocations, state.pparams),
-             {:ok, valid_range} <- translate_validity_interval(tx.body, ctx, pv_major),
-             {:ok, base_tx_info} <-
-               build_base_tx_info(
+      _ ->
+        with {:ok, prepared} <-
+               prepare_all_invocations(
+                 invocations,
                  tx,
                  state,
-                 valid_range,
                  script_purposes,
                  datums_by_hash,
                  redeemers_map,
                  pv_major,
                  ctx
-               ),
-             {:ok, prepared} <-
-               prepare_invocations(
+               ) do
+          eval_items =
+            Enum.map(prepared, fn
+              {:failed, _rk, _pv, _ctx_data} -> :failed
+              {:ok, pv, prog, cm, ex_units, _rk, _ctx_data} -> {pv, prog, cm, ex_units}
+            end)
+
+          all_passed = run_prepared(eval_items, pv_major)
+          {:ok, all_passed}
+        end
+    end
+  end
+
+  @spec inspect_scripts(map(), State.t(), map(), list(), map(), map(), map()) ::
+          {:ok, [map()]} | {:error, String.t()}
+  def inspect_scripts(
+        tx,
+        %State{} = state,
+        ctx,
+        script_purposes,
+        scripts_by_hash,
+        datums_by_hash,
+        redeemers_map
+      ) do
+    pv_major = PParams.major_version(state.pparams)
+    invocations = collect_plutus_invocations(script_purposes, scripts_by_hash, redeemers_map)
+
+    case invocations do
+      [] ->
+        {:ok, []}
+
+      _ ->
+        with {:ok, prepared} <-
+               prepare_all_invocations(
                  invocations,
-                 base_tx_info,
                  tx,
                  state,
-                 state.pparams,
+                 script_purposes,
+                 datums_by_hash,
+                 redeemers_map,
                  pv_major,
                  ctx
                ) do
-          all_passed = run_prepared(prepared, pv_major)
-          {:ok, all_passed}
+          results =
+            Enum.map(prepared, fn
+              {:failed, rk, pv, ctx_data} ->
+                %{
+                  redeemer_key: rk,
+                  plutus_v: pv,
+                  context_data: ctx_data,
+                  passed?: false,
+                  spent_mem: 0,
+                  spent_steps: 0,
+                  error: :decode_failed
+                }
+
+              {:ok, pv, program, cost_model, _ex_units, rk, ctx_data} ->
+                inspect_one(pv, program, cost_model, rk, ctx_data, pv_major)
+            end)
+
+          {:ok, results}
         end
+    end
+  end
+
+  defp collect_plutus_invocations(script_purposes, scripts_by_hash, redeemers_map) do
+    Enum.flat_map(script_purposes, fn {redeemer_key, script_hash, purpose_info} ->
+      case Map.get(scripts_by_hash, script_hash) do
+        {lang, script_bytes} when lang in [:plutus_v1, :plutus_v2, :plutus_v3, :plutus_v4] ->
+          plutus_v = lang_to_version(lang)
+          {redeemer_data, ex_units} = Map.fetch!(redeemers_map, redeemer_key)
+
+          [
+            {plutus_v, script_hash, script_bytes, purpose_info, redeemer_data, ex_units,
+             redeemer_key}
+          ]
+
+        _ ->
+          []
+      end
+    end)
+  end
+
+  defp prepare_all_invocations(
+         invocations,
+         tx,
+         state,
+         script_purposes,
+         datums_by_hash,
+         redeemers_map,
+         pv_major,
+         ctx
+       ) do
+    with :ok <- check_cost_models_present(invocations, state.pparams),
+         {:ok, valid_range} <- translate_validity_interval(tx.body, ctx, pv_major),
+         {:ok, base_tx_info} <-
+           build_base_tx_info(
+             tx,
+             state,
+             valid_range,
+             script_purposes,
+             datums_by_hash,
+             redeemers_map,
+             pv_major,
+             ctx
+           ) do
+      prepare_invocations(
+        invocations,
+        base_tx_info,
+        tx,
+        state,
+        state.pparams,
+        pv_major,
+        ctx
+      )
+    end
+  end
+
+  defp inspect_one(plutus_v, program, cost_model, rk, ctx_data, pv_major) do
+    try do
+      case Plutus.evaluate_program_value(program, plutus_v, pv_major,
+             cost_model: cost_model,
+             budget: {10_000_000_000, 14_000_000}
+           ) do
+        {:ok, value, spent, _logs} ->
+          passed? = if plutus_v in [:v3, :v4], do: value == {:con, :unit, :unit}, else: true
+
+          %{
+            redeemer_key: rk,
+            plutus_v: plutus_v,
+            context_data: ctx_data,
+            passed?: passed?,
+            spent_mem: spent.mem,
+            spent_steps: spent.cpu,
+            error: nil
+          }
+
+        {:error, reason} ->
+          %{
+            redeemer_key: rk,
+            plutus_v: plutus_v,
+            context_data: ctx_data,
+            passed?: false,
+            spent_mem: 0,
+            spent_steps: 0,
+            error: reason
+          }
+      end
+    rescue
+      e ->
+        %{
+          redeemer_key: rk,
+          plutus_v: plutus_v,
+          context_data: ctx_data,
+          passed?: false,
+          spent_mem: 0,
+          spent_steps: 0,
+          error: e
+        }
     end
   end
 
@@ -486,7 +613,7 @@ defmodule Ledger.PlutusEval do
       Enum.reduce_while(
         invocations,
         {:ok, []},
-        fn {plutus_v, script_hash, script_bytes, purpose_info, r_data, ex_units, _rk},
+        fn {plutus_v, script_hash, script_bytes, purpose_info, r_data, ex_units, rk},
            {:ok, acc} ->
           redeemer_plutus = codec_data_to_plutus(r_data)
           sc_purpose = to_sc_purpose(purpose_info)
@@ -528,10 +655,14 @@ defmodule Ledger.PlutusEval do
 
                       {:cont,
                        {:ok,
-                        [{plutus_v, {:program, ver, applied_term}, cost_model, ex_units} | acc]}}
+                        [
+                          {:ok, plutus_v, {:program, ver, applied_term}, cost_model, ex_units, rk,
+                           context_data}
+                          | acc
+                        ]}}
 
                     {:error, _} ->
-                      {:cont, {:ok, [:failed | acc]}}
+                      {:cont, {:ok, [{:failed, rk, plutus_v, context_data} | acc]}}
                   end
 
                 {:error, predicate} ->

@@ -18,6 +18,7 @@ defmodule Conformance.DiffFuzz.Runner do
 
     try do
       {devnet, frozen_tip} = Devnet.freeze!(devnet)
+      devnet = Devnet.enrich_frozen_seeds!(devnet)
 
       IO.puts(
         "Devnet frozen at identical tip: block=#{frozen_tip["block"]} slot=#{frozen_tip["slot"]} hash=#{frozen_tip["hash"]}"
@@ -34,6 +35,12 @@ defmodule Conformance.DiffFuzz.Runner do
       {suite_a_stats, oracle_client, tonic_client, seeds_state} =
         run_boundary_suite(devnet, seeds_state, oracle_client, tonic_client)
 
+      {suite_a2_stats, oracle_client, tonic_client, seeds_state} =
+        run_deep_suite(devnet, seeds_state, oracle_client, tonic_client)
+
+      {suite_d_stats, oracle_client, tonic_client, seeds_state} =
+        run_mempool_chaining_suite(devnet, seeds_state, oracle_client, tonic_client)
+
       {suite_b_stats, oracle_client, tonic_client, seeds_state} =
         run_chaos_suite(devnet, seeds_state, oracle_client, tonic_client, seed, chaos_iters)
 
@@ -49,6 +56,8 @@ defmodule Conformance.DiffFuzz.Runner do
 
       total_divergences =
         length(suite_a_stats.divergences) +
+          length(suite_a2_stats.divergences) +
+          length(suite_d_stats.divergences) +
           length(suite_b_stats.divergences) +
           length(live_stats.divergences)
 
@@ -57,6 +66,8 @@ defmodule Conformance.DiffFuzz.Runner do
         chaos_iterations: chaos_iters,
         frozen_tip: frozen_tip,
         suite_a_boundary: suite_a_stats,
+        suite_a2_deep: suite_a2_stats,
+        suite_d_chaining: suite_d_stats,
         suite_b_chaos: suite_b_stats,
         suite_c_live_forging: live_stats,
         total_divergences: total_divergences,
@@ -108,6 +119,285 @@ defmodule Conformance.DiffFuzz.Runner do
       end)
 
     {finalize_stats(stats), final_o, final_t, final_seeds}
+  end
+
+  defp run_deep_suite(devnet, seeds_state, oracle_client, tonic_client) do
+    cases = Mutators.deep_cases(seeds_state, devnet)
+    IO.puts("Running Suite A2 (deep Plutus/Conway parity cliffs): #{length(cases)} cases...")
+
+    init = %{counts: %{}, reason_pairs: %{}, divergences: [], rotated_lanes: 0}
+
+    {stats, final_o, final_t, final_seeds} =
+      Enum.reduce(cases, {init, oracle_client, tonic_client, seeds_state}, fn c,
+                                                                              {acc, oc, tc, ss} ->
+        seed_map = Map.fetch!(ss.by_name, c.seed_key)
+        {:ok, raw_tx} = Mutators.apply_case(c, seed_map)
+        {res, next_o, next_t} = N2CClient.submit_both(oc, tc, 6, raw_tx, 15_000)
+        acc = record_result(acc, c.name, c.seed_key, raw_tx, res, devnet.repros_dir, %{})
+
+        {next_ss, rotated?} =
+          maybe_rotate_seed_lane(ss, c.seed_key, res.oracle_outcome, res.tonic_outcome)
+
+        acc = if rotated?, do: %{acc | rotated_lanes: acc.rotated_lanes + 1}, else: acc
+        {acc, next_o, next_t, next_ss}
+      end)
+
+    {finalize_stats(stats), final_o, final_t, final_seeds}
+  end
+
+  defp run_mempool_chaining_suite(devnet, seeds_state, oracle_client, tonic_client) do
+    IO.puts("Running Suite D (mempool tx chaining & Plutus chained spend)...")
+    init = %{counts: %{}, reason_pairs: %{}, divergences: [], rotated_lanes: 0}
+
+    case seeds_state.spare_lanes do
+      [{lane1_str, lane1_coin}, {lane2_str, lane2_coin}, {lane3_str, lane3_coin} | rest_lanes] ->
+        plain_seed = Map.fetch!(seeds_state.by_name, :plain_ada)
+        v3_seed = Map.fetch!(seeds_state.by_name, :plutus_v3_spend)
+        addr1_bytes = output_addr_bytes!(plain_seed.ast, 1)
+        addr2_bytes = output_addr_bytes!(plain_seed.ast, 0)
+        utxo1_seed = devnet.keys.utxo1_seed
+        utxo2_seed = devnet.keys.utxo2_seed
+
+        lane1_t = CborMutator.parse_txin_tuple(lane1_str)
+
+        ast_a =
+          build_simple_chain_tx(
+            plain_seed.ast,
+            lane1_t,
+            addr1_bytes,
+            lane1_coin - 250_000,
+            250_000
+          )
+
+        {raw_a, txid_a} = CborMutator.encode_and_resign(ast_a, [utxo1_seed])
+        {res_a, oc, tc} = N2CClient.submit_both(oracle_client, tonic_client, 6, raw_a, 15_000)
+
+        acc =
+          record_result(
+            init,
+            "chain_tx_a_valid",
+            :plain_ada,
+            raw_a,
+            res_a,
+            devnet.repros_dir,
+            %{}
+          )
+
+        ast_b =
+          build_simple_chain_tx(
+            plain_seed.ast,
+            {txid_a, 0},
+            addr1_bytes,
+            lane1_coin - 500_000,
+            250_000
+          )
+
+        {raw_b, txid_b} = CborMutator.encode_and_resign(ast_b, [utxo1_seed])
+        {res_b, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_b, 15_000)
+
+        acc =
+          record_result(
+            acc,
+            "chain_tx_b_spends_tx_a",
+            :plain_ada,
+            raw_b,
+            res_b,
+            devnet.repros_dir,
+            %{}
+          )
+
+        ast_c =
+          build_simple_chain_tx(
+            plain_seed.ast,
+            {txid_b, 0},
+            addr2_bytes,
+            lane1_coin - 750_000,
+            250_000
+          )
+
+        {raw_c, txid_c} = CborMutator.encode_and_resign(ast_c, [utxo1_seed])
+        {res_c, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_c, 15_000)
+
+        acc =
+          record_result(
+            acc,
+            "chain_tx_c_spends_tx_b",
+            :plain_ada,
+            raw_c,
+            res_c,
+            devnet.repros_dir,
+            %{}
+          )
+
+        ast_ds =
+          build_simple_chain_tx(
+            plain_seed.ast,
+            {txid_a, 0},
+            addr1_bytes,
+            lane1_coin - 499_999,
+            249_999
+          )
+
+        {raw_ds, _} = CborMutator.encode_and_resign(ast_ds, [utxo1_seed])
+        {res_ds, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_ds, 15_000)
+
+        acc =
+          record_result(
+            acc,
+            "chain_double_spend_tx_a",
+            :plain_ada,
+            raw_ds,
+            res_ds,
+            devnet.repros_dir,
+            %{}
+          )
+
+        ast_d =
+          build_simple_chain_tx(plain_seed.ast, {txid_c, 0}, addr1_bytes, lane1_coin - 750_001, 1)
+
+        {raw_d, _} = CborMutator.encode_and_resign(ast_d, [utxo2_seed])
+        {res_d, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_d, 15_000)
+
+        acc =
+          record_result(
+            acc,
+            "chain_tx_d_bad_fee_spends_tx_c",
+            :plain_ada,
+            raw_d,
+            res_d,
+            devnet.repros_dir,
+            %{}
+          )
+
+        v3_utxo0_tuple = CborMutator.parse_txin_tuple(Enum.at(devnet.utxos.v3_utxos, 0))
+
+        v3_addr_bytes =
+          Codec.Conway.Address.raw_bytes(
+            Map.fetch!(devnet.frozen_ledger_state.utxo, v3_utxo0_tuple).address
+          )
+
+        lane2_t = CborMutator.parse_txin_tuple(lane2_str)
+
+        p1_outs = [
+          {:map,
+           [
+             {{:uint, 0}, {:bytes, v3_addr_bytes}},
+             {{:uint, 1}, {:uint, 5_000_000}},
+             {{:uint, 2}, {:array, [{:uint, 1}, {:tag, 24, {:bytes, Cbor.encode({:uint, 42})}}]}}
+           ]},
+          {:map,
+           [{{:uint, 0}, {:bytes, addr1_bytes}}, {{:uint, 1}, {:uint, lane2_coin - 5_300_000}}]}
+        ]
+
+        ast_p1 =
+          plain_seed.ast
+          |> CborMutator.update_body_uint(0, fn _ ->
+            {:tag, 258, {:array, [CborMutator.txin_cbor(lane2_t)]}}
+          end)
+          |> CborMutator.update_body_uint(1, fn _ -> {:array, p1_outs} end)
+          |> CborMutator.update_body_uint(2, fn _ -> {:uint, 300_000} end)
+
+        {raw_p1, txid_p1} = CborMutator.encode_and_resign(ast_p1, [utxo1_seed])
+        {res_p1, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_p1, 15_000)
+
+        acc =
+          record_result(
+            acc,
+            "chain_plutus_p1_create_script_utxo",
+            :plain_ada,
+            raw_p1,
+            res_p1,
+            devnet.repros_dir,
+            %{}
+          )
+
+        lane3_t = CborMutator.parse_txin_tuple(lane3_str)
+        coll3_t = CborMutator.parse_txin_tuple(Enum.at(devnet.utxos.coll_utxos, 3))
+        script_in_t = {txid_p1, 0}
+        sorted_ins = Enum.sort([script_in_t, lane3_t])
+        script_ix = Enum.find_index(sorted_ins, &(&1 == script_in_t))
+
+        ast_p2 =
+          v3_seed.ast
+          |> CborMutator.update_body_uint(0, fn _ ->
+            {:tag, 258, {:array, Enum.map(sorted_ins, &CborMutator.txin_cbor/1)}}
+          end)
+          |> CborMutator.update_body_uint(13, fn _ ->
+            {:tag, 258, {:array, [CborMutator.txin_cbor(coll3_t)]}}
+          end)
+          |> CborMutator.update_wits_uint(5, fn
+            {:map, entries} ->
+              {:map,
+               Enum.map(entries, fn
+                 {{:array, [{:uint, 0}, _old_ix]}, val} ->
+                   {{:array, [{:uint, 0}, {:uint, script_ix}]}, val}
+
+                 other ->
+                   other
+               end)}
+
+            {:array, entries} ->
+              {:array,
+               Enum.map(entries, fn
+                 {:array, [{:uint, 0}, _old_ix, d, ex]} ->
+                   {:array, [{:uint, 0}, {:uint, script_ix}, d, ex]}
+
+                 other ->
+                   other
+               end)}
+          end)
+          |> CborMutator.adjust_last_output_lovelace(lane3_coin - elem(v3_seed.primary_lane, 1))
+
+        {raw_p2, _} =
+          CborMutator.encode_and_resign(ast_p2, v3_seed.skey_seeds,
+            recompute_sdh: true,
+            used_langs: [:v3],
+            pparams: devnet.pparams
+          )
+
+        {res_p2, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_p2, 15_000)
+
+        acc =
+          record_result(
+            acc,
+            "chain_plutus_p2_spend_mempool_script_utxo",
+            :plutus_v3_spend,
+            raw_p2,
+            res_p2,
+            devnet.repros_dir,
+            %{}
+          )
+
+        {finalize_stats(acc), oc, tc, %{seeds_state | spare_lanes: rest_lanes}}
+
+      _ ->
+        {finalize_stats(init), oracle_client, tonic_client, seeds_state}
+    end
+  end
+
+  defp output_addr_bytes!(ast, idx) do
+    {:array, outs} = CborMutator.get_body_uint(ast, 1)
+
+    case Enum.at(outs, idx) do
+      {:map, kvs} ->
+        {:bytes, addr} = CborMutator.find_map_entry(kvs, {:uint, 0})
+        addr
+
+      {:array, [{:bytes, addr} | _]} ->
+        addr
+    end
+  end
+
+  defp build_simple_chain_tx(template_ast, txin_tuple, out_addr_bytes, out_coin, fee) do
+    template_ast
+    |> CborMutator.update_body_uint(0, fn _ ->
+      {:tag, 258, {:array, [CborMutator.txin_cbor(txin_tuple)]}}
+    end)
+    |> CborMutator.update_body_uint(1, fn _ ->
+      {:array,
+       [{:map, [{{:uint, 0}, {:bytes, out_addr_bytes}}, {{:uint, 1}, {:uint, out_coin}}]}]}
+    end)
+    |> CborMutator.update_body_uint(2, fn _ -> {:uint, fee} end)
   end
 
   defp run_chaos_suite(devnet, seeds_state, oracle_client, tonic_client, seed, chaos_iters) do
@@ -200,8 +490,11 @@ defmodule Conformance.DiffFuzz.Runner do
 
     {stats, oc, tc, _} =
       case Map.get(seeds_state, :live_lanes, seeds_state.spare_lanes) do
-        [{txin_a_str, lovelace_a}, {txin_b_str, lovelace_b} | _] ->
+        [{txin_a_str, lovelace_a}, {txin_b_str, lovelace_b}, {txin_chain_str, lovelace_chain} | _] ->
           plain_seed = Map.fetch!(seeds_state.by_name, :plain_ada)
+          addr1_bytes = output_addr_bytes!(plain_seed.ast, 1)
+          addr2_bytes = output_addr_bytes!(plain_seed.ast, 0)
+          utxo1_seed = devnet.keys.utxo1_seed
           ast_a = swap_to_lane(plain_seed, txin_a_str, lovelace_a)
           {raw_a, txid_a} = CborMutator.encode_and_resign(ast_a, plain_seed.skey_seeds)
           txid_a_hex = Base.encode16(txid_a, case: :lower)
@@ -282,13 +575,65 @@ defmodule Conformance.DiffFuzz.Runner do
               %{}
             )
 
+          chain_t = CborMutator.parse_txin_tuple(txin_chain_str)
+
+          ast_lc_a =
+            build_simple_chain_tx(
+              plain_seed.ast,
+              chain_t,
+              addr1_bytes,
+              lovelace_chain - 250_000,
+              250_000
+            )
+
+          {raw_lc_a, txid_lc_a} = CborMutator.encode_and_resign(ast_lc_a, [utxo1_seed])
+          txid_lc_a_hex = Base.encode16(txid_lc_a, case: :lower)
+          {res_lc_a, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_lc_a, 15_000)
+
+          acc =
+            record_result(
+              acc,
+              "live_chain_tx_a",
+              :plain_ada,
+              raw_lc_a,
+              res_lc_a,
+              devnet.repros_dir,
+              %{}
+            )
+
+          ast_lc_b =
+            build_simple_chain_tx(
+              plain_seed.ast,
+              {txid_lc_a, 0},
+              addr2_bytes,
+              lovelace_chain - 500_000,
+              250_000
+            )
+
+          {raw_lc_b, txid_lc_b} = CborMutator.encode_and_resign(ast_lc_b, [utxo1_seed])
+          txid_lc_b_hex = Base.encode16(txid_lc_b, case: :lower)
+          {res_lc_b, oc, tc} = N2CClient.submit_both(oc, tc, 6, raw_lc_b, 15_000)
+
+          acc =
+            record_result(
+              acc,
+              "live_chain_tx_b",
+              :plain_ada,
+              raw_lc_b,
+              res_lc_b,
+              devnet.repros_dir,
+              %{}
+            )
+
           confirmed =
             Enum.filter(
               [
                 {txid_a_hex, res1},
                 {txid_b_hex, res2},
                 {v3_seed.txid_hex, res_v3},
-                {v2_seed.txid_hex, res_v2}
+                {v2_seed.txid_hex, res_v2},
+                {txid_lc_a_hex, res_lc_a},
+                {txid_lc_b_hex, res_lc_b}
               ],
               fn {_, r} -> r.status == :both_accept end
             )
@@ -350,7 +695,10 @@ defmodule Conformance.DiffFuzz.Runner do
              :plain_with_metadata,
              :plutus_v3_mint,
              :conway_reg_cert,
-             :conway_treasury_donation
+             :conway_treasury_donation,
+             :gov_proposal_info,
+             :gov_vote_drep_yes,
+             :gov_vote_spo_yes
            ] ->
         next_ast = swap_to_lane(seed_map, new_txin_str, new_lovelace)
         next_seed = %{seed_map | ast: next_ast, primary_lane: {new_txin_str, new_lovelace}}
@@ -460,6 +808,14 @@ defmodule Conformance.DiffFuzz.Runner do
 
     IO.puts(
       "Suite A (Boundary): #{inspect(report.suite_a_boundary.counts)} (divergences=#{length(report.suite_a_boundary.divergences)})"
+    )
+
+    IO.puts(
+      "Suite A2 (Deep):    #{inspect(report.suite_a2_deep.counts)} (divergences=#{length(report.suite_a2_deep.divergences)})"
+    )
+
+    IO.puts(
+      "Suite D (Chain):    #{inspect(report.suite_d_chaining.counts)} (divergences=#{length(report.suite_d_chaining.divergences)})"
     )
 
     IO.puts(

@@ -1,7 +1,7 @@
 defmodule Conformance.DiffFuzzTest do
   use ExUnit.Case, async: true
 
-  alias Conformance.DiffFuzz.{CborMutator, Mutators}
+  alias Conformance.DiffFuzz.{CborMutator, Mutators, PlutusProbes}
   alias Ledger.PParams
 
   defp sample_tx_raw(seed) do
@@ -110,5 +110,109 @@ defmodule Conformance.DiffFuzzTest do
     {chaos2, bin2, _} = Mutators.random_chaos_case(seeds_map, devnet_stub, r0)
     assert chaos1 == chaos2
     assert bin1 == bin2
+  end
+
+  test "PlutusProbes V1/V2/V3 ScriptContext parity scripts accept exact context and reject 1-bit flip" do
+    tx_id = :binary.copy(<<0xAA>>, 32)
+    in_txid = :binary.copy(<<0x11>>, 32)
+    pkh = :binary.copy(<<0x22>>, 28)
+
+    purpose = {:spending, {in_txid, 0}}
+
+    tx = %{
+      id: tx_id,
+      protocol_version: 10,
+      inputs: [
+        %{
+          ref: {in_txid, 0},
+          output: %{
+            address: {:shelley, {:key_hash, pkh}, nil},
+            value: %{lovelace: 5_000_000, multi_asset: %{}},
+            datum: :none,
+            reference_script: nil
+          }
+        }
+      ],
+      outputs: [
+        %{
+          address: {:shelley, {:key_hash, pkh}, nil},
+          value: %{lovelace: 4_800_000, multi_asset: %{}},
+          datum: :none,
+          reference_script: nil
+        }
+      ],
+      fee: 200_000,
+      valid_range: %{lower: nil, upper: nil},
+      signatories: [pkh]
+    }
+
+    for version <- [:v1, :v2, :v3] do
+      {:ok, probe_ctx} = Plutus.build_script_context(version, tx, purpose)
+      expected_term = PlutusProbes.expected_redeemer_cbor(version, probe_ctx)
+
+      {:ok, %Cbor.Annotated{term: redeemer_plutus_raw}} =
+        case expected_term do
+          {:raw, bytes} -> Cbor.decode(bytes)
+          {:bytes, b} -> Cbor.decode(Cbor.encode({:bytes, b}))
+        end
+
+      _ = redeemer_plutus_raw
+
+      redeemer_data =
+        case expected_term do
+          {:raw, bytes} ->
+            {:ok, d} = Plutus.Data.from_cbor(bytes)
+            d
+
+          {:bytes, b} ->
+            {:b, b}
+        end
+
+      {:ok, real_ctx} =
+        Plutus.build_script_context(version, Map.put(tx, :redeemer, redeemer_data), purpose)
+
+      {:program, v, term} = PlutusProbes.compile_parity_program(version)
+
+      applied_ok =
+        case version do
+          :v3 ->
+            {:program, v, {:apply, term, {:con, :data, real_ctx}}}
+
+          _ ->
+            {:program, v,
+             {:apply,
+              {:apply, {:apply, term, {:con, :data, {:i, 1}}}, {:con, :data, redeemer_data}},
+              {:con, :data, real_ctx}}}
+        end
+
+      assert {:ok, {:con, :unit, :unit}, spent, _} =
+               Plutus.evaluate_program_value(applied_ok, version, 10)
+
+      assert spent.mem > 0
+      assert spent.cpu > 0
+
+      bad_redeemer =
+        case redeemer_data do
+          {:b, <<b0, rest::binary>>} -> {:b, <<Bitwise.bxor(b0, 1)>> <> rest}
+          {:constr, 0, fields} -> {:constr, 0, [{:i, 999} | fields]}
+        end
+
+      {:ok, bad_ctx} =
+        Plutus.build_script_context(version, Map.put(tx, :redeemer, bad_redeemer), purpose)
+
+      applied_bad =
+        case version do
+          :v3 ->
+            {:program, v, {:apply, term, {:con, :data, bad_ctx}}}
+
+          _ ->
+            {:program, v,
+             {:apply,
+              {:apply, {:apply, term, {:con, :data, {:i, 1}}}, {:con, :data, bad_redeemer}},
+              {:con, :data, bad_ctx}}}
+        end
+
+      assert {:error, _} = Plutus.evaluate_program_value(applied_bad, version, 10)
+    end
   end
 end
