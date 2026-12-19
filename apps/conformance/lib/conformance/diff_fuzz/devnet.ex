@@ -419,8 +419,6 @@ defmodule Conformance.DiffFuzz.Devnet do
     end
   end
 
-  defp stop_proc!(nil), do: :ok
-
   defp stop_proc!({p, pid}) do
     System.cmd("kill", ["-TERM", Integer.to_string(pid)], stderr_to_stdout: true)
     wait_os_pid_gone!(pid, 8_000)
@@ -703,8 +701,10 @@ defmodule Conformance.DiffFuzz.Devnet do
       Mix.raise("Insufficient initial utxo1 lovelace: #{init_coin}")
     end
 
+    lane_count = 80
+
     lane_outs =
-      Enum.flat_map(0..29, fn _ ->
+      Enum.flat_map(0..(lane_count - 1), fn _ ->
         ["--tx-out", "#{addrs.addr1}+10000000"]
       end)
 
@@ -776,15 +776,15 @@ defmodule Conformance.DiffFuzz.Devnet do
     wait_tx_confirmed!(env.cli_bin, env.cnode_sock, txid1)
     wait_tx_confirmed!(env.cli_bin, env.tonic_sock, txid1)
 
-    ada_lanes = Enum.map(0..29, fn ix -> {"#{txid1}##{ix}", 10_000_000} end)
-    v3_utxos = Enum.map(30..35, fn ix -> "#{txid1}##{ix}" end)
-    v3_ref_utxo = "#{txid1}#36"
-    v2_utxos = Enum.map(37..40, fn ix -> "#{txid1}##{ix}" end)
-    v2_ref_utxo = "#{txid1}#41"
-    v1_utxos = Enum.map(42..45, fn ix -> "#{txid1}##{ix}" end)
-    native_utxos = Enum.map(46..49, fn ix -> "#{txid1}##{ix}" end)
-    coll_utxos = Enum.map(50..55, fn ix -> "#{txid1}##{ix}" end)
-    change_utxo = "#{txid1}#56"
+    ada_lanes = Enum.map(0..(lane_count - 1), fn ix -> {"#{txid1}##{ix}", 10_000_000} end)
+    v3_utxos = Enum.map(lane_count..(lane_count + 5), fn ix -> "#{txid1}##{ix}" end)
+    v3_ref_utxo = "#{txid1}##{lane_count + 6}"
+    v2_utxos = Enum.map((lane_count + 7)..(lane_count + 10), fn ix -> "#{txid1}##{ix}" end)
+    v2_ref_utxo = "#{txid1}##{lane_count + 11}"
+    v1_utxos = Enum.map((lane_count + 12)..(lane_count + 15), fn ix -> "#{txid1}##{ix}" end)
+    native_utxos = Enum.map((lane_count + 16)..(lane_count + 19), fn ix -> "#{txid1}##{ix}" end)
+    coll_utxos = Enum.map((lane_count + 20)..(lane_count + 25), fn ix -> "#{txid1}##{ix}" end)
+    change_utxo = "#{txid1}##{lane_count + 26}"
 
     token_name_hex = "66757a7a"
     asset_id = "#{scripts.native_pid}.#{token_name_hex}"
@@ -1200,8 +1200,11 @@ defmodule Conformance.DiffFuzz.Devnet do
         %{primary_lane: lane_donation, used_langs: []}
       )
 
+    {live_lanes, spare_lanes} = Enum.split(rest, 4)
+
     %{
-      spare_lanes: rest,
+      spare_lanes: spare_lanes,
+      live_lanes: live_lanes,
       by_name: %{
         plain_ada: plain_ada,
         plain_with_metadata: plain_with_metadata,

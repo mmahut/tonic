@@ -199,7 +199,7 @@ defmodule Conformance.DiffFuzz.Runner do
     init = %{counts: %{}, reason_pairs: %{}, divergences: [], confirmed_txids: []}
 
     {stats, oc, tc, _} =
-      case seeds_state.spare_lanes do
+      case Map.get(seeds_state, :live_lanes, seeds_state.spare_lanes) do
         [{txin_a_str, lovelace_a}, {txin_b_str, lovelace_b} | _] ->
           plain_seed = Map.fetch!(seeds_state.by_name, :plain_ada)
           ast_a = swap_to_lane(plain_seed, txin_a_str, lovelace_a)
@@ -319,7 +319,12 @@ defmodule Conformance.DiffFuzz.Runner do
            ), oc, tc, nil}
 
         _ ->
-          {%{finalize_stats(init) | confirmed_txids: []}, oc, tc, nil}
+          {%{
+             finalize_stats(init)
+             | confirmed_txids: []
+           }
+           |> Map.put(:tonic_blocks_forged_total, 0)
+           |> Map.put(:tonic_blocks_rejected_total, 0), oc, tc, nil}
       end
 
     N2CClient.close(oc)
