@@ -184,6 +184,7 @@ defmodule TonicNode.ChainDB do
           {:ok, lock_port} ->
             imm_by_slot = :ets.new(:tonic_imm_by_slot, [:ordered_set, :protected])
             imm_by_hash = :ets.new(:tonic_imm_by_hash, [:set, :protected])
+            mempool_snaps = :ets.new(:chain_db_mempool_snaps, [:set, :public])
 
             with {:ok, imm} <- Immutable.open(imm_dir, index_hashes: true, recover: true),
                  {:ok, vol} <- Volatile.open(vol_dir, recover_corrupt_files: true),
@@ -263,6 +264,7 @@ defmodule TonicNode.ChainDB do
                 subscribers: %{},
                 acquired: %{},
                 acquired_by_ref: %{},
+                mempool_snaps: mempool_snaps,
                 max_volatile_orphans:
                   Keyword.get(opts, :max_volatile_orphans, max(config.k * 2, 256)),
                 max_volatile_blocks:
@@ -276,6 +278,7 @@ defmodule TonicNode.ChainDB do
                 FileLock.release(lock_port)
                 :ets.delete(imm_by_slot)
                 :ets.delete(imm_by_hash)
+                :ets.delete(mempool_snaps)
                 {:stop, reason}
             end
         end
@@ -312,6 +315,21 @@ defmodule TonicNode.ChainDB do
     Enum.each(state.acquired, fn {_ref, acq} ->
       if acq.snap, do: StoreAccess.release_snapshot(state.store, acq.snap)
     end)
+
+    case Map.get(state, :mempool_snaps) do
+      nil ->
+        :ok
+
+      snaps_tab ->
+        Enum.each(:ets.tab2list(snaps_tab), fn {snap_id, _snap} ->
+          case :ets.take(snaps_tab, snap_id) do
+            [{^snap_id, s}] -> StoreAccess.release_snapshot(state.store, s)
+            [] -> :ok
+          end
+        end)
+
+        :ets.delete(snaps_tab)
+    end
 
     if state.imm_tip_entry do
       StoreAccess.put_extra_batch(
@@ -4804,7 +4822,33 @@ defmodule TonicNode.ChainDB do
 
   defp do_sync_mempool(state) do
     store = state.store
-    utxo_fn = fn tx_in -> StoreAccess.get_utxo_decoded(store, tx_in) end
+    snaps_tab = state.mempool_snaps
+
+    {lookup_arg, snap_cleanup} =
+      case StoreAccess.acquire_snapshot(store) do
+        {:ok, snap} ->
+          snap_id = make_ref()
+          :ets.insert(snaps_tab, {snap_id, snap})
+
+          release_fn = fn ->
+            try do
+              case :ets.take(snaps_tab, snap_id) do
+                [{^snap_id, s}] -> StoreAccess.release_snapshot(store, s)
+                [] -> :ok
+              end
+            rescue
+              _ -> :ok
+            catch
+              _, _ -> :ok
+            end
+          end
+
+          utxo_fn = fn tx_in -> StoreAccess.snapshot_get_utxo(store, snap, tx_in) end
+          {{utxo_fn, release_fn}, release_fn}
+
+        _ ->
+          {fn tx_in -> StoreAccess.get_utxo_decoded(store, tx_in) end, nil}
+      end
 
     light_ls = %{
       state.ledger_state
@@ -4817,10 +4861,14 @@ defmodule TonicNode.ChainDB do
         blocks_cur: %{}
     }
 
-    Mempool.sync_with_tip_async(state.mempool, state.tip, light_ls, utxo_fn)
-    :ok
-  catch
-    _, _ -> :ok
+    try do
+      Mempool.sync_with_tip_async(state.mempool, state.tip, light_ls, lookup_arg)
+      :ok
+    catch
+      _, _ ->
+        if is_function(snap_cleanup, 0), do: snap_cleanup.()
+        :ok
+    end
   end
 
   defp update_tip_metrics(%{metrics: nil}), do: :ok

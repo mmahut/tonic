@@ -8,6 +8,7 @@ defmodule Mempool.Server do
 
   @conway_era_idx 6
   @tx_id_registry :mempool_tx_id_tables
+  @view_registry :mempool_view_tables
 
   def start_link(opts) do
     {gen_opts, server_opts} = Keyword.split(opts, [:name])
@@ -34,20 +35,55 @@ defmodule Mempool.Server do
   def snapshot(server), do: GenServer.call(server, :snapshot)
 
   def entries_for_base(server, base_tip, timeout \\ 5_000) do
-    GenServer.call(server, {:entries_for_base, base_tip}, timeout)
+    case lookup_read_view(server) do
+      {:ok, view} -> entries_for_base_tip(view, base_tip)
+      :fallback -> GenServer.call(server, {:entries_for_base, base_tip}, timeout)
+    end
   end
 
   def txs_after(server, last_ticket_no, limit \\ :infinity)
       when is_integer(last_ticket_no) and last_ticket_no >= 0 do
-    GenServer.call(server, {:txs_after, last_ticket_no, limit}, 30_000)
+    case lookup_read_view(server) do
+      {:ok, view} ->
+        after_entries = Enum.filter(view.entries, &(&1.ticket_no > last_ticket_no))
+
+        limited =
+          case limit do
+            :infinity -> after_entries
+            n when is_integer(n) and n >= 0 -> Enum.take(after_entries, n)
+          end
+
+        {:ok, limited, view.last_ticket_no}
+
+      :fallback ->
+        GenServer.call(server, {:txs_after, last_ticket_no, limit}, 30_000)
+    end
   end
 
   def lookup_tx(server, ticket_no) when is_integer(ticket_no) do
-    GenServer.call(server, {:lookup_tx, ticket_no})
+    case lookup_read_view(server) do
+      {:ok, view} ->
+        case Map.get(view.by_ticket, ticket_no) do
+          nil -> :not_found
+          entry -> {:ok, entry}
+        end
+
+      :fallback ->
+        GenServer.call(server, {:lookup_tx, ticket_no})
+    end
   end
 
   def lookup_tx_by_id(server, tx_id) when is_binary(tx_id) do
-    GenServer.call(server, {:lookup_tx_by_id, tx_id}, 30_000)
+    case lookup_read_view(server) do
+      {:ok, view} ->
+        case Map.get(view.by_tx_id, tx_id) do
+          nil -> :not_found
+          entry -> {:ok, entry}
+        end
+
+      :fallback ->
+        GenServer.call(server, {:lookup_tx_by_id, tx_id}, 30_000)
+    end
   end
 
   def has_tx?(server, tx_id) when is_binary(tx_id) do
@@ -62,8 +98,38 @@ defmodule Mempool.Server do
     ArgumentError -> GenServer.call(server, {:has_tx?, tx_id}, 30_000)
   end
 
-  def sizes(server), do: GenServer.call(server, :sizes)
-  def measures(server), do: GenServer.call(server, :measures)
+  def sizes(server) do
+    case lookup_read_view(server) do
+      {:ok, view} ->
+        %{
+          capacity_bytes: view.capacity.bytes,
+          size_bytes: view.used.bytes,
+          count: length(view.entries)
+        }
+
+      :fallback ->
+        GenServer.call(server, :sizes)
+    end
+  end
+
+  def measures(server) do
+    case lookup_read_view(server) do
+      {:ok, view} ->
+        %{
+          tx_count: length(view.entries),
+          measures: %{
+            "transaction_bytes" => {view.used.bytes, view.capacity.bytes},
+            "ex_units_memory" => {view.used.ex_units_mem, view.capacity.ex_units_mem},
+            "ex_units_steps" => {view.used.ex_units_steps, view.capacity.ex_units_steps},
+            "reference_scripts_bytes" =>
+              {view.used.ref_scripts_bytes, view.capacity.ref_scripts_bytes}
+          }
+        }
+
+      :fallback ->
+        GenServer.call(server, :measures)
+    end
+  end
 
   def subscribe(server, pid \\ self()) do
     GenServer.cast(server, {:subscribe, pid})
@@ -81,17 +147,39 @@ defmodule Mempool.Server do
     network_id = Keyword.get(opts, :network_id, 0)
     tip = Keyword.get(opts, :tip, :origin)
     base_state = Keyword.get_lazy(opts, :base_state, fn -> State.new(network_id: network_id) end)
-    utxo_lookup = Keyword.get(opts, :utxo_lookup, fn _tx_in -> :not_found end)
+
+    {utxo_lookup, lookup_releaser} =
+      normalize_lookup_opt(Keyword.get(opts, :utxo_lookup, fn _tx_in -> :not_found end))
+
     capacity_override = Keyword.get(opts, :capacity_override)
     era_history = Keyword.get_lazy(opts, :era_history, fn -> build_era_history(clock) end)
     on_change = Keyword.get(opts, :on_change)
+    use_wall_clock = Keyword.get(opts, :use_wall_clock, false) == true
+    expire_interval_ms = Keyword.get(opts, :expire_interval_ms, 5_000)
+    max_waiters = Keyword.get(opts, :max_waiters, 4_096)
+
+    max_local_waiters =
+      Keyword.get(opts, :max_local_waiters, Keyword.get(opts, :max_waiters, 2_048))
+
+    max_remote_waiters =
+      Keyword.get(opts, :max_remote_waiters, min(Keyword.get(opts, :max_waiters, 2_048), 2_048))
 
     clean_base = %{base_state | utxo: %{}}
-    mempool_slot = slot_for_tip(tip)
+    mempool_slot = compute_validation_slot(tip, clock, use_wall_clock)
     capacity = Measure.mempool_capacity(clean_base.pparams, capacity_override)
     ensure_tx_id_registry()
+    ensure_view_registry()
     tx_id_table = :ets.new(:mempool_tx_ids, [:set, :protected, read_concurrency: true])
+    view_table = :ets.new(:mempool_views, [:set, :protected, read_concurrency: true])
     :ets.insert(@tx_id_registry, {self(), tx_id_table})
+    :ets.insert(@view_registry, {self(), view_table})
+
+    expire_timer_ref =
+      if use_wall_clock do
+        Process.send_after(self(), :expire_tick, expire_interval_ms)
+      else
+        nil
+      end
 
     state = %{
       clock: clock,
@@ -100,11 +188,15 @@ defmodule Mempool.Server do
       tip: tip,
       slot: mempool_slot,
       forecast_slot: tip_slot(tip),
+      use_wall_clock: use_wall_clock,
+      expire_interval_ms: expire_interval_ms,
+      expire_timer_ref: expire_timer_ref,
       base_state: clean_base,
       working_state: clean_base,
       spent_utxos: MapSet.new(),
       created_utxos: %{},
       utxo_lookup: utxo_lookup,
+      lookup_releaser: lookup_releaser,
       capacity_override: capacity_override,
       capacity: capacity,
       eval_timeout_ms: Keyword.get(opts, :eval_timeout_ms, 5_000),
@@ -112,6 +204,7 @@ defmodule Mempool.Server do
       entries: [],
       by_tx_id: %{},
       tx_id_table: tx_id_table,
+      view_table: view_table,
       by_ticket: %{},
       last_ticket_no: 0,
       subscribers: %{},
@@ -120,7 +213,11 @@ defmodule Mempool.Server do
       local_waiters: :queue.new(),
       remote_waiters: :queue.new(),
       waiter_count: 0,
-      max_waiters: Keyword.get(opts, :max_waiters, 4_096),
+      max_waiters: max_waiters,
+      max_local_waiters: max_local_waiters,
+      max_remote_waiters: max_remote_waiters,
+      max_remote_waiter_age_ms: Keyword.get(opts, :max_remote_waiter_age_ms, 60_000),
+      waiter_tx_ids: MapSet.new(),
       waiter_monitors: %{},
       next_drain_turn: :local,
       drain_timer_ref: nil,
@@ -128,7 +225,7 @@ defmodule Mempool.Server do
       recent_entries_by_tip: []
     }
 
-    {:ok, state}
+    {:ok, publish_read_view(state)}
   end
 
   @impl true
@@ -137,12 +234,23 @@ defmodule Mempool.Server do
       Process.cancel_timer(state.drain_timer_ref)
     end
 
+    if state.expire_timer_ref != nil do
+      Process.cancel_timer(state.expire_timer_ref)
+    end
+
     try do
       :ets.delete(@tx_id_registry, self())
     rescue
       _ -> :ok
     end
 
+    try do
+      :ets.delete(@view_registry, self())
+    rescue
+      _ -> :ok
+    end
+
+    safe_release_lookup(state.lookup_releaser)
     :ok
   end
 
@@ -170,6 +278,7 @@ defmodule Mempool.Server do
         else
           case complete_add_tx(prepared, state) do
             {:ok, entry, next_state} ->
+              next_state = publish_read_view(next_state)
               notify_subscribers(next_state)
 
               drained =
@@ -211,8 +320,6 @@ defmodule Mempool.Server do
       drained = drain_waiters(state)
       {:reply, :ok, drained}
     else
-      :ets.delete_all_objects(state.tx_id_table)
-
       fresh = %{
         state
         | working_state: state.base_state,
@@ -225,6 +332,8 @@ defmodule Mempool.Server do
       }
 
       {revalidated, _dropped} = revalidate_entries(remaining, fresh)
+      sync_tx_id_table(state.by_tx_id, revalidated)
+      revalidated = publish_read_view(revalidated)
       notify_subscribers(revalidated)
       drained = drain_waiters(revalidated)
       {:reply, :ok, drained}
@@ -344,7 +453,12 @@ defmodule Mempool.Server do
   defp drain_latest_sync_cast(tip, base_state, lookup) do
     receive do
       {:"$gen_cast", {:sync_with_tip, next_tip, next_base_state, next_lookup}} ->
-        drain_latest_sync_cast(next_tip, next_base_state, next_lookup)
+        if next_lookup != nil do
+          release_lookup_arg(lookup)
+        end
+
+        kept_lookup = if(next_lookup != nil, do: next_lookup, else: lookup)
+        drain_latest_sync_cast(next_tip, next_base_state, kept_lookup)
     after
       0 -> {tip, base_state, lookup}
     end
@@ -354,10 +468,63 @@ defmodule Mempool.Server do
   def handle_info(:drain_waiters_tick, state) do
     drained =
       %{state | drain_timer_ref: nil}
+      |> expire_stale_remote_waiters()
       |> drain_waiters()
       |> ensure_drain_timer()
 
     {:noreply, drained}
+  end
+
+  def handle_info(:expire_tick, state) do
+    next_ref =
+      if state.use_wall_clock do
+        Process.send_after(self(), :expire_tick, state.expire_interval_ms)
+      else
+        nil
+      end
+
+    state = %{state | expire_timer_ref: next_ref}
+
+    if state.use_wall_clock do
+      cur_slot = current_validation_slot(state)
+
+      expired_any? =
+        Enum.any?(state.entries, fn entry ->
+          ttl = entry.decoded_tx.body.ttl
+          is_integer(ttl) and ttl <= cur_slot
+        end)
+
+      next_state =
+        if expired_any? do
+          fresh = %{
+            state
+            | slot: cur_slot,
+              working_state: state.base_state,
+              spent_utxos: MapSet.new(),
+              created_utxos: %{},
+              used: Measure.zero(),
+              entries: [],
+              by_tx_id: %{},
+              by_ticket: %{}
+          }
+
+          {revalidated, _dropped} = revalidate_entries(state.entries, fresh)
+          sync_tx_id_table(state.by_tx_id, revalidated)
+          revalidated = publish_read_view(revalidated)
+          notify_subscribers(revalidated)
+          drain_waiters(revalidated)
+        else
+          if cur_slot != state.slot do
+            publish_read_view(%{state | slot: cur_slot})
+          else
+            state
+          end
+        end
+
+      {:noreply, next_state}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
@@ -437,6 +604,8 @@ defmodule Mempool.Server do
   end
 
   defp complete_add_tx(prepared, state) do
+    cur_slot = current_validation_slot(state)
+    state = %{state | slot: cur_slot}
     pp = state.base_state.pparams
 
     try do
@@ -465,6 +634,7 @@ defmodule Mempool.Server do
            {:ok, next_ledger, next_spent, next_created} <-
              validate_against_ledger(prepared.decoded, fetched, state) do
         ticket_no = state.last_ticket_no + 1
+        phase2_key = compute_phase2_key(prepared.decoded, fetched, pp)
 
         entry = %Entry{
           tx_id: prepared.tx_id,
@@ -474,7 +644,8 @@ defmodule Mempool.Server do
           decoded_tx: prepared.decoded,
           measure: measure,
           era_idx: prepared.era_idx,
-          inserted_at_ms: System.monotonic_time(:millisecond)
+          inserted_at_ms: System.monotonic_time(:millisecond),
+          phase2_key: phase2_key
         }
 
         next_state =
@@ -500,34 +671,46 @@ defmodule Mempool.Server do
   end
 
   defp maybe_park_waiter(prepared, from, source, opts, state) do
-    if state.waiter_count >= state.max_waiters do
-      notify_reject(state, source, :mempool_waiter_queue_full, prepared.tx_id)
-      {:reply, {:error, :mempool_waiter_queue_full}, state}
-    else
-      waiter_id = make_ref()
-      {caller_pid, _tag} = from
-      mon_ref = Process.monitor(caller_pid)
+    q_key = if source == :local, do: :local_waiters, else: :remote_waiters
+    src_len = :queue.len(Map.fetch!(state, q_key))
+    src_cap = if source == :local, do: state.max_local_waiters, else: state.max_remote_waiters
+    over_cap? = src_len >= src_cap or (source == :remote and state.waiter_count >= state.max_waiters)
 
-      waiter = %{
-        id: waiter_id,
-        from: from,
-        raw_tx: prepared.raw_tx,
-        decoded: prepared.decoded,
-        tx_id: prepared.tx_id,
-        wire_size: prepared.wire_size,
-        era_idx: prepared.era_idx,
-        base_measure: prepared.base_measure,
-        opts: opts,
-        source: source,
-        mon_ref: mon_ref
-      }
+    cond do
+      MapSet.member?(state.waiter_tx_ids, prepared.tx_id) ->
+        notify_reject(state, source, :already_in_mempool, prepared.tx_id)
+        {:reply, {:error, :already_in_mempool}, state}
 
-      next_state =
-        state
-        |> enqueue_waiter(source, waiter, :back)
-        |> ensure_drain_timer()
+      over_cap? ->
+        notify_reject(state, source, :mempool_waiter_queue_full, prepared.tx_id)
+        {:reply, {:error, :mempool_waiter_queue_full}, state}
 
-      {:noreply, next_state}
+      true ->
+        waiter_id = make_ref()
+        {caller_pid, _tag} = from
+        mon_ref = Process.monitor(caller_pid)
+
+        waiter = %{
+          id: waiter_id,
+          from: from,
+          raw_tx: prepared.raw_tx,
+          decoded: prepared.decoded,
+          tx_id: prepared.tx_id,
+          wire_size: prepared.wire_size,
+          era_idx: prepared.era_idx,
+          base_measure: prepared.base_measure,
+          opts: opts,
+          source: source,
+          mon_ref: mon_ref,
+          parked_at_ms: System.monotonic_time(:millisecond)
+        }
+
+        next_state =
+          state
+          |> enqueue_waiter(source, waiter, :back)
+          |> ensure_drain_timer()
+
+        {:noreply, next_state}
     end
   end
 
@@ -542,7 +725,8 @@ defmodule Mempool.Server do
     %{
       state
       | waiter_count: state.waiter_count + 1,
-        waiter_monitors: Map.put(state.waiter_monitors, waiter.mon_ref, {source, waiter.id})
+        waiter_monitors: Map.put(state.waiter_monitors, waiter.mon_ref, {source, waiter.id}),
+        waiter_tx_ids: MapSet.put(state.waiter_tx_ids, waiter.tx_id)
     }
     |> Map.put(q_key, updated_q)
   end
@@ -550,22 +734,70 @@ defmodule Mempool.Server do
   defp drop_waiter_by_id(state, source, waiter_id) do
     q_key = if source == :local, do: :local_waiters, else: :remote_waiters
     q = Map.fetch!(state, q_key)
-    filtered = :queue.filter(fn w -> w.id != waiter_id end, q)
+    list = :queue.to_list(q)
+    {dropped, kept} = Enum.split_with(list, fn w -> w.id == waiter_id end)
+    filtered = :queue.from_list(kept)
+
+    next_tx_ids =
+      Enum.reduce(dropped, state.waiter_tx_ids, fn w, set ->
+        MapSet.delete(set, w.tx_id)
+      end)
 
     new_count =
-      :queue.len(state.local_waiters) + :queue.len(state.remote_waiters) -
-        (:queue.len(q) - :queue.len(filtered))
+      :queue.len(state.local_waiters) + :queue.len(state.remote_waiters) - length(dropped)
 
     state
     |> Map.put(q_key, filtered)
+    |> Map.put(:waiter_tx_ids, next_tx_ids)
     |> Map.put(:waiter_count, max(new_count, 0))
+  end
+
+  defp expire_stale_remote_waiters(state) do
+    now_ms = System.monotonic_time(:millisecond)
+
+    {expired, kept} =
+      state.remote_waiters
+      |> :queue.to_list()
+      |> Enum.split_with(fn w ->
+        now_ms - Map.get(w, :parked_at_ms, now_ms) >= state.max_remote_waiter_age_ms
+      end)
+
+    if expired == [] do
+      state
+    else
+      {next_monitors, next_tx_ids} =
+        Enum.reduce(expired, {state.waiter_monitors, state.waiter_tx_ids}, fn w, {mons, ids} ->
+          Process.demonitor(w.mon_ref, [:flush])
+          notify_reject(state, :remote, :mempool_waiter_timeout, w.tx_id)
+          GenServer.reply(w.from, {:error, :mempool_waiter_timeout})
+          {Map.delete(mons, w.mon_ref), MapSet.delete(ids, w.tx_id)}
+        end)
+
+      %{
+        state
+        | remote_waiters: :queue.from_list(kept),
+          waiter_count: max(state.waiter_count - length(expired), 0),
+          waiter_monitors: next_monitors,
+          waiter_tx_ids: next_tx_ids
+      }
+      |> cancel_drain_timer_if_empty()
+    end
   end
 
   defp drain_waiters(%{waiter_count: 0} = state), do: cancel_drain_timer_if_empty(state)
 
   defp drain_waiters(state) do
     {next_state, changed?} = do_drain_waiters(state, false, MapSet.new())
-    if changed?, do: notify_subscribers(next_state)
+
+    next_state =
+      if changed? do
+        updated = publish_read_view(next_state)
+        notify_subscribers(updated)
+        updated
+      else
+        next_state
+      end
+
     cancel_drain_timer_if_empty(next_state)
   end
 
@@ -657,7 +889,8 @@ defmodule Mempool.Server do
             %{
               state
               | waiter_count: max(state.waiter_count - 1, 0),
-                waiter_monitors: Map.delete(state.waiter_monitors, waiter.mon_ref)
+                waiter_monitors: Map.delete(state.waiter_monitors, waiter.mon_ref),
+                waiter_tx_ids: MapSet.delete(state.waiter_tx_ids, waiter.tx_id)
             }
             |> Map.put(q_key, rest_q)
 
@@ -737,9 +970,12 @@ defmodule Mempool.Server do
                  :ok <- check_ref_scripts_cap(ref_bytes, pp),
                  measure = Measure.tx_measure(entry.raw_tx, entry.decoded_tx, ref_bytes),
                  :ok <- check_capacity(st.used, measure, st.capacity),
+                 phase2_key = compute_phase2_key(entry.decoded_tx, fetched, pp),
+                 skip_phase2? = entry.phase2_key != nil and entry.phase2_key == phase2_key,
                  {:ok, next_ledger, next_spent, next_created} <-
-                   validate_against_ledger(entry.decoded_tx, fetched, st) do
-              {:ok, %{entry | measure: measure}, next_ledger, next_spent, next_created, measure}
+                   validate_against_ledger(entry.decoded_tx, fetched, st, skip_phase2?) do
+              {:ok, %{entry | measure: measure, phase2_key: phase2_key}, next_ledger, next_spent,
+               next_created, measure}
             end
           rescue
             _ -> {:error, :validation_exception}
@@ -770,8 +1006,6 @@ defmodule Mempool.Server do
   end
 
   defp apply_entry_state_rev(state, entry, next_ledger, next_spent, next_created, measure) do
-    :ets.insert(state.tx_id_table, {entry.tx_id, true})
-
     %{
       state
       | working_state: %{next_ledger | utxo: %{}},
@@ -874,7 +1108,7 @@ defmodule Mempool.Server do
     Utxo.compute_ref_scripts_size(inputs, ref_inputs, fetched_utxos)
   end
 
-  defp validate_against_ledger(decoded, fetched_utxos, state) do
+  defp validate_against_ledger(decoded, fetched_utxos, state, skip_phase2? \\ false) do
     epoch = SlotClock.slot_to_epoch(state.clock, state.slot)
 
     ctx = %{
@@ -882,7 +1116,8 @@ defmodule Mempool.Server do
       forecast_slot: state.forecast_slot,
       epoch: epoch,
       network_id: state.network_id,
-      era_history: state.era_history
+      era_history: state.era_history,
+      skip_phase2: skip_phase2?
     }
 
     ledger_input = %{state.working_state | utxo: fetched_utxos}
@@ -979,9 +1214,17 @@ defmodule Mempool.Server do
 
   defp do_sync_with_tip(new_tip, new_base_state, new_lookup, state) do
     old_sig = {state.slot, Enum.map(state.entries, & &1.ticket_no)}
-    lookup = new_lookup || state.utxo_lookup
+
+    {lookup, next_releaser, old_releaser} =
+      if new_lookup == nil do
+        {state.utxo_lookup, state.lookup_releaser, nil}
+      else
+        {fn_lookup, rel} = normalize_lookup_opt(new_lookup)
+        {fn_lookup, rel, state.lookup_releaser}
+      end
+
     clean_base = %{new_base_state | utxo: %{}}
-    mempool_slot = slot_for_tip(new_tip)
+    mempool_slot = compute_validation_slot(new_tip, state.clock, state.use_wall_clock)
     forecast_slot = tip_slot(new_tip)
     capacity = Measure.mempool_capacity(clean_base.pparams, state.capacity_override)
 
@@ -999,8 +1242,6 @@ defmodule Mempool.Server do
         state.recent_entries_by_tip
       end
 
-    :ets.delete_all_objects(state.tx_id_table)
-
     fresh = %{
       state
       | tip: new_tip,
@@ -1011,6 +1252,7 @@ defmodule Mempool.Server do
         spent_utxos: MapSet.new(),
         created_utxos: %{},
         utxo_lookup: lookup,
+        lookup_releaser: next_releaser,
         capacity: capacity,
         used: Measure.zero(),
         entries: [],
@@ -1020,11 +1262,120 @@ defmodule Mempool.Server do
     }
 
     {revalidated, dropped_count} = revalidate_entries(state.entries, fresh)
+    sync_tx_id_table(state.by_tx_id, revalidated)
+    safe_release_lookup(old_releaser)
+    revalidated = publish_read_view(revalidated)
     new_sig = {revalidated.slot, Enum.map(revalidated.entries, & &1.ticket_no)}
     if new_sig != old_sig, do: notify_subscribers(revalidated)
     drained = drain_waiters(revalidated)
 
     {{:ok, %{kept: length(drained.entries), dropped: dropped_count, slot: drained.slot}}, drained}
+  end
+
+  defp lookup_read_view(server) do
+    with pid when is_pid(pid) <- GenServer.whereis(server),
+         true <- :ets.whereis(@view_registry) != :undefined,
+         [{^pid, tab}] <- :ets.lookup(@view_registry, pid),
+         [{:snapshot, view}] <- :ets.lookup(tab, :snapshot) do
+      {:ok, view}
+    else
+      _ -> :fallback
+    end
+  rescue
+    ArgumentError -> :fallback
+  end
+
+  defp publish_read_view(state) do
+    view = %{
+      tip: state.tip,
+      slot: state.slot,
+      capacity: state.capacity,
+      used: state.used,
+      entries: state.entries,
+      by_tx_id: state.by_tx_id,
+      by_ticket: state.by_ticket,
+      last_ticket_no: state.last_ticket_no,
+      recent_entries_by_tip: state.recent_entries_by_tip
+    }
+
+    :ets.insert(state.view_table, {:snapshot, view})
+    state
+  end
+
+  defp sync_tx_id_table(old_by_tx_id, new_state) do
+    new_by_tx_id = new_state.by_tx_id
+
+    Enum.each(old_by_tx_id, fn {tx_id, _entry} ->
+      unless Map.has_key?(new_by_tx_id, tx_id) do
+        :ets.delete(new_state.tx_id_table, tx_id)
+      end
+    end)
+
+    Enum.each(new_by_tx_id, fn {tx_id, _entry} ->
+      unless Map.has_key?(old_by_tx_id, tx_id) do
+        :ets.insert(new_state.tx_id_table, {tx_id, true})
+      end
+    end)
+  end
+
+  defp normalize_lookup_opt({fun, rel}) when is_function(fun, 1) and is_function(rel, 0),
+    do: {fun, rel}
+
+  defp normalize_lookup_opt(fun) when is_function(fun, 1), do: {fun, nil}
+  defp normalize_lookup_opt(_), do: {fn _tx_in -> :not_found end, nil}
+
+  defp release_lookup_arg({_fun, rel}) when is_function(rel, 0), do: safe_release_lookup(rel)
+  defp release_lookup_arg(_), do: :ok
+
+  defp safe_release_lookup(rel) when is_function(rel, 0) do
+    rel.()
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp safe_release_lookup(_), do: :ok
+
+  defp compute_phase2_key(decoded, fetched_utxos, %PParams{} = pp) do
+    sorted_fetched =
+      fetched_utxos
+      |> Enum.map(fn {k, out} -> {k, Map.get(out, :raw) || out} end)
+      |> Enum.sort()
+
+    Crypto.blake2b_256(
+      :erlang.term_to_binary({decoded.tx_id, sorted_fetched, pp.protocol_version, pp.cost_models})
+    )
+  end
+
+  defp compute_validation_slot(tip, clock, true) do
+    case SlotClock.unix_ms_to_slot(clock, System.system_time(:millisecond)) do
+      {:ok, wall} -> max(slot_for_tip(tip), wall)
+      {:error, _} -> slot_for_tip(tip)
+    end
+  end
+
+  defp compute_validation_slot(tip, _clock, false), do: slot_for_tip(tip)
+
+  defp current_validation_slot(%{use_wall_clock: true} = state) do
+    compute_validation_slot(state.tip, state.clock, true)
+  end
+
+  defp current_validation_slot(state), do: state.slot
+
+  defp ensure_view_registry do
+    case :ets.whereis(@view_registry) do
+      :undefined ->
+        try do
+          :ets.new(@view_registry, [:named_table, :set, :public, read_concurrency: true])
+        rescue
+          ArgumentError -> :ok
+        end
+
+      _ ->
+        :ok
+    end
   end
 
   defp notify_subscribers(state) do

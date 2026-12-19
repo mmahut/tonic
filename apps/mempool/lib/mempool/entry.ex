@@ -10,7 +10,8 @@ defmodule Mempool.Entry do
     :decoded_tx,
     :measure,
     :era_idx,
-    :inserted_at_ms
+    :inserted_at_ms,
+    :phase2_key
   ]
 
   @type t :: %__MODULE__{
@@ -21,6 +22,7 @@ defmodule Mempool.Entry do
           decoded_tx: map(),
           measure: Measure.t(),
           era_idx: non_neg_integer(),
-          inserted_at_ms: integer()
+          inserted_at_ms: integer(),
+          phase2_key: binary() | nil
         }
 end

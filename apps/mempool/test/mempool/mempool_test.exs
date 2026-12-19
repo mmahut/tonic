@@ -817,4 +817,297 @@ defmodule Mempool.MempoolTest do
     assert {:error, :invalid_script_flag} = Mempool.add_tx(mp, invalid_flag_raw)
     GenServer.stop(mp)
   end
+
+  test "serves entries_for_base, sizes, and txs_after lock-free from ETS while add_tx blocks, and keeps tx_id_table populated during revalidation" do
+    seed = :binary.copy(<<0xE1>>, 32)
+    {_, _, addr} = key_addr(seed)
+    in1 = {:binary.copy(<<1>>, 32), 0}
+    in_slow = {:binary.copy(<<3>>, 32), 0}
+
+    {tx1_id, tx1_raw} = build_signed_tx([in1], [{addr, 9_800_000}], 200_000, [seed])
+    {tx3_id, tx3_raw} = build_signed_tx([in_slow], [{addr, 9_800_000}], 200_000, [seed])
+
+    parent = self()
+
+    lookup = fn
+      ^in1 -> {:ok, make_utxo_out(addr, 10_000_000)}
+      ^in_slow ->
+        send(parent, :slow_lookup_started)
+        Process.sleep(300)
+        {:ok, make_utxo_out(addr, 10_000_000)}
+      _ -> :not_found
+    end
+
+    base_state = State.new(epoch: 10, network_id: 0, pparams: base_pparams())
+    tip0 = %{slot: 100, block_no: 5, hash: <<5::256>>}
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: SlotClock.preprod(),
+        network_id: 0,
+        tip: tip0,
+        base_state: base_state,
+        utxo_lookup: lookup
+      )
+
+    assert {:ok, _} = Mempool.add_tx(mp, tx1_raw)
+
+    slow_task =
+      Task.async(fn ->
+        Mempool.add_tx(mp, tx3_raw)
+      end)
+
+    assert_receive :slow_lookup_started, 1_000
+
+    {elapsed_us, ents} = :timer.tc(fn -> Mempool.entries_for_base(mp, tip0) end)
+    assert elapsed_us < 50_000
+    assert Enum.map(ents, & &1.tx_id) == [tx1_id]
+    assert %{count: 1} = Mempool.sizes(mp)
+    assert {:ok, [^tx1_id], 1} =
+             Mempool.txs_after(mp, 0) |> then(fn {:ok, es, last} -> {:ok, Enum.map(es, & &1.tx_id), last} end)
+
+    assert {:ok, %{tx_id: ^tx3_id}} = Task.await(slow_task, 2_000)
+
+    slow_reval_lookup = fn
+      ^in1 ->
+        send(parent, :slow_reval_started)
+        Process.sleep(150)
+        {:ok, make_utxo_out(addr, 10_000_000)}
+
+      _ ->
+        :not_found
+    end
+
+    sync_task =
+      Task.async(fn ->
+        Mempool.sync_with_tip(mp, %{slot: 101, block_no: 6, hash: <<6::256>>}, base_state, slow_reval_lookup)
+      end)
+
+    assert_receive :slow_reval_started, 1_000
+    assert Mempool.has_tx?(mp, tx1_id)
+    assert {:ok, %{kept: 1, dropped: 1}} = Task.await(sync_task, 2_000)
+    assert Mempool.has_tx?(mp, tx1_id)
+    refute Mempool.has_tx?(mp, tx3_id)
+    GenServer.stop(mp)
+  end
+
+  test "manages snapshot lookup lifecycle across sync_with_tip, coalesced async syncs, and stop" do
+    parent = self()
+    base_state = State.new(epoch: 10, network_id: 0, pparams: base_pparams())
+
+    make_lookup = fn tag ->
+      {fn _tx_in -> :not_found end, fn -> send(parent, {:released, tag}) end}
+    end
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: SlotClock.preprod(),
+        network_id: 0,
+        tip: %{slot: 10, block_no: 1, hash: <<1::256>>},
+        base_state: base_state,
+        utxo_lookup: make_lookup.(:init)
+      )
+
+    {:ok, _} =
+      Mempool.sync_with_tip(
+        mp,
+        %{slot: 11, block_no: 2, hash: <<2::256>>},
+        base_state,
+        make_lookup.(:sync1)
+      )
+
+    assert_receive {:released, :init}, 500
+    refute_receive {:released, :sync1}, 20
+
+    slow_base_sync = fn _tx_in ->
+      Process.sleep(80)
+      :not_found
+    end
+
+    :sys.suspend(mp)
+    Mempool.sync_with_tip_async(mp, %{slot: 12, block_no: 3, hash: <<3::256>>}, base_state, make_lookup.(:async1))
+    Mempool.sync_with_tip_async(mp, %{slot: 13, block_no: 4, hash: <<4::256>>}, base_state, make_lookup.(:async2))
+    Mempool.sync_with_tip_async(mp, %{slot: 14, block_no: 5, hash: <<5::256>>}, base_state, make_lookup.(:async3))
+    :sys.resume(mp)
+
+    _ = Mempool.snapshot(mp)
+    _ = slow_base_sync
+
+    assert_receive {:released, :sync1}, 500
+    assert_receive {:released, :async1}, 500
+    assert_receive {:released, :async2}, 500
+    refute_receive {:released, :async3}, 20
+
+    GenServer.stop(mp)
+    assert_receive {:released, :async3}, 500
+  end
+
+  test "use_wall_clock advances validation slot ahead of stale tip and expires TTL txs automatically" do
+    seed = :binary.copy(<<0xE2>>, 32)
+    {_, _, addr} = key_addr(seed)
+    in1 = {:binary.copy(<<11>>, 32), 0}
+    in2 = {:binary.copy(<<12>>, 32), 0}
+    utxos = %{in1 => make_utxo_out(addr, 10_000_000), in2 => make_utxo_out(addr, 10_000_000)}
+
+    now_ms = System.system_time(:millisecond)
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: now_ms - 5_000,
+        security_param: 4,
+        active_slot_coeff: {1, 1},
+        epoch_size: 1_000,
+        slot_length_ms: 100
+      )
+
+    {:ok, wall_slot} = SlotClock.unix_ms_to_slot(clock, System.system_time(:millisecond))
+    assert wall_slot >= 45
+
+    base_state = State.new(epoch: 0, network_id: 0, pparams: base_pparams())
+
+    lookup = fn k ->
+      case Map.get(utxos, k) do
+        nil -> :not_found
+        out -> {:ok, out}
+      end
+    end
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: clock,
+        network_id: 0,
+        tip: %{slot: 5, block_no: 1, hash: <<1::256>>},
+        base_state: base_state,
+        utxo_lookup: lookup,
+        use_wall_clock: true,
+        expire_interval_ms: 25
+      )
+
+    {tx_future_id, tx_future_raw} =
+      build_signed_tx([in1], [{addr, 9_800_000}], 200_000, [seed], validity_start: 20)
+
+    assert {:ok, %{tx_id: ^tx_future_id}} = Mempool.add_tx(mp, tx_future_raw)
+
+    {:ok, cur_wall} = SlotClock.unix_ms_to_slot(clock, System.system_time(:millisecond))
+    {tx_exp_id, tx_exp_raw} =
+      build_signed_tx([in2], [{addr, 9_800_000}], 200_000, [seed], ttl: cur_wall + 2)
+
+    assert {:ok, %{tx_id: ^tx_exp_id}} = Mempool.add_tx(mp, tx_exp_raw)
+    assert Mempool.has_tx?(mp, tx_exp_id)
+
+    deadline = System.monotonic_time(:millisecond) + 1_500
+
+    wait_expired = fn f ->
+      if not Mempool.has_tx?(mp, tx_exp_id) do
+        :ok
+      else
+        if System.monotonic_time(:millisecond) >= deadline do
+          flunk("timed out waiting for TTL tx expiration")
+        else
+          Process.sleep(20)
+          f.(f)
+        end
+      end
+    end
+
+    wait_expired.(wait_expired)
+    assert Mempool.has_tx?(mp, tx_future_id)
+    GenServer.stop(mp)
+  end
+
+  test "enforces separate local vs remote waiter caps, deduplicates parked tx_ids, and expires stale remote waiters" do
+    pp = base_pparams(%{max_block_body_size: 1_290})
+    seed = :binary.copy(<<0xE3>>, 32)
+    {_, _, addr} = key_addr(seed)
+
+    utxos =
+      Map.new(1..6, fn i ->
+        {{:binary.copy(<<i>>, 32), 0}, make_utxo_out(addr, 10_000_000)}
+      end)
+
+    {_, tx1_raw} = build_signed_tx([{:binary.copy(<<1>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+    {_, tx2_raw} = build_signed_tx([{:binary.copy(<<2>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+    {_, tx_rem1_raw} = build_signed_tx([{:binary.copy(<<3>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+    {_, tx_rem2_raw} = build_signed_tx([{:binary.copy(<<4>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+    {tx_loc_id, tx_loc_raw} = build_signed_tx([{:binary.copy(<<5>>, 32), 0}], [{addr, 9_800_000}], 200_000, [seed])
+
+    base_state = State.new(epoch: 10, network_id: 0, pparams: pp)
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: SlotClock.preprod(),
+        network_id: 0,
+        tip: %{slot: 100, block_no: 1, hash: <<1::256>>},
+        base_state: base_state,
+        utxo_lookup: fn k ->
+          case Map.get(utxos, k) do
+            nil -> :not_found
+            out -> {:ok, out}
+          end
+        end,
+        max_waiters: 4,
+        max_local_waiters: 2,
+        max_remote_waiters: 1,
+        max_remote_waiter_age_ms: 60,
+        drain_interval_ms: 30
+      )
+
+    assert {:ok, _} = Mempool.add_tx(mp, tx1_raw)
+    assert {:ok, _} = Mempool.add_tx(mp, tx2_raw)
+
+    rem1_task =
+      Task.async(fn ->
+        Mempool.add_tx(mp, tx_rem1_raw, source: :remote, call_timeout: :infinity)
+      end)
+
+    Process.sleep(20)
+    assert {:error, :already_in_mempool} = Mempool.add_tx(mp, tx_rem1_raw, source: :remote)
+    assert {:error, :mempool_waiter_queue_full} = Mempool.add_tx(mp, tx_rem2_raw, source: :remote)
+
+    loc_task =
+      Task.async(fn ->
+        Mempool.add_tx(mp, tx_loc_raw, source: :local, call_timeout: :infinity)
+      end)
+
+    assert {:error, :mempool_waiter_timeout} = Task.await(rem1_task, 1_000)
+
+    :ok =
+      utxos
+      |> then(fn _ ->
+        {:ok, e1} = Mempool.lookup_tx(mp, 1)
+        Mempool.remove_txs(mp, [e1.tx_id])
+      end)
+
+    assert {:ok, %{tx_id: ^tx_loc_id}} = Task.await(loc_task, 1_000)
+    GenServer.stop(mp)
+  end
+
+  test "computes phase2_key and invalidates when protocol_version changes across tip sync" do
+    seed = :binary.copy(<<0xE4>>, 32)
+    {_, _, addr} = key_addr(seed)
+    in0 = {:binary.copy(<<21>>, 32), 0}
+    utxos = %{in0 => make_utxo_out(addr, 10_000_000)}
+    {mp, _, base_state, _} = start_mempool(utxos)
+
+    {tx_id, tx_raw} = build_signed_tx([in0], [{addr, 9_800_000}], 200_000, [seed])
+    assert {:ok, e0} = Mempool.add_tx(mp, tx_raw)
+    assert is_binary(e0.phase2_key)
+    assert byte_size(e0.phase2_key) == 32
+
+    assert {:ok, %{kept: 1}} =
+             Mempool.sync_with_tip(mp, %{slot: 101, block_no: 6, hash: <<6::256>>}, base_state)
+
+    assert {:ok, e1} = Mempool.lookup_tx_by_id(mp, tx_id)
+    assert e1.phase2_key == e0.phase2_key
+
+    bumped_base = %{base_state | pparams: base_pparams(%{protocol_version: {11, 0}})}
+
+    assert {:ok, %{kept: 1}} =
+             Mempool.sync_with_tip(mp, %{slot: 102, block_no: 7, hash: <<7::256>>}, bumped_base)
+
+    assert {:ok, e2} = Mempool.lookup_tx_by_id(mp, tx_id)
+    assert e2.phase2_key != e0.phase2_key
+    GenServer.stop(mp)
+  end
 end

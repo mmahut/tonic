@@ -106,6 +106,7 @@ defmodule TonicNode.Supervisor do
          clock: config.clock,
          network_id: config.network_id,
          era_history: config.era_history,
+         use_wall_clock: true,
          capacity_override: Keyword.get(opts, :capacity_override),
          utxo_lookup: fn tx_in -> ChainDB.get_utxo(chain_db_name, tx_in) end,
          on_reject: fn source, reason, tx_id ->
