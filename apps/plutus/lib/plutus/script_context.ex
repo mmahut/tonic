@@ -845,13 +845,11 @@ defmodule Plutus.ScriptContext do
 
     with {:ok, inputs} <-
            all_txs
-           |> Enum.flat_map(&Map.get(&1, :inputs, []))
-           |> sort_inputs()
+           |> Enum.flat_map(fn t -> t |> Map.get(:inputs, []) |> sort_inputs() end)
            |> encode_tx_in_infos_v4(),
          {:ok, ref_inputs} <-
            all_txs
-           |> Enum.flat_map(&Map.get(&1, :reference_inputs, []))
-           |> sort_inputs()
+           |> Enum.flat_map(fn t -> t |> Map.get(:reference_inputs, []) |> sort_inputs() end)
            |> encode_tx_in_infos_v4(),
          {:ok, outputs} <-
            all_txs
@@ -864,10 +862,17 @@ defmodule Plutus.ScriptContext do
          {:ok, valid_range} <- merge_valid_ranges_v4(all_txs) do
       ids = Enum.map(all_txs, fn t -> {:b, Map.fetch!(t, :id)} end)
 
-      {mints, burns} =
-        all_txs
-        |> Enum.reduce(%{}, fn t, acc -> merge_mint_maps(acc, Map.get(t, :mint, %{})) end)
-        |> split_positive_negative_mints()
+      mints =
+        Enum.reduce(all_txs, %{}, fn t, acc ->
+          pos = filter_mint_map(Map.get(t, :mint, %{}), &(&1 > 0))
+          merge_mint_maps(acc, pos)
+        end)
+
+      burns =
+        Enum.reduce(all_txs, %{}, fn t, acc ->
+          neg = filter_mint_map(Map.get(t, :mint, %{}), &(&1 < 0))
+          merge_mint_maps(acc, neg)
+        end)
 
       withdrawals =
         all_txs
@@ -883,15 +888,20 @@ defmodule Plutus.ScriptContext do
 
       guards =
         all_txs
-        |> Enum.flat_map(&Map.get(&1, :guards, []))
+        |> Enum.flat_map(fn t ->
+          t
+          |> Map.get(:guards, [])
+          |> Enum.uniq()
+          |> Enum.sort_by(&ledger_credential_sort_key/1)
+        end)
         |> Enum.map(&encode_credential/1)
 
       req_top_guards =
         all_txs
         |> Enum.flat_map(&Map.get(&1, :required_top_level_guards, []))
         |> Enum.map(&elem(&1, 0))
-        |> Enum.sort_by(& &1)
         |> Enum.uniq()
+        |> Enum.sort_by(&ledger_credential_sort_key/1)
         |> Enum.map(&encode_credential/1)
 
       redeemer_hashes =
@@ -912,7 +922,17 @@ defmodule Plutus.ScriptContext do
       votes =
         all_txs
         |> Enum.flat_map(&Map.get(&1, :votes, []))
-        |> Map.new()
+        |> Enum.reduce(%{}, fn {voter, entries}, acc ->
+          merged =
+            Enum.reduce(entries, Map.get(acc, voter, %{}), fn {gaid, vote}, inner ->
+              Map.put(inner, gaid, vote)
+            end)
+
+          Map.put(acc, voter, merged)
+        end)
+        |> Enum.map(fn {voter, inner_map} ->
+          {voter, Enum.sort_by(inner_map, fn {{tx_id, ix}, _} -> {tx_id, ix} end)}
+        end)
         |> Enum.sort_by(fn {v, _} -> voter_sort_key_sc(v) end)
         |> encode_votes_v4()
 
@@ -985,14 +1005,10 @@ defmodule Plutus.ScriptContext do
     end)
   end
 
-  defp split_positive_negative_mints(mint_map) do
-    Enum.reduce(mint_map, {%{}, %{}}, fn {pid, assets}, {pos_acc, neg_acc} ->
-      pos_assets = Enum.filter(assets, fn {_k, v} -> v > 0 end) |> Map.new()
-      neg_assets = Enum.filter(assets, fn {_k, v} -> v < 0 end) |> Map.new()
-
-      next_pos = if map_size(pos_assets) > 0, do: Map.put(pos_acc, pid, pos_assets), else: pos_acc
-      next_neg = if map_size(neg_assets) > 0, do: Map.put(neg_acc, pid, neg_assets), else: neg_acc
-      {next_pos, next_neg}
+  defp filter_mint_map(mint_map, pred) do
+    Enum.reduce(mint_map, %{}, fn {pid, assets}, acc ->
+      filtered = Enum.filter(assets, fn {_k, v} -> pred.(v) end) |> Map.new()
+      if map_size(filtered) > 0, do: Map.put(acc, pid, filtered), else: acc
     end)
   end
 
@@ -1031,7 +1047,12 @@ defmodule Plutus.ScriptContext do
           n -> encode_maybe({:i, n})
         end
 
-      guards = Enum.map(Map.get(tx, :guards, []), &encode_credential/1)
+      guards =
+        tx
+        |> Map.get(:guards, [])
+        |> Enum.uniq()
+        |> Enum.sort_by(&ledger_credential_sort_key/1)
+        |> Enum.map(&encode_credential/1)
 
       req_top_guards =
         encode_required_top_level_guards_v4(Map.get(tx, :required_top_level_guards, []))

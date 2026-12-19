@@ -26,7 +26,15 @@ defmodule Ledger.Rules.Ledger do
     original_utxo = state.utxo
 
     with {:ok, state_after_subs, sub_deps, sub_refs} <-
-           apply_sub_txs(sub_txs, state, ctx, original_state, original_utxo, tx.is_valid, pv_major) do
+           apply_sub_txs(
+             sub_txs,
+             state,
+             ctx,
+             original_state,
+             original_utxo,
+             tx.is_valid,
+             pv_major
+           ) do
       top_certs = TxDecoder.unwrap_set(tx.body.certs)
       {top_deps, top_refs} = Certs.cert_deposits_and_refunds(state_after_subs, top_certs)
 
@@ -47,8 +55,20 @@ defmodule Ledger.Rules.Ledger do
   end
 
   defp apply_sub_txs(sub_txs, state, ctx, original_state, original_utxo, top_is_valid, pv_major) do
-    Enum.reduce_while(sub_txs, {:ok, state, 0, 0}, fn sub_tx, {:ok, st, deps_acc, refs_acc} ->
-      case apply_single_sub_tx(sub_tx, st, ctx, original_state, original_utxo, top_is_valid, pv_major) do
+    sub_txs
+    |> Enum.with_index()
+    |> Enum.reduce_while({:ok, state, 0, 0}, fn {sub_tx, ix}, {:ok, st, deps_acc, refs_acc} ->
+      sub_ctx = Map.put(ctx, :sub_tx_ix, ix)
+
+      case apply_single_sub_tx(
+             sub_tx,
+             st,
+             sub_ctx,
+             original_state,
+             original_utxo,
+             top_is_valid,
+             pv_major
+           ) do
         {:ok, next_st, d, r} -> {:cont, {:ok, next_st, deps_acc + d, refs_acc + r}}
         {:error, _} = err -> {:halt, err}
       end

@@ -299,4 +299,137 @@ defmodule Plutus.ScriptContextTest do
                purpose
              )
   end
+
+  test "build_top_tx_info_v4 preserves SubTxInfo fields, batch order, mint/burn split, guard ordering, and vote merge" do
+    sub_id = :binary.copy(<<0xA1>>, 32)
+    top_id = :binary.copy(<<0xB2>>, 32)
+    in_high = {:binary.copy(<<0xFF>>, 32), 0}
+    in_low = {:binary.copy(<<0x10>>, 32), 0}
+    ref_high = {:binary.copy(<<0xEE>>, 32), 1}
+    ref_low = {:binary.copy(<<0x11>>, 32), 1}
+    pid = :binary.copy(<<0x44>>, 28)
+    kh_guard = {:key_hash, :binary.copy(<<0x01>>, 28)}
+    sh_guard = {:script_hash, :binary.copy(<<0xFF>>, 28)}
+    voter = {:drep, {:key_hash, :binary.copy(<<0x55>>, 28)}}
+    ga1 = {:binary.copy(<<0x01>>, 32), 0}
+    ga2 = {:binary.copy(<<0x02>>, 32), 0}
+
+    sample_out = %{
+      address: {:shelley, {:key_hash, :binary.copy(<<0x22>>, 28)}, nil},
+      value: 2_000_000,
+      datum: :none,
+      reference_script: nil
+    }
+
+    sub_tx = %{
+      id: sub_id,
+      sub_tx_ix: 0,
+      protocol_version: 12,
+      valid_range: %{},
+      inputs: [%{ref: in_high, output: sample_out}],
+      reference_inputs: [%{ref: ref_high, output: sample_out}],
+      outputs: [sample_out],
+      mint: %{pid => %{"TOK" => 10}},
+      certificates: [],
+      withdrawals: [],
+      direct_deposits: [],
+      account_balance_intervals: [],
+      guards: [kh_guard, sh_guard],
+      required_top_level_guards: [{kh_guard, nil}],
+      signatories: [],
+      datums: [],
+      redeemers: [],
+      redeemers_v4: [],
+      votes: [{voter, [{ga1, :yes}, {ga2, :no}]}],
+      proposal_procedures: [],
+      current_treasury_amount: nil,
+      treasury_donation: 0,
+      guard_datum: {:i, 42}
+    }
+
+    top_tx = %{
+      id: top_id,
+      sub_tx_ix: nil,
+      protocol_version: 12,
+      valid_range: %{},
+      inputs: [%{ref: in_low, output: sample_out}],
+      reference_inputs: [%{ref: ref_low, output: sample_out}],
+      outputs: [sample_out],
+      fee: 500_000,
+      mint: %{pid => %{"TOK" => -10}},
+      certificates: [],
+      withdrawals: [],
+      direct_deposits: [],
+      account_balance_intervals: [],
+      guards: [kh_guard],
+      required_top_level_guards: [{sh_guard, nil}],
+      signatories: [],
+      datums: [],
+      redeemers: [],
+      redeemers_v4: [],
+      votes: [{voter, [{ga2, :abstain}]}],
+      proposal_procedures: [],
+      current_treasury_amount: nil,
+      treasury_donation: 0,
+      starting_account_balance_intervals: [],
+      guard_datum: {:i, 99}
+    }
+
+    assert {:ok,
+            {:list, [{:list, [sub_encoded]}, {:map, batch_datums}, {:map, []}, {:list, ttis}]}} =
+             Plutus.ScriptContext.build_top_tx_info_v4(top_tx, [sub_tx])
+
+    in_high_h = elem(in_high, 0)
+    in_low_h = elem(in_low, 0)
+    ref_high_h = elem(ref_high, 0)
+    ref_low_h = elem(ref_low, 0)
+
+    {:list, sub_fields} = sub_encoded
+    assert Enum.at(sub_fields, 0) == {:b, sub_id}
+    assert Enum.at(sub_fields, 1) == {:constr, 0, [{:i, 0}]}
+    {:list, [sub_in]} = Enum.at(sub_fields, 2)
+    assert {:list, [{:list, [{:b, ^in_high_h}, {:i, 0}]}, _]} = sub_in
+
+    assert Enum.at(sub_fields, 11) ==
+             {:list,
+              [{:constr, 1, [{:b, elem(sh_guard, 1)}]}, {:constr, 0, [{:b, elem(kh_guard, 1)}]}]}
+
+    assert Enum.sort(batch_datums) ==
+             Enum.sort([{{:b, sub_id}, {:i, 42}}, {{:b, top_id}, {:i, 99}}])
+
+    assert {:list, [{:b, ^sub_id}, {:b, ^top_id}]} = Enum.at(ttis, 0)
+
+    {:list, [first_ttis_in, second_ttis_in]} = Enum.at(ttis, 1)
+    assert {:list, [{:list, [{:b, ^in_high_h}, {:i, 0}]}, _]} = first_ttis_in
+    assert {:list, [{:list, [{:b, ^in_low_h}, {:i, 0}]}, _]} = second_ttis_in
+
+    {:list, [first_ttis_ref, second_ttis_ref]} = Enum.at(ttis, 2)
+    assert {:list, [{:list, [{:b, ^ref_high_h}, {:i, 1}]}, _]} = first_ttis_ref
+    assert {:list, [{:list, [{:b, ^ref_low_h}, {:i, 1}]}, _]} = second_ttis_ref
+
+    assert {:map, [{{:b, ^pid}, {:map, [{{:b, "TOK"}, {:i, 10}}]}}]} = Enum.at(ttis, 4)
+    assert {:map, [{{:b, ^pid}, {:map, [{{:b, "TOK"}, {:i, -10}}]}}]} = Enum.at(ttis, 5)
+
+    assert Enum.at(ttis, 10) ==
+             {:list,
+              [
+                {:constr, 1, [{:b, elem(sh_guard, 1)}]},
+                {:constr, 0, [{:b, elem(kh_guard, 1)}]},
+                {:constr, 0, [{:b, elem(kh_guard, 1)}]}
+              ]}
+
+    assert Enum.at(ttis, 11) ==
+             {:list,
+              [
+                {:constr, 1, [{:b, elem(sh_guard, 1)}]},
+                {:constr, 0, [{:b, elem(kh_guard, 1)}]}
+              ]}
+
+    {:map, [{_, {:map, merged_voter_entries}}]} = Enum.at(ttis, 14)
+
+    assert merged_voter_entries == [
+             {{:list, [{:b, elem(ga1, 0)}, {:i, 0}]}, {:constr, 1, []}},
+             {{:list, [{:b, elem(ga2, 0)}, {:i, 0}]}, {:constr, 2, []}}
+           ]
+  end
 end

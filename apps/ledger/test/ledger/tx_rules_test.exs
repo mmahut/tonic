@@ -46,7 +46,10 @@ defmodule Ledger.TxRulesTest do
         value_raw: Cbor.encode({:uint, coin}),
         datum: nil,
         script_ref: nil,
-        raw: Cbor.encode({:map, [{{:uint, 0}, {:bytes, addr_info.raw}}, {{:uint, 1}, {:uint, coin}}]})
+        raw:
+          Cbor.encode(
+            {:map, [{{:uint, 0}, {:bytes, addr_info.raw}}, {{:uint, 1}, {:uint, coin}}]}
+          )
       },
       extra
     )
@@ -223,7 +226,19 @@ defmodule Ledger.TxRulesTest do
       byron_attrs_size: 0
     }
 
-    redeemers_cbor = Cbor.encode({:array, [{:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}, {:array, [{:uint, 1_000_000}, {:uint, 10_000_000}]}]}]})
+    redeemers_cbor =
+      Cbor.encode(
+        {:array,
+         [
+           {:array,
+            [
+              {:uint, 0},
+              {:uint, 0},
+              {:uint, 0},
+              {:array, [{:uint, 1_000_000}, {:uint, 10_000_000}]}
+            ]}
+         ]}
+      )
 
     redeemers = %{
       format: :map,
@@ -235,9 +250,7 @@ defmodule Ledger.TxRulesTest do
     pp = base_pparams(%{cost_models: cms, max_ref_scripts_size_per_tx: 204_800})
 
     cm_cbor =
-      Cbor.encode(
-        {:map, [{{:uint, 2}, {:array, Enum.map(cms.v3, &{:uint, &1})}}]}
-      )
+      Cbor.encode({:map, [{{:uint, 2}, {:array, Enum.map(cms.v3, &{:uint, &1})}}]})
 
     sdh = Crypto.blake2b_256(redeemers_cbor <> <<>> <> cm_cbor)
 
@@ -269,7 +282,10 @@ defmodule Ledger.TxRulesTest do
       utxo: %{
         in_ref => mk_out(script_addr, 15_000_000),
         coll_ref => mk_out(key_addr(0, pkh), 15_000_000),
-        ref_in => mk_out(key_addr(0, pkh), 2_000_000, %{script_ref: {huge_ref_script, :binary.copy(<<0>>, 210_000)}})
+        ref_in =>
+          mk_out(key_addr(0, pkh), 2_000_000, %{
+            script_ref: {huge_ref_script, :binary.copy(<<0>>, 210_000)}
+          })
       },
       pparams: pp
     }
@@ -304,7 +320,11 @@ defmodule Ledger.TxRulesTest do
 
     tx = mk_signed_tx(%{outputs_norm: [mk_out(info_65, 4_800_000)]})
     in_ref = {:binary.copy(<<1>>, 32), 0}
-    state = %State{utxo: %{in_ref => mk_out(key_addr(0, tx.pkh), 5_000_000)}, pparams: base_pparams()}
+
+    state = %State{
+      utxo: %{in_ref => mk_out(key_addr(0, tx.pkh), 5_000_000)},
+      pparams: base_pparams()
+    }
 
     assert {:error, "OutputBootAddrAttrsTooBig"} =
              Utxo.validate(tx, state, %{slot: 0, epoch: 10, network_id: 0})
@@ -312,8 +332,8 @@ defmodule Ledger.TxRulesTest do
 
   test "B12: duplicate keys in map-form redeemers use last-wins semantics" do
     raw_map =
-      <<0xA2, 0x82, 0x00, 0x00, 0x82, 0x01, 0x82, 0x19, 0x03, 0xE8, 0x19, 0x03, 0xE8, 0x82,
-        0x00, 0x00, 0x82, 0x02, 0x82, 0x19, 0x07, 0xD0, 0x19, 0x0B, 0xB8>>
+      <<0xA2, 0x82, 0x00, 0x00, 0x82, 0x01, 0x82, 0x19, 0x03, 0xE8, 0x19, 0x03, 0xE8, 0x82, 0x00,
+        0x00, 0x82, 0x02, 0x82, 0x19, 0x07, 0xD0, 0x19, 0x0B, 0xB8>>
 
     {:ok, ann} = Cbor.decode(raw_map)
 
@@ -330,8 +350,18 @@ defmodule Ledger.TxRulesTest do
 
     sh = Crypto.blake2b_224(<<2>> <> cbor_script)
     in_ref = {:binary.copy(<<1>>, 32), 0}
-    script_addr = %{type: :enterprise, network: 0, payment_cred: {1, sh}, stake_cred: nil, raw: <<7::4, 0::4, sh::binary>>, byron_attrs_size: 0}
+
+    script_addr = %{
+      type: :enterprise,
+      network: 0,
+      payment_cred: {1, sh},
+      stake_cred: nil,
+      raw: <<7::4, 0::4, sh::binary>>,
+      byron_attrs_size: 0
+    }
+
     tx = mk_signed_tx(%{inputs: [in_ref]})
+
     state = %State{
       utxo: %{in_ref => mk_out(script_addr, 5_000_000, %{datum: {:inline, %{value: {:int, 0}}}})},
       pparams: base_pparams(%{cost_models: %{v2: List.duplicate(1, 175)}})
@@ -370,7 +400,9 @@ defmodule Ledger.TxRulesTest do
       tx = mk_signed_tx(%{inputs: [in_ref]})
 
       state = %State{
-        utxo: %{in_ref => mk_out(script_addr, 5_000_000, %{datum: {:inline, %{value: {:int, 0}}}})},
+        utxo: %{
+          in_ref => mk_out(script_addr, 5_000_000, %{datum: {:inline, %{value: {:int, 0}}}})
+        },
         pparams: base_pparams(%{cost_models: %{v2: List.duplicate(1, 175)}})
       }
 
@@ -379,7 +411,15 @@ defmodule Ledger.TxRulesTest do
       redeemers = %{{0, 0} => {%{value: {:int, 0}}, {1_000_000, 10_000_000}}}
 
       assert {:ok, false} =
-               PlutusEval.evaluate_scripts(tx, state, %{slot: 0}, purposes, scripts, %{}, redeemers)
+               PlutusEval.evaluate_scripts(
+                 tx,
+                 state,
+                 %{slot: 0},
+                 purposes,
+                 scripts,
+                 %{},
+                 redeemers
+               )
     end
   end
 
@@ -388,8 +428,22 @@ defmodule Ledger.TxRulesTest do
       stability_window: 129_600,
       system_start_ms: 0,
       eras: [
-        %{start_slot: 0, start_epoch: 0, start_time_ms: 0, end_slot: 86_400, epoch_size: 21_600, slot_length_ms: 20_000},
-        %{start_slot: 86_400, start_epoch: 4, start_time_ms: 1_728_000_000, end_slot: nil, epoch_size: 432_000, slot_length_ms: 1_000}
+        %{
+          start_slot: 0,
+          start_epoch: 0,
+          start_time_ms: 0,
+          end_slot: 86_400,
+          epoch_size: 21_600,
+          slot_length_ms: 20_000
+        },
+        %{
+          start_slot: 86_400,
+          start_epoch: 4,
+          start_time_ms: 1_728_000_000,
+          end_slot: nil,
+          epoch_size: 432_000,
+          slot_length_ms: 1_000
+        }
       ]
     }
 
@@ -397,11 +451,21 @@ defmodule Ledger.TxRulesTest do
     cbor_script = Cbor.encode({:bytes, flat_ok})
     sh = Crypto.blake2b_224(<<3>> <> cbor_script)
     in_ref = {:binary.copy(<<1>>, 32), 0}
-    script_addr = %{type: :enterprise, network: 0, payment_cred: {1, sh}, stake_cred: nil, raw: <<7::4, 0::4, sh::binary>>, byron_attrs_size: 0}
+
+    script_addr = %{
+      type: :enterprise,
+      network: 0,
+      payment_cred: {1, sh},
+      stake_cred: nil,
+      raw: <<7::4, 0::4, sh::binary>>,
+      byron_attrs_size: 0
+    }
+
     state = %State{
       utxo: %{in_ref => mk_out(script_addr, 5_000_000)},
       pparams: base_pparams(%{cost_models: %{v3: List.duplicate(1, 300)}})
     }
+
     purposes = [{{0, 0}, sh, {:spending, in_ref, nil}}]
     scripts = %{sh => {:plutus_v3, cbor_script}}
     redeemers = %{{0, 0} => {%{value: {:int, 0}}, {1_000_000, 10_000_000}}}
@@ -409,24 +473,73 @@ defmodule Ledger.TxRulesTest do
     ctx = %{slot: 141_220_800, forecast_slot: 141_220_790, era_history: era_history}
 
     tx_at_horizon = mk_signed_tx(%{inputs: [in_ref], ttl: 141_350_400})
+
     assert {:error, "OutsideForecast"} =
-             PlutusEval.evaluate_scripts(tx_at_horizon, state, ctx, purposes, scripts, %{}, redeemers)
+             PlutusEval.evaluate_scripts(
+               tx_at_horizon,
+               state,
+               ctx,
+               purposes,
+               scripts,
+               %{},
+               redeemers
+             )
 
     tx_before_horizon = mk_signed_tx(%{inputs: [in_ref], ttl: 141_350_399})
+
     assert {:ok, true} =
-             PlutusEval.evaluate_scripts(tx_before_horizon, state, ctx, purposes, scripts, %{}, redeemers)
+             PlutusEval.evaluate_scripts(
+               tx_before_horizon,
+               state,
+               ctx,
+               purposes,
+               scripts,
+               %{},
+               redeemers
+             )
 
     ctx_at_302399 = %{slot: 141_220_799, forecast_slot: 141_220_799, era_history: era_history}
-    assert {:error, "OutsideForecast"} =
-             PlutusEval.evaluate_scripts(tx_at_horizon, state, ctx_at_302399, purposes, scripts, %{}, redeemers)
 
-    ctx_exact_boundary = %{slot: 141_220_800, forecast_slot: 141_220_800, era_history: era_history}
+    assert {:error, "OutsideForecast"} =
+             PlutusEval.evaluate_scripts(
+               tx_at_horizon,
+               state,
+               ctx_at_302399,
+               purposes,
+               scripts,
+               %{},
+               redeemers
+             )
+
+    ctx_exact_boundary = %{
+      slot: 141_220_800,
+      forecast_slot: 141_220_800,
+      era_history: era_history
+    }
+
     assert {:ok, true} =
-             PlutusEval.evaluate_scripts(tx_at_horizon, state, ctx_exact_boundary, purposes, scripts, %{}, redeemers)
+             PlutusEval.evaluate_scripts(
+               tx_at_horizon,
+               state,
+               ctx_exact_boundary,
+               purposes,
+               scripts,
+               %{},
+               redeemers
+             )
 
     tx_next_epoch_horizon = mk_signed_tx(%{inputs: [in_ref], ttl: 141_782_400})
+
     assert {:error, "OutsideForecast"} =
-             PlutusEval.evaluate_scripts(tx_next_epoch_horizon, state, ctx_exact_boundary, purposes, scripts, %{}, redeemers)
+             PlutusEval.evaluate_scripts(
+               tx_next_epoch_horizon,
+               state,
+               ctx_exact_boundary,
+               purposes,
+               scripts,
+               %{},
+               redeemers
+             )
   end
 
   test "M4: supplemental datum on key-locked input is rejected" do
@@ -444,12 +557,23 @@ defmodule Ledger.TxRulesTest do
   test "M6: malformed Plutus script in auxiliary data fails with InvalidMetadata" do
     aux = %{
       format: :map,
-      value: %{metadata: nil, native_scripts: nil, plutus_v1: [<<1, 2, 3>>], plutus_v2: nil, plutus_v3: nil},
+      value: %{
+        metadata: nil,
+        native_scripts: nil,
+        plutus_v1: [<<1, 2, 3>>],
+        plutus_v2: nil,
+        plutus_v3: nil
+      },
       raw: <<0xA0>>
     }
+
     tx = mk_signed_tx(%{aux_data_hash: Crypto.blake2b_256(<<0xA0>>)}, %{}, true, aux)
     in_ref = {:binary.copy(<<1>>, 32), 0}
-    state = %State{utxo: %{in_ref => mk_out(key_addr(0, tx.pkh), 5_000_000)}, pparams: base_pparams()}
+
+    state = %State{
+      utxo: %{in_ref => mk_out(key_addr(0, tx.pkh), 5_000_000)},
+      pparams: base_pparams()
+    }
 
     assert {:error, "InvalidMetadata"} =
              Ledger.apply_tx(tx, state, %{slot: 0, epoch: 10, network_id: 0})
@@ -471,7 +595,10 @@ defmodule Ledger.TxRulesTest do
          {{:uint, 2}, {:array, [{:uint, 1}, {:tag, 24, {:bytes, deep_raw}}]}}
        ]}
 
-    tx_body = {:map, [{{:uint, 0}, {:array, []}}, {{:uint, 1}, {:array, [tx_out]}}, {{:uint, 2}, {:uint, 100}}]}
+    tx_body =
+      {:map,
+       [{{:uint, 0}, {:array, []}}, {{:uint, 1}, {:array, [tx_out]}}, {{:uint, 2}, {:uint, 100}}]}
+
     tx_raw = Cbor.encode({:array, [tx_body, {:map, []}, {:simple, 21}, {:simple, 22}]})
 
     assert {:ok, tx} = TxDecoder.decode_tx(tx_raw)
@@ -485,7 +612,9 @@ defmodule Ledger.TxRulesTest do
     attr_payload = :binary.copy(<<0xAB>>, 127)
     attrs = {:map, [{{:uint, 99}, {:bytes, attr_payload}}]}
     payload = Cbor.encode({:array, [{:bytes, root}, attrs, {:uint, 0}]})
-    byron_wire = Cbor.encode({:array, [{:tag, 24, {:bytes, payload}}, {:uint, :erlang.crc32(payload)}]})
+
+    byron_wire =
+      Cbor.encode({:array, [{:tag, 24, {:bytes, payload}}, {:uint, :erlang.crc32(payload)}]})
 
     tx_out = {:array, [{:bytes, byron_wire}, {:uint, 1_000_000}]}
     assert {:ok, decoded_out} = TxDecoder.decode_utxo_output(Cbor.encode(tx_out))
@@ -501,7 +630,12 @@ defmodule Ledger.TxRulesTest do
     state = %State{
       utxo: %{in_ref => mk_out(key_addr(0, pkh), 5_000_000)},
       accounts: %{cred_reg => %{deposit: 2_000_000, rewards: 0, pool: nil, drep: nil}},
-      pparams: base_pparams(%{key_deposit: 2_000_000, drep_deposit: 500_000_000, gov_action_deposit: 100_000_000_000})
+      pparams:
+        base_pparams(%{
+          key_deposit: 2_000_000,
+          drep_deposit: 500_000_000,
+          gov_action_deposit: 100_000_000_000
+        })
     }
 
     certs = [
@@ -511,10 +645,23 @@ defmodule Ledger.TxRulesTest do
     ]
 
     assert {2_000_000, 2_000_000} = Certs.cert_deposits_and_refunds(state, certs)
-    assert {0, 777_777} = Certs.cert_deposits_and_refunds(state, [{:unreg_drep, {0, pkh}, 777_777}])
+
+    assert {0, 777_777} =
+             Certs.cert_deposits_and_refunds(state, [{:unreg_drep, {0, pkh}, 777_777}])
 
     bad_prop = {999, <<0xE0, pkh::binary>>, :info_action, {"", <<0::256>>}}
-    tx = mk_signed_tx(%{inputs: [in_ref], proposal_procedures: [bad_prop], outputs_norm: [mk_out(key_addr(0, pkh), 4_800_000)]}, %{}, false)
+
+    tx =
+      mk_signed_tx(
+        %{
+          inputs: [in_ref],
+          proposal_procedures: [bad_prop],
+          outputs_norm: [mk_out(key_addr(0, pkh), 4_800_000)]
+        },
+        %{},
+        false
+      )
+
     assert {:error, "ValueNotConservedUTxO"} = Utxo.validate(tx, state, 0, %{})
   end
 
@@ -527,7 +674,10 @@ defmodule Ledger.TxRulesTest do
 
     state = %State{epoch: 10, network_id: 0, pparams: base_pparams(%{protocol_version: {11, 0}})}
 
-    bad_meta_cert = {:pool_reg, p1, vrf1, 0, 340_000_000, {1, 100}, rew, [], [], {"https://x", :binary.copy(<<9>>, 64)}}
+    bad_meta_cert =
+      {:pool_reg, p1, vrf1, 0, 340_000_000, {1, 100}, rew, [], [],
+       {"https://x", :binary.copy(<<9>>, 64)}}
+
     assert {:error, "PoolMetadataHashTooBig"} = Certs.apply_certs(state, [bad_meta_cert])
 
     reg1 = {:pool_reg, p1, vrf1, 0, 340_000_000, {1, 100}, rew, [], [], nil}
@@ -587,7 +737,14 @@ defmodule Ledger.TxRulesTest do
       pparams: base_pparams(%{protocol_version: {10, 0}})
     }
 
-    assert {:ok, _} = Gov.apply_gov(st10, tx_id, [], [{{4, pool}, [{gaid_17, {1, nil}}, {gaid_33, {1, nil}}]}], [])
+    assert {:ok, _} =
+             Gov.apply_gov(
+               st10,
+               tx_id,
+               [],
+               [{{4, pool}, [{gaid_17, {1, nil}}, {gaid_33, {1, nil}}]}],
+               []
+             )
 
     for bad_gaid <- [gaid_20, gaid_27, gaid_29] do
       assert {:error, "DisallowedVoters"} =
@@ -608,11 +765,23 @@ defmodule Ledger.TxRulesTest do
           {:update_committee, nil, [], [], {1, 2}}
         ] do
       assert {:error, "DisallowedProposalDuringBootstrap"} =
-               Gov.apply_gov(st9, tx_id, [{100_000_000_000, ret_acct, disallowed, {"", <<0::256>>}}], [], [])
+               Gov.apply_gov(
+                 st9,
+                 tx_id,
+                 [{100_000_000_000, ret_acct, disallowed, {"", <<0::256>>}}],
+                 [],
+                 []
+               )
     end
 
     assert {:ok, _} =
-             Gov.apply_gov(st9, tx_id, [{100_000_000_000, ret_acct, :info_action, {"", <<0::256>>}}], [], [])
+             Gov.apply_gov(
+               st9,
+               tx_id,
+               [{100_000_000_000, ret_acct, :info_action, {"", <<0::256>>}}],
+               [],
+               []
+             )
 
     cold_unelected = {0, :binary.copy(<<0x01>>, 28)}
     cold_elected = {0, :binary.copy(<<0x02>>, 28)}
@@ -653,15 +822,12 @@ defmodule Ledger.TxRulesTest do
 
   test "PlutusEval translates open-left ttl validity range inclusively before PV9 and exclusively otherwise" do
     ctx_field =
-      {:apply,
-       {:force, {:builtin, :head_list}},
-       {:apply,
-        {:force, {:force, {:builtin, :snd_pair}}},
+      {:apply, {:force, {:builtin, :head_list}},
+       {:apply, {:force, {:force, {:builtin, :snd_pair}}},
         {:apply, {:builtin, :un_constr_data}, {:var, 1}}}}
 
     tx_info_fields =
-      {:apply,
-       {:force, {:force, {:builtin, :snd_pair}}},
+      {:apply, {:force, {:force, {:builtin, :snd_pair}}},
        {:apply, {:builtin, :un_constr_data}, ctx_field}}
 
     drop_n = fn term, n ->
@@ -669,11 +835,27 @@ defmodule Ledger.TxRulesTest do
     end
 
     valid_range = {:apply, {:force, {:builtin, :head_list}}, drop_n.(tx_info_fields, 7)}
-    range_fields = {:apply, {:force, {:force, {:builtin, :snd_pair}}}, {:apply, {:builtin, :un_constr_data}, valid_range}}
-    upper_bound = {:apply, {:force, {:builtin, :head_list}}, {:apply, {:force, {:builtin, :tail_list}}, range_fields}}
-    upper_fields = {:apply, {:force, {:force, {:builtin, :snd_pair}}}, {:apply, {:builtin, :un_constr_data}, upper_bound}}
-    upper_closure = {:apply, {:force, {:builtin, :head_list}}, {:apply, {:force, {:builtin, :tail_list}}, upper_fields}}
-    closure_tag = {:apply, {:force, {:force, {:builtin, :fst_pair}}}, {:apply, {:builtin, :un_constr_data}, upper_closure}}
+
+    range_fields =
+      {:apply, {:force, {:force, {:builtin, :snd_pair}}},
+       {:apply, {:builtin, :un_constr_data}, valid_range}}
+
+    upper_bound =
+      {:apply, {:force, {:builtin, :head_list}},
+       {:apply, {:force, {:builtin, :tail_list}}, range_fields}}
+
+    upper_fields =
+      {:apply, {:force, {:force, {:builtin, :snd_pair}}},
+       {:apply, {:builtin, :un_constr_data}, upper_bound}}
+
+    upper_closure =
+      {:apply, {:force, {:builtin, :head_list}},
+       {:apply, {:force, {:builtin, :tail_list}}, upper_fields}}
+
+    closure_tag =
+      {:apply, {:force, {:force, {:builtin, :fst_pair}}},
+       {:apply, {:builtin, :un_constr_data}, upper_closure}}
+
     expected_inclusive = {:con, :integer, 1}
 
     check_term =
@@ -685,21 +867,31 @@ defmodule Ledger.TxRulesTest do
            {:apply,
             {:apply, {:force, {:builtin, :if_then_else}},
              {:apply, {:apply, {:builtin, :equals_integer}, closure_tag}, expected_inclusive}},
-            {:delay, {:con, :unit, :unit}}},
-           {:delay, :error}}}}}}
+            {:delay, {:con, :unit, :unit}}}, {:delay, :error}}}}}}
 
     {:ok, flat} = Flat.encode({:program, {1, 0, 0}, check_term})
     cbor_script = Cbor.encode({:bytes, flat})
     sh = Crypto.blake2b_224(<<2>> <> cbor_script)
     in_ref = {:binary.copy(<<1>>, 32), 0}
-    script_addr = %{type: :enterprise, network: 0, payment_cred: {1, sh}, stake_cred: nil, raw: <<7::4, 0::4, sh::binary>>, byron_attrs_size: 0}
+
+    script_addr = %{
+      type: :enterprise,
+      network: 0,
+      payment_cred: {1, sh},
+      stake_cred: nil,
+      raw: <<7::4, 0::4, sh::binary>>,
+      byron_attrs_size: 0
+    }
+
     purposes = [{{0, 0}, sh, {:spending, in_ref, {:i, 0}}}]
     scripts = %{sh => {:plutus_v2, cbor_script}}
     redeemers = %{{0, 0} => {%{value: {:int, 0}}, {10_000_000, 100_000_000}}}
 
     base_state = fn pv ->
       %State{
-        utxo: %{in_ref => mk_out(script_addr, 5_000_000, %{datum: {:inline, %{value: {:int, 0}}}})},
+        utxo: %{
+          in_ref => mk_out(script_addr, 5_000_000, %{datum: {:inline, %{value: {:int, 0}}}})
+        },
         pparams: base_pparams(%{protocol_version: pv, cost_models: %{v2: List.duplicate(1, 175)}})
       }
     end
@@ -708,13 +900,37 @@ defmodule Ledger.TxRulesTest do
     tx_both_bounds = mk_signed_tx(%{inputs: [in_ref], validity_start: 10, ttl: 100})
 
     assert {:ok, true} =
-             PlutusEval.evaluate_scripts(tx_ttl_only, base_state.({7, 0}), %{slot: 0}, purposes, scripts, %{}, redeemers)
+             PlutusEval.evaluate_scripts(
+               tx_ttl_only,
+               base_state.({7, 0}),
+               %{slot: 0},
+               purposes,
+               scripts,
+               %{},
+               redeemers
+             )
 
     assert {:ok, false} =
-             PlutusEval.evaluate_scripts(tx_both_bounds, base_state.({7, 0}), %{slot: 0}, purposes, scripts, %{}, redeemers)
+             PlutusEval.evaluate_scripts(
+               tx_both_bounds,
+               base_state.({7, 0}),
+               %{slot: 0},
+               purposes,
+               scripts,
+               %{},
+               redeemers
+             )
 
     assert {:ok, false} =
-             PlutusEval.evaluate_scripts(tx_ttl_only, base_state.({9, 0}), %{slot: 0}, purposes, scripts, %{}, redeemers)
+             PlutusEval.evaluate_scripts(
+               tx_ttl_only,
+               base_state.({9, 0}),
+               %{slot: 0},
+               purposes,
+               scripts,
+               %{},
+               redeemers
+             )
   end
 
   test "Dijkstra RequireGuard native scripts validate against guards and round-trip through MemPackTxOut" do
@@ -722,11 +938,20 @@ defmodule Ledger.TxRulesTest do
     {:ok, pub} = Crypto.ed25519_derive_public(seed)
     guard_kh = Crypto.blake2b_224(pub)
     guard_cred = {0, guard_kh}
-    require_guard_raw = Cbor.encode({:array, [{:uint, 6}, {:array, [{:uint, 0}, {:bytes, guard_kh}]}]})
+
+    require_guard_raw =
+      Cbor.encode({:array, [{:uint, 6}, {:array, [{:uint, 0}, {:bytes, guard_kh}]}]})
+
     native_script = %{script: {:require_guard, guard_cred}, raw: require_guard_raw}
     guard_sh = Crypto.blake2b_224(<<0>> <> require_guard_raw)
 
-    assert NativeScript.evaluate(native_script, MapSet.new(), {nil, nil}, MapSet.new([guard_cred]))
+    assert NativeScript.evaluate(
+             native_script,
+             MapSet.new(),
+             {nil, nil},
+             MapSet.new([guard_cred])
+           )
+
     refute NativeScript.evaluate(native_script, MapSet.new([guard_kh]), {nil, nil}, MapSet.new())
 
     script_cbor = Cbor.encode({:array, [{:uint, 0}, {:raw, require_guard_raw}]})
@@ -737,9 +962,12 @@ defmodule Ledger.TxRulesTest do
         address_raw: guard_addr.raw,
         script_ref: {{:native, native_script}, script_cbor}
       })
+
     encoded = MemPackTxOut.encode(out_with_guard_ref)
     assert {:ok, decoded} = MemPackTxOut.decode(encoded)
-    assert {{:native, %{script: {:require_guard, ^guard_cred}}}, ^script_cbor} = decoded.script_ref
+
+    assert {{:native, %{script: {:require_guard, ^guard_cred}}}, ^script_cbor} =
+             decoded.script_ref
 
     seed = :binary.copy(<<0x11>>, 32)
     {:ok, pub} = Crypto.ed25519_derive_public(seed)
@@ -748,7 +976,9 @@ defmodule Ledger.TxRulesTest do
     in_ref = {:binary.copy(<<1>>, 32), 0}
 
     ref_out =
-      mk_out(key_addr(0, guard_kh), 2_000_000, %{script_ref: {{:native, native_script}, script_cbor}})
+      mk_out(key_addr(0, guard_kh), 2_000_000, %{
+        script_ref: {{:native, native_script}, script_cbor}
+      })
 
     tx =
       mk_signed_tx(%{
@@ -768,10 +998,13 @@ defmodule Ledger.TxRulesTest do
     assert {:ok, _next_state} = Ledger.apply_tx(tx, state, %{slot: 0, epoch: 10, network_id: 0})
 
     tx_missing_guard_cred =
-      mk_signed_tx(%{
-        guards: {true, [{1, guard_sh}]},
-        required_signers: {true, []}
-      }, %{native_scripts: [native_script]})
+      mk_signed_tx(
+        %{
+          guards: {true, [{1, guard_sh}]},
+          required_signers: {true, []}
+        },
+        %{native_scripts: [native_script]}
+      )
 
     assert {:error, "ScriptWitnessNotValidatingUTXOW"} =
              Ledger.apply_tx(tx_missing_guard_cred, state, %{slot: 0, epoch: 10, network_id: 0})
@@ -852,7 +1085,9 @@ defmodule Ledger.TxRulesTest do
         %{
           inputs: [in1],
           outputs_norm: [
-            mk_out(key_addr(0, pkh1), 4_800_000, %{value: %{coin: 4_800_000, multiasset: token_val.multiasset}})
+            mk_out(key_addr(0, pkh1), 4_800_000, %{
+              value: %{coin: 4_800_000, multiasset: token_val.multiasset}
+            })
           ],
           fee: 200_000,
           guards: {true, [{0, pkh1}, {1, guard_sh}]},
@@ -863,7 +1098,10 @@ defmodule Ledger.TxRulesTest do
       )
 
     top_tx =
-      put_in(top_tx.witness_set.vkeys, top_tx.witness_set.vkeys ++ [{pub2, Crypto.ed25519_sign(seed2, top_tx.tx_id) |> elem(1)}])
+      put_in(
+        top_tx.witness_set.vkeys,
+        top_tx.witness_set.vkeys ++ [{pub2, Crypto.ed25519_sign(seed2, top_tx.tx_id) |> elem(1)}]
+      )
 
     state = %State{
       utxo: %{
@@ -873,14 +1111,18 @@ defmodule Ledger.TxRulesTest do
       pparams: base_pparams(%{protocol_version: {12, 0}})
     }
 
-    assert {:ok, next_state} = Ledger.apply_tx(top_tx, state, %{slot: 0, epoch: 10, network_id: 0})
+    assert {:ok, next_state} =
+             Ledger.apply_tx(top_tx, state, %{slot: 0, epoch: 10, network_id: 0})
+
     refute Map.has_key?(next_state.utxo, in1)
     refute Map.has_key?(next_state.utxo, in2)
     assert Map.has_key?(next_state.utxo, {sub_id, 0})
     assert Map.has_key?(next_state.utxo, {top_tx.tx_id, 0})
     assert next_state.fees == 200_000
 
-    bad_sub = put_in(sub_tx.body.required_top_level_guards, [{{0, :binary.copy(<<0x99>>, 28)}, nil}])
+    bad_sub =
+      put_in(sub_tx.body.required_top_level_guards, [{{0, :binary.copy(<<0x99>>, 28)}, nil}])
+
     bad_top = put_in(top_tx.body.sub_transactions_norm, [bad_sub])
 
     assert {:error, "MissingRequiredGuards"} =
@@ -1170,7 +1412,10 @@ defmodule Ledger.TxRulesTest do
     policy_id = Crypto.blake2b_224(<<4>> <> mint_cbor)
     guard_sh = Crypto.blake2b_224(<<4>> <> guard_cbor)
 
-    redeemer_data = %{value: %{constr: {0, []}, raw: <<0xD8, 0x79, 0x80>>}, raw: <<0xD8, 0x79, 0x80>>}
+    redeemer_data = %{
+      value: %{constr: {0, []}, raw: <<0xD8, 0x79, 0x80>>},
+      raw: <<0xD8, 0x79, 0x80>>
+    }
 
     redeemers = %{
       format: :map,
@@ -1185,9 +1430,11 @@ defmodule Ledger.TxRulesTest do
         {:map,
          [
            {{:array, [{:uint, 1}, {:uint, 0}]},
-            {:array, [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}},
+            {:array,
+             [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}},
            {{:array, [{:uint, 6}, {:uint, 0}]},
-            {:array, [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}}
+            {:array,
+             [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}}
          ]}
       )
 
@@ -1241,5 +1488,134 @@ defmodule Ledger.TxRulesTest do
 
     assert {:ok, next_state} = Ledger.apply_tx(tx, state, %{slot: 0, epoch: 10, network_id: 0})
     assert next_state.utxo[{tx.tx_id, 0}].value.multiasset == %{policy_id => %{"v4tok" => 1}}
+  end
+
+  test "Dijkstra Plutus V4 guarding script receives populated SubTxInfo inputs and required_top_level_guards" do
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    top_in = {:binary.copy(<<0x31>>, 32), 0}
+    sub_in = {:binary.copy(<<0x32>>, 32), 1}
+    coll1 = {:binary.copy(<<0x33>>, 32), 0}
+
+    un_list = {:builtin, :un_list_data}
+    head = {:force, {:builtin, :head_list}}
+    tail = {:force, {:builtin, :tail_list}}
+    un_constr = {:builtin, :un_constr_data}
+    snd_pair = {:force, {:force, {:builtin, :snd_pair}}}
+
+    script_info_term =
+      {:apply, head, {:apply, tail, {:apply, tail, {:apply, un_list, {:var, 1}}}}}
+
+    top_tx_info_maybe =
+      {:apply, head, {:apply, tail, {:apply, snd_pair, {:apply, un_constr, script_info_term}}}}
+
+    top_tx_info = {:apply, head, {:apply, snd_pair, {:apply, un_constr, top_tx_info_maybe}}}
+    sub_tx_list = {:apply, head, {:apply, un_list, top_tx_info}}
+    first_sub_tx = {:apply, head, {:apply, un_list, sub_tx_list}}
+    sub_inputs = {:apply, head, {:apply, tail, {:apply, tail, {:apply, un_list, first_sub_tx}}}}
+
+    guard_prog =
+      {:program, {1, 2, 0},
+       {:lam,
+        {:apply, {:lam, {:con, :unit, :unit}}, {:apply, head, {:apply, un_list, sub_inputs}}}}}
+
+    {:ok, guard_flat} = Flat.encode(guard_prog)
+    guard_cbor = Cbor.encode({:bytes, guard_flat})
+    guard_sh = Crypto.blake2b_224(<<4>> <> guard_cbor)
+
+    redeemer_data = %{
+      value: %{constr: {0, []}, raw: <<0xD8, 0x79, 0x80>>},
+      raw: <<0xD8, 0x79, 0x80>>
+    }
+
+    redeemers = %{
+      format: :map,
+      entries: [{{6, 0}, {redeemer_data, {10_000_000, 100_000_000}}}]
+    }
+
+    redeemers_cbor =
+      Cbor.encode(
+        {:map,
+         [
+           {{:array, [{:uint, 6}, {:uint, 0}]},
+            {:array,
+             [{:raw, <<0xD8, 0x79, 0x80>>}, {:array, [{:uint, 10_000_000}, {:uint, 100_000_000}]}]}}
+         ]}
+      )
+
+    v4_cm = List.duplicate(1, 251)
+    cm_cbor = Cbor.encode({:map, [{{:uint, 3}, {:array, Enum.map(v4_cm, &{:uint, &1})}}]})
+    sdh = Crypto.blake2b_256(redeemers_cbor <> cm_cbor)
+
+    sub_out = mk_out(key_addr(0, pkh), 4_000_000)
+
+    sub_tx_base =
+      mk_signed_tx(
+        %{
+          inputs: [sub_in],
+          outputs_norm: [sub_out],
+          fee: 0,
+          required_top_level_guards: [{{1, guard_sh}, redeemer_data}]
+        },
+        %{}
+      )
+
+    sub_tx_id = Crypto.blake2b_256(:binary.copy(<<0xA1>>, 40))
+    {:ok, sub_sig} = Crypto.ed25519_sign(seed, sub_tx_id)
+
+    sub_tx = %{
+      sub_tx_base
+      | tx_id: sub_tx_id,
+        witness_set: %{sub_tx_base.witness_set | vkeys: [{pub, sub_sig}]}
+    }
+
+    top_out = mk_out(key_addr(0, pkh), 3_000_000)
+
+    top_tx =
+      mk_signed_tx(
+        %{
+          inputs: [top_in],
+          collateral: [coll1],
+          outputs_norm: [top_out],
+          fee: 2_000_000,
+          guards: {true, [{1, guard_sh}]},
+          sub_transactions: {true, [sub_tx]},
+          sub_transactions_norm: [sub_tx],
+          script_data_hash: sdh
+        },
+        %{
+          plutus_v4: [guard_cbor],
+          redeemers: redeemers,
+          redeemers_raw: redeemers_cbor
+        }
+      )
+
+    pp =
+      base_pparams(%{
+        protocol_version: {12, 0},
+        cost_models: %{v4: v4_cm},
+        max_tx_ex_units: %{mem: 50_000_000, steps: 50_000_000_000}
+      })
+
+    state = %State{
+      era: :dijkstra,
+      epoch: 10,
+      network_id: 0,
+      utxo: %{
+        top_in => mk_out(key_addr(0, pkh), 5_000_000),
+        sub_in => mk_out(key_addr(0, pkh), 4_000_000),
+        coll1 => mk_out(key_addr(0, pkh), 5_000_000)
+      },
+      pparams: pp
+    }
+
+    assert {:ok, next_state} =
+             Ledger.apply_tx(top_tx, state, %{slot: 0, epoch: 10, network_id: 0})
+
+    assert Map.has_key?(next_state.utxo, {sub_tx.tx_id, 0})
+    assert Map.has_key?(next_state.utxo, {top_tx.tx_id, 0})
+    refute Map.has_key?(next_state.utxo, sub_in)
+    refute Map.has_key?(next_state.utxo, top_in)
   end
 end

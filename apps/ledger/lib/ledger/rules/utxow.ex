@@ -42,6 +42,24 @@ defmodule Ledger.Rules.Utxow do
     end
   end
 
+  @spec collect_plutus_witness_data(map(), State.t()) :: {list(), map(), map()}
+  def collect_plutus_witness_data(tx, %State{} = state) do
+    inputs_list = TxDecoder.unwrap_set(tx.body.inputs)
+    {script_purposes, _vk, _by} = collect_needed_witnesses(tx, state.utxo, inputs_list, state)
+
+    datums_by_hash =
+      tx.witness_set.plutus_data
+      |> TxDecoder.unwrap_set()
+      |> Map.new(fn pd -> {Crypto.blake2b_256(pd.raw), pd} end)
+
+    redeemers_map =
+      tx.witness_set.redeemers
+      |> TxDecoder.normalize_redeemers()
+      |> Map.new()
+
+    {script_purposes, datums_by_hash, redeemers_map}
+  end
+
   @spec validate_and_apply_sub(map(), State.t(), map(), map()) ::
           {:ok, State.t()} | {:error, String.t()}
   def validate_and_apply_sub(sub_tx, %State{} = state, ctx, utxo_opts) do
@@ -109,7 +127,14 @@ defmodule Ledger.Rules.Utxow do
          :ok <- check_script_sets(script_purposes, witness_scripts, ref_scripts, scripts_by_hash),
          :ok <- check_native_scripts(tx, script_purposes, scripts_by_hash),
          {:ok, datums_by_hash, script_purposes} <-
-           check_datums(tx, lookup_utxo, script_purposes, scripts_by_hash, inputs_list, ref_inputs_list),
+           check_datums(
+             tx,
+             lookup_utxo,
+             script_purposes,
+             scripts_by_hash,
+             inputs_list,
+             ref_inputs_list
+           ),
          {:ok, redeemers_map, used_plutus_langs} <-
            check_redeemers(tx, script_purposes, scripts_by_hash),
          :ok <- check_script_integrity_hash(tx, state.pparams, used_plutus_langs, pv_major) do
@@ -149,7 +174,8 @@ defmodule Ledger.Rules.Utxow do
     ref_inputs_list = TxDecoder.unwrap_set(tx.body.reference_inputs)
 
     with {:ok, witness_scripts} <- collect_witness_scripts(tx, pv_major),
-         {:ok, ref_scripts} <- collect_input_reference_scripts(inputs_list, ref_inputs_list, lookup_utxo),
+         {:ok, ref_scripts} <-
+           collect_input_reference_scripts(inputs_list, ref_inputs_list, lookup_utxo),
          scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
          {script_purposes, _vk, _by} <-
            collect_needed_witnesses(
@@ -435,6 +461,11 @@ defmodule Ledger.Rules.Utxow do
       tx.body
       |> Map.get(:guards)
       |> TxDecoder.unwrap_set()
+      |> Enum.uniq()
+      |> Enum.sort_by(fn
+        {1, h} -> {0, h}
+        {0, h} -> {1, h}
+      end)
       |> Enum.with_index()
       |> Enum.flat_map(fn
         {{1, sh}, ix} -> [{{6, ix}, sh, {:guarding, ix, sh}}]
@@ -557,7 +588,14 @@ defmodule Ledger.Rules.Utxow do
     if all_valid, do: :ok, else: {:error, "ScriptWitnessNotValidatingUTXOW"}
   end
 
-  defp check_datums(tx, lookup_utxo, script_purposes, scripts_by_hash, inputs_list, ref_inputs_list) do
+  defp check_datums(
+         tx,
+         lookup_utxo,
+         script_purposes,
+         scripts_by_hash,
+         inputs_list,
+         ref_inputs_list
+       ) do
     witness_datums =
       tx.witness_set.plutus_data
       |> TxDecoder.unwrap_set()
@@ -833,8 +871,8 @@ defmodule Ledger.Rules.Utxow do
 
   defp cert_witness_requirement(cert, initial_state) do
     case cert do
-      {:pool_reg_dijkstra, op, vrf, _leios_key, pledge, cost, margin, reward_acct, owners,
-       relays, meta} ->
+      {:pool_reg_dijkstra, op, vrf, _leios_key, pledge, cost, margin, reward_acct, owners, relays,
+       meta} ->
         owners_list = TxDecoder.unwrap_set(owners)
 
         existing =
@@ -868,6 +906,7 @@ defmodule Ledger.Rules.Utxow do
         cert_witness_requirement(other)
     end
   end
+
   defp cert_witness_requirement({:reg_cert, _cred}), do: :none
   defp cert_witness_requirement({:reg_deposit, cred, _dep}), do: {:cred, cred}
   defp cert_witness_requirement({:unreg_cert, cred}), do: {:cred, cred}
