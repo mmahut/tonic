@@ -2023,4 +2023,43 @@ defmodule TonicNode.ChainDBTest do
     :ok = ChainDB.release_state(db, acq)
     GenServer.stop(db)
   end
+
+  test "default max_volatile_blocks includes full un-GCd volatile file headroom plus explicit override" do
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_cdb_vol_cap_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state()
+      )
+
+    state = :sys.get_state(db)
+    assert state.max_volatile_blocks == state.vol.blocks_per_file + 1_024
+    assert state.max_volatile_blocks >= 1_000 + 1_024
+    GenServer.stop(db)
+
+    tmp2 =
+      Path.join(System.tmp_dir!(), "tonic_cdb_vol_cap2_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(tmp2) end)
+
+    {:ok, cfg2} =
+      Config.load(network: :devnet, data_dir: tmp2, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db2} =
+      ChainDB.start_link(
+        config: cfg2,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        max_volatile_blocks: 42
+      )
+
+    assert :sys.get_state(db2).max_volatile_blocks == 42
+    GenServer.stop(db2)
+  end
 end

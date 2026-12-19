@@ -1090,6 +1090,14 @@ defmodule TonicNode.SyncManager do
 
         schedule_delayed_resync(next, peer_pid)
 
+      {:error, _bad_hash, reason}
+      when reason in [:volatile_capacity_exceeded, :volatile_orphan_limit] ->
+        Log.warning("sync_manager", "volatile_capacity_backpressure", %{reason: inspect(reason)})
+
+        next
+        |> clear_non_extending(peer_pid)
+        |> schedule_delayed_resync(peer_pid)
+
       {:error, bad_hash, reason} ->
         next = clear_non_extending(next, peer_pid)
 
