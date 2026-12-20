@@ -803,4 +803,68 @@ defmodule TonicNode.Phase4SecurityTest do
     assert Map.has_key?(st_after_hf.utxo, normal_in)
     assert st_after_hf.reserves == shelley_st_spent.reserves + 12_000_000
   end
+
+  test "ChainDB startup preloads persisted app module atoms for :safe deserialization" do
+    tmp_dir =
+      Path.join(System.tmp_dir!(), "tonic_p4_safe_atoms_#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(tmp_dir)
+    on_exit(fn -> File.rm_rf(tmp_dir) end)
+
+    {:ok, config} =
+      TonicNode.Config.load(network: :devnet, data_dir: tmp_dir, k: 2, validate_headers: false)
+
+    {:ok, db} =
+      TonicNode.ChainDB.start_link(
+        config: config,
+        initial_ledger_state: TonicNode.TestChainHelper.base_ledger_state()
+      )
+
+    atom_etf = fn name ->
+      <<131, 119, byte_size(name)::8, name::binary>>
+    end
+
+    persisted_atom_names = [
+      "single_host_addr",
+      "single_host_name",
+      "multi_host_name",
+      "delta_r1",
+      "delta_r2",
+      "delta_t",
+      "delta_r",
+      "delta_f",
+      "paid_rewards",
+      "leader",
+      "member",
+      "mark",
+      "set",
+      "go",
+      "num_delegators",
+      "alonzo_json",
+      "conway_json",
+      "shelley_json",
+      "shelley_raw",
+      "byron_k",
+      "byron_epoch_slots"
+    ]
+
+    for name <- persisted_atom_names do
+      decoded = :erlang.binary_to_term(atom_etf.(name), [:safe])
+      assert Atom.to_string(decoded) == name
+    end
+
+    unknown_name = "unknown_uninterned_persisted_atom_guard_#{System.unique_integer([:positive])}"
+
+    assert_raise ArgumentError, fn ->
+      :erlang.binary_to_term(atom_etf.(unknown_name), [:safe])
+    end
+
+    if Process.alive?(db) do
+      try do
+        GenServer.stop(db, :normal, 5_000)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+  end
 end

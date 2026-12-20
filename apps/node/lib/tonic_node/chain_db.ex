@@ -310,7 +310,6 @@ defmodule TonicNode.ChainDB do
                    ensure_leios_store(initial_leios_store, leios_dir, config, boot.ledger_state),
                  {:ok, {leios_comm, leios_seats}} <-
                    build_leios_committee(boot.ledger_state.leios_set_seats, nil, nil) do
-
               chain =
                 rebuild_chain_selection(
                   boot.clock,
@@ -3376,7 +3375,12 @@ defmodule TonicNode.ChainDB do
            ),
          chain1 = %{state.chain | clock: clock1},
          resolved_ann =
-           resolve_eb_announcement(st1, state.leios_store, decoded_wrap.prev_hash, state.chain.tip),
+           resolve_eb_announcement(
+             st1,
+             state.leios_store,
+             decoded_wrap.prev_hash,
+             state.chain.tip
+           ),
          :ok <-
            check_leios_cert_timing(
              validate_hdr?,
@@ -3687,8 +3691,11 @@ defmodule TonicNode.ChainDB do
 
   defp eb_block_ctx(ctx, _eb_slot), do: ctx
 
-  defp build_leios_committee(nil, cached_comm, cached_seats), do: {:ok, {cached_comm, cached_seats}}
-  defp build_leios_committee([], cached_comm, cached_seats), do: {:ok, {cached_comm, cached_seats}}
+  defp build_leios_committee(nil, cached_comm, cached_seats),
+    do: {:ok, {cached_comm, cached_seats}}
+
+  defp build_leios_committee([], cached_comm, cached_seats),
+    do: {:ok, {cached_comm, cached_seats}}
 
   defp build_leios_committee(seats, cached_comm, cached_seats)
        when is_list(seats) and seats == cached_seats and cached_comm != nil do
@@ -7246,26 +7253,28 @@ defmodule TonicNode.ChainDB do
   defp extract_vrf_output(%{vrf_result: {out, _proof}}), do: out
   defp extract_vrf_output(%{leader_vrf: {out, _proof}}), do: out
 
+  @persisted_atom_apps [
+    :tonic_crypto,
+    :cbor,
+    :codec,
+    :consensus,
+    :plutus,
+    :ledger,
+    :storage,
+    :mempool,
+    :network,
+    :node
+  ]
+
   defp ensure_persisted_modules_loaded do
-    Enum.each(
-      [
-        Ledger.State,
-        Ledger.PParams,
-        Ledger.Byron.State,
-        Ledger.Governance,
-        Ledger.Rational,
-        Ledger.TxDecoder,
-        Consensus.Praos.State,
-        Consensus.SlotClock,
-        Consensus.SlotClock.Era,
-        Consensus.Byron.State,
-        Consensus.Leios.Committee,
-        Consensus.ChainSelection,
-        Storage.Snapshot,
-        __MODULE__
-      ],
-      &Code.ensure_loaded/1
-    )
+    Enum.each(@persisted_atom_apps, fn app ->
+      _ = Application.load(app)
+
+      case :application.get_key(app, :modules) do
+        {:ok, modules} -> Enum.each(modules, &Code.ensure_loaded/1)
+        _ -> :ok
+      end
+    end)
 
     :ok
   end
