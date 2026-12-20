@@ -38,6 +38,9 @@ defmodule TonicNode.ChainDB do
   @default_checkpoint_interval 256
   @max_block_fetch_range 2_160
   @max_invalid_blocks 4_096
+  @max_acquired_snapshots 16
+  @max_concurrent_heavy_queries 2
+  @read_view_registry :tonic_chain_db_read_views
 
   def start_link(opts) do
     {gen_opts, db_opts} = Keyword.split(opts, [:name])
@@ -84,18 +87,72 @@ defmodule TonicNode.ChainDB do
   def get_utxo(db, tx_in), do: GenServer.call(db, {:get_utxo, tx_in}, 30_000)
   def utxo_lookup_fn(db), do: fn tx_in -> get_utxo(db, tx_in) end
 
-  def find_intersect(db, points), do: GenServer.call(db, {:find_intersect, points}, 30_000)
-  def next_after(db, cursor, mode), do: GenServer.call(db, {:next_after, cursor, mode}, 30_000)
-
-  def get_block_range(db, from_pt, to_pt),
-    do: GenServer.call(db, {:get_block_range, from_pt, to_pt}, 60_000)
-
-  def get_block_range_points(db, from_pt, to_pt) do
-    GenServer.call(db, {:get_block_range_points, from_pt, to_pt}, 30_000)
+  def on_active_chain?(db, hash) when is_binary(hash) do
+    case read_with_view_retry(db, fn view ->
+           {:ok, point_hash_on_active_chain?(view, hash)}
+         end) do
+      {:ok, active?} -> active?
+      :fallback -> GenServer.call(db, {:on_active_chain, hash}, 30_000)
+    end
+  catch
+    :exit, _ -> true
   end
 
-  def get_block_by_point(db, pt_ref),
-    do: GenServer.call(db, {:get_block_by_point, pt_ref}, 30_000)
+  def immutable_slot(db) do
+    case read_with_view_retry(db, fn view ->
+           {:ok, immutable_slot_from_view(view)}
+         end) do
+      {:ok, slot} when is_integer(slot) -> slot
+      :fallback -> GenServer.call(db, :immutable_slot, 30_000)
+    end
+  catch
+    :exit, _ -> 0
+  end
+
+  def find_intersect(db, points) do
+    case read_with_view_retry(db, fn view ->
+           {:ok, compute_find_intersect(view, points)}
+         end) do
+      {:ok, res} -> res
+      :fallback -> GenServer.call(db, {:find_intersect, points}, 30_000)
+    end
+  end
+
+  def next_after(db, cursor, mode) do
+    case read_with_view_retry(db, fn view ->
+           compute_next_after_result(view, cursor, mode)
+         end) do
+      {:ok, res} -> res
+      :fallback -> GenServer.call(db, {:next_after, cursor, mode}, 30_000)
+    end
+  end
+
+  def get_block_range(db, from_pt, to_pt) do
+    case read_with_view_retry(db, fn view ->
+           compute_block_range_result(view, from_pt, to_pt)
+         end) do
+      {:ok, res} -> res
+      :fallback -> GenServer.call(db, {:get_block_range, from_pt, to_pt}, 60_000)
+    end
+  end
+
+  def get_block_range_points(db, from_pt, to_pt) do
+    case read_with_view_retry(db, fn view ->
+           {:ok, compute_block_range_points(view, from_pt, to_pt)}
+         end) do
+      {:ok, res} -> res
+      :fallback -> GenServer.call(db, {:get_block_range_points, from_pt, to_pt}, 30_000)
+    end
+  end
+
+  def get_block_by_point(db, pt_ref) do
+    case read_with_view_retry(db, fn view ->
+           read_block_by_ref_result(view, pt_ref)
+         end) do
+      {:ok, res} -> res
+      :fallback -> GenServer.call(db, {:get_block_by_point, pt_ref}, 30_000)
+    end
+  end
 
   def acquire_state(db, target), do: GenServer.call(db, {:acquire_state, target}, 30_000)
   def release_state(db, handle), do: GenServer.call(db, {:release_state, handle}, 30_000)
@@ -115,17 +172,36 @@ defmodule TonicNode.ChainDB do
 
   defp query_utxo_snapshot(db, handle, query) do
     case GenServer.call(db, {:get_acquired_utxo_snap, handle}, 30_000) do
-      {:ok, store, utxo_acq} ->
-        try do
-          run_state_query(store, utxo_acq, query)
-        rescue
-          e -> {:error, {:query_error, Exception.message(e)}}
+      {:ok, store, utxo_acq, heavy_counter} ->
+        if heavy_utxo_query?(query) do
+          if :atomics.add_get(heavy_counter, 1, 1) > @max_concurrent_heavy_queries do
+            :atomics.sub(heavy_counter, 1, 1)
+            {:error, :query_busy}
+          else
+            try do
+              run_state_query(store, utxo_acq, query)
+            rescue
+              e -> {:error, {:query_error, Exception.message(e)}}
+            after
+              :atomics.sub(heavy_counter, 1, 1)
+            end
+          end
+        else
+          try do
+            run_state_query(store, utxo_acq, query)
+          rescue
+            e -> {:error, {:query_error, Exception.message(e)}}
+          end
         end
 
       {:error, _} = err ->
         err
     end
   end
+
+  defp heavy_utxo_query?({:shelley, :get_utxo_whole}), do: true
+  defp heavy_utxo_query?({:shelley, {:get_utxo_by_address, _}}), do: true
+  defp heavy_utxo_query?(_), do: false
 
   def subscribe(db, pid \\ self()), do: GenServer.call(db, {:subscribe, pid}, 30_000)
   def unsubscribe(db, pid \\ self()), do: GenServer.call(db, {:unsubscribe, pid}, 30_000)
@@ -207,6 +283,11 @@ defmodule TonicNode.ChainDB do
             imm_by_slot = :ets.new(:tonic_imm_by_slot, [:ordered_set, :protected])
             imm_by_hash = :ets.new(:tonic_imm_by_hash, [:set, :protected])
             mempool_snaps = :ets.new(:chain_db_mempool_snaps, [:set, :public])
+
+            read_view =
+              :ets.new(:tonic_chain_db_read_view, [:set, :protected, read_concurrency: true])
+
+            heavy_query_counter = :atomics.new(1, [])
 
             with {:ok, imm} <- Immutable.open(imm_dir, index_hashes: true, recover: true),
                  {:ok, vol} <- Volatile.open(vol_dir, recover_corrupt_files: true),
@@ -303,6 +384,9 @@ defmodule TonicNode.ChainDB do
                 acquired: %{},
                 acquired_by_ref: %{},
                 mempool_snaps: mempool_snaps,
+                read_view: read_view,
+                read_view_gen: 0,
+                heavy_query_counter: heavy_query_counter,
                 max_volatile_orphans:
                   Keyword.get(opts, :max_volatile_orphans, max(config.k * 2, 256)),
                 max_volatile_blocks:
@@ -313,6 +397,8 @@ defmodule TonicNode.ChainDB do
                   )
               }
 
+              register_read_view(read_view)
+              state = publish_read_view(state)
               update_tip_metrics(state)
               {:ok, state}
             else
@@ -321,6 +407,7 @@ defmodule TonicNode.ChainDB do
                 :ets.delete(imm_by_slot)
                 :ets.delete(imm_by_hash)
                 :ets.delete(mempool_snaps)
+                :ets.delete(read_view)
                 {:stop, reason}
             end
         end
@@ -401,6 +488,13 @@ defmodule TonicNode.ChainDB do
     end
 
     if Map.get(state, :leios_store), do: LeiosStore.close(state.leios_store)
+    unregister_read_view()
+
+    case Map.get(state, :read_view) do
+      nil -> :ok
+      rv -> :ets.delete(rv)
+    end
+
     LedgerStore.close(state.store)
     FileLock.release(Map.get(state, :lock_port))
     :ok
@@ -619,7 +713,8 @@ defmodule TonicNode.ChainDB do
 
     case do_add_block(raw_wrapped, opts, state) do
       {:ok, status, next_state} ->
-        {:reply, {:ok, status, next_state.tip}, next_state}
+        published_state = publish_read_view(next_state)
+        {:reply, {:ok, status, published_state.tip}, published_state}
 
       {:error, {:storage_write_failed, _op, _reason} = err} ->
         {:stop, {:shutdown, err}, {:error, err}, state}
@@ -639,44 +734,29 @@ defmodule TonicNode.ChainDB do
     end
   end
 
+  def handle_call({:on_active_chain, hash}, _from, state) do
+    {:reply, point_hash_on_active_chain?(state, hash), state}
+  end
+
+  def handle_call(:immutable_slot, _from, state) do
+    {:reply, immutable_slot_from_view(state), state}
+  end
+
   def handle_call({:find_intersect, points}, _from, state) do
-    net_tip = to_net_tip(state.tip)
-    vol_set = active_volatile_point_set(state)
-
-    found =
-      Enum.find(points, fn
-        :origin -> state.snapshot_tip == :origin
-        {slot, hash} -> point_on_active_chain_fast?(state, vol_set, slot, hash)
-      end)
-
-    case found do
-      nil -> {:reply, {:not_found, net_tip}, state}
-      pt -> {:reply, {:found, pt, net_tip}, state}
-    end
+    {:reply, compute_find_intersect(state, points), state}
   end
 
   def handle_call({:next_after, cursor, mode}, _from, state) do
-    {:reply, compute_next_after(state, cursor, mode), state}
+    case compute_next_after_result(state, cursor, mode) do
+      {:ok, res} -> {:reply, res, state}
+      {:retry, _} -> {:reply, :at_tip, state}
+    end
   end
 
   def handle_call({:get_block_range, from_pt, to_pt}, _from, state) do
-    case compute_block_range_points(state, from_pt, to_pt) do
-      {:ok, pt_refs} ->
-        blocks =
-          Enum.reduce_while(pt_refs, {:ok, []}, fn ref, {:ok, acc} ->
-            case read_block_by_ref(state, ref) do
-              {:ok, bytes} -> {:cont, {:ok, [bytes | acc]}}
-              :not_found -> {:halt, :not_found}
-            end
-          end)
-
-        case blocks do
-          {:ok, rev} -> {:reply, {:ok, Enum.reverse(rev)}, state}
-          :not_found -> {:reply, :not_found, state}
-        end
-
-      :not_found ->
-        {:reply, :not_found, state}
+    case compute_block_range_result(state, from_pt, to_pt) do
+      {:ok, res} -> {:reply, res, state}
+      {:retry, _} -> {:reply, :not_found, state}
     end
   end
 
@@ -769,7 +849,13 @@ defmodule TonicNode.ChainDB do
         {:reply, {:error, :not_acquired}, state}
 
       acq ->
-        {:reply, {:ok, state.store, %{snap: acq.snap, utxo_overlay: acq.utxo_overlay}}, state}
+        {:reply,
+         {:ok, state.store,
+          %{
+            snap: acq.snap,
+            utxo_overlay: acq.utxo_overlay,
+            max_utxo_whole: Map.get(state.config, :max_utxo_whole, :infinity)
+          }, state.heavy_query_counter}, state}
     end
   end
 
@@ -1062,16 +1148,19 @@ defmodule TonicNode.ChainDB do
                state.leios_store
              ) do
           {:ok, vol3, imm2, next_imm_tip_entry, next_imm_since, next_imm_ep, next_imm_overlay} ->
-            {:noreply,
-             %{
-               state
-               | vol: vol3,
-                 imm: imm2,
-                 imm_tip_entry: next_imm_tip_entry,
-                 imm_overlay: next_imm_overlay,
-                 imm_blocks_since_persist: next_imm_since,
-                 imm_persisted_epoch: next_imm_ep
-             }}
+            next_state =
+              %{
+                state
+                | vol: vol3,
+                  imm: imm2,
+                  imm_tip_entry: next_imm_tip_entry,
+                  imm_overlay: next_imm_overlay,
+                  imm_blocks_since_persist: next_imm_since,
+                  imm_persisted_epoch: next_imm_ep
+              }
+              |> publish_read_view()
+
+            {:noreply, next_state}
 
           {:error, {:storage_write_failed, _op, _reason} = err} ->
             {:stop, {:shutdown, err}, state}
@@ -1104,45 +1193,49 @@ defmodule TonicNode.ChainDB do
   def handle_info(_msg, state), do: {:noreply, state}
 
   defp acquire_with_snapshot(state, tip, ledger_state, pool_distrs, caller_pid) do
-    overlay_res =
-      if tip == state.tip do
-        {:ok, nil}
-      else
-        LedgerStore.read_undo_overlay(state.store, tip)
-      end
-
-    case overlay_res do
-      {:ok, overlay} ->
-        case StoreAccess.acquire_snapshot(state.store) do
-          {:ok, snap} ->
-            handle = make_ref()
-            mref = Process.monitor(caller_pid)
-
-            acq = %{
-              snap: snap,
-              utxo_overlay: overlay,
-              tip: tip,
-              ledger_state: ledger_state,
-              pool_distrs: pool_distrs,
-              clock: state.clock,
-              genesis_config: state.genesis_config,
-              owner: caller_pid,
-              owner_ref: mref
-            }
-
-            {:reply, {:ok, handle},
-             %{
-               state
-               | acquired: Map.put(state.acquired, handle, acq),
-                 acquired_by_ref: Map.put(state.acquired_by_ref, mref, handle)
-             }}
-
-          {:error, reason} ->
-            {:reply, {:error, reason}, state}
+    if map_size(state.acquired) >= @max_acquired_snapshots do
+      {:reply, {:error, :too_many_acquired_snapshots}, state}
+    else
+      overlay_res =
+        if tip == state.tip do
+          {:ok, nil}
+        else
+          LedgerStore.read_undo_overlay(state.store, tip)
         end
 
-      {:error, _reason} ->
-        {:reply, {:error, :point_too_old}, state}
+      case overlay_res do
+        {:ok, overlay} ->
+          case StoreAccess.acquire_snapshot(state.store) do
+            {:ok, snap} ->
+              handle = make_ref()
+              mref = Process.monitor(caller_pid)
+
+              acq = %{
+                snap: snap,
+                utxo_overlay: overlay,
+                tip: tip,
+                ledger_state: ledger_state,
+                pool_distrs: pool_distrs,
+                clock: state.clock,
+                genesis_config: state.genesis_config,
+                owner: caller_pid,
+                owner_ref: mref
+              }
+
+              {:reply, {:ok, handle},
+               %{
+                 state
+                 | acquired: Map.put(state.acquired, handle, acq),
+                   acquired_by_ref: Map.put(state.acquired_by_ref, mref, handle)
+               }}
+
+            {:error, reason} ->
+              {:reply, {:error, reason}, state}
+          end
+
+        {:error, _reason} ->
+          {:reply, {:error, :point_too_old}, state}
+      end
     end
   end
 
@@ -2348,7 +2441,15 @@ defmodule TonicNode.ChainDB do
                 with {:ok, consensus_hdr, body_parts} <-
                        Consensus.decode_block_header(raw_wrapped),
                      {:ok, bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
-                     {:ok, prepared_state} <- maybe_byron_handoff(decoded_wrap.slot, state),
+                     {:ok, prepared_state} <-
+                       maybe_byron_handoff(
+                         decoded_wrap,
+                         consensus_hdr,
+                         body_parts,
+                         validate_hdr?,
+                         forward_opts,
+                         state
+                       ),
                      {:ok, :adopted, next_state} <-
                        apply_forward_block(
                          decoded_wrap,
@@ -2363,11 +2464,21 @@ defmodule TonicNode.ChainDB do
                 end
 
               state.byron_state != nil ->
-                with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+                with {:ok, consensus_hdr, body_parts} <-
+                       Consensus.decode_block_header(raw_wrapped),
+                     {:ok, _bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
+                     :ok <-
+                       check_forward_slot_bound(
+                         validate_hdr?,
+                         state.clock,
+                         decoded_wrap.slot,
+                         opts
+                       ),
+                     :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
+                     :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+                     :ok <- prevalidate_stateless_orphan(validate_hdr?, consensus_hdr, state),
                      {:ok, vol2, _info} <-
-                       Volatile.put_block(state.vol, vol_meta,
-                         sync: Keyword.get(opts, :sync, true)
-                       )
+                       Volatile.put_block(state.vol, vol_meta, sync: false)
                        |> check_storage_write(:volatile_put_block, state.vol.dir) do
                   {:ok, :stored_non_extending, %{state | vol: vol2}}
                 end
@@ -2394,9 +2505,7 @@ defmodule TonicNode.ChainDB do
                          state
                        ),
                      {:ok, vol2, _info} <-
-                       Volatile.put_block(state.vol, vol_meta,
-                         sync: Keyword.get(opts, :sync, true)
-                       )
+                       Volatile.put_block(state.vol, vol_meta, sync: false)
                        |> check_storage_write(:volatile_put_block, state.vol.dir) do
                   state_with_vol = %{state | vol: vol2}
 
@@ -2444,7 +2553,7 @@ defmodule TonicNode.ChainDB do
     else
       with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
            {:ok, vol2, _info} <-
-             Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
+             Volatile.put_block(state.vol, vol_meta, sync: false)
              |> check_storage_write(:volatile_put_block, state.vol.dir) do
         {:ok, :stored_non_extending, %{state | vol: vol2}}
       end
@@ -2581,10 +2690,27 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp maybe_byron_handoff(_slot, %{byron_state: nil} = state), do: {:ok, state}
+  defp maybe_byron_handoff(
+         _decoded_wrap,
+         _consensus_hdr,
+         _body_parts,
+         _validate_hdr?,
+         _opts,
+         %{byron_state: nil} = state
+       ) do
+    {:ok, state}
+  end
 
-  defp maybe_byron_handoff(slot, %{byron_state: bs, genesis_bundle: bundle} = state)
+  defp maybe_byron_handoff(
+         decoded_wrap,
+         consensus_hdr,
+         body_parts,
+         validate_hdr?,
+         opts,
+         %{byron_state: bs, genesis_bundle: bundle} = state
+       )
        when is_map(bundle) do
+    slot = decoded_wrap.slot
     slot_epoch = SlotClock.slot_to_epoch(state.clock, slot)
     byron_ep = ByronUpdate.apply_epoch_boundary(bs, slot_epoch)
 
@@ -2593,12 +2719,6 @@ defmodule TonicNode.ChainDB do
              alonzo_genesis: bundle.alonzo_json,
              conway_genesis: bundle.conway_json
            ) do
-      utxo_entries =
-        Enum.map(handoff_ls.utxo, fn {tx_in, out} ->
-          norm_out = ensure_address_raw(out)
-          {StoreAccess.encode_tx_in_key(tx_in), MemPackTxOut.encode(norm_out)}
-        end)
-
       clean_ls = %{handoff_ls | utxo: %{}}
       init_nonce = {:nonce, Crypto.blake2b_256(bundle.shelley_raw)}
 
@@ -2614,46 +2734,92 @@ defmodule TonicNode.ChainDB do
       }
 
       pds = SnapshotUtil.pool_distrs_from_ledger_state(clean_ls)
+      chain2 = %{state.chain | praos_state: init_ps}
+
+      vol_ledgers =
+        Map.put(state.volatile_ledgers, tip_map_key(state.tip), %{
+          tip: state.tip,
+          ledger_state: clean_ls,
+          praos_state: init_ps,
+          pool_distrs: pds
+        })
+
+      candidate_state = %{
+        state
+        | chain: chain2,
+          ledger_state: clean_ls,
+          pool_distrs: pds,
+          byron_state: nil,
+          byron_pbft: nil,
+          volatile_ledgers: vol_ledgers
+      }
 
       with :ok <-
-             (if utxo_entries != [] do
-                LedgerStore.bulk_put_utxos(state.store, utxo_entries, sync: true)
-                |> check_storage_write(:bulk_put_utxos, state.store.path)
-              else
-                :ok
-              end),
-           :ok <-
-             StoreAccess.put_extra_batch(
-               state.store,
-               checkpoint_extra_puts(clean_ls, state.tip, init_ps, pds, true) ++
-                 [
-                   {@extra_byron_state, :erlang.term_to_binary(nil)},
-                   {@extra_byron_pbft, :erlang.term_to_binary(nil)}
-                 ],
-               sync: true
-             )
-             |> check_storage_write(:put_extra_batch, state.store.path) do
-        chain2 = %{state.chain | praos_state: init_ps}
+             validate_byron_handoff_header(
+               validate_hdr?,
+               slot,
+               consensus_hdr,
+               body_parts,
+               opts,
+               candidate_state
+             ) do
+        utxo_entries =
+          Enum.map(handoff_ls.utxo, fn {tx_in, out} ->
+            norm_out = ensure_address_raw(out)
+            {StoreAccess.encode_tx_in_key(tx_in), MemPackTxOut.encode(norm_out)}
+          end)
 
-        vol_ledgers =
-          Map.put(state.volatile_ledgers, tip_map_key(state.tip), %{
-            tip: state.tip,
-            ledger_state: clean_ls,
-            praos_state: init_ps,
-            pool_distrs: pds
-          })
-
-        {:ok,
-         %{
-           state
-           | chain: chain2,
-             ledger_state: clean_ls,
-             pool_distrs: pds,
-             byron_state: nil,
-             byron_pbft: nil,
-             volatile_ledgers: vol_ledgers
-         }}
+        with :ok <-
+               (if utxo_entries != [] do
+                  LedgerStore.bulk_put_utxos(state.store, utxo_entries, sync: true)
+                  |> check_storage_write(:bulk_put_utxos, state.store.path)
+                else
+                  :ok
+                end),
+             :ok <-
+               StoreAccess.put_extra_batch(
+                 state.store,
+                 checkpoint_extra_puts(clean_ls, state.tip, init_ps, pds, true) ++
+                   [
+                     {@extra_byron_state, :erlang.term_to_binary(nil)},
+                     {@extra_byron_pbft, :erlang.term_to_binary(nil)}
+                   ],
+                 sync: true
+               )
+               |> check_storage_write(:put_extra_batch, state.store.path) do
+          {:ok, candidate_state}
+        end
       end
+    end
+  end
+
+  defp validate_byron_handoff_header(false, _slot, _hdr, _body_parts, _opts, _state), do: :ok
+
+  defp validate_byron_handoff_header(true, slot, consensus_hdr, body_parts, opts, state) do
+    slot_epoch = SlotClock.slot_to_epoch(state.clock, slot)
+
+    {st1, pds1, clock1} =
+      advance_epochs_distrs_and_clock(
+        state.ledger_state,
+        state.pool_distrs,
+        slot_epoch,
+        state.clock,
+        state.config.dijkstra_genesis
+      )
+
+    with :ok <- check_forward_slot_bound(true, state.clock, slot, opts),
+         :ok <- validate_forward_body(true, consensus_hdr, body_parts),
+         {:ok, _chain2} <-
+           validate_and_step_chain(
+             %{state.chain | clock: clock1},
+             consensus_hdr,
+             body_parts,
+             st1,
+             pds1,
+             true,
+             opts
+           ) do
+      :ok
     end
   end
 
@@ -2768,8 +2934,99 @@ defmodule TonicNode.ChainDB do
             {:error, _} = err -> err
           end
         else
-          :ok
+          prevalidate_stateless_orphan(true, consensus_hdr, state)
         end
+    end
+  end
+
+  defp prevalidate_stateless_orphan(false, _consensus_hdr, _state), do: :ok
+
+  defp prevalidate_stateless_orphan(true, consensus_hdr, state) do
+    body = consensus_hdr.body
+    slot = body.slot
+    {hot_vk, seq_no, start_kes_period, ocert_sig} = body.operational_cert
+    pool_id = Crypto.blake2b_224(body.issuer_vkey)
+
+    with :ok <- check_known_issuer(pool_id, state),
+         :ok <- HeaderValidator.check_kes_period(state.clock, slot, start_kes_period),
+         :ok <-
+           HeaderValidator.check_ocert_signature(
+             body.issuer_vkey,
+             hot_vk,
+             seq_no,
+             start_kes_period,
+             ocert_sig
+           ),
+         :ok <- HeaderValidator.check_canonical_header_body(consensus_hdr),
+         :ok <-
+           HeaderValidator.check_kes_signature(
+             hot_vk,
+             SlotClock.slot_to_kes_period(state.clock, slot) - start_kes_period,
+             consensus_hdr.body_raw,
+             consensus_hdr.body_signature
+           ) do
+      :ok
+    end
+  end
+
+  defp prevalidate_forward_header_before_epoch(false, _consensus_hdr, _state), do: :ok
+
+  defp prevalidate_forward_header_before_epoch(true, consensus_hdr, state) do
+    body = consensus_hdr.body
+
+    with :ok <- HeaderValidator.check_continuity(body, state.chain.tip),
+         :ok <- prevalidate_stateless_orphan(true, consensus_hdr, state) do
+      :ok
+    end
+  end
+
+  defp check_known_issuer(pool_id, state) do
+    in_distrs? =
+      Enum.any?(state.pool_distrs || %{}, fn
+        {^pool_id, _} -> true
+        {_epoch, distr} when is_map(distr) -> Map.has_key?(distr, pool_id)
+        _ -> false
+      end)
+
+    in_pools? =
+      case state.ledger_state do
+        %{pools: pools} when is_map(pools) -> Map.has_key?(pools, pool_id)
+        _ -> false
+      end
+
+    in_gen_delegs? =
+      case state.ledger_state do
+        %{gen_delegs: gds} when is_map(gds) ->
+          Enum.any?(gds, fn {_gk, gd} -> Map.get(gd, :delegate) == pool_id end)
+
+        _ ->
+          false
+      end
+
+    in_bundle_delegs? =
+      case Map.get(state, :genesis_bundle) do
+        %{shelley_json: %{"genDelegs" => gds}} when is_map(gds) ->
+          Enum.any?(gds, fn {_gk, gd} ->
+            case Map.get(gd, "delegate") do
+              hex when is_binary(hex) ->
+                case Base.decode16(hex, case: :mixed) do
+                  {:ok, ^pool_id} -> true
+                  _ -> false
+                end
+
+              _ ->
+                false
+            end
+          end)
+
+        _ ->
+          false
+      end
+
+    if in_distrs? or in_pools? or in_gen_delegs? or in_bundle_delegs? do
+      :ok
+    else
+      {:error, {:unknown_pool, pool_id}}
     end
   end
 
@@ -3025,9 +3282,12 @@ defmodule TonicNode.ChainDB do
           if dw.era_tag in [0, 1] do
             apply_byron_forward(raw_wrapped, dw, opts, cur_state)
           else
+            validate_hdr? = Keyword.get(opts, :validate_header, cur_state.config.validate_headers)
+
             with {:ok, hdr, body_parts} <- Consensus.decode_block_header(raw_wrapped),
                  {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
-                 {:ok, prepared_state} <- maybe_byron_handoff(dw.slot, cur_state) do
+                 {:ok, prepared_state} <-
+                   maybe_byron_handoff(dw, hdr, body_parts, validate_hdr?, opts, cur_state) do
               apply_forward_block(dw, hdr, body_parts, bbody, opts, prepared_state)
             end
           end
@@ -3067,6 +3327,7 @@ defmodule TonicNode.ChainDB do
              state.clock
            ),
          :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
+         :ok <- prevalidate_forward_header_before_epoch(validate_hdr?, consensus_hdr, state),
          slot_epoch = SlotClock.slot_to_epoch(state.clock, slot),
          {st1, pool_distrs1, clock1} =
            advance_epochs_distrs_and_clock(
@@ -3080,6 +3341,27 @@ defmodule TonicNode.ChainDB do
            if(clock1 == state.clock,
              do: state.era_history,
              else: TonicNode.Config.build_era_history(clock1)
+           ),
+         chain1 = %{state.chain | clock: clock1},
+         :ok <-
+           check_leios_cert_timing(
+             validate_hdr?,
+             bbody_decoded,
+             state.chain.tip,
+             slot,
+             clock1,
+             st1.pparams.leios,
+             state.config
+           ),
+         {:ok, chain2} <-
+           validate_and_step_chain(
+             chain1,
+             consensus_hdr,
+             body_parts,
+             st1,
+             pool_distrs1,
+             validate_hdr?,
+             opts
            ),
          st2 = maybe_compute_rupd(st1, clock1, slot, state.config.rupd_offset),
          {comm, comm_seats} =
@@ -3099,17 +3381,6 @@ defmodule TonicNode.ChainDB do
              st2.pparams.leios,
              comm,
              state.config
-           ),
-         chain1 = %{state.chain | clock: clock1},
-         {:ok, chain2} <-
-           validate_and_step_chain(
-             chain1,
-             consensus_hdr,
-             body_parts,
-             st2,
-             pool_distrs1,
-             validate_hdr?,
-             opts
            ),
          {:ok, clean_ledger, utxo_deletes, utxo_inserts, tip_undo, eb_applied_ids, eb_applied?} <-
            apply_or_reuse_bbody(
@@ -3388,6 +3659,20 @@ defmodule TonicNode.ChainDB do
   end
 
   defp build_leios_committee(_, cached_comm, cached_seats), do: {cached_comm, cached_seats}
+
+  defp check_leios_cert_timing(false, _bbody, _tip, _slot, _clock, _pp_leios, _config), do: :ok
+
+  defp check_leios_cert_timing(true, %{leios_cert: nil}, _tip, _slot, _clock, _pp_leios, _config),
+    do: :ok
+
+  defp check_leios_cert_timing(true, %{leios_cert: cert}, tip, slot, clock, pp_leios, config)
+       when cert != nil do
+    announcing_slot = if tip == :origin, do: :origin, else: tip.slot
+    leios_params = CertTiming.merge_params(config.leios_params, pp_leios)
+    CertTiming.check_certifiable(clock, leios_params, announcing_slot, slot)
+  end
+
+  defp check_leios_cert_timing(true, _bbody, _tip, _slot, _clock, _pp_leios, _config), do: :ok
 
   defp verify_leios_cert(
          false,
@@ -4633,6 +4918,8 @@ defmodule TonicNode.ChainDB do
 
           with {:ok, {imm2, new_entries}} <- append_res,
                ordered_entries = Enum.reverse(new_entries),
+               :ok <-
+                 persist_imm_entries(store, imm_by_slot, imm_by_hash, ordered_entries, true),
                gc_slot =
                  if(List.last(ordered_entries).is_ebb,
                    do: last_promoted.slot,
@@ -4653,8 +4940,6 @@ defmodule TonicNode.ChainDB do
                    sync: true
                  )
                  |> check_storage_write(:set_metadata, store.path),
-               :ok <-
-                 persist_imm_entries(store, imm_by_slot, imm_by_hash, ordered_entries, true),
                {:ok, next_imm_tip_entry, next_blocks_since, next_persisted_epoch,
                 next_imm_overlay} <-
                  persist_promoted_imm_entry(
@@ -5017,8 +5302,81 @@ defmodule TonicNode.ChainDB do
     %{deleted: d2, restored: r2}
   end
 
-  defp compute_next_after(state, cursor, mode) do
-    net_tip = to_net_tip(state.tip)
+  defp ensure_read_view_registry do
+    case :ets.whereis(@read_view_registry) do
+      :undefined ->
+        try do
+          :ets.new(@read_view_registry, [:set, :public, :named_table, read_concurrency: true])
+        rescue
+          ArgumentError -> :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp register_read_view(read_view) do
+    ensure_read_view_registry()
+    :ets.insert(@read_view_registry, {self(), read_view})
+    :ok
+  end
+
+  defp unregister_read_view do
+    case :ets.whereis(@read_view_registry) do
+      :undefined -> :ok
+      _ -> :ets.delete(@read_view_registry, self())
+    end
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp lookup_read_view(db) do
+    with pid when is_pid(pid) <- GenServer.whereis(db),
+         tab when tab != :undefined <- :ets.whereis(@read_view_registry),
+         [{^pid, rv}] <- :ets.lookup(tab, pid),
+         [{:view, view}] <- :ets.lookup(rv, :view) do
+      {:ok, rv, view}
+    else
+      _ -> :none
+    end
+  rescue
+    ArgumentError -> :none
+  end
+
+  defp read_with_view_retry(db, fun, attempts \\ 3) do
+    case lookup_read_view(db) do
+      {:ok, tab, view} ->
+        case safe_read_with_view(tab, view, fun) do
+          {:ok, _} = ok ->
+            ok
+
+          {:retry, _} when attempts > 1 ->
+            Process.sleep(1)
+            read_with_view_retry(db, fun, attempts - 1)
+
+          _ ->
+            :fallback
+        end
+
+      :none ->
+        :fallback
+    end
+  end
+
+  defp safe_read_with_view(tab, view, fun) do
+    res = fun.(view)
+
+    case :ets.lookup(tab, :view) do
+      [{:view, %{gen: gen}}] when gen == view.gen -> res
+      _ -> {:retry, :view_changed}
+    end
+  rescue
+    ArgumentError -> {:retry, :ets_deleted}
+  end
+
+  defp publish_read_view(%{read_view: read_view} = state) do
+    next_gen = Map.get(state, :read_view_gen, 0) + 1
     anchor = current_anchor_hash(state.imm, state.snapshot_tip)
 
     vol_chain =
@@ -5033,6 +5391,141 @@ defmodule TonicNode.ChainDB do
           end
       end
 
+    vol_set = MapSet.new(vol_chain, fn i -> {i.slot, i.hash} end)
+    vol_hashes = MapSet.new(vol_chain, & &1.hash)
+
+    view = %{
+      gen: next_gen,
+      tip: state.tip,
+      snapshot_tip: state.snapshot_tip,
+      imm: state.imm,
+      vol: state.vol,
+      imm_by_slot: state.imm_by_slot,
+      imm_by_hash: state.imm_by_hash,
+      active_vol_chain: vol_chain,
+      active_vol_set: vol_set,
+      active_vol_hashes: vol_hashes
+    }
+
+    :ets.insert(read_view, {:view, view})
+    %{state | read_view_gen: next_gen}
+  end
+
+  defp publish_read_view(state), do: state
+
+  defp immutable_slot_from_view(view) do
+    case Immutable.tip(view.imm) do
+      %{header_hash: hash} = tip_entry ->
+        case :ets.lookup(view.imm_by_hash, hash) do
+          [{^hash, s, _b}] -> s
+          _ -> imm_entry_slot(tip_entry, view.imm.chunk_size)
+        end
+
+      nil ->
+        case view.snapshot_tip do
+          %{slot: slot} when is_integer(slot) -> slot
+          _ -> 0
+        end
+    end
+  end
+
+  defp point_hash_on_active_chain?(view, hash) do
+    cond do
+      view.tip != :origin and view.tip.hash == hash ->
+        true
+
+      view.snapshot_tip != :origin and view.snapshot_tip.hash == hash ->
+        true
+
+      :ets.member(view.imm_by_hash, hash) ->
+        true
+
+      Map.has_key?(view, :active_vol_hashes) ->
+        MapSet.member?(view.active_vol_hashes, hash)
+
+      true ->
+        anchor = current_anchor_hash(view.imm, view.snapshot_tip)
+
+        case view.tip do
+          :origin ->
+            false
+
+          t ->
+            case Volatile.chain_to_tip(view.vol, t.hash, anchor) do
+              {:ok, c} -> Enum.any?(c, fn i -> i.hash == hash end)
+              _ -> false
+            end
+        end
+    end
+  end
+
+  defp compute_find_intersect(state, points) do
+    net_tip = to_net_tip(state.tip)
+
+    vol_set =
+      case Map.fetch(state, :active_vol_set) do
+        {:ok, s} -> s
+        :error -> active_volatile_point_set(state)
+      end
+
+    found =
+      Enum.find(points, fn
+        :origin -> state.snapshot_tip == :origin
+        {slot, hash} -> point_on_active_chain_fast?(state, vol_set, slot, hash)
+      end)
+
+    case found do
+      nil -> {:not_found, net_tip}
+      pt -> {:found, pt, net_tip}
+    end
+  end
+
+  defp compute_block_range_result(state, from_pt, to_pt) do
+    case compute_block_range_points(state, from_pt, to_pt) do
+      {:ok, pt_refs} ->
+        blocks =
+          Enum.reduce_while(pt_refs, {:ok, []}, fn ref, {:ok, acc} ->
+            case read_block_by_ref_result(state, ref) do
+              {:ok, {:ok, bytes}} -> {:cont, {:ok, [bytes | acc]}}
+              {:ok, :not_found} -> {:halt, {:ok, :not_found}}
+              {:retry, _} = retry -> {:halt, retry}
+            end
+          end)
+
+        case blocks do
+          {:ok, :not_found} -> {:ok, :not_found}
+          {:ok, rev} -> {:ok, {:ok, Enum.reverse(rev)}}
+          {:retry, _} = retry -> retry
+        end
+
+      :not_found ->
+        {:ok, :not_found}
+    end
+  end
+
+  defp compute_next_after_result(state, cursor, mode) do
+    net_tip = to_net_tip(state.tip)
+
+    vol_chain =
+      case Map.fetch(state, :active_vol_chain) do
+        {:ok, c} ->
+          c
+
+        :error ->
+          anchor = current_anchor_hash(state.imm, state.snapshot_tip)
+
+          case state.tip do
+            :origin ->
+              []
+
+            t ->
+              case Volatile.chain_to_tip(state.vol, t.hash, anchor) do
+                {:ok, c} -> c
+                _ -> []
+              end
+          end
+      end
+
     snap_pt =
       if state.snapshot_tip == :origin,
         do: :origin,
@@ -5043,26 +5536,30 @@ defmodule TonicNode.ChainDB do
         case :ets.first(state.imm_by_slot) do
           :"$end_of_table" ->
             case vol_chain do
-              [] -> :at_tip
+              [] -> {:ok, :at_tip}
               [first | _] -> serve_vol_info(state.vol, first, mode, net_tip)
             end
 
           first_slot ->
-            [{^first_slot, bno, hash}] = :ets.lookup(state.imm_by_slot, first_slot)
+            case :ets.lookup(state.imm_by_slot, first_slot) do
+              [{^first_slot, bno, hash}] ->
+                serve_imm_entry(
+                  state.imm,
+                  %{slot: first_slot, block_no: bno, hash: hash},
+                  mode,
+                  net_tip
+                )
 
-            serve_imm_entry(
-              state.imm,
-              %{slot: first_slot, block_no: bno, hash: hash},
-              mode,
-              net_tip
-            )
+              [] ->
+                {:retry, :imm_slot_missing}
+            end
         end
 
       true ->
         case Enum.find_index(vol_chain, fn info -> {info.slot, info.hash} == cursor end) do
           idx when is_integer(idx) ->
             case Enum.at(vol_chain, idx + 1) do
-              nil -> :at_tip
+              nil -> {:ok, :at_tip}
               next_info -> serve_vol_info(state.vol, next_info, mode, net_tip)
             end
 
@@ -5074,24 +5571,28 @@ defmodule TonicNode.ChainDB do
                 case :ets.next(state.imm_by_slot, c_slot) do
                   :"$end_of_table" ->
                     case vol_chain do
-                      [] -> :at_tip
+                      [] -> {:ok, :at_tip}
                       [first | _] -> serve_vol_info(state.vol, first, mode, net_tip)
                     end
 
                   next_slot ->
-                    [{^next_slot, next_bno, next_h}] = :ets.lookup(state.imm_by_slot, next_slot)
+                    case :ets.lookup(state.imm_by_slot, next_slot) do
+                      [{^next_slot, next_bno, next_h}] ->
+                        serve_imm_entry(
+                          state.imm,
+                          %{slot: next_slot, block_no: next_bno, hash: next_h},
+                          mode,
+                          net_tip
+                        )
 
-                    serve_imm_entry(
-                      state.imm,
-                      %{slot: next_slot, block_no: next_bno, hash: next_h},
-                      mode,
-                      net_tip
-                    )
+                      [] ->
+                        {:retry, :imm_slot_missing}
+                    end
                 end
 
               _ ->
                 rollback_pt = find_rollback_ancestor(state, vol_chain, c_hash)
-                {:roll_backward, rollback_pt, net_tip}
+                {:ok, {:roll_backward, rollback_pt, net_tip}}
             end
         end
     end
@@ -5139,23 +5640,35 @@ defmodule TonicNode.ChainDB do
   end
 
   defp serve_imm_entry(imm, entry, mode, net_tip) do
-    {:ok, bytes, _sec} = Immutable.get_by_hash(imm, entry.hash)
-    item = format_served_item(bytes, mode)
-    {:roll_forward, item, {entry.slot, entry.hash}, net_tip}
+    case Immutable.get_by_hash(imm, entry.hash) do
+      {:ok, bytes, _sec} ->
+        item = format_served_item(bytes, mode)
+        {:ok, {:roll_forward, item, {entry.slot, entry.hash}, net_tip}}
+
+      _ ->
+        {:retry, :imm_not_found}
+    end
   end
 
   defp serve_vol_info(vol, info, mode, net_tip) do
-    {:ok, bytes, _meta} = Volatile.get_block(vol, info.hash)
-    item = format_served_item(bytes, mode)
-    {:roll_forward, item, {info.slot, info.hash}, net_tip}
+    case Volatile.get_block(vol, info.hash) do
+      {:ok, bytes, _meta} ->
+        item = format_served_item(bytes, mode)
+        {:ok, {:roll_forward, item, {info.slot, info.hash}, net_tip}}
+
+      {:error, reason} ->
+        {:retry, reason}
+
+      :not_found ->
+        {:retry, :vol_not_found}
+    end
   end
 
   defp format_served_item(raw_wrapped, :blocks), do: raw_wrapped
 
   defp format_served_item(raw_wrapped, :headers) do
     {:ok, blk} = Point.decode_wrapped_block(raw_wrapped)
-    header_era_tag = max(blk.era_tag - 1, 1)
-    %{era_tag: header_era_tag, raw: blk.raw_header}
+    Point.wrapped_header_from_block(blk)
   end
 
   defp compute_block_range_points(state, {from_slot, from_hash}, {to_slot, to_hash})
@@ -5271,34 +5784,45 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp read_block_by_ref(state, {:imm, _slot, hash}) do
+  defp read_block_by_ref(state, pt_ref) do
+    case read_block_by_ref_result(state, pt_ref) do
+      {:ok, res} -> res
+      {:retry, _} -> :not_found
+    end
+  end
+
+  defp read_block_by_ref_result(state, {:imm, _slot, hash}) do
     case Immutable.get_by_hash(state.imm, hash) do
-      {:ok, bytes, _sec} -> {:ok, bytes}
-      _ -> :not_found
+      {:ok, bytes, _sec} -> {:ok, {:ok, bytes}}
+      _ -> {:retry, :imm_not_found}
     end
   end
 
-  defp read_block_by_ref(state, {:vol, _slot, hash}) do
+  defp read_block_by_ref_result(state, {:vol, _slot, hash}) do
     case Volatile.get_block(state.vol, hash) do
-      {:ok, bytes, _meta} -> {:ok, bytes}
-      _ -> :not_found
+      {:ok, bytes, _meta} -> {:ok, {:ok, bytes}}
+      :not_found -> {:ok, :not_found}
+      {:error, reason} -> {:retry, reason}
     end
   end
 
-  defp read_block_by_ref(state, {_slot, hash}) do
+  defp read_block_by_ref_result(state, {_slot, hash}) do
     case Volatile.get_block(state.vol, hash) do
       {:ok, bytes, _meta} ->
-        {:ok, bytes}
+        {:ok, {:ok, bytes}}
 
-      _ ->
+      {:error, reason} ->
+        {:retry, reason}
+
+      :not_found ->
         case Immutable.get_by_hash(state.imm, hash) do
-          {:ok, bytes, _sec} -> {:ok, bytes}
-          _ -> :not_found
+          {:ok, bytes, _sec} -> {:ok, {:ok, bytes}}
+          _ -> {:ok, :not_found}
         end
     end
   end
 
-  defp read_block_by_ref(_state, _), do: :not_found
+  defp read_block_by_ref_result(_state, _), do: {:ok, :not_found}
 
   defp lookup_block_by_no(state, block_no) when is_integer(block_no) and block_no >= 0 do
     anchor = current_anchor_hash(state.imm, state.snapshot_tip)
@@ -5519,7 +6043,12 @@ defmodule TonicNode.ChainDB do
   end
 
   defp run_shelley_query(store, acq, :get_utxo_whole) do
-    StoreAccess.snapshot_all_utxos(store, acq.snap, :infinity, Map.get(acq, :utxo_overlay))
+    StoreAccess.snapshot_all_utxos(
+      store,
+      acq.snap,
+      Map.get(acq, :max_utxo_whole, :infinity),
+      Map.get(acq, :utxo_overlay)
+    )
   end
 
   defp run_shelley_query(_store, acq, {:get_proposals, filter_ids}) do

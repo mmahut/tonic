@@ -14,6 +14,7 @@ defmodule Consensus.Genesis do
             sgen_window_slots: 129_600,
             peer_tips: %{},
             peer_chains: %{},
+            pair_forks: %{},
             peer_buckets: %{},
             lop_max_tokens: @default_lop_max_tokens,
             lop_drain_per_sec: @default_lop_drain_per_sec,
@@ -90,8 +91,17 @@ defmodule Consensus.Genesis do
       last_header_ms: now_ms
     }
 
+    prev_tip = Map.get(g.peer_tips, peer_id)
+    advances? = prev_tip == nil or slot > prev_tip.slot or bno > prev_tip.block_no
     drained = drain_bucket(Map.get(g.peer_buckets, peer_id), g, now_ms)
-    credited_milli = min(drained.tokens_milli + g.lop_token_per_header * 1_000, g.lop_max_tokens * 1_000)
+
+    credited_milli =
+      if advances? do
+        min(drained.tokens_milli + g.lop_token_per_header * 1_000, g.lop_max_tokens * 1_000)
+      else
+        drained.tokens_milli
+      end
+
     max_len = max(@max_peer_chain_headers, g.sgen_window_slots + 2_048)
 
     next_chain =
@@ -100,49 +110,59 @@ defmodule Consensus.Genesis do
       |> append_bounded_header(tip_entry, max_len)
 
     bucket = %{tokens: div(credited_milli, 1_000), tokens_milli: credited_milli, last_ms: now_ms}
+    next_chains = Map.put(g.peer_chains, peer_id, next_chain)
+    next_pair_forks = update_pair_forks_for_peer(g.pair_forks, next_chains, peer_id)
+
+    next_tips =
+      if advances? or prev_tip == nil do
+        Map.put(g.peer_tips, peer_id, tip_entry)
+      else
+        g.peer_tips
+      end
 
     %{
       g
-      | peer_tips: Map.put(g.peer_tips, peer_id, tip_entry),
-        peer_chains: Map.put(g.peer_chains, peer_id, next_chain),
+      | peer_tips: next_tips,
+        peer_chains: next_chains,
+        pair_forks: next_pair_forks,
         peer_buckets: Map.put(g.peer_buckets, peer_id, bucket)
     }
   end
 
   @spec record_peer_rollback(t(), term(), :origin | {non_neg_integer(), binary()}) :: t()
   def record_peer_rollback(%__MODULE__{} = g, peer_id, :origin) do
+    next_chains = Map.delete(g.peer_chains, peer_id)
+
     %{
       g
       | peer_tips: Map.delete(g.peer_tips, peer_id),
-        peer_chains: Map.delete(g.peer_chains, peer_id)
+        peer_chains: next_chains,
+        pair_forks: delete_pair_forks_for_peer(g.pair_forks, peer_id)
     }
   end
 
   def record_peer_rollback(%__MODULE__{} = g, peer_id, {rb_slot, rb_hash})
       when is_integer(rb_slot) and is_binary(rb_hash) do
-    kept_rev =
-      g.peer_chains
-      |> Map.get(peer_id, empty_chain())
-      |> Map.fetch!(:entries_rev)
-      |> Enum.drop_while(fn entry ->
-        not (entry.slot < rb_slot or (entry.slot == rb_slot and entry.hash == rb_hash))
-      end)
+    chain = Map.get(g.peer_chains, peer_id, empty_chain())
+    next_chain = rollback_chain(chain, rb_slot, rb_hash)
 
-    case kept_rev do
-      [] ->
+    case chain_tip(next_chain) do
+      nil ->
         %{
           g
           | peer_tips: Map.delete(g.peer_tips, peer_id),
-            peer_chains: Map.delete(g.peer_chains, peer_id)
+            peer_chains: Map.delete(g.peer_chains, peer_id),
+            pair_forks: delete_pair_forks_for_peer(g.pair_forks, peer_id)
         }
 
-      [last_entry | _] ->
-        next_chain = build_chain(kept_rev)
+      last_entry ->
+        next_chains = Map.put(g.peer_chains, peer_id, next_chain)
 
         %{
           g
           | peer_tips: Map.put(g.peer_tips, peer_id, last_entry),
-            peer_chains: Map.put(g.peer_chains, peer_id, next_chain)
+            peer_chains: next_chains,
+            pair_forks: update_pair_forks_for_peer(g.pair_forks, next_chains, peer_id)
         }
     end
   end
@@ -154,7 +174,7 @@ defmodule Consensus.Genesis do
 
   @spec reset_peers(t()) :: t()
   def reset_peers(%__MODULE__{} = g) do
-    %{g | peer_tips: %{}, peer_chains: %{}, peer_buckets: %{}}
+    %{g | peer_tips: %{}, peer_chains: %{}, pair_forks: %{}, peer_buckets: %{}}
   end
 
   @spec pause_peer_lop(t(), term(), integer()) :: t()
@@ -174,6 +194,7 @@ defmodule Consensus.Genesis do
       g
       | peer_tips: Map.delete(g.peer_tips, peer_id),
         peer_chains: Map.delete(g.peer_chains, peer_id),
+        pair_forks: delete_pair_forks_for_peer(g.pair_forks, peer_id),
         peer_buckets: Map.delete(g.peer_buckets, peer_id)
     }
   end
@@ -209,14 +230,14 @@ defmodule Consensus.Genesis do
         window_end = fork_slot + g.sgen_window_slots
 
         ready_chains =
-          Enum.filter(chains, fn {peer, %{entries_rev: rev, min_slot: min_slot}} ->
-            case rev do
-              [%{slot: tip_slot} | _] ->
+          Enum.filter(chains, fn {peer, %{min_slot: min_slot} = chain} ->
+            case chain_tip(chain) do
+              %{slot: tip_slot} ->
                 tip_slot >= window_end and
                   ((is_integer(min_slot) and min_slot <= fork_slot) or
                      MapSet.member?(boundary_peers, peer))
 
-              _ ->
+              nil ->
                 false
             end
           end)
@@ -225,12 +246,8 @@ defmodule Consensus.Genesis do
           :ok
         else
           peer_densities =
-            Map.new(ready_chains, fn {peer, %{entries_rev: rev}} ->
-              count =
-                rev
-                |> Enum.take_while(&(&1.slot > fork_slot))
-                |> Enum.count(&(&1.slot <= window_end))
-
+            Map.new(ready_chains, fn {peer, chain} ->
+              count = count_in_window_r(chain.queue, fork_slot, window_end, 0)
               {peer, %{fork_slot: fork_slot, blocks_in_window: count}}
             end)
 
@@ -296,95 +313,194 @@ defmodule Consensus.Genesis do
 
   defp empty_chain do
     %{
-      entries_rev: [],
+      queue: :queue.new(),
       hashes: MapSet.new(),
       by_prev: %{},
       oldest: nil,
+      newest: nil,
       min_slot: nil,
       count: 0
     }
   end
 
-  defp append_bounded_header(%{entries_rev: [%{hash: h} | _]} = chain, %{hash: h}, _max_len) do
+  defp chain_tip(%{newest: newest}), do: newest
+
+  defp append_bounded_header(%{newest: %{hash: h}} = chain, %{hash: h}, _max_len) do
     chain
   end
 
-  defp append_bounded_header(
-         %{
-           entries_rev: rev,
-           hashes: hashes,
-           by_prev: by_prev,
-           oldest: oldest,
-           min_slot: min_slot,
-           count: count
-         },
-         entry,
-         max_len
-       ) do
-    next_rev = [entry | rev]
-    next_count = count + 1
-
-    if next_count > max_len do
-      next_rev
-      |> Enum.take(max_len)
-      |> build_chain()
+  defp append_bounded_header(chain, entry, max_len) do
+    if MapSet.member?(chain.hashes, entry.hash) do
+      chain
     else
-      next_by_prev =
+      q1 = :queue.in(entry, chain.queue)
+      hashes1 = MapSet.put(chain.hashes, entry.hash)
+
+      by_prev1 =
         if is_binary(entry.prev_hash) do
-          Map.put(by_prev, entry.prev_hash, {entry.hash, entry.slot})
+          Map.put(chain.by_prev, entry.prev_hash, {entry.hash, entry.slot})
         else
-          by_prev
+          chain.by_prev
         end
 
-      %{
-        entries_rev: next_rev,
-        hashes: MapSet.put(hashes, entry.hash),
-        by_prev: next_by_prev,
-        oldest: oldest || entry,
-        min_slot: min_slot || entry.slot,
-        count: next_count
-      }
+      count1 = chain.count + 1
+
+      if count1 > max_len do
+        {{:value, dropped}, q2} = :queue.out(q1)
+        hashes2 = MapSet.delete(hashes1, dropped.hash)
+
+        by_prev2 =
+          if is_binary(dropped.prev_hash) and
+               Map.get(by_prev1, dropped.prev_hash) == {dropped.hash, dropped.slot} do
+            Map.delete(by_prev1, dropped.prev_hash)
+          else
+            by_prev1
+          end
+
+        new_oldest =
+          case :queue.peek(q2) do
+            {:value, o} -> o
+            :empty -> nil
+          end
+
+        %{
+          queue: q2,
+          hashes: hashes2,
+          by_prev: by_prev2,
+          oldest: new_oldest,
+          newest: entry,
+          min_slot: new_oldest && new_oldest.slot,
+          count: max_len
+        }
+      else
+        oldest = chain.oldest || entry
+
+        %{
+          queue: q1,
+          hashes: hashes1,
+          by_prev: by_prev1,
+          oldest: oldest,
+          newest: entry,
+          min_slot: oldest.slot,
+          count: count1
+        }
+      end
     end
   end
 
-  defp build_chain([]), do: empty_chain()
+  defp rollback_chain(%{count: 0} = chain, _rb_slot, _rb_hash), do: chain
 
-  defp build_chain(entries_rev) do
-    oldest = List.last(entries_rev)
+  defp rollback_chain(chain, rb_slot, rb_hash) do
+    case :queue.peek_r(chain.queue) do
+      :empty ->
+        empty_chain()
 
-    by_prev =
-      Enum.reduce(entries_rev, %{}, fn entry, acc ->
-        if is_binary(entry.prev_hash) do
-          Map.put(acc, entry.prev_hash, {entry.hash, entry.slot})
+      {:value, entry} ->
+        if entry.slot < rb_slot or (entry.slot == rb_slot and entry.hash == rb_hash) do
+          chain
+        else
+          {{:value, dropped}, q2} = :queue.out_r(chain.queue)
+          hashes2 = MapSet.delete(chain.hashes, dropped.hash)
+
+          by_prev2 =
+            if is_binary(dropped.prev_hash) and
+                 Map.get(chain.by_prev, dropped.prev_hash) == {dropped.hash, dropped.slot} do
+              Map.delete(chain.by_prev, dropped.prev_hash)
+            else
+              chain.by_prev
+            end
+
+          new_newest =
+            case :queue.peek_r(q2) do
+              {:value, n} -> n
+              :empty -> nil
+            end
+
+          new_oldest = if new_newest == nil, do: nil, else: chain.oldest
+
+          rollback_chain(
+            %{
+              queue: q2,
+              hashes: hashes2,
+              by_prev: by_prev2,
+              oldest: new_oldest,
+              newest: new_newest,
+              min_slot: new_oldest && new_oldest.slot,
+              count: chain.count - 1
+            },
+            rb_slot,
+            rb_hash
+          )
+        end
+    end
+  end
+
+  defp count_in_window_r(queue, fork_slot, window_end, acc) do
+    case :queue.out_r(queue) do
+      {:empty, _} ->
+        acc
+
+      {{:value, entry}, rest} ->
+        if entry.slot > fork_slot do
+          next_acc = if entry.slot <= window_end, do: acc + 1, else: acc
+          count_in_window_r(rest, fork_slot, window_end, next_acc)
         else
           acc
         end
-      end)
+    end
+  end
 
-    %{
-      entries_rev: entries_rev,
-      hashes: MapSet.new(entries_rev, & &1.hash),
-      by_prev: by_prev,
-      oldest: oldest,
-      min_slot: oldest.slot,
-      count: length(entries_rev)
-    }
+  defp pair_key(p_a, p_b) when p_a <= p_b, do: {p_a, p_b}
+  defp pair_key(p_a, p_b), do: {p_b, p_a}
+
+  defp delete_pair_forks_for_peer(pair_forks, peer_id) do
+    Enum.reduce(pair_forks, %{}, fn
+      {{p_a, p_b}, _}, acc when p_a == peer_id or p_b == peer_id -> acc
+      {k, v}, acc -> Map.put(acc, k, v)
+    end)
+  end
+
+  defp update_pair_forks_for_peer(pair_forks, chains, peer_id) do
+    case Map.get(chains, peer_id) do
+      %{count: c} = chain when c > 0 ->
+        Enum.reduce(chains, pair_forks, fn
+          {^peer_id, _}, acc ->
+            acc
+
+          {other_id, %{count: oc} = other_chain}, acc when oc > 0 ->
+            key = pair_key(peer_id, other_id)
+
+            val =
+              if pair_diverged?(chain, other_chain) do
+                pair_fork_info({peer_id, chain}, {other_id, other_chain})
+              else
+                nil
+              end
+
+            if val == nil, do: Map.delete(acc, key), else: Map.put(acc, key, val)
+
+          {other_id, _}, acc ->
+            Map.delete(acc, pair_key(peer_id, other_id))
+        end)
+
+      _ ->
+        delete_pair_forks_for_peer(pair_forks, peer_id)
+    end
   end
 
   defp analyze_peer_forks(%__MODULE__{peer_chains: chains}) when map_size(chains) < 2, do: :aligned
 
-  defp analyze_peer_forks(%__MODULE__{peer_chains: chains}) do
+  defp analyze_peer_forks(%__MODULE__{peer_chains: chains, pair_forks: pair_forks}) do
     non_empty = Enum.filter(chains, fn {_p, %{count: count}} -> count > 0 end)
 
     if length(non_empty) < 2 or single_header_per_peer_without_prev?(non_empty) do
       :aligned
     else
-      case diverging_pairs(non_empty) do
+      case Map.values(pair_forks) do
         [] ->
           :aligned
 
-        pairs ->
-          fork_infos = Enum.map(pairs, fn {pair_a, pair_b} -> pair_fork_info(pair_a, pair_b) end)
+        fork_infos ->
           min_fork_slot = fork_infos |> Enum.map(&elem(&1, 0)) |> Enum.min()
 
           boundary_peers =
@@ -399,20 +515,9 @@ defmodule Consensus.Genesis do
 
   defp single_header_per_peer_without_prev?(peer_chains) do
     Enum.all?(peer_chains, fn
-      {_p, %{entries_rev: [%{prev_hash: nil}]}} -> true
+      {_p, %{count: 1, newest: %{prev_hash: nil}}} -> true
       _ -> false
     end)
-  end
-
-  defp diverging_pairs([]), do: []
-
-  defp diverging_pairs([{p_a, c_a} | rest]) do
-    found =
-      for {p_b, c_b} <- rest, pair_diverged?(c_a, c_b) do
-        {{p_a, c_a}, {p_b, c_b}}
-      end
-
-    found ++ diverging_pairs(rest)
   end
 
   defp pair_diverged?(c_a, c_b) do
@@ -433,7 +538,7 @@ defmodule Consensus.Genesis do
     end
   end
 
-  defp order_chains_by_tip(%{entries_rev: [tip_a | _]} = c_a, %{entries_rev: [tip_b | _]} = c_b) do
+  defp order_chains_by_tip(%{newest: tip_a} = c_a, %{newest: tip_b} = c_b) do
     if tip_a.slot <= tip_b.slot do
       {c_a, tip_a, c_b}
     else
@@ -442,13 +547,13 @@ defmodule Consensus.Genesis do
   end
 
   defp pair_fork_info({p_a, c_a}, {p_b, c_b}) do
-    case Enum.find(c_a.entries_rev, fn e -> MapSet.member?(c_b.hashes, e.hash) end) do
+    case find_common_hash_r(c_a.queue, c_b.hashes) do
       %{slot: slot} ->
         {slot, MapSet.new()}
 
       nil ->
         {{p_e, earlier}, {p_l, later}} =
-          if hd(c_a.entries_rev).slot <= hd(c_b.entries_rev).slot do
+          if c_a.newest.slot <= c_b.newest.slot do
             {{p_a, c_a}, {p_b, c_b}}
           else
             {{p_b, c_b}, {p_a, c_a}}
@@ -460,6 +565,20 @@ defmodule Consensus.Genesis do
 
           _ ->
             {max(min(c_a.min_slot, c_b.min_slot) - 1, 0), MapSet.new([p_a, p_b])}
+        end
+    end
+  end
+
+  defp find_common_hash_r(queue, other_hashes) do
+    case :queue.out_r(queue) do
+      {:empty, _} ->
+        nil
+
+      {{:value, entry}, rest} ->
+        if MapSet.member?(other_hashes, entry.hash) do
+          entry
+        else
+          find_common_hash_r(rest, other_hashes)
         end
     end
   end

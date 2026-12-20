@@ -6,7 +6,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
   alias Network.Protocol.HandshakeN2C
 
   @protocol_id 9
-  @max_msg_size 1_048_576
+  @max_msg_size 4_096
   @conway_era_idx 6
 
   def protocol_id, do: @protocol_id
@@ -123,6 +123,8 @@ defmodule Network.Protocol.LocalTxMonitorServer do
     case Mux.register(mux, @protocol_id, self(),
            role: :responder,
            max_msg_size: @max_msg_size,
+           max_depth: 16,
+           max_nodes: 64,
            one_by_one: true
          ) do
       :ok ->

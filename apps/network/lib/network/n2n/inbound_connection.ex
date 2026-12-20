@@ -53,10 +53,12 @@ defmodule Network.N2N.InboundConnection do
         :network_magic,
         :handshake_timeout_ms,
         :sdu_timeout_ms,
+        :inactivity_timeout_ms,
         :versions,
         :initiator_only,
         :peer_sharing
       ])
+      |> Keyword.put_new(:inactivity_timeout_ms, 300_000)
       |> Keyword.put(:name, mux_name)
       |> Keyword.put(:protocol_family, :n2n)
       |> Keyword.put_new(:handshake_role, :responder)

@@ -51,6 +51,7 @@ defmodule Network.Protocol.LeiosNotifyServer do
            role: :responder,
            max_msg_size: max_msg_size,
            max_depth: Cbor.block_max_depth(),
+           max_nodes: 4_096,
            raw: true,
            one_by_one: true
          ) do
@@ -164,7 +165,7 @@ defmodule Network.Protocol.LeiosNotifyServer do
   defp handle_idle_wire(raw, data) do
     raw_size = byte_size(raw)
 
-    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: 4_096),
          {:ok, msg} <- LeiosNotify.decode_message(ann) do
       case msg do
         :request_next ->
@@ -378,7 +379,8 @@ defmodule Network.Protocol.LeiosNotifyServer do
         _ ->
           encoded = wrapped_header |> Point.encode_wrapped_header() |> Cbor.encode()
 
-          with {:ok, ann} <- Cbor.decode(encoded, max_depth: Cbor.block_max_depth()),
+          with {:ok, ann} <-
+                 Cbor.decode(encoded, max_depth: Cbor.block_max_depth(), max_nodes: 4_096),
                {:ok, %{hash: h}} when is_binary(h) and byte_size(h) == 32 <-
                  Point.decode_wrapped_header(ann) do
             h

@@ -79,6 +79,36 @@ defmodule Network.Point do
     {:array, [{:uint, era_tag}, {:tag, 24, {:bytes, raw_header}}]}
   end
 
+  def wrapped_header_from_block(%{era_tag: tag, raw_header: raw_hdr, raw_wrapped: raw_wrapped})
+      when tag in [0, 1] and is_binary(raw_hdr) and is_binary(raw_wrapped) do
+    %{
+      era_tag: 0,
+      byron_type: tag,
+      block_size: byte_size(raw_wrapped),
+      raw: raw_hdr
+    }
+  end
+
+  def wrapped_header_from_block(%{
+        era_tag: tag,
+        byron_type: bt,
+        block_size: sz,
+        raw_header: raw_hdr
+      })
+      when tag in [0, 1] and bt in [0, 1] and is_integer(sz) and is_binary(raw_hdr) do
+    %{
+      era_tag: 0,
+      byron_type: bt,
+      block_size: sz,
+      raw: raw_hdr
+    }
+  end
+
+  def wrapped_header_from_block(%{era_tag: tag, raw_header: raw_hdr})
+      when tag in 2..8 and is_binary(raw_hdr) do
+    %{era_tag: tag - 1, raw: raw_hdr}
+  end
+
   def encode_wrapped_block(%{raw_wrapped: raw_wrapped}) when is_binary(raw_wrapped) do
     {:tag, 24, {:bytes, raw_wrapped}}
   end
@@ -186,11 +216,18 @@ defmodule Network.Point do
     verify_body = Keyword.get(opts, :verify_body, false)
 
     with {:ok, [era_raw, block_raw]} <-
-           CborScanner.scan_array_elements(raw_wrapped, max_depth: Cbor.block_max_depth()),
-         {:ok, %Annotated{term: {:uint, era_tag}}} <- Cbor.decode(era_raw, max_depth: 4),
+           CborScanner.scan_array_elements(raw_wrapped,
+             max_depth: Cbor.block_max_depth(),
+             max_nodes: Cbor.block_max_nodes()
+           ),
+         {:ok, %Annotated{term: {:uint, era_tag}}} <-
+           Cbor.decode(era_raw, max_depth: 4, max_nodes: 4),
          {:ok, era} <- Map.fetch(@block_eras, era_tag),
          {:ok, [header_raw | body_parts_raw]} <-
-           CborScanner.scan_array_elements(block_raw, max_depth: Cbor.block_max_depth()) do
+           CborScanner.scan_array_elements(block_raw,
+             max_depth: Cbor.block_max_depth(),
+             max_nodes: Cbor.block_max_nodes()
+           ) do
       case era_tag do
         tag when tag in [0, 1] ->
           with {:ok, bh} <- ByronBlock.decode_header(tag, header_raw, opts) do
@@ -198,6 +235,8 @@ defmodule Network.Point do
              %{
                era: era,
                era_tag: tag,
+               byron_type: tag,
+               block_size: byte_size(raw_wrapped),
                is_ebb: bh.is_ebb,
                hash: bh.hash,
                slot: bh.slot,
@@ -237,7 +276,7 @@ defmodule Network.Point do
   end
 
   defp extract_shelley_header_meta(raw_header, era_tag \\ nil) do
-    with {:ok, ann} <- Cbor.decode(raw_header, max_depth: Cbor.block_max_depth()) do
+    with {:ok, ann} <- Cbor.decode(raw_header, max_depth: 32, max_nodes: 256) do
       extract_shelley_header_meta_ann(ann, raw_header, era_tag)
     end
   end

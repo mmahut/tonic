@@ -7,6 +7,7 @@ defmodule Network.Protocol.LocalStateQueryServer do
   @protocol_id 7
   @max_msg_size 16_777_216
   @conway_era_idx 6
+  @acquire_timeout_ms 300_000
 
   def protocol_id, do: @protocol_id
 
@@ -48,7 +49,8 @@ defmodule Network.Protocol.LocalStateQueryServer do
     case Mux.register(mux, @protocol_id, self(),
            role: :responder,
            max_msg_size: @max_msg_size,
-           max_depth: Cbor.block_max_depth(),
+           max_depth: 32,
+           max_nodes: 200_000,
            one_by_one: true
          ) do
       :ok ->
@@ -56,7 +58,8 @@ defmodule Network.Protocol.LocalStateQueryServer do
           mux: mux,
           provider_mod: provider_mod,
           provider_arg: provider_arg,
-          acquired: nil
+          acquired: nil,
+          acquire_timeout_ms: Keyword.get(opts, :acquire_timeout_ms, @acquire_timeout_ms)
         }
 
         {:ok, :st_idle, data}
@@ -90,10 +93,18 @@ defmodule Network.Protocol.LocalStateQueryServer do
     Mux.ack(data.mux, @protocol_id, msg_bytes, role: :responder)
 
     case res do
-      {:acquired, next_data} -> {:next_state, :st_acquired, next_data}
-      {:idle, next_data} -> {:keep_state, next_data}
-      {:done} -> {:next_state, :st_done, data}
-      {:error, reason} -> {:stop, {:shutdown, reason}, data}
+      {:acquired, next_data} ->
+        {:next_state, :st_acquired, next_data,
+         acquire_timeout_actions(next_data.acquire_timeout_ms)}
+
+      {:idle, next_data} ->
+        {:keep_state, next_data}
+
+      {:done} ->
+        {:next_state, :st_done, data}
+
+      {:error, reason} ->
+        {:stop, {:shutdown, reason}, data}
     end
   end
 
@@ -124,12 +135,26 @@ defmodule Network.Protocol.LocalStateQueryServer do
     Mux.ack(data.mux, @protocol_id, msg_bytes, role: :responder)
 
     case res do
-      {:ok, next_data} -> {:keep_state, next_data}
-      {:acquired, next_data} -> {:keep_state, next_data}
-      {:released, next_data} -> {:next_state, :st_idle, next_data}
-      {:idle, next_data} -> {:next_state, :st_idle, next_data}
-      {:error, reason} -> {:stop, {:shutdown, reason}, data}
+      {:ok, next_data} ->
+        {:keep_state, next_data, acquire_timeout_actions(next_data.acquire_timeout_ms)}
+
+      {:acquired, next_data} ->
+        {:keep_state, next_data, acquire_timeout_actions(next_data.acquire_timeout_ms)}
+
+      {:released, next_data} ->
+        {:next_state, :st_idle, next_data}
+
+      {:idle, next_data} ->
+        {:next_state, :st_idle, next_data}
+
+      {:error, reason} ->
+        {:stop, {:shutdown, reason}, data}
     end
+  end
+
+  def st_acquired(:state_timeout, :acquire_timeout, data) do
+    next_data = release_held(data)
+    {:stop, {:shutdown, :acquire_timeout}, next_data}
   end
 
   def st_acquired(:info, {:mux_closed, @protocol_id, reason}, data) do
@@ -179,9 +204,13 @@ defmodule Network.Protocol.LocalStateQueryServer do
       era_idx != ledger_era_idx ->
         {:ok, LocalStateQuery.encode_era_mismatch(era_idx, ledger_era_idx)}
 
-      match?({:unsupported_shelley_query, _}, inner) or
-          match?({:get_cbor, {:unsupported_shelley_query, _}}, inner) ->
-        {:ok, LocalStateQuery.encode_era_mismatch(ledger_era_idx, ledger_era_idx)}
+      match?({:unsupported_shelley_query, _}, inner) ->
+        {:unsupported_shelley_query, tag} = inner
+        {:error, {:unsupported_shelley_query, tag}}
+
+      match?({:get_cbor, {:unsupported_shelley_query, _}}, inner) ->
+        {:get_cbor, {:unsupported_shelley_query, tag}} = inner
+        {:error, {:unsupported_shelley_query, tag}}
 
       match?({:get_cbor, _}, inner) ->
         {:get_cbor, real_inner} = inner
@@ -191,9 +220,6 @@ defmodule Network.Protocol.LocalStateQueryServer do
             {:ok,
              LocalStateQuery.encode_if_current_ok({:tag, 24, {:bytes, Cbor.encode(inner_term)}})}
 
-          {:error, :unsupported_query} ->
-            {:ok, LocalStateQuery.encode_era_mismatch(ledger_era_idx, ledger_era_idx)}
-
           {:error, _} = err ->
             err
         end
@@ -202,9 +228,6 @@ defmodule Network.Protocol.LocalStateQueryServer do
         case evaluate_shelley_inner(inner, data) do
           {:ok, inner_term} ->
             {:ok, LocalStateQuery.encode_if_current_ok(inner_term)}
-
-          {:error, :unsupported_query} ->
-            {:ok, LocalStateQuery.encode_era_mismatch(ledger_era_idx, ledger_era_idx)}
 
           {:error, _} = err ->
             err
@@ -405,6 +428,12 @@ defmodule Network.Protocol.LocalStateQueryServer do
   catch
     _, _ -> %{data | acquired: nil}
   end
+
+  defp acquire_timeout_actions(:infinity), do: []
+  defp acquire_timeout_actions(nil), do: []
+
+  defp acquire_timeout_actions(ms) when is_integer(ms),
+    do: [{:state_timeout, ms, :acquire_timeout}]
 
   defp safe_send(mux, payload) do
     Mux.send_payload(mux, @protocol_id, :responder, payload, 300_000)

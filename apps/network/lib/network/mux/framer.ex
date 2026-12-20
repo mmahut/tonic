@@ -6,6 +6,7 @@ defmodule Network.Mux.Framer do
     :ingress_limit,
     :max_msg_size,
     max_depth: 256,
+    max_nodes: 65_536,
     raw: false,
     buffer: <<>>,
     scanner: nil,
@@ -23,6 +24,7 @@ defmodule Network.Mux.Framer do
 
     max_msg_size = Keyword.get(opts, :max_msg_size, ingress_limit)
     max_depth = Keyword.get(opts, :max_depth, 256)
+    max_nodes = Keyword.get(opts, :max_nodes, 65_536)
     raw = Keyword.get(opts, :raw, false) == true
 
     %__MODULE__{
@@ -30,9 +32,10 @@ defmodule Network.Mux.Framer do
       ingress_limit: ingress_limit,
       max_msg_size: max_msg_size,
       max_depth: max_depth,
+      max_nodes: max_nodes,
       raw: raw,
       buffer: <<>>,
-      scanner: CborScanner.new(max_depth: max_depth),
+      scanner: CborScanner.new(max_depth: max_depth, max_nodes: max_nodes),
       unacked_bytes: 0
     }
   end
@@ -82,7 +85,11 @@ defmodule Network.Mux.Framer do
   end
 
   defp extract_messages(%__MODULE__{buffer: <<>>} = framer, _mode, acc) do
-    {:ok, Enum.reverse(acc), %{framer | scanner: CborScanner.new(max_depth: framer.max_depth)}}
+    {:ok, Enum.reverse(acc),
+     %{
+       framer
+       | scanner: CborScanner.new(max_depth: framer.max_depth, max_nodes: framer.max_nodes)
+     }}
   end
 
   defp extract_messages(%__MODULE__{} = framer, mode, acc) do
@@ -97,7 +104,7 @@ defmodule Network.Mux.Framer do
             if framer.raw do
               {:ok, item_bytes}
             else
-              Cbor.decode(item_bytes, max_depth: framer.max_depth)
+              Cbor.decode(item_bytes, max_depth: framer.max_depth, max_nodes: framer.max_nodes)
             end
 
           case decoded_res do
@@ -105,7 +112,8 @@ defmodule Network.Mux.Framer do
               next_framer = %{
                 framer
                 | buffer: rest,
-                  scanner: CborScanner.new(max_depth: framer.max_depth),
+                  scanner:
+                    CborScanner.new(max_depth: framer.max_depth, max_nodes: framer.max_nodes),
                   unacked_bytes: framer.unacked_bytes + end_pos
               }
 

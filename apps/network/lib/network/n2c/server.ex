@@ -19,6 +19,11 @@ defmodule Network.N2C.Server do
     socket_path = Keyword.fetch!(opts, :socket_path)
     hard_limit = Keyword.get(opts, :hard_limit, 64)
     max_handshakes = Keyword.get(opts, :max_handshakes, 16)
+    handshake_timeout_ms = Keyword.get(opts, :handshake_timeout_ms, 15_000)
+
+    handshake_evict_grace_ms =
+      Keyword.get(opts, :handshake_evict_grace_ms, min(2_000, div(handshake_timeout_ms, 2)))
+
     File.mkdir_p!(Path.dirname(socket_path))
 
     if socket_in_use?(socket_path) do
@@ -36,7 +41,8 @@ defmodule Network.N2C.Server do
 
       with {:ok, conn_sup_pool} <-
              DynamicSupervisor.start_link(strategy: :one_for_one, max_children: hard_limit),
-           {:ok, listen_socket} <- :gen_tcp.listen(0, listen_opts) do
+           {:ok, listen_socket} <- :gen_tcp.listen(0, listen_opts),
+           :ok <- File.chmod(socket_path, Keyword.get(opts, :socket_mode, 0o600)) do
         server_pid = self()
 
         acceptor =
@@ -52,6 +58,8 @@ defmodule Network.N2C.Server do
            conn_sup_pool: conn_sup_pool,
            hard_limit: hard_limit,
            max_handshakes: max_handshakes,
+           handshake_timeout_ms: handshake_timeout_ms,
+           handshake_evict_grace_ms: handshake_evict_grace_ms,
            opts: opts,
            connections: %{},
            handshakes: %{},
@@ -80,6 +88,8 @@ defmodule Network.N2C.Server do
   end
 
   def handle_call({:admit_socket, pid}, _from, state) do
+    now_ms = System.monotonic_time(:millisecond)
+    state = maybe_evict_for_admission(state, now_ms)
     active = map_size(state.connections)
     in_hs = map_size(state.handshakes)
 
@@ -93,14 +103,53 @@ defmodule Network.N2C.Server do
       true ->
         token = make_ref()
         hs_ref = Process.monitor(pid)
-        {:reply, {:ok, token}, %{state | handshakes: Map.put(state.handshakes, token, hs_ref)}}
+
+        timer_ref =
+          Process.send_after(self(), {:handshake_deadline, token}, state.handshake_timeout_ms)
+
+        entry = %{ref: hs_ref, pid: pid, started_ms: now_ms, timer_ref: timer_ref}
+        {:reply, {:ok, token}, %{state | handshakes: Map.put(state.handshakes, token, entry)}}
+    end
+  end
+
+  defp maybe_evict_for_admission(state, now_ms) do
+    in_hs = map_size(state.handshakes)
+    active = map_size(state.connections)
+
+    if in_hs > 0 and (in_hs >= state.max_handshakes or active + in_hs >= state.hard_limit) do
+      case Enum.min_by(state.handshakes, fn {_t, h} -> h.started_ms end) do
+        {token, entry} when now_ms - entry.started_ms >= state.handshake_evict_grace_ms ->
+          if is_reference(entry.timer_ref), do: Process.cancel_timer(entry.timer_ref)
+          if is_reference(entry.ref), do: Process.demonitor(entry.ref, [:flush])
+          if is_pid(entry.pid), do: Process.exit(entry.pid, :kill)
+          %{state | handshakes: Map.delete(state.handshakes, token)}
+
+        _ ->
+          state
+      end
+    else
+      state
     end
   end
 
   @impl true
+  def handle_info({:handshake_deadline, token}, state) do
+    case Map.pop(state.handshakes, token) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {entry, rest} ->
+        if is_reference(entry.timer_ref), do: Process.cancel_timer(entry.timer_ref)
+        if is_reference(entry.ref), do: Process.demonitor(entry.ref, [:flush])
+        if is_pid(entry.pid), do: Process.exit(entry.pid, :kill)
+        {:noreply, %{state | handshakes: rest}}
+    end
+  end
+
   def handle_info({:accepted_connection, token, conn_sup}, state) do
     case Map.pop(state.handshakes, token) do
-      {hs_ref, handshakes} when is_reference(hs_ref) ->
+      {%{ref: hs_ref, timer_ref: timer_ref}, handshakes} when is_reference(hs_ref) ->
+        if is_reference(timer_ref), do: Process.cancel_timer(timer_ref)
         Process.demonitor(hs_ref, [:flush])
         conn_ref = Process.monitor(conn_sup)
 
@@ -123,8 +172,9 @@ defmodule Network.N2C.Server do
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     case Map.pop(state.connections, ref) do
       {nil, _} ->
-        case Enum.find(state.handshakes, fn {_t, hs_ref} -> hs_ref == ref end) do
-          {token, _hs_ref} ->
+        case Enum.find(state.handshakes, fn {_t, h} -> h.ref == ref end) do
+          {token, entry} ->
+            if is_reference(entry.timer_ref), do: Process.cancel_timer(entry.timer_ref)
             {:noreply, %{state | handshakes: Map.delete(state.handshakes, token)}}
 
           nil ->

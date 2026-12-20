@@ -2,6 +2,7 @@ defmodule Network.Protocol.TxSubmission2.Server do
   @behaviour :gen_statem
 
   alias Network.Mux
+  alias Network.Mux.CborScanner
   alias Network.Protocol.TxSubmission2
 
   @protocol_id TxSubmission2.protocol_id()
@@ -42,7 +43,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
     case Mux.register(mux, @protocol_id, self(),
            role: :responder,
            max_msg_size: @small_msg_limit,
-           max_depth: Cbor.block_max_depth(),
+           max_depth: 32,
+           max_nodes: 4_096,
            raw: true,
            one_by_one: true
          ) do
@@ -456,18 +458,18 @@ defmodule Network.Protocol.TxSubmission2.Server do
   end
 
   defp decode_raw(raw) do
-    case Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+    case Cbor.decode(raw, max_depth: 32, max_nodes: 4_096) do
       {:ok, ann} -> {:ok, ann}
       {:error, reason} -> {:error, {:cbor_decode_error, @protocol_id, reason}}
     end
   end
 
   defp derive_tx_id(raw_tx) do
-    with {:ok, %Cbor.Annotated{term: {arr_kind, [body_ann | _]}}}
-         when arr_kind in [:array, :array_indef] <-
-           Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()) do
-      Crypto.blake2b_256(body_ann.raw)
-    else
+    case CborScanner.scan_array_elements(raw_tx,
+           max_depth: Cbor.block_max_depth(),
+           max_nodes: Cbor.tx_max_nodes()
+         ) do
+      {:ok, [body_raw | _]} -> Crypto.blake2b_256(body_raw)
       _ -> Crypto.blake2b_256(raw_tx)
     end
   end

@@ -46,7 +46,8 @@ defmodule Network.Protocol.BlockFetchServer do
     case Mux.register(mux, @protocol_id, self(),
            role: :responder,
            max_msg_size: @small_msg_limit,
-           max_depth: Cbor.block_max_depth(),
+           max_depth: 16,
+           max_nodes: 64,
            one_by_one: true
          ) do
       :ok ->

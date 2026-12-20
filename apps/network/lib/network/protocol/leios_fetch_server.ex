@@ -46,6 +46,7 @@ defmodule Network.Protocol.LeiosFetchServer do
            role: :responder,
            max_msg_size: max_msg_size,
            max_depth: Cbor.block_max_depth(),
+           max_nodes: 4_096,
            raw: true,
            one_by_one: true
          ) do
@@ -78,7 +79,7 @@ defmodule Network.Protocol.LeiosFetchServer do
   defp handle_client_wire(raw, data) do
     raw_size = byte_size(raw)
 
-    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()),
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: 4_096),
          {:ok, msg} <- LeiosFetch.decode_message(ann) do
       case msg do
         :done ->

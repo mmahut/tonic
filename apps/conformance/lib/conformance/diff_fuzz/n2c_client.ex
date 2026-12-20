@@ -133,7 +133,8 @@ defmodule Conformance.DiffFuzz.N2CClient do
         Framer.new(@protocol_id,
           ingress_limit: SDU.ingress_limit(@protocol_id),
           max_msg_size: 4_194_304,
-          max_depth: Cbor.block_max_depth()
+          max_depth: Cbor.block_max_depth(),
+          max_nodes: :infinity
         )
 
       {:ok,

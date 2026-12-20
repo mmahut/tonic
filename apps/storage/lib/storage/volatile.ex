@@ -135,33 +135,42 @@ defmodule Storage.Volatile do
   @spec get_block(t(), binary()) :: {:ok, binary(), block_info()} | :not_found | {:error, term()}
   def get_block(%__MODULE__{by_hash: by_hash, dir: dir}, hash) when is_binary(hash) do
     case Map.get(by_hash, hash) do
-      nil ->
-        :not_found
+      nil -> :not_found
+      info -> get_block_by_info(dir, info)
+    end
+  end
 
-      info ->
-        path = block_file_path(dir, info.file_id)
+  @spec get_block_by_info(t() | binary(), block_info()) ::
+          {:ok, binary(), block_info()} | {:error, term()}
+  def get_block_by_info(%__MODULE__{dir: dir}, info), do: get_block_by_info(dir, info)
 
-        with {:ok, fd} <- :file.open(String.to_charlist(path), [:read, :binary, :raw]) do
-          try do
-            case :file.pread(fd, info.offset, @header_size + info.size) do
-              {:ok, <<@magic, size::32-big, checksum::32-big, payload::binary>>}
-              when size == info.size and byte_size(payload) == 80 + info.size ->
-                if :erlang.crc32(payload) == checksum do
-                  <<_slot::64-big, _bno::64-big, _h::binary-size(32), _ph::binary-size(32),
-                    bytes::binary>> = payload
+  def get_block_by_info(dir, info) when is_binary(dir) and is_map(info) do
+    path = block_file_path(dir, info.file_id)
 
-                  {:ok, bytes, info}
-                else
-                  {:error, :crc_mismatch}
-                end
+    with {:ok, fd} <- :file.open(String.to_charlist(path), [:read, :binary, :raw]) do
+      try do
+        case :file.pread(fd, info.offset, @header_size + info.size) do
+          {:ok, <<@magic, size::32-big, checksum::32-big, payload::binary>>}
+          when size == info.size and byte_size(payload) == 80 + info.size ->
+            if :erlang.crc32(payload) == checksum do
+              <<_slot::64-big, _bno::64-big, h::binary-size(32), _ph::binary-size(32),
+                bytes::binary>> = payload
 
-              _ ->
-                {:error, :corrupt_volatile_record}
+              if h == info.hash do
+                {:ok, bytes, info}
+              else
+                {:error, :stale_volatile_offset}
+              end
+            else
+              {:error, :crc_mismatch}
             end
-          after
-            :file.close(fd)
-          end
+
+          _ ->
+            {:error, :corrupt_volatile_record}
         end
+      after
+        :file.close(fd)
+      end
     end
   end
 

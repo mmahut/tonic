@@ -37,7 +37,8 @@ defmodule Network.Protocol.TxSubmission2.Client do
     case Mux.register(mux, @protocol_id, self(),
            role: :initiator,
            max_msg_size: @small_msg_limit,
-           max_depth: Cbor.block_max_depth()
+           max_depth: 32,
+           max_nodes: 4_096
          ) do
       :ok ->
         :ok = provider_mod.subscribe(provider_arg, self())

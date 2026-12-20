@@ -220,7 +220,8 @@ defmodule Network.Protocol.ChainSync do
 
     case Mux.register(mux, @protocol_id, self(),
            max_msg_size: @max_msg_size,
-           max_depth: Cbor.block_max_depth()
+           max_depth: 32,
+           max_nodes: 256
          ) do
       :ok ->
         data = %{

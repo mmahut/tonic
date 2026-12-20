@@ -9,7 +9,8 @@ defmodule Ledger.Rules.Bbody do
 
   @spec decode_block_raw(binary()) :: {:ok, map()} | {:error, term()}
   def decode_block_raw(raw) when is_binary(raw) do
-    with {:ok, %Annotated{} = root} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+    with {:ok, %Annotated{} = root} <-
+           Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: Cbor.block_max_nodes()) do
       case root.term do
         {k, [%Annotated{term: {:uint, era_tag}}, block_ann]}
         when k in [:array, :array_indef] and era_tag in 2..6 ->

@@ -141,7 +141,8 @@ defmodule Network.Protocol.BlockFetch do
 
     case Mux.register(mux, @protocol_id, self(),
            max_msg_size: @small_msg_limit,
-           max_depth: Cbor.block_max_depth(),
+           max_depth: 32,
+           max_nodes: 256,
            raw: true,
            one_by_one: true
          ) do
@@ -398,7 +399,7 @@ defmodule Network.Protocol.BlockFetch do
   end
 
   defp decode_raw_message(raw) do
-    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: 32, max_nodes: 256) do
       decode_message(ann)
     end
   end

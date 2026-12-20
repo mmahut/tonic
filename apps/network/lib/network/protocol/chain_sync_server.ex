@@ -71,7 +71,8 @@ defmodule Network.Protocol.ChainSyncServer do
     case Mux.register(mux, protocol_id, self(),
            role: :responder,
            max_msg_size: @max_msg_size,
-           max_depth: Cbor.block_max_depth(),
+           max_depth: 16,
+           max_nodes: 1_024,
            one_by_one: true
          ) do
       :ok ->

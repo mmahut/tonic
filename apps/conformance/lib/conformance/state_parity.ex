@@ -634,6 +634,7 @@ defmodule Conformance.StateParity do
       Framer.new(@lsq_proto_id,
         ingress_limit: 4_294_967_295,
         max_depth: Cbor.block_max_depth(),
+        max_nodes: :infinity,
         raw: true
       )
 

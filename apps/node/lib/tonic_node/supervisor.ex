@@ -320,6 +320,13 @@ defmodule TonicNode.Supervisor do
 
     n2c_children =
       if config.socket_path do
+        extra_n2c_opts =
+          if config.network == :musashi do
+            [versions: Network.Protocol.HandshakeN2C.dijkstra_versions()]
+          else
+            []
+          end
+
         [
           {Network.N2C.Server,
            [
@@ -331,7 +338,7 @@ defmodule TonicNode.Supervisor do
              on_client_count: fn c ->
                Metrics.set_gauge(metrics_name, :tonic_n2c_clients, c)
              end
-           ]}
+           ] ++ extra_n2c_opts}
         ]
       else
         []

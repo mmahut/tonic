@@ -37,11 +37,19 @@ defmodule Network.N2C.Connection do
 
     mux_opts =
       opts
-      |> Keyword.take([:socket, :handshake, :network_magic, :versions])
+      |> Keyword.take([
+        :socket,
+        :handshake,
+        :network_magic,
+        :versions,
+        :sdu_timeout_ms,
+        :inactivity_timeout_ms
+      ])
       |> Keyword.put(:name, mux_name)
       |> Keyword.put(:protocol_family, :n2c)
       |> Keyword.put(:handshake_mod, HandshakeN2C)
-      |> Keyword.put(:sdu_timeout_ms, :infinity)
+      |> Keyword.put_new(:sdu_timeout_ms, 30_000)
+      |> Keyword.put_new(:inactivity_timeout_ms, 600_000)
       |> Keyword.put_new(:handshake_role, :responder)
       |> Keyword.put(:auto_activate, false)
 

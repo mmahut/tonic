@@ -71,7 +71,7 @@ defmodule Network.Protocol.KeepAliveServer do
           end
 
         {:done, :st_done} ->
-          {:next_state, :st_done, data}
+          {:next_state, :st_done, data, timeout_actions(data.client_timeout_ms)}
       end
     else
       {:error, reason} ->
@@ -85,6 +85,10 @@ defmodule Network.Protocol.KeepAliveServer do
 
   def st_client(:info, {:mux_closed, @protocol_id, reason}, data) do
     {:stop, {:shutdown, {:mux_closed, reason}}, data}
+  end
+
+  def st_done(:state_timeout, :client_timeout, data) do
+    {:stop, {:shutdown, :keep_alive_done_timeout}, data}
   end
 
   def st_done(:info, {:mux_closed, @protocol_id, _reason}, data) do

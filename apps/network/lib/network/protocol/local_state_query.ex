@@ -325,7 +325,7 @@ defmodule Network.Protocol.LocalStateQuery do
 
   def decode_shelley_query(%Annotated{term: {k, [%Annotated{term: {:uint, tag}} | _]}})
       when k in [:array, :array_indef] do
-    {:ok, {:unsupported_shelley_query, tag}}
+    {:error, {:unsupported_shelley_query, tag}}
   end
 
   def decode_shelley_query(_), do: {:error, :unsupported_shelley_query}

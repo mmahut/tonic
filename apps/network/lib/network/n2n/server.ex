@@ -24,6 +24,13 @@ defmodule Network.N2N.Server do
     max_per_ip = Keyword.get(opts, :max_per_ip, 8)
     max_per_subnet = Keyword.get(opts, :max_per_subnet, 16)
     max_handshakes = Keyword.get(opts, :max_handshakes, 32)
+    handshake_timeout_ms = Keyword.get(opts, :handshake_timeout_ms, 15_000)
+
+    handshake_evict_grace_ms =
+      Keyword.get(opts, :handshake_evict_grace_ms, min(2_000, div(handshake_timeout_ms, 2)))
+
+    default_max_hs_per_ip = if max_per_ip > 8, do: max_per_ip, else: min(4, max_per_ip)
+    max_handshakes_per_ip = Keyword.get(opts, :max_handshakes_per_ip, default_max_hs_per_ip)
     loopback_only = Keyword.get(opts, :loopback_only, false) == true
 
     with {:ok, listen_ip} <- parse_ip(host),
@@ -62,6 +69,9 @@ defmodule Network.N2N.Server do
          max_per_ip: max_per_ip,
          max_per_subnet: max_per_subnet,
          max_handshakes: max_handshakes,
+         max_handshakes_per_ip: max_handshakes_per_ip,
+         handshake_timeout_ms: handshake_timeout_ms,
+         handshake_evict_grace_ms: handshake_evict_grace_ms,
          connections: %{},
          handshakes: %{},
          child_monitors: %{},
@@ -102,9 +112,11 @@ defmodule Network.N2N.Server do
 
   def handle_call({:register_handshake_worker, token, pid}, _from, state) do
     case Map.get(state.handshakes, token) do
-      {nil, ip} ->
+      %{ref: nil} = entry ->
         hs_ref = Process.monitor(pid)
-        {:reply, :ok, %{state | handshakes: Map.put(state.handshakes, token, {hs_ref, ip})}}
+
+        {:reply, :ok,
+         %{state | handshakes: Map.put(state.handshakes, token, %{entry | ref: hs_ref, pid: pid})}}
 
       _ ->
         {:reply, :error, state}
@@ -117,23 +129,18 @@ defmodule Network.N2N.Server do
       {nil, _} ->
         {:noreply, state}
 
-      {{hs_ref, ip}, rest} ->
-        if is_reference(hs_ref), do: Process.demonitor(hs_ref, [:flush])
-
-        {:noreply,
-         %{
-           state
-           | handshakes: rest,
-             by_ip: dec_ip(state.by_ip, ip),
-             by_subnet: dec_subnet(state.by_subnet, ip)
-         }}
+      {entry, rest} ->
+        {:noreply, drop_handshake_entry(entry, %{state | handshakes: rest})}
     end
   end
 
   defp do_admit_socket(ip, pid, state) do
+    now_ms = System.monotonic_time(:millisecond)
+    state = maybe_evict_for_admission(state, now_ms)
     active = map_size(state.connections)
     in_hs = map_size(state.handshakes)
     ip_count = Map.get(state.by_ip, ip, 0)
+    ip_hs_count = Enum.count(state.handshakes, fn {_t, h} -> h.ip == ip end)
     skey = subnet_key(ip)
     subnet_count = if skey, do: Map.get(state.by_subnet, skey, 0), else: 0
 
@@ -147,6 +154,9 @@ defmodule Network.N2N.Server do
       in_hs >= state.max_handshakes ->
         {:reply, {:reject, :handshake_limit}, state}
 
+      ip_hs_count >= state.max_handshakes_per_ip ->
+        {:reply, {:reject, :per_ip_handshake_limit}, state}
+
       ip_count >= state.max_per_ip ->
         {:reply, {:reject, :per_ip_limit}, state}
 
@@ -158,6 +168,13 @@ defmodule Network.N2N.Server do
         hs_ref = if is_pid(pid), do: Process.monitor(pid), else: nil
         delay_ms = if active + in_hs >= state.soft_limit, do: state.soft_delay_ms, else: 0
 
+        timer_ref =
+          Process.send_after(
+            self(),
+            {:handshake_deadline, token},
+            state.handshake_timeout_ms + delay_ms
+          )
+
         next_subnets =
           if skey do
             Map.put(state.by_subnet, skey, subnet_count + 1)
@@ -165,9 +182,17 @@ defmodule Network.N2N.Server do
             state.by_subnet
           end
 
+        entry = %{
+          ref: hs_ref,
+          pid: pid,
+          ip: ip,
+          started_ms: now_ms,
+          timer_ref: timer_ref
+        }
+
         next = %{
           state
-          | handshakes: Map.put(state.handshakes, token, {hs_ref, ip}),
+          | handshakes: Map.put(state.handshakes, token, entry),
             by_ip: Map.put(state.by_ip, ip, ip_count + 1),
             by_subnet: next_subnets
         }
@@ -176,11 +201,52 @@ defmodule Network.N2N.Server do
     end
   end
 
+  defp maybe_evict_for_admission(state, now_ms) do
+    in_hs = map_size(state.handshakes)
+    active = map_size(state.connections)
+
+    if in_hs > 0 and (in_hs >= state.max_handshakes or active + in_hs >= state.hard_limit) do
+      case Enum.min_by(state.handshakes, fn {_t, h} -> h.started_ms end) do
+        {token, entry} when now_ms - entry.started_ms >= state.handshake_evict_grace_ms ->
+          if is_pid(entry.pid), do: Process.exit(entry.pid, :kill)
+          drop_handshake_entry(entry, %{state | handshakes: Map.delete(state.handshakes, token)})
+
+        _ ->
+          state
+      end
+    else
+      state
+    end
+  end
+
+  defp drop_handshake_entry(entry, state) do
+    if is_reference(entry.timer_ref), do: Process.cancel_timer(entry.timer_ref)
+    if is_reference(entry.ref), do: Process.demonitor(entry.ref, [:flush])
+
+    %{
+      state
+      | by_ip: dec_ip(state.by_ip, entry.ip),
+        by_subnet: dec_subnet(state.by_subnet, entry.ip)
+    }
+  end
+
   @impl true
+  def handle_info({:handshake_deadline, token}, state) do
+    case Map.pop(state.handshakes, token) do
+      {nil, _} ->
+        {:noreply, state}
+
+      {entry, rest} ->
+        if is_pid(entry.pid), do: Process.exit(entry.pid, :kill)
+        {:noreply, drop_handshake_entry(entry, %{state | handshakes: rest})}
+    end
+  end
+
   def handle_info({:accepted_connection, token, conn_sup}, state) do
     case Map.pop(state.handshakes, token) do
-      {{hs_ref, ip}, handshakes} ->
-        Process.demonitor(hs_ref, [:flush])
+      {%{ref: hs_ref, ip: ip, timer_ref: timer_ref}, handshakes} ->
+        if is_reference(timer_ref), do: Process.cancel_timer(timer_ref)
+        if is_reference(hs_ref), do: Process.demonitor(hs_ref, [:flush])
         conn_ref = Process.monitor(conn_sup)
 
         child_pids =
@@ -258,14 +324,16 @@ defmodule Network.N2N.Server do
             {:noreply, %{state | child_monitors: rest_child_mons, conn_causes: next_causes}}
 
           {nil, _} ->
-            case Enum.find(state.handshakes, fn {_t, {hs_ref, _ip}} -> hs_ref == ref end) do
-              {token, {_hs_ref, ip}} ->
+            case Enum.find(state.handshakes, fn {_t, h} -> h.ref == ref end) do
+              {token, entry} ->
+                if is_reference(entry.timer_ref), do: Process.cancel_timer(entry.timer_ref)
+
                 {:noreply,
                  %{
                    state
                    | handshakes: Map.delete(state.handshakes, token),
-                     by_ip: dec_ip(state.by_ip, ip),
-                     by_subnet: dec_subnet(state.by_subnet, ip)
+                     by_ip: dec_ip(state.by_ip, entry.ip),
+                     by_subnet: dec_subnet(state.by_subnet, entry.ip)
                  }}
 
               nil ->
@@ -439,7 +507,7 @@ defmodule Network.N2N.Server do
   end
 
   defp subnet_key({a, b, c, _d}), do: {:v4, a, b, c}
-  defp subnet_key({a, b, c, d, _, _, _, _}), do: {:v6, a, b, c, d}
+  defp subnet_key({a, b, c, _d, _, _, _, _}), do: {:v6, a, b, c}
   defp subnet_key(_), do: nil
 
   defp safe_activate(mux) do
@@ -477,5 +545,10 @@ defmodule Network.N2N.Server do
 
   defp loopback_ip?({127, _, _, _}), do: true
   defp loopback_ip?({0, 0, 0, 0, 0, 0, 0, 1}), do: true
+
+  defp loopback_ip?({0, 0, 0, 0, 0, 0xFFFF, hi, _lo}) do
+    Bitwise.bsr(hi, 8) == 127
+  end
+
   defp loopback_ip?(_), do: false
 end

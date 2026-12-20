@@ -47,7 +47,8 @@ defmodule TonicNode.Config do
     :peer_sharing,
     :target_dynamic_peers,
     :use_ledger_after_slot,
-    :peer_snapshot_peers
+    :peer_snapshot_peers,
+    :max_utxo_whole
   ]
 
   @type t :: %__MODULE__{}
@@ -67,6 +68,7 @@ defmodule TonicNode.Config do
     shadow_forge = Keyword.get(opts, :shadow_forge, false) == true
     forging? = forge != nil or Keyword.has_key?(opts, :credentials)
     validate_headers = Keyword.get(opts, :validate_headers, true)
+    allow_whole_utxo = Keyword.get(opts, :allow_whole_utxo, false) == true
 
     listen_host =
       Keyword.get(opts, :listen_host) ||
@@ -209,7 +211,13 @@ defmodule TonicNode.Config do
            peer_sharing: peer_sharing,
            target_dynamic_peers: target_dynamic_peers,
            use_ledger_after_slot: use_ledger_after_slot,
-           peer_snapshot_peers: peer_snapshot_peers
+           peer_snapshot_peers: peer_snapshot_peers,
+           max_utxo_whole:
+             Keyword.get(
+               opts,
+               :max_utxo_whole,
+               if(network == :mainnet and not allow_whole_utxo, do: 250_000, else: :infinity)
+             )
          }}
       end
     end

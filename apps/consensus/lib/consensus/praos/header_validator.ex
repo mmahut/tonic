@@ -48,7 +48,7 @@ defmodule Consensus.Praos.HeaderValidator do
 
   @spec decode_block_header(binary()) :: {:ok, map(), [Annotated.t()]} | {:error, term()}
   def decode_block_header(raw) when is_binary(raw) do
-    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: 32, max_nodes: 256) do
       case unwrap_era_block(ann) do
         {:ok, era, [hdr_a | body_parts]} when era in [2, 3, 4, 5] ->
           with {:ok, header} <- MultiEraBlock.decode_tpraos_header(hdr_a) do

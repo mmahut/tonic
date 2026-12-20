@@ -8,7 +8,7 @@ defmodule Ledger.TxDecoder do
   def decode_tx(raw, opts \\ []) when is_binary(raw) do
     era = Keyword.get(opts, :era, :conway)
 
-    case Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+    case Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: Cbor.tx_max_nodes()) do
       {:ok, %Annotated{term: {arr_kind, [body_a, wits_a, third_a, fourth_a]}} = ann}
       when arr_kind in [:array, :array_indef] ->
         cond do

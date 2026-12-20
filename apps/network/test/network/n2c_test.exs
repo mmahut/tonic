@@ -450,13 +450,14 @@ defmodule Network.N2CTest do
 
     {:ok, s1} = unix_connect(sock_path)
     assert {:ok, hs} = HandshakeN2C.execute(s1, network_magic: 1)
-    assert hs.version_number == 24
+    assert hs.version_number == 23
     :gen_tcp.close(s1)
 
     {:ok, s2} = unix_connect(sock_path)
     assert {:query_reply, table} = HandshakeN2C.execute(s2, network_magic: 1, query: true)
     assert Map.has_key?(table, 32_784)
-    assert Map.has_key?(table, 32_792)
+    assert Map.has_key?(table, 32_791)
+    refute Map.has_key?(table, 32_792)
     :gen_tcp.close(s2)
 
     {:ok, s3} = unix_connect(sock_path)
@@ -953,7 +954,7 @@ defmodule Network.N2CTest do
     GenServer.stop(server)
   end
 
-  test "N4/N13: LSQ decodes Maybe (Set PoolId), handles unsupported query without dropping socket, and encodes vote fallback" do
+  test "N4/N13: LSQ decodes Maybe (Set PoolId), rejects unsupported query cleanly, and encodes vote fallback" do
     alias Network.Protocol.LocalStateQuery
 
     pool_a = :binary.copy(<<0xAA>>, 28)
@@ -1040,28 +1041,6 @@ defmodule Network.N2CTest do
     {:ok, ann_acq, _} = recv_msg(sock, 7)
     assert {:array, [%{term: {:uint, 1}}]} = ann_acq.term
 
-    unsupported_q =
-      Cbor.encode(
-        {:array,
-         [
-           {:uint, 3},
-           {:array,
-            [
-              {:uint, 0},
-              {:array, [{:uint, 0}, {:array, [{:uint, 6}, {:array, [{:uint, 99}]}]}]}
-            ]}
-         ]}
-      )
-
-    :ok = send_msg(sock, 7, unsupported_q)
-    {:ok, ann_unsup, _} = recv_msg(sock, 7)
-
-    assert {:array,
-            [
-              %{term: {:uint, 4}},
-              %{term: {:array, [%{term: {:array, [%{term: {:uint, 6}}, _]}}, _]}}
-            ]} = ann_unsup.term
-
     epoch_q =
       Cbor.encode(
         {:array,
@@ -1109,6 +1088,22 @@ defmodule Network.N2CTest do
                    [%{term: {:array, [%{term: {:uint, 123_456}}, %{term: {:uint, 789_012}}]}}]}
               }
             ]} = ann_acct.term
+
+    unsupported_q =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 3},
+           {:array,
+            [
+              {:uint, 0},
+              {:array, [{:uint, 0}, {:array, [{:uint, 6}, {:array, [{:uint, 99}]}]}]}
+            ]}
+         ]}
+      )
+
+    :ok = send_msg(sock, 7, unsupported_q)
+    assert {:error, :closed} = :gen_tcp.recv(sock, 0, 5_000)
 
     :gen_tcp.close(sock)
     GenServer.stop(server)

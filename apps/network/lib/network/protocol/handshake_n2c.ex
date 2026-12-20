@@ -7,12 +7,14 @@ defmodule Network.Protocol.HandshakeN2C do
   @version_bit 0x8000
   @max_msg_size 5_760
   @default_timeout_ms 10_000
-  @supported_versions Enum.map(16..24, &(&1 ||| 0x8000))
+  @supported_versions Enum.map(16..23, &(&1 ||| 0x8000))
+  @dijkstra_versions Enum.map(16..24, &(&1 ||| 0x8000))
 
   def version_bit, do: @version_bit
   def max_msg_size, do: @max_msg_size
   def default_timeout_ms, do: @default_timeout_ms
   def supported_versions, do: @supported_versions
+  def dijkstra_versions, do: @dijkstra_versions
 
   def encode_version(v) when is_integer(v) and v >= 0 do
     if v >= @version_bit, do: v, else: v ||| @version_bit

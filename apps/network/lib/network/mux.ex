@@ -511,7 +511,10 @@ defmodule Network.Mux do
                          :queue.in(key, rest_order)}
                       end
 
-                    next = %{state | egress_queues: next_queues, egress_order: next_order}
+                    next =
+                      %{state | egress_queues: next_queues, egress_order: next_order}
+                      |> maybe_reset_inactivity_timer_on_send()
+
                     maybe_schedule_flush(next)
 
                   {:error, reason} ->
@@ -700,6 +703,17 @@ defmodule Network.Mux do
   defp maybe_reset_inactivity_timer(state, []), do: state
 
   defp maybe_reset_inactivity_timer(state, [_ | _]) do
+    state |> cancel_inactivity_timer() |> arm_inactivity_timer()
+  end
+
+  defp maybe_reset_inactivity_timer_on_send(%{inactivity_timeout_ms: :infinity} = state),
+    do: state
+
+  defp maybe_reset_inactivity_timer_on_send(%{pending_handshake: pending} = state)
+       when not is_nil(pending),
+       do: state
+
+  defp maybe_reset_inactivity_timer_on_send(state) do
     state |> cancel_inactivity_timer() |> arm_inactivity_timer()
   end
 

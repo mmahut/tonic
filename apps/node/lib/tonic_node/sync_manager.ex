@@ -1386,6 +1386,8 @@ defmodule TonicNode.SyncManager do
   defp cacheable_invalid_reason?({:tx_failed, _, _}), do: true
   defp cacheable_invalid_reason?(:unknown_pool), do: true
   defp cacheable_invalid_reason?({:unknown_pool, _}), do: true
+  defp cacheable_invalid_reason?({:unknown_issuer, _}), do: true
+  defp cacheable_invalid_reason?(:non_canonical_header_body), do: true
   defp cacheable_invalid_reason?({:header_mismatch, _}), do: true
   defp cacheable_invalid_reason?({:invalid_header, _}), do: true
   defp cacheable_invalid_reason?({:invalid_block, _}), do: true
@@ -1530,7 +1532,13 @@ defmodule TonicNode.SyncManager do
             {:cont, {:ok, advanced?, true, switched?}}
 
           {:ok, :duplicate, _tip} ->
-            {:cont, {:ok, advanced?, true, switched?}}
+            active? = ChainDB.on_active_chain?(chain_db, extract_block_hash(blk))
+
+            if active? do
+              {:cont, {:ok, advanced?, true, switched?}}
+            else
+              {:cont, {:ok, advanced?, connected?, switched?}}
+            end
 
           {:ok, :stored_non_extending, _tip} ->
             {:cont, {:ok, advanced?, connected?, switched?}}
@@ -1700,9 +1708,12 @@ defmodule TonicNode.SyncManager do
     nil
   end
 
-  defp genesis_loe_slot(%{genesis: genesis}) do
+  defp genesis_loe_slot(%{genesis: genesis, chain_db: chain_db}) do
     if map_size(genesis.peer_tips) >= 2 do
-      Genesis.loe_anchor_slot(genesis)
+      case Genesis.loe_anchor_slot(genesis) do
+        nil -> nil
+        slot -> max(slot, ChainDB.immutable_slot(chain_db))
+      end
     else
       nil
     end
@@ -1711,7 +1722,8 @@ defmodule TonicNode.SyncManager do
   defp max_pending_for_peer(%{genesis: %{gsm_state: :catching_up} = genesis, peers: peers})
        when map_size(peers) >= 2 do
     if Genesis.diverged?(genesis) do
-      max(@max_pending_per_peer, genesis.sgen_window_slots + 2_048)
+      capped = min(div(genesis.sgen_window_slots, 5) + 2_048, 16_384)
+      max(@max_pending_per_peer, capped)
     else
       @max_pending_per_peer
     end
@@ -1722,7 +1734,8 @@ defmodule TonicNode.SyncManager do
   defp pending_high_water(%{genesis: %{gsm_state: :catching_up} = genesis, peers: peers})
        when map_size(peers) >= 2 do
     if Genesis.diverged?(genesis) do
-      max(@pending_high_water, genesis.sgen_window_slots + 256)
+      capped = min(div(genesis.sgen_window_slots, 10) + 512, 8_192)
+      max(@pending_high_water, capped)
     else
       @pending_high_water
     end
