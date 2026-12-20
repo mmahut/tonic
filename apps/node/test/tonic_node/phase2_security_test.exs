@@ -12,6 +12,22 @@ defmodule TonicNode.Phase2SecurityTest do
     %{tmp: tmp}
   end
 
+  defp start_chain_db!(opts) do
+    {:ok, db} = ChainDB.start_link(opts)
+
+    on_exit(fn ->
+      if Process.alive?(db) do
+        try do
+          GenServer.stop(db, :normal, 5_000)
+        catch
+          :exit, _ -> :ok
+        end
+      end
+    end)
+
+    db
+  end
+
   test "HIGH-05: Volatile verifies info.hash and ChainDB ETS offload serves active chain consistently",
        %{tmp: tmp} do
     vol_dir = Path.join(tmp, "vol")
@@ -46,8 +62,8 @@ defmodule TonicNode.Phase2SecurityTest do
     cdb_dir = Path.join(tmp, "cdb")
     {:ok, cfg} = Config.load(network: :devnet, data_dir: cdb_dir, k: 2, validate_headers: false)
 
-    {:ok, db} =
-      ChainDB.start_link(
+    db =
+      start_chain_db!(
         config: cfg,
         initial_ledger_state: TestChainHelper.base_ledger_state(),
         initial_utxos: %{}
@@ -76,8 +92,8 @@ defmodule TonicNode.Phase2SecurityTest do
        %{tmp: tmp} do
     {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: true)
 
-    {:ok, db} =
-      ChainDB.start_link(
+    db =
+      start_chain_db!(
         config: cfg,
         initial_ledger_state: TestChainHelper.base_ledger_state(),
         initial_pool_distrs: %{}
@@ -85,7 +101,10 @@ defmodule TonicNode.Phase2SecurityTest do
 
     orphan = TestChainHelper.build_conway_block(5, 100, :binary.copy(<<0xAA>>, 32), [])
     now_ms = :sys.get_state(db).clock.system_start_ms + 200_000
-    assert {:error, {:unknown_pool, _}} = ChainDB.add_block(db, orphan.raw_wrapped, now_ms: now_ms)
+
+    assert {:error, {:unknown_pool, _}} =
+             ChainDB.add_block(db, orphan.raw_wrapped, now_ms: now_ms)
+
     assert :not_found = Volatile.get_block(:sys.get_state(db).vol, orphan.hash)
   end
 
@@ -120,8 +139,8 @@ defmodule TonicNode.Phase2SecurityTest do
 
     {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false)
 
-    {:ok, db} =
-      ChainDB.start_link(
+    db =
+      start_chain_db!(
         config: cfg,
         initial_ledger_state: TestChainHelper.base_ledger_state(),
         initial_utxos: %{}
@@ -172,15 +191,18 @@ defmodule TonicNode.Phase2SecurityTest do
 
     {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, max_utxo_whole: 2)
 
-    {:ok, db} =
-      ChainDB.start_link(
+    db =
+      start_chain_db!(
         config: cfg,
         initial_ledger_state: TestChainHelper.base_ledger_state(),
         initial_utxos: init_utxos
       )
 
     {:ok, h} = ChainDB.acquire_state(db, :volatile_tip)
-    assert {:error, {:utxo_limit_exceeded, 2}} = ChainDB.query_state(db, h, {:shelley, :get_utxo_whole})
+
+    assert {:error, {:utxo_limit_exceeded, 2}} =
+             ChainDB.query_state(db, h, {:shelley, :get_utxo_whole})
+
     :ok = ChainDB.release_state(db, h)
 
     handles =
