@@ -611,6 +611,9 @@ defmodule Conformance.DiffFuzz.Devnet do
     append? = Keyword.get(opts, :append_log?, false)
     tonic_forge? = Keyword.get(opts, :tonic_forge?, true)
 
+    write_peer_topology!(env.tonic_port, env.cnode_topo_path)
+    write_peer_topology!(env.cnode_port, env.tonic_topo_path)
+
     cnode_proc = start_cnode_process!(env, env.cnode_topo_path, env.pool1)
     tonic_keys = if tonic_forge?, do: env.pool2, else: nil
     tonic_proc = start_tonic_process!(env, env.tonic_topo_path, tonic_keys, append_log?: append?)
