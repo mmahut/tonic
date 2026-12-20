@@ -5,8 +5,13 @@ defmodule Plutus do
       when is_binary(source) and is_list(opts) do
     pv = normalize_plutus_version(plutus_version)
     proto = normalize_protocol_version(protocol_version)
+    check_scope = Keyword.get(opts, :check_scope, true)
 
-    case Syntax.parse(source, plutus_version: pv, protocol_version: proto) do
+    case Syntax.parse(source,
+           plutus_version: pv,
+           protocol_version: proto,
+           check_scope: check_scope
+         ) do
       {:ok, program} ->
         evaluate_program(program, pv, proto, opts)
 

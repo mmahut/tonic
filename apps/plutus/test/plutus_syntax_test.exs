@@ -55,4 +55,15 @@ defmodule Plutus.SyntaxTest do
     prog = {:program, {1, 0, 0}, {:lam, {:lam, {:var, 2}}}}
     assert Syntax.format_program(prog) == "(program 1.0.0 (lam i-0 (lam i-1 i-0)))"
   end
+
+  test "rejects unbound free variables when check_scope is enabled and in evaluate_text" do
+    for src <- [
+          "(program 1.0.0 x)",
+          "(program 1.0.0 (lam x y))",
+          "(program 1.1.0 (constr 0 x))"
+        ] do
+      assert {:error, {:free_variable, _}} = Syntax.parse(src, check_scope: true)
+      assert {:error, {:parse_error, {:free_variable, _}}} = Plutus.evaluate_text(src, :v3, 11)
+    end
+  end
 end

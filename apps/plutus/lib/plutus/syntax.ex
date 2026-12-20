@@ -10,6 +10,7 @@ defmodule Plutus.Syntax do
     protocol_version = Keyword.get(opts, :protocol_version, 10)
     check_builtins = Keyword.get(opts, :check_builtins, true)
     check_program_version = Keyword.get(opts, :check_program_version, true)
+    check_scope = Keyword.get(opts, :check_scope, false)
 
     s = skip_ws(source)
 
@@ -25,7 +26,8 @@ defmodule Plutus.Syntax do
         version: version,
         plutus_version: plutus_version,
         protocol_version: protocol_version,
-        check_builtins: check_builtins
+        check_builtins: check_builtins,
+        check_scope: check_scope
       }
 
       with {:ok, term, rest} <- parse_term(skip_ws(rest), [], ctx),
@@ -277,10 +279,12 @@ defmodule Plutus.Syntax do
     end
   end
 
-  defp parse_term(s, env, _ctx) do
+  defp parse_term(s, env, ctx) do
     with {:ok, name, rest} <- parse_name(s) do
-      idx = lookup_env(env, name, 1)
-      {:ok, {:var, idx}, rest}
+      case lookup_env(env, name, 1) do
+        0 when ctx.check_scope -> {:error, {:free_variable, name}}
+        idx -> {:ok, {:var, idx}, rest}
+      end
     end
   end
 
