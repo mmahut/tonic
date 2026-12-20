@@ -2561,4 +2561,53 @@ defmodule TonicNode.ChainDBTest do
 
     GenServer.stop(db)
   end
+
+  test "get_stake_snapshots omits all-zero pools for all-pools query but preserves explicit filter" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-snaps-zero-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    active_pid = :binary.copy(<<0xA1>>, 28)
+    zero_pid = :binary.copy(<<0xA2>>, 28)
+    cred_active = {:key_hash, :binary.copy(<<0xB1>>, 28)}
+    cred_zero = {:key_hash, :binary.copy(<<0xB2>>, 28)}
+
+    base = TestChainHelper.base_ledger_state()
+
+    vrf = :binary.copy(<<0xB3>>, 32)
+
+    snap_active = %{
+      stake: %{cred_active => 5_000_000, cred_zero => 0},
+      delegations: %{cred_active => active_pid, cred_zero => zero_pid},
+      pools: %{active_pid => %{vrf: vrf}, zero_pid => %{vrf: vrf}}
+    }
+
+    snap_empty = %{stake: %{}, delegations: %{}, pools: %{}}
+
+    ls = %{
+      base
+      | snapshots: %{mark: snap_active, set: snap_empty, go: snap_empty}
+    }
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
+    {:ok, db} = ChainDB.start_link(config: cfg, initial_ledger_state: ls)
+    {:ok, acq} = ChainDB.acquire_state(db, :volatile_tip)
+
+    assert {:ok, all_snaps} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_stake_snapshots, nil}})
+
+    assert Map.has_key?(all_snaps.pools, active_pid)
+    refute Map.has_key?(all_snaps.pools, zero_pid)
+    assert all_snaps.pools[active_pid] == %{mark: 5_000_000, set: 0, go: 0}
+
+    assert {:ok, filtered} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_stake_snapshots, [zero_pid]}})
+
+    assert filtered.pools == %{zero_pid => %{mark: 0, set: 0, go: 0}}
+    :ok = ChainDB.release_state(db, acq)
+
+    GenServer.stop(db)
+  end
 end

@@ -1,7 +1,7 @@
 defmodule Cbor do
   alias Cbor.{Decoder, Encoder, Normalize}
 
-  @block_max_depth 10_000
+  @block_max_depth 131_072
 
   def block_max_depth, do: @block_max_depth
 

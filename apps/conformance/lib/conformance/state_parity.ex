@@ -168,24 +168,32 @@ defmodule Conformance.StateParity do
 
   defp poll_mempool_txs(client, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_poll_mempool_txs(client, deadline)
+
+    with {:ok, _slot, acquired} <- LtmClient.acquire(client, 10_000) do
+      do_poll_mempool_txs(acquired, deadline)
+    else
+      _ -> []
+    end
   end
 
   defp do_poll_mempool_txs(client, deadline) do
-    with {:ok, _slot, acquired} <- LtmClient.acquire(client, 10_000),
-         {:ok, txs, next_client} <- LtmClient.drain_snapshot(acquired, 10_000) do
+    with {:ok, txs, next_client} <- LtmClient.drain_snapshot(client, 10_000) do
       case txs do
         [_ | _] ->
           _ = LtmClient.release(next_client)
           txs
 
         [] ->
-          if System.monotonic_time(:millisecond) > deadline do
+          remaining = deadline - System.monotonic_time(:millisecond)
+
+          if remaining <= 500 do
             _ = LtmClient.release(next_client)
             []
           else
-            Process.sleep(1_000)
-            do_poll_mempool_txs(next_client, deadline)
+            case LtmClient.await_acquire(next_client, min(remaining, 15_000)) do
+              {:ok, _slot, reacquired} -> do_poll_mempool_txs(reacquired, deadline)
+              _ -> []
+            end
           end
       end
     else
@@ -221,8 +229,14 @@ defmodule Conformance.StateParity do
         "tips differ before batch (#{c_before["block"]} vs #{t_before["block"]})"
       )
     else
-      c_data = fetch_all_queries(cli, net_args, c_sock, utxo_mode, utxo_targets)
-      t_data = fetch_all_queries(cli, net_args, t_sock, utxo_mode, utxo_targets)
+      c_task =
+        Task.async(fn -> fetch_all_queries(cli, net_args, c_sock, utxo_mode, utxo_targets) end)
+
+      t_task =
+        Task.async(fn -> fetch_all_queries(cli, net_args, t_sock, utxo_mode, utxo_targets) end)
+
+      c_data = Task.await(c_task, 180_000)
+      t_data = Task.await(t_task, 180_000)
       c_after = query_cli_json!(cli, net_args, c_sock, ["conway", "query", "tip"])
       t_after = query_cli_json!(cli, net_args, t_sock, ["conway", "query", "tip"])
 
@@ -279,73 +293,93 @@ defmodule Conformance.StateParity do
   end
 
   defp fetch_all_queries(cli, net_args, sock, utxo_mode, utxo_targets) do
-    base = [
+    base_jobs = [
       {:protocol_parameters,
-       query_cli_json(cli, net_args, sock, ["conway", "query", "protocol-parameters"])},
-      {:treasury, query_treasury(cli, net_args, sock)},
+       fn -> query_cli_json(cli, net_args, sock, ["conway", "query", "protocol-parameters"]) end},
+      {:treasury, fn -> query_treasury(cli, net_args, sock) end},
       {:stake_snapshot,
-       query_cli_json(cli, net_args, sock, [
-         "conway",
-         "query",
-         "stake-snapshot",
-         "--all-stake-pools"
-       ])},
+       fn ->
+         query_cli_json(cli, net_args, sock, [
+           "conway",
+           "query",
+           "stake-snapshot",
+           "--all-stake-pools"
+         ])
+       end},
       {:stake_distribution,
-       query_cli_json(cli, net_args, sock, ["conway", "query", "stake-distribution"])},
-      {:stake_pools, query_cli_json(cli, net_args, sock, ["conway", "query", "stake-pools"])},
-      {:gov_state, query_cli_json(cli, net_args, sock, ["conway", "query", "gov-state"])},
+       fn -> query_cli_json(cli, net_args, sock, ["conway", "query", "stake-distribution"]) end},
+      {:stake_pools,
+       fn -> query_cli_json(cli, net_args, sock, ["conway", "query", "stake-pools"]) end},
+      {:gov_state,
+       fn -> query_cli_json(cli, net_args, sock, ["conway", "query", "gov-state"]) end},
       {:drep_state,
-       query_cli_json(cli, net_args, sock, ["conway", "query", "drep-state", "--all-dreps"])}
+       fn ->
+         query_cli_json(cli, net_args, sock, ["conway", "query", "drep-state", "--all-dreps"])
+       end}
     ]
 
-    utxo_entry = fetch_utxo_query(cli, net_args, sock, utxo_mode, utxo_targets)
-    Map.new(base ++ utxo_entry)
-  end
+    utxo_jobs =
+      case utxo_mode do
+        :none ->
+          []
 
-  defp fetch_utxo_query(_cli, _net_args, _sock, :none, _targets), do: []
+        :full ->
+          [
+            {:utxo_whole,
+             fn ->
+               query_cli_json(cli, net_args, sock, [
+                 "conway",
+                 "query",
+                 "utxo",
+                 "--whole-utxo",
+                 "--output-json"
+               ])
+             end}
+          ]
 
-  defp fetch_utxo_query(cli, net_args, sock, :full, _targets) do
-    [
-      {:utxo_whole,
-       query_cli_json(cli, net_args, sock, [
-         "conway",
-         "query",
-         "utxo",
-         "--whole-utxo",
-         "--output-json"
-       ])}
-    ]
-  end
+        :sample ->
+          txin_args = Enum.flat_map(utxo_targets.tx_ins, fn txin -> ["--tx-in", txin] end)
+          addr_args = Enum.flat_map(utxo_targets.addresses, fn addr -> ["--address", addr] end)
 
-  defp fetch_utxo_query(cli, net_args, sock, :sample, %{tx_ins: tx_ins, addresses: addrs}) do
-    txin_args = Enum.flat_map(tx_ins, fn txin -> ["--tx-in", txin] end)
-    addr_args = Enum.flat_map(addrs, fn addr -> ["--address", addr] end)
-
-    by_in =
-      if txin_args != [] do
-        query_cli_json(
-          cli,
-          net_args,
-          sock,
-          ["conway", "query", "utxo"] ++ txin_args ++ ["--output-json"]
-        )
-      else
-        {:skipped, "no_tx_in_samples"}
+          [
+            {:utxo_sample_tx_in,
+             fn ->
+               if txin_args != [] do
+                 query_cli_json(
+                   cli,
+                   net_args,
+                   sock,
+                   ["conway", "query", "utxo"] ++ txin_args ++ ["--output-json"]
+                 )
+               else
+                 {:skipped, "no_tx_in_samples"}
+               end
+             end},
+            {:utxo_sample_address,
+             fn ->
+               if addr_args != [] do
+                 query_cli_json(
+                   cli,
+                   net_args,
+                   sock,
+                   ["conway", "query", "utxo"] ++ addr_args ++ ["--output-json"]
+                 )
+               else
+                 {:skipped, "no_address_samples"}
+               end
+             end}
+          ]
       end
 
-    by_addr =
-      if addr_args != [] do
-        query_cli_json(
-          cli,
-          net_args,
-          sock,
-          ["conway", "query", "utxo"] ++ addr_args ++ ["--output-json"]
-        )
-      else
-        {:skipped, "no_address_samples"}
-      end
+    jobs = base_jobs ++ utxo_jobs
 
-    [{:utxo_sample_tx_in, by_in}, {:utxo_sample_address, by_addr}]
+    jobs
+    |> Task.async_stream(fn {key, fun} -> {key, fun.()} end,
+      max_concurrency: length(jobs),
+      timeout: 180_000,
+      ordered: false
+    )
+    |> Map.new(fn {:ok, res} -> res end)
   end
 
   defp compare_queries(c_tip, t_tip, c_data, t_data, report_path) do

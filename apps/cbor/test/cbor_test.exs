@@ -99,4 +99,9 @@ defmodule CborTest do
     assert {:error, :max_depth_exceeded} = Cbor.decode(deep)
     assert {:ok, _} = Cbor.decode(deep, max_depth: 300)
   end
+
+  test "block_max_depth decodes deeply nested on-chain scripts above 10,000 levels" do
+    deep = :binary.copy(<<0x81>>, 12_000) <> <<0x00>>
+    assert {:ok, _} = Cbor.decode(deep, max_depth: Cbor.block_max_depth())
+  end
 end

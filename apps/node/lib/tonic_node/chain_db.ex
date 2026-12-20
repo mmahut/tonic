@@ -5744,13 +5744,16 @@ defmodule TonicNode.ChainDB do
       end
 
     pools =
-      Map.new(pool_ids, fn pid ->
-        {pid,
-         %{
-           mark: get_in(mark, [pid, :stake]) || 0,
-           set: get_in(set, [pid, :stake]) || 0,
-           go: get_in(go, [pid, :stake]) || 0
-         }}
+      Enum.reduce(pool_ids, %{}, fn pid, acc ->
+        m = get_in(mark, [pid, :stake]) || 0
+        s = get_in(set, [pid, :stake]) || 0
+        g = get_in(go, [pid, :stake]) || 0
+
+        if filter_pool_ids == nil and m == 0 and s == 0 and g == 0 do
+          acc
+        else
+          Map.put(acc, pid, %{mark: m, set: s, go: g})
+        end
       end)
 
     %{pools: pools, mark_total: mark_total, set_total: set_total, go_total: go_total}
