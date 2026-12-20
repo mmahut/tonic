@@ -294,18 +294,42 @@ defmodule Ledger.PParams do
   def apply_update(%__MODULE__{} = pp, update) when is_map(update) do
     Enum.reduce(update, pp, fn {k, v}, acc ->
       case k do
-        0 -> %{acc | min_fee_a: v}
-        1 -> %{acc | min_fee_b: v}
-        2 -> %{acc | max_block_body_size: v}
-        3 -> %{acc | max_tx_size: v}
-        4 -> %{acc | max_block_header_size: v}
-        5 -> %{acc | key_deposit: v}
-        6 -> %{acc | pool_deposit: v}
-        7 -> %{acc | pool_retire_max_epoch: v}
-        8 -> %{acc | n_opt: v}
-        9 -> %{acc | a0: to_rat(v)}
-        10 -> %{acc | rho: to_rat(v)}
-        11 -> %{acc | tau: to_rat(v)}
+        0 ->
+          %{acc | min_fee_a: v}
+
+        1 ->
+          %{acc | min_fee_b: v}
+
+        2 ->
+          %{acc | max_block_body_size: v}
+
+        3 ->
+          %{acc | max_tx_size: v}
+
+        4 ->
+          %{acc | max_block_header_size: v}
+
+        5 ->
+          %{acc | key_deposit: v}
+
+        6 ->
+          %{acc | pool_deposit: v}
+
+        7 ->
+          %{acc | pool_retire_max_epoch: v}
+
+        8 ->
+          %{acc | n_opt: v}
+
+        9 ->
+          %{acc | a0: to_rat(v)}
+
+        10 ->
+          %{acc | rho: to_rat(v)}
+
+        11 ->
+          %{acc | tau: to_rat(v)}
+
         16 ->
           %{acc | min_pool_cost: v}
 
@@ -323,35 +347,93 @@ defmodule Ledger.PParams do
 
         19 ->
           update_prices(acc, v)
-        20 -> %{acc | max_tx_ex_units: normalize_ex_units(v)}
-        21 -> %{acc | max_block_ex_units: normalize_ex_units(v)}
-        22 -> %{acc | max_val_size: v}
-        23 -> %{acc | collateral_percentage: v}
-        24 -> %{acc | max_collateral_inputs: v}
-        25 -> %{acc | pool_voting_thresholds: map_pool_vt(v)}
-        26 -> %{acc | drep_voting_thresholds: map_drep_vt(v)}
-        27 -> %{acc | committee_min_size: v}
-        28 -> %{acc | committee_max_term_length: v}
-        29 -> %{acc | gov_action_lifetime: v}
-        30 -> %{acc | gov_action_deposit: v}
-        31 -> %{acc | drep_deposit: v}
-        32 -> %{acc | drep_activity: v}
-        33 -> %{acc | ref_script_base: to_rat(v)}
-        34 -> %{acc | max_ref_scripts_size_per_block: v}
-        35 -> %{acc | max_ref_scripts_size_per_tx: v}
-        36 -> %{acc | ref_script_range: v}
-        37 -> %{acc | ref_script_multiplier: to_rat(v)}
-        39 -> %{acc | min_pool_margin: to_rat(v)}
-        40 -> %{acc | leios: Map.put(acc.leios || %{}, :announcement_period_ms, v)}
-        41 -> %{acc | leios: Map.put(acc.leios || %{}, :vote_period_ms, v)}
-        42 -> %{acc | leios: Map.put(acc.leios || %{}, :diffusion_period_ms, v)}
-        43 -> %{acc | leios: Map.put(acc.leios || %{}, :committee_size, v)}
-        44 -> %{acc | leios: Map.put(acc.leios || %{}, :quorum_threshold, to_rat(v))}
-        45 -> %{acc | leios: Map.put(acc.leios || %{}, :max_eb_refs_size, v)}
-        46 -> %{acc | leios: Map.put(acc.leios || %{}, :max_eb_txs_size, v)}
-        47 -> %{acc | leios: Map.put(acc.leios || %{}, :max_eb_ex_units, normalize_ex_units(v))}
-        48 -> %{acc | leios: Map.put(acc.leios || %{}, :max_ref_script_size_per_eb, v)}
-        _ -> acc
+
+        20 ->
+          %{acc | max_tx_ex_units: normalize_ex_units(v)}
+
+        21 ->
+          %{acc | max_block_ex_units: normalize_ex_units(v)}
+
+        22 ->
+          %{acc | max_val_size: v}
+
+        23 ->
+          %{acc | collateral_percentage: v}
+
+        24 ->
+          %{acc | max_collateral_inputs: v}
+
+        25 ->
+          %{acc | pool_voting_thresholds: map_pool_vt(v)}
+
+        26 ->
+          %{acc | drep_voting_thresholds: map_drep_vt(v)}
+
+        27 ->
+          %{acc | committee_min_size: v}
+
+        28 ->
+          %{acc | committee_max_term_length: v}
+
+        29 ->
+          %{acc | gov_action_lifetime: v}
+
+        30 ->
+          %{acc | gov_action_deposit: v}
+
+        31 ->
+          %{acc | drep_deposit: v}
+
+        32 ->
+          %{acc | drep_activity: v}
+
+        33 ->
+          %{acc | ref_script_base: to_rat(v)}
+
+        34 ->
+          %{acc | max_ref_scripts_size_per_block: v}
+
+        35 ->
+          %{acc | max_ref_scripts_size_per_tx: v}
+
+        36 ->
+          %{acc | ref_script_range: v}
+
+        37 ->
+          %{acc | ref_script_multiplier: to_rat(v)}
+
+        39 ->
+          %{acc | min_pool_margin: to_rat(v)}
+
+        40 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :announcement_period_ms, v)}
+
+        41 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :vote_period_ms, v)}
+
+        42 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :diffusion_period_ms, v)}
+
+        43 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :committee_size, v)}
+
+        44 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :quorum_threshold, to_rat(v))}
+
+        45 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :max_eb_refs_size, v)}
+
+        46 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :max_eb_txs_size, v)}
+
+        47 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :max_eb_ex_units, normalize_ex_units(v))}
+
+        48 ->
+          %{acc | leios: Map.put(acc.leios || %{}, :max_ref_script_size_per_eb, v)}
+
+        _ ->
+          acc
       end
     end)
   end
@@ -861,7 +943,7 @@ defmodule Ledger.PParams do
       n when is_integer(n) -> Rational.new(n, 1)
       {n, d} when is_integer(n) and is_integer(d) and d > 0 -> Rational.new(n, d)
       %{"numerator" => n, "denominator" => d} -> Rational.new(n, d)
-      f when is_float(f) -> parse_decimal_rat(Float.to_string(f))
+      f when is_float(f) -> parse_decimal_rat(:erlang.float_to_binary(f, [:short]))
       _ -> nil
     end
   end
