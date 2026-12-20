@@ -212,6 +212,7 @@ defmodule Ledger.LeiosEbTest do
       assert ru_calc.delta_t == s56.reward_update.delta_t
       assert ru_calc.delta_r == s56.reward_update.delta_r
       assert ru_calc.delta_f == s56.reward_update.delta_f
+
       sum_rs = fn rs ->
         rs
         |> Enum.map(fn {k, v} -> {k, Enum.reduce(v, 0, fn {_, _, c}, a -> a + c end)} end)
@@ -242,5 +243,38 @@ defmodule Ledger.LeiosEbTest do
        {true, []}, [], nil}
 
     assert {:error, "InvalidCertificate"} = Certs.apply_certs(conway_st, [cert])
+  end
+
+  test "maybe_rotate_leios_seats includes zero-stake pools from set snapshot as zero-weight seats" do
+    p1 = <<1::224>>
+    p2 = <<2::224>>
+    p_zero = <<4::224>>
+    k1 = :crypto.strong_rand_bytes(192)
+    k2 = :crypto.strong_rand_bytes(192)
+    c1 = {0, <<11::224>>}
+    c2 = {0, <<12::224>>}
+
+    st = %{
+      base_state()
+      | pool_bls_keys: %{p1 => %{vkey: k1, registered_epoch: 48}, p2 => k2},
+        snapshots: %{
+          mark: %{
+            stake: %{c1 => 300, c2 => 200},
+            delegations: %{c1 => p1, c2 => p2},
+            pools: %{p1 => %{id: p1}, p2 => %{id: p2}, p_zero => %{id: p_zero}}
+          },
+          set: %{stake: %{}, delegations: %{}, pools: %{}},
+          go: %{stake: %{}, delegations: %{}, pools: %{}},
+          fee: 0
+        }
+    }
+
+    st_ep51 = Ledger.EpochBoundary.apply_new_epoch(st, 51)
+
+    assert st_ep51.leios_set_seats == [
+             %{bls_vkey: k1, weight: {3, 5}},
+             %{bls_vkey: k2, weight: {2, 5}},
+             %{bls_vkey: nil, weight: {0, 1}}
+           ]
   end
 end

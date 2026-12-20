@@ -91,6 +91,7 @@ defmodule Ledger.EpochBoundary do
 
     {d_num, d_den} =
       if PParams.major_version(state.pparams) >= 7, do: {0, 1}, else: pp.d || {0, 1}
+
     high_d? = d_num * 10 >= d_den * 8
     prev_pv_major = PParams.major_version(pp)
     forgo_prefilter? = prev_pv_major >= 7
@@ -500,13 +501,21 @@ defmodule Ledger.EpochBoundary do
         end
       end)
 
+    pool_ids =
+      if check_pool_membership?, do: Map.keys(set_pools), else: Map.keys(pool_stakes)
+
     eligible =
-      Enum.flat_map(pool_stakes, fn {pool_id, stake} ->
-        case Map.get(bls_keys, pool_id) do
-          %{vkey: vkey} when is_binary(vkey) -> [{pool_id, stake, vkey}]
-          vkey when is_binary(vkey) -> [{pool_id, stake, vkey}]
-          _ -> []
-        end
+      Enum.map(pool_ids, fn pool_id ->
+        stake = Map.get(pool_stakes, pool_id, 0)
+
+        vkey =
+          case Map.get(bls_keys, pool_id) do
+            %{vkey: vkey} when is_binary(vkey) -> vkey
+            vkey when is_binary(vkey) -> vkey
+            _ -> nil
+          end
+
+        {pool_id, stake, vkey}
       end)
 
     total_stake = Enum.reduce(eligible, 0, fn {_pid, stk, _vkey}, acc -> acc + stk end)
@@ -525,8 +534,15 @@ defmodule Ledger.EpochBoundary do
 
       seats =
         Enum.map(sorted, fn {_pid, stk, vkey} ->
-          g = Integer.gcd(stk, total_stake)
-          %{bls_vkey: vkey, weight: {div(stk, g), div(total_stake, g)}}
+          weight =
+            if stk == 0 do
+              {0, 1}
+            else
+              g = Integer.gcd(stk, total_stake)
+              {div(stk, g), div(total_stake, g)}
+            end
+
+          %{bls_vkey: vkey, weight: weight}
         end)
 
       %{state | leios_set_seats: seats}
