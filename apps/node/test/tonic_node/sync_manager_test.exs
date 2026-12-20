@@ -527,8 +527,8 @@ defmodule TonicNode.SyncManagerTest do
         metrics: metrics,
         validate_header: true,
         batch_size: 2,
-        initial_backoff_ms: 40,
-        max_backoff_ms: 200,
+        initial_backoff_ms: 5_000,
+        max_backoff_ms: 20_000,
         max_orphan_batches: 2
       )
 
@@ -613,7 +613,7 @@ defmodule TonicNode.SyncManagerTest do
     assert log_orphan2 =~ "needs_resync"
     st3 = :sys.get_state(mgr)
     assert MapSet.member?(st3.peer_paused, fake_peer)
-    assert Map.get(st3.peer_backoff_ms, peer_info) == 40
+    assert Map.get(st3.peer_backoff_ms, peer_info) == 5_000
     assert Map.get(st3.non_extending_batches, fake_peer) == nil
 
     :sys.replace_state(mgr, fn s ->
@@ -722,7 +722,7 @@ defmodule TonicNode.SyncManagerTest do
     assert log_far =~ "slot_from_far_future"
     st4 = :sys.get_state(mgr)
     assert MapSet.member?(st4.peer_paused, fake_peer)
-    assert Map.get(st4.peer_backoff_ms, peer_info) >= 80
+    assert Map.get(st4.peer_backoff_ms, peer_info) >= 10_000
     refute MapSet.member?(st4.invalid_hashes, far_blk.header_hash)
 
     Process.exit(fake_peer, :kill)
