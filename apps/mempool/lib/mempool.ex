@@ -10,6 +10,7 @@ defmodule Mempool do
 
   defdelegate remove_txs(server, tx_ids), to: Server
   defdelegate snapshot(server), to: Server
+  defdelegate snapshot_meta(server), to: Server
   defdelegate entries_for_base(server, base_tip, timeout \\ 5_000), to: Server
   defdelegate txs_after(server, last_ticket_no, limit \\ :infinity), to: Server
   defdelegate lookup_tx(server, ticket_no), to: Server

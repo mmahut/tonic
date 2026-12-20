@@ -36,7 +36,7 @@ defmodule TonicNode.RelayIntegrationTest do
 
     {:ok, cfg_a} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "a"),
         socket_path: sock_a,
         listen_host: {127, 0, 0, 1},
@@ -60,7 +60,7 @@ defmodule TonicNode.RelayIntegrationTest do
 
     {:ok, cfg_b} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "b"),
         socket_path: sock_b,
         listen_host: {127, 0, 0, 1},
@@ -97,7 +97,16 @@ defmodule TonicNode.RelayIntegrationTest do
 
     if cli = System.find_executable("cardano-cli") do
       {tip_out, tip_status} =
-        System.cmd(cli, ["query", "tip", "--testnet-magic", "1", "--socket-path", sock_b],
+        System.cmd(
+          cli,
+          [
+            "query",
+            "tip",
+            "--testnet-magic",
+            Integer.to_string(cfg_b.network_magic),
+            "--socket-path",
+            sock_b
+          ],
           stderr_to_stdout: true
         )
 
@@ -111,7 +120,14 @@ defmodule TonicNode.RelayIntegrationTest do
       {pp_out, pp_status} =
         System.cmd(
           cli,
-          ["query", "protocol-parameters", "--testnet-magic", "1", "--socket-path", sock_b],
+          [
+            "query",
+            "protocol-parameters",
+            "--testnet-magic",
+            Integer.to_string(cfg_b.network_magic),
+            "--socket-path",
+            sock_b
+          ],
           stderr_to_stdout: true
         )
 
@@ -133,7 +149,7 @@ defmodule TonicNode.RelayIntegrationTest do
 
     {:ok, cfg} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: tmp,
         soak_report_path: report_path,
         validate_headers: false
@@ -171,7 +187,7 @@ defmodule TonicNode.RelayIntegrationTest do
 
     {:ok, cfg_empty} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "empty"),
         listen_port: nil,
         metrics_port: 0,
@@ -241,7 +257,7 @@ defmodule TonicNode.RelayIntegrationTest do
 
     {:ok, cfg_b} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "node_b"),
         listen_port: nil,
         metrics_port: 0,

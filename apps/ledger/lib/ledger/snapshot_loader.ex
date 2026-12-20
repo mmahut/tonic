@@ -101,6 +101,33 @@ defmodule Ledger.SnapshotLoader do
          decode_utxo? \\ false,
          pparams_dir \\ nil
        ) do
+    try do
+      do_parse_nes(
+        nes_a,
+        era,
+        network_id,
+        slots_per_epoch,
+        active_slot_coeff,
+        max_lovelace_supply,
+        decode_utxo?,
+        pparams_dir
+      )
+    rescue
+      e in [MatchError, FunctionClauseError, CaseClauseError, ArgumentError] ->
+        {:error, {:malformed_snapshot_state, e.__struct__}}
+    end
+  end
+
+  defp do_parse_nes(
+         nes_a,
+         era,
+         network_id,
+         slots_per_epoch,
+         active_slot_coeff,
+         max_lovelace_supply,
+         decode_utxo?,
+         pparams_dir
+       ) do
     {epoch_idx, bp_idx, bc_idx, es_idx, ru_idx, min_len} =
       if era == :dijkstra, do: {1, 2, 3, 4, 5, 6}, else: {0, 1, 2, 3, 4, 5}
 
@@ -120,7 +147,9 @@ defmodule Ledger.SnapshotLoader do
          {:ok, gov} <- parse_gov_state(Enum.at(utxo_fields, 3), era, pparams_dir),
          stake_distr = parse_stake_distr(Enum.at(utxo_fields, 4)),
          {:uint, donation} <- unwrap(Enum.at(utxo_fields, 5)),
-         {:ok, snaps, set_seats} <- parse_snapshots(Enum.at(es_fields, 2), era) do
+         {:ok, snaps, set_seats} <- parse_snapshots(Enum.at(es_fields, 2), era),
+         {:ok, utxo} <-
+           maybe_parse_utxo_map(decode_utxo?, Enum.at(utxo_fields, 0), network_id) do
       classic_nes? = pparams_dir != nil
       {dreps, committee_state, dormant} = parse_vstate(vstate_a)
 
@@ -129,13 +158,6 @@ defmodule Ledger.SnapshotLoader do
 
       accounts = parse_dstate_accounts(dstate_a, classic_nes?)
       ru = parse_reward_update(Enum.at(nes_fields, ru_idx))
-
-      utxo =
-        if decode_utxo? do
-          parse_utxo_map(Enum.at(utxo_fields, 0), network_id)
-        else
-          %{}
-        end
 
       state = %State{
         era: era,
@@ -183,14 +205,18 @@ defmodule Ledger.SnapshotLoader do
     end
   end
 
+  defp maybe_parse_utxo_map(false, _utxo_a, _network_id), do: {:ok, %{}}
+  defp maybe_parse_utxo_map(true, utxo_a, network_id), do: parse_utxo_map(utxo_a, network_id)
+
   defp parse_utxo_map(utxo_a, network_id) do
     map_entries(utxo_a)
-    |> Enum.reduce(%{}, fn {in_a, out_a}, acc ->
+    |> Enum.reduce_while({:ok, %{}}, fn {in_a, out_a}, {:ok, acc} ->
       with {:ok, tx_in} <- TxDecoder.decode_utxo_input(in_a.raw),
            {:ok, tx_out} <- TxDecoder.decode_utxo_output(out_a.raw, network_id: network_id) do
-        Map.put(acc, tx_in, tx_out)
+        {:cont, {:ok, Map.put(acc, tx_in, tx_out)}}
       else
-        _ -> acc
+        {:error, reason} -> {:halt, {:error, {:invalid_snapshot_utxo_entry, reason}}}
+        other -> {:halt, {:error, {:invalid_snapshot_utxo_entry, other}}}
       end
     end)
   end

@@ -626,7 +626,6 @@ defmodule TonicNode.Forge.Scheduler do
 
     with {:ok, built, updated_creds} <- build_res,
          :ok <- verify_forged_vrf_proof(built.raw_wrapped, updated_creds, slot, ctx) do
-      evict_dropped_txs(state.mempool, Map.get(built, :dropped_tx_ids, []))
       Metrics.inc_counter(state.metrics, :tonic_forge_blocks_forged_total, 1)
       state = %{state | creds: updated_creds, blocks_forged: state.blocks_forged + 1}
 
@@ -662,6 +661,10 @@ defmodule TonicNode.Forge.Scheduler do
 
       case adopt_res do
         {:ok, status, _tip} when status in [:adopted, :switched_fork] ->
+          if status == :adopted do
+            evict_dropped_txs(state.mempool, Map.get(built, :dropped_tx_ids, []))
+          end
+
           Metrics.inc_counter(state.metrics, :tonic_forge_blocks_adopted_total, 1)
           Metrics.observe_forge_latency(state.metrics, latency_ms)
           Log.info("forge", "block_forged", Map.put(log_fields, :status, status))

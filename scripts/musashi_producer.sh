@@ -11,7 +11,7 @@ MUSASHI_PRODUCER_ID="${MUSASHI_PRODUCER_ID:-66}"
 MUSASHI_CIP0203="${MUSASHI_CIP0203:-1}"
 MUSASHI_EPOCH="${MUSASHI_EPOCH:-}"
 PRINT_LEADER_SCHEDULE="${PRINT_LEADER_SCHEDULE:-0}"
-SOAK_REPORT="${SOAK_REPORT:-$MUSASHI_DATA/musashi-producer.json}"
+SOAK_REPORT="${SOAK_REPORT:-}"
 
 ulimit -n 65536 2>/dev/null || true
 export ERL_CRASH_DUMP_SECONDS=0
@@ -91,13 +91,15 @@ case "$MODE" in
     if [ "$PRINT_LEADER_SCHEDULE" = "1" ]; then
       RUN_ARGS+=(--print-leader-schedule)
     fi
+    if [ -n "$SOAK_REPORT" ]; then
+      RUN_ARGS+=(--soak-report "$SOAK_REPORT")
+    fi
     mix node.run \
       "${COMMON_ARGS[@]}" \
       "${RUN_ARGS[@]}" \
       --socket-path "$MUSASHI_DATA/node.socket" \
       --port "$MUSASHI_PORT" \
       --metrics-port "$MUSASHI_METRICS_PORT" \
-      --soak-report "$SOAK_REPORT" \
       2>&1 | tee -a "$MUSASHI_LOG"
     ;;
   *)

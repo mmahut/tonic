@@ -381,20 +381,26 @@ defmodule TonicNode.Supervisor do
             leios_params: config.leios_params
           )
 
+        double_sign_opts =
+          [
+            name: guard_name,
+            data_dir: config.data_dir,
+            network: config.network,
+            network_magic: config.network_magic,
+            network_id: config.network_id,
+            allow_preprod_forging: config.allow_preprod_forging == true,
+            allow_preview_forging: config.allow_preview_forging == true,
+            allow_musashi_forging: config.allow_musashi_forging == true,
+            allow_mainnet_forging: config.allow_mainnet_forging == true,
+            shadow_forge: config.shadow_forge == true
+          ] ++
+            if(Keyword.has_key?(opts, :pool_lock_dir),
+              do: [pool_lock_dir: Keyword.fetch!(opts, :pool_lock_dir)],
+              else: []
+            )
+
         forge_workers = [
-          {DoubleSignGuard,
-           [
-             name: guard_name,
-             data_dir: config.data_dir,
-             network: config.network,
-             network_magic: config.network_magic,
-             network_id: config.network_id,
-             allow_preprod_forging: config.allow_preprod_forging == true,
-             allow_preview_forging: config.allow_preview_forging == true,
-             allow_musashi_forging: config.allow_musashi_forging == true,
-             allow_mainnet_forging: config.allow_mainnet_forging == true,
-             shadow_forge: config.shadow_forge == true
-           ]},
+          {DoubleSignGuard, double_sign_opts},
           {Scheduler, scheduler_opts}
         ]
 

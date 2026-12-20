@@ -81,7 +81,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
 
     {:ok, cfg_c} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "c"),
         listen_host: {127, 0, 0, 2},
         listen_port: 0,
@@ -101,7 +101,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
 
     {:ok, cfg_a} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "a"),
         listen_host: {127, 0, 0, 1},
         listen_port: 0,
@@ -132,7 +132,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
 
     {:ok, cfg_b} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "b"),
         listen_host: {127, 0, 0, 1},
         listen_port: 0,
@@ -182,7 +182,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
 
     {:ok, cfg_c} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "c"),
         listen_host: {127, 0, 0, 2},
         listen_port: 0,
@@ -202,7 +202,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
 
     {:ok, cfg_d} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "d"),
         listen_host: {127, 0, 0, 3},
         listen_port: 0,
@@ -222,7 +222,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
 
     {:ok, cfg_a} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "a"),
         listen_host: {127, 0, 0, 1},
         listen_port: 0,
@@ -251,7 +251,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
 
     {:ok, cfg_b} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "b"),
         listen_host: {127, 0, 0, 1},
         listen_port: 0,
@@ -374,7 +374,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
     start_node = fn name ->
       {:ok, cfg} =
         Config.load(
-          network: :preprod,
+          network: :devnet,
           data_dir: Path.join(tmp, name),
           listen_host: {127, 0, 0, 1},
           listen_port: 0,
@@ -439,7 +439,7 @@ defmodule TonicNode.PeerSharingIntegrationTest do
 
     {:ok, cfg_b} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "node_b"),
         topology_path: topo_path,
         listen_host: {127, 0, 0, 1},

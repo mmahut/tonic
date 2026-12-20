@@ -44,7 +44,7 @@ defmodule TonicNode.Phase2SecurityTest do
     assert {:ok, _, ^info2} = Volatile.get_block_by_info(vol, info2)
 
     cdb_dir = Path.join(tmp, "cdb")
-    {:ok, cfg} = Config.load(network: :preprod, data_dir: cdb_dir, k: 2, validate_headers: false)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: cdb_dir, k: 2, validate_headers: false)
 
     {:ok, db} =
       ChainDB.start_link(
@@ -118,7 +118,7 @@ defmodule TonicNode.Phase2SecurityTest do
     g4 = Genesis.remove_peer(g3, :p2)
     assert map_size(g4.pair_forks) == 0
 
-    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 2, validate_headers: false)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false)
 
     {:ok, db} =
       ChainDB.start_link(

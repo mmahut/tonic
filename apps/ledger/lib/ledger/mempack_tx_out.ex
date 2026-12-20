@@ -131,32 +131,55 @@ defmodule Ledger.MemPackTxOut do
   end
 
   defp decode_address_bytes(<<header::4, _::4, _::binary>> = raw) when header == 8 do
-    {:ok, {:byron, raw, raw}}
+    case Address.decode_address(%Cbor.Annotated{term: {:bytes, raw}, raw: <<>>}) do
+      {:ok, addr} -> {:ok, addr}
+      {:error, _} -> {:error, :invalid_mempack_byron_address}
+    end
   end
 
-  defp decode_address_bytes(<<header::4, _::4, _pay::binary-size(28), _ptr::binary>> = raw)
+  defp decode_address_bytes(<<header::4, _::4, _pay::binary-size(28), ptr_rest::binary>> = raw)
        when header in [4, 5] do
-    {:ok, raw}
+    if valid_pointer_vlqs?(ptr_rest) do
+      {:ok, raw}
+    else
+      {:error, :invalid_mempack_pointer_address}
+    end
   end
 
   defp decode_address_bytes(raw) when is_binary(raw) do
     case Address.decode_address(%Cbor.Annotated{term: {:bytes, raw}, raw: <<>>}) do
       {:ok, addr} -> {:ok, addr}
-      {:error, _} -> {:ok, {:byron, raw, raw}}
+      {:error, _} -> {:error, :invalid_mempack_address}
     end
   end
 
-  defp read_varlen(bin), do: read_varlen(bin, 0)
-
-  defp read_varlen(<<1::1, low::7, rest::binary>>, acc) do
-    read_varlen(rest, bsl(acc, 7) + low)
+  defp valid_pointer_vlqs?(bin) do
+    with {:ok, _slot, r1} <- read_varlen(bin),
+         {:ok, _tx_idx, r2} <- read_varlen(r1),
+         {:ok, _cert_idx, <<>>} <- read_varlen(r2) do
+      true
+    else
+      _ -> false
+    end
   end
 
-  defp read_varlen(<<0::1, low::7, rest::binary>>, acc) do
+  defp read_varlen(bin), do: read_varlen(bin, 0, 0)
+
+  defp read_varlen(_bin, _acc, len) when len >= 10, do: {:error, :varlen_overflow}
+
+  defp read_varlen(<<1::1, low::7, rest::binary>>, acc, len) do
+    if len >= 9 do
+      {:error, :varlen_overflow}
+    else
+      read_varlen(rest, bsl(acc, 7) + low, len + 1)
+    end
+  end
+
+  defp read_varlen(<<0::1, low::7, rest::binary>>, acc, _len) do
     {:ok, bsl(acc, 7) + low, rest}
   end
 
-  defp read_varlen(_, _acc), do: {:error, :truncated_varlen}
+  defp read_varlen(_, _acc, _len), do: {:error, :truncated_varlen}
 
   defp write_varlen(n) when is_integer(n) and n >= 0 do
     write_varlen_acc(bsr(n, 7), [band(n, 0x7F)])
@@ -240,23 +263,48 @@ defmodule Ledger.MemPackTxOut do
         |> Map.new(fn [cur, nxt] -> {cur, nxt} end)
 
       triples = Enum.zip([quantities, pid_offsets, name_offsets])
+      data_start = a_size + b_size + c_size
+      pid_set = MapSet.new(pid_offsets)
 
-      ma =
-        Enum.reduce(triples, %{}, fn {qty, pid_off, name_off}, acc ->
-          pid = binary_part(rep, pid_off, 28)
+      Enum.reduce_while(triples, {:ok, %{}}, fn {qty, pid_off, name_off}, {:ok, acc} ->
+        cond do
+          qty <= 0 ->
+            {:halt, {:error, :zero_multiasset_quantity}}
 
-          name =
+          pid_off < data_start or pid_off + 28 > end_of_rep ->
+            {:halt, {:error, :invalid_pid_offset}}
+
+          name_off != end_of_rep and
+              (name_off < data_start or name_off >= end_of_rep or
+                 not Map.has_key?(next_offset_map, name_off)) ->
+            {:halt, {:error, :invalid_name_offset}}
+
+          true ->
+            pid = binary_part(rep, pid_off, 28)
+
             if name_off >= end_of_rep do
-              <<>>
+              {:cont, {:ok, Map.update(acc, pid, %{<<>> => qty}, &Map.put(&1, <<>>, qty))}}
             else
               nxt = Map.fetch!(next_offset_map, name_off)
-              binary_part(rep, name_off, max(nxt - name_off, 0))
+              name_len = nxt - name_off
+
+              overlaps_pid? =
+                Enum.any?(pid_set, fn po -> name_off < po + 28 and nxt > po end)
+
+              cond do
+                name_len <= 0 or name_len > 32 ->
+                  {:halt, {:error, :invalid_asset_name_length}}
+
+                overlaps_pid? ->
+                  {:halt, {:error, :overlapping_multiasset_offsets}}
+
+                true ->
+                  name = binary_part(rep, name_off, name_len)
+                  {:cont, {:ok, Map.update(acc, pid, %{name => qty}, &Map.put(&1, name, qty))}}
+              end
             end
-
-          Map.update(acc, pid, %{name => qty}, &Map.put(&1, name, qty))
-        end)
-
-      {:ok, ma}
+        end
+      end)
     end
   end
 

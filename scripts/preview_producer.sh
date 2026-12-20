@@ -10,7 +10,7 @@ PREVIEW_PRODUCER_ID="${PREVIEW_PRODUCER_ID:-66}"
 PREVIEW_CIP0203="${PREVIEW_CIP0203:-1}"
 PREVIEW_EPOCH="${PREVIEW_EPOCH:-}"
 PRINT_LEADER_SCHEDULE="${PRINT_LEADER_SCHEDULE:-0}"
-SOAK_REPORT="${SOAK_REPORT:-$PREVIEW_DATA/preview-producer.json}"
+SOAK_REPORT="${SOAK_REPORT:-}"
 
 ulimit -n 65536 2>/dev/null || true
 export ERL_CRASH_DUMP_SECONDS=0
@@ -94,13 +94,15 @@ case "$MODE" in
     if [ "$PRINT_LEADER_SCHEDULE" = "1" ]; then
       RUN_ARGS+=(--print-leader-schedule)
     fi
+    if [ -n "$SOAK_REPORT" ]; then
+      RUN_ARGS+=(--soak-report "$SOAK_REPORT")
+    fi
     mix node.run \
       "${COMMON_ARGS[@]}" \
       "${RUN_ARGS[@]}" \
       --socket-path "$PREVIEW_DATA/node.socket" \
       --port "$PREVIEW_PORT" \
       --metrics-port "$PREVIEW_METRICS_PORT" \
-      --soak-report "$SOAK_REPORT" \
       2>&1 | tee -a "$PREVIEW_LOG"
     ;;
   *)

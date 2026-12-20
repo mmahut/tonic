@@ -192,12 +192,13 @@ defmodule Storage.Mithril do
 
       with {:ok, snap} <- fetch_latest_snapshot(aggregator),
            cert_hash when is_binary(cert_hash) <- snap["certificate_hash"],
-           imm_num when is_integer(imm_num) <- get_in(snap, ["beacon", "immutable_file_number"]),
            {:ok, chain_info} <-
              verify_certificate_chain(cert_hash, &fetch_certificate(&1, aggregator),
-               genesis_vkey: genesis_vkey
+               genesis_vkey: genesis_vkey,
+               expected_network: network
              ),
-           :ok <- verify_snapshot_certificate_binding(snap, chain_info.leaf_cert),
+           {:ok, imm_num} <-
+             verify_snapshot_certificate_binding(snap, chain_info.leaf_cert, network),
            {:ok, digests} <- fetch_digests(aggregator),
            {:ok, mmr_root} <-
              verify_digests_against_certificate(digests, imm_num, chain_info.leaf_cert),
@@ -295,14 +296,17 @@ defmodule Storage.Mithril do
       |> Keyword.get(:max_ancillary_bytes, @default_max_archive_bytes)
       |> min(@hard_max_archive_bytes)
 
+    expected_network = Keyword.get(opts, :network) || network_from_aggregator(aggregator)
+
     with {:ok, snap} <- fetch_latest_snapshot(aggregator),
          cert_hash when is_binary(cert_hash) <- snap["certificate_hash"],
-         imm_num when is_integer(imm_num) <- get_in(snap, ["beacon", "immutable_file_number"]),
          {:ok, chain_info} <-
            verify_certificate_chain(cert_hash, &fetch_certificate(&1, aggregator),
-             genesis_vkey: genesis_vkey
+             genesis_vkey: genesis_vkey,
+             expected_network: expected_network
            ),
-         :ok <- verify_snapshot_certificate_binding(snap, chain_info.leaf_cert),
+         {:ok, imm_num} <-
+           verify_snapshot_certificate_binding(snap, chain_info.leaf_cert, expected_network),
          {:ok, digests} <- fetch_digests(aggregator),
          {:ok, mmr_root} <-
            verify_digests_against_certificate(digests, imm_num, chain_info.leaf_cert),
@@ -339,23 +343,107 @@ defmodule Storage.Mithril do
     end
   end
 
-  defp verify_snapshot_certificate_binding(snap, leaf_cert) do
+  @doc false
+  @spec verify_snapshot_certificate_binding(map(), map(), atom() | String.t() | nil) ::
+          {:ok, non_neg_integer()} | {:error, term()}
+  def verify_snapshot_certificate_binding(snap, leaf_cert, expected_network \\ nil)
+      when is_map(snap) and is_map(leaf_cert) do
     snap_cert_hash = snap["certificate_hash"]
     cert_hash = leaf_cert["hash"]
     snap_epoch = get_in(snap, ["beacon", "epoch"])
     cert_epoch = leaf_cert["epoch"]
+    snap_imm = get_in(snap, ["beacon", "immutable_file_number"])
+    cert_network = get_in(leaf_cert, ["metadata", "network"])
+    snap_network = snap["network"] || get_in(snap, ["beacon", "network"])
+    snap_root = snap["merkle_root"] || snap["cardano_database_merkle_root"]
 
-    cond do
-      is_binary(cert_hash) and cert_hash != snap_cert_hash ->
-        {:error, {:certificate_hash_binding_mismatch, snap_cert_hash, cert_hash}}
+    cert_root =
+      get_in(leaf_cert, ["protocol_message", "message_parts", "cardano_database_merkle_root"])
 
-      is_integer(snap_epoch) and is_integer(cert_epoch) and snap_epoch != cert_epoch ->
-        {:error, {:beacon_epoch_mismatch, snap_epoch, cert_epoch}}
+    with {:ok, entity_epoch, entity_imm} <-
+           extract_certified_db_entity(leaf_cert["signed_entity_type"]),
+         :ok <- verify_expected_network(cert_network, expected_network) do
+      cond do
+        not is_binary(snap_cert_hash) or not is_binary(cert_hash) or cert_hash != snap_cert_hash ->
+          {:error, {:certificate_hash_binding_mismatch, snap_cert_hash, cert_hash}}
 
-      true ->
-        :ok
+        not is_integer(snap_epoch) or not is_integer(cert_epoch) or snap_epoch != cert_epoch ->
+          {:error, {:beacon_epoch_mismatch, snap_epoch, cert_epoch}}
+
+        entity_epoch != cert_epoch ->
+          {:error, {:signed_entity_epoch_mismatch, entity_epoch, cert_epoch}}
+
+        not is_integer(snap_imm) or snap_imm != entity_imm ->
+          {:error, {:immutable_file_number_mismatch, snap_imm, entity_imm}}
+
+        is_binary(snap_network) and snap_network != cert_network ->
+          {:error, {:snapshot_network_mismatch, snap_network, cert_network}}
+
+        is_binary(snap_root) and snap_root != cert_root ->
+          {:error, {:snapshot_merkle_root_mismatch, snap_root, cert_root}}
+
+        true ->
+          {:ok, entity_imm}
+      end
     end
   end
+
+  defp extract_certified_db_entity(%{
+         "CardanoDatabase" => %{"epoch" => epoch, "immutable_file_number" => imm}
+       })
+       when is_integer(epoch) and is_integer(imm) and imm >= 0,
+       do: {:ok, epoch, imm}
+
+  defp extract_certified_db_entity(%{
+         "CardanoImmutableFilesFull" => %{"epoch" => epoch, "immutable_file_number" => imm}
+       })
+       when is_integer(epoch) and is_integer(imm) and imm >= 0,
+       do: {:ok, epoch, imm}
+
+  defp extract_certified_db_entity(other), do: {:error, {:invalid_signed_entity_type, other}}
+
+  defp verify_expected_network(cert_network, expected)
+       when not is_binary(cert_network) or cert_network == "" do
+    {:error, {:missing_certificate_network, expected, cert_network}}
+  end
+
+  defp verify_expected_network(_cert_network, nil), do: :ok
+
+  defp verify_expected_network(cert_network, expected) do
+    expected_str = if is_atom(expected), do: Atom.to_string(expected), else: expected
+
+    if cert_network == expected_str do
+      :ok
+    else
+      {:error, {:certificate_network_mismatch, expected, cert_network}}
+    end
+  end
+
+  defp network_from_aggregator(@mainnet_aggregator), do: :mainnet
+  defp network_from_aggregator(@preview_aggregator), do: :preview
+  defp network_from_aggregator(@preprod_aggregator), do: :preprod
+  defp network_from_aggregator(_), do: nil
+
+  @doc false
+  @spec validate_https_url(String.t()) :: :ok | {:error, term()}
+  def validate_https_url(url) when is_binary(url) do
+    cond do
+      url == "" or String.starts_with?(url, "-") or String.contains?(url, ["\r", "\n", <<0>>]) ->
+        {:error, {:unsafe_url, url}}
+
+      true ->
+        uri = URI.parse(url)
+
+        if uri.scheme == "https" and is_binary(uri.host) and uri.host != "" and
+             is_nil(uri.userinfo) do
+          :ok
+        else
+          {:error, {:insecure_url, url}}
+        end
+    end
+  end
+
+  def validate_https_url(other), do: {:error, {:unsafe_url, other}}
 
   defp verify_ancillary_ledger_binding(_anc_stage, ledger_dir, manifest) do
     slot_name = Path.basename(ledger_dir)
@@ -634,6 +722,7 @@ defmodule Storage.Mithril do
       when is_binary(leaf_hash) and is_function(fetch_cert_fn, 1) do
     genesis_vkey = Keyword.get(opts, :genesis_vkey, @preprod_genesis_vkey)
     max_depth = Keyword.get(opts, :max_depth, 512)
+    expected_network = Keyword.get(opts, :expected_network)
 
     verify_chain_loop(
       leaf_hash,
@@ -643,7 +732,8 @@ defmodule Storage.Mithril do
       0,
       nil,
       MapSet.new(),
-      nil
+      nil,
+      expected_network
     )
   end
 
@@ -730,16 +820,32 @@ defmodule Storage.Mithril do
 
   def lottery_won?(_, _, _, _), do: {:error, :invalid_lottery_input}
 
-  defp verify_chain_loop(_hash, _fetch, _gvkey, max_depth, depth, _child, _seen, _leaf)
+  defp verify_chain_loop(_hash, _fetch, _gvkey, max_depth, depth, _child, _seen, _leaf, _exp_net)
        when depth >= max_depth do
     {:error, :certificate_chain_too_deep}
   end
 
-  defp verify_chain_loop(hash, fetch_cert_fn, genesis_vkey, max_depth, depth, child, seen, leaf) do
+  defp verify_chain_loop(
+         hash,
+         fetch_cert_fn,
+         genesis_vkey,
+         max_depth,
+         depth,
+         child,
+         seen,
+         leaf,
+         expected_network
+       ) do
     if MapSet.member?(seen, hash) do
       {:error, :certificate_chain_cycle}
     else
       with {:ok, cert} <- fetch_cert_fn.(hash),
+           :ok <-
+             if(is_nil(expected_network),
+               do: :ok,
+               else:
+                 verify_expected_network(get_in(cert, ["metadata", "network"]), expected_network)
+             ),
            {:ok, computed_hash} <- compute_certificate_hash(cert),
            :ok <- verify_hash_matches(hash, cert, computed_hash),
            :ok <- verify_certificate(cert, genesis_vkey),
@@ -763,7 +869,8 @@ defmodule Storage.Mithril do
               depth + 1,
               cert,
               MapSet.put(seen, computed_hash),
-              next_leaf
+              next_leaf,
+              expected_network
             )
         end
       end
@@ -1411,28 +1518,45 @@ defmodule Storage.Mithril do
   end
 
   defp download_bounded(curl, url, dest_path, max_bytes) do
-    port =
-      Port.open({:spawn_executable, curl}, [
-        :binary,
-        :exit_status,
-        {:args, ["-fsSL", "--retry", "3", "--max-time", "600", url]}
-      ])
+    with :ok <- validate_https_url(url) do
+      port =
+        Port.open({:spawn_executable, curl}, [
+          :binary,
+          :exit_status,
+          {:args,
+           [
+             "-fsSL",
+             "--proto",
+             "=https",
+             "--proto-redir",
+             "=https",
+             "--retry",
+             "3",
+             "--max-time",
+             "600",
+             "--max-filesize",
+             Integer.to_string(max_bytes),
+             "--",
+             url
+           ]}
+        ])
 
-    with {:ok, fd} <- :file.open(String.to_charlist(dest_path), [:write, :binary, :raw]) do
-      try do
-        case stream_port_to_file(port, fd, 0, max_bytes, :download) do
-          :ok ->
-            case File.stat(dest_path) do
-              {:ok, %{size: size}} when size <= max_bytes -> :ok
-              {:ok, %{size: size}} -> {:error, {:archive_exceeds_limit, size, max_bytes}}
-              {:error, reason} -> {:error, reason}
-            end
+      with {:ok, fd} <- :file.open(String.to_charlist(dest_path), [:write, :binary, :raw]) do
+        try do
+          case stream_port_to_file(port, fd, 0, max_bytes, :download) do
+            :ok ->
+              case File.stat(dest_path) do
+                {:ok, %{size: size}} when size <= max_bytes -> :ok
+                {:ok, %{size: size}} -> {:error, {:archive_exceeds_limit, size, max_bytes}}
+                {:error, reason} -> {:error, reason}
+              end
 
-          {:error, _} = err ->
-            err
+            {:error, _} = err ->
+              err
+          end
+        after
+          :file.close(fd)
         end
-      after
-        :file.close(fd)
       end
     end
   end
@@ -1644,15 +1768,58 @@ defmodule Storage.Mithril do
     end
   end
 
-  defp http_get_json(url) do
-    with {:ok, curl} <- require_executable("curl") do
-      case System.cmd(curl, ["-fsSL", "--max-time", "20", url], stderr_to_stdout: true) do
-        {body, 0} ->
-          JSON.decode(body)
+  @max_json_response_bytes 16 * 1024 * 1024
 
-        {err, code} ->
-          {:error, {:http_error, code, err}}
+  defp http_get_json(url) do
+    with :ok <- validate_https_url(url),
+         {:ok, curl} <- require_executable("curl") do
+      port =
+        Port.open({:spawn_executable, curl}, [
+          :binary,
+          :exit_status,
+          {:args,
+           [
+             "-fsSL",
+             "--proto",
+             "=https",
+             "--proto-redir",
+             "=https",
+             "--max-time",
+             "20",
+             "--max-filesize",
+             Integer.to_string(@max_json_response_bytes),
+             "--",
+             url
+           ]}
+        ])
+
+      with {:ok, body} <- stream_port_to_iodata(port, [], 0, @max_json_response_bytes) do
+        JSON.decode(body)
       end
+    end
+  end
+
+  defp stream_port_to_iodata(port, chunks, total, max_bytes) do
+    receive do
+      {^port, {:data, chunk}} ->
+        next = total + byte_size(chunk)
+
+        if next > max_bytes do
+          Port.close(port)
+          {:error, {:json_response_exceeds_limit, next, max_bytes}}
+        else
+          stream_port_to_iodata(port, [chunk | chunks], next, max_bytes)
+        end
+
+      {^port, {:exit_status, 0}} ->
+        {:ok, IO.iodata_to_binary(Enum.reverse(chunks))}
+
+      {^port, {:exit_status, code}} ->
+        {:error, {:http_error, code}}
+    after
+      25_000 ->
+        Port.close(port)
+        {:error, :http_timeout}
     end
   end
 end

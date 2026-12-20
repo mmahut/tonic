@@ -36,7 +36,7 @@ defmodule Storage.LeiosStore do
   def get_eb(%__MODULE__{engine: engine, db: db}, eb_hash)
       when is_binary(eb_hash) and byte_size(eb_hash) == 32 do
     case engine.get(db, @eb_prefix <> eb_hash) do
-      {:ok, bin} -> {:ok, :erlang.binary_to_term(bin)}
+      {:ok, bin} -> {:ok, :erlang.binary_to_term(bin, [:safe])}
       other -> other
     end
   end
@@ -93,7 +93,7 @@ defmodule Storage.LeiosStore do
   def get_announcement(%__MODULE__{engine: engine, db: db}, rb_hash)
       when is_binary(rb_hash) and byte_size(rb_hash) == 32 do
     case engine.get(db, @ann_prefix <> rb_hash) do
-      {:ok, bin} -> {:ok, :erlang.binary_to_term(bin)}
+      {:ok, bin} -> {:ok, :erlang.binary_to_term(bin, [:safe])}
       other -> other
     end
   end

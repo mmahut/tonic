@@ -75,7 +75,7 @@ defmodule Ledger.Fee do
       min_val
     else
       entry_size = 27 + mary_value_size(output.value)
-      max(min_val, div(entry_size * min_val, 27))
+      max(min_val, div(min_val, 27) * entry_size)
     end
   end
 
@@ -94,13 +94,14 @@ defmodule Ledger.Fee do
   defp mary_value_size(%{multiasset: ma}) do
     num_pids = map_size(ma)
 
-    {num_assets, sum_name_len} =
-      Enum.reduce(ma, {0, 0}, fn {_pid, assets}, {a_cnt, len_sum} ->
-        Enum.reduce(assets, {a_cnt, len_sum}, fn {name, _qty}, {c, l} ->
-          {c + 1, l + byte_size(name)}
+    {num_assets, unique_names} =
+      Enum.reduce(ma, {0, MapSet.new()}, fn {_pid, assets}, {a_cnt, names} ->
+        Enum.reduce(assets, {a_cnt, names}, fn {name, _qty}, {c, ns} ->
+          {c + 1, MapSet.put(ns, name)}
         end)
       end)
 
+    sum_name_len = Enum.reduce(unique_names, 0, fn name, acc -> acc + byte_size(name) end)
     6 + div(num_assets * 12 + sum_name_len + num_pids * 28 + 7, 8)
   end
 

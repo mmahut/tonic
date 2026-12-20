@@ -303,61 +303,72 @@ defmodule TonicNode.Forge.BlockBuilder do
   end
 
   defp do_select_tx(entry, rest, acc) do
-    with {:ok, tx, body_raw, wits_raw, aux_raw} <- extract_tx_parts(entry),
-         true <- fits_ex_units?(tx, acc),
-         {fetched_for_tx, merged_utxo} <- resolve_tx_utxos(tx, acc),
-         true <- fits_ref_scripts?(tx, merged_utxo, acc),
-         true <- fits_body_size?(body_raw, wits_raw, aux_raw, tx.is_valid, acc) do
-      case safe_apply_tx(tx, %{acc.working_state | utxo: merged_utxo}, acc.ctx) do
-        {:ok, next_state} ->
-          tx_eu = tx_ex_units(tx)
-          tx_ref_sz = tx_ref_scripts_size(tx, merged_utxo)
-          spent = tx_spent_inputs(tx)
-          aux_delta = aux_entry_bytes(aux_raw, acc.selected_count)
+    case extract_tx_parts(entry) do
+      {:ok, tx, body_raw, wits_raw, aux_raw} ->
+        {fetched_for_tx, merged_utxo} = resolve_tx_utxos(tx, acc)
 
-          dijkstra_tx_bytes =
-            2 + byte_size(body_raw) + byte_size(wits_raw) +
-              if(aux_raw == nil, do: 1, else: byte_size(aux_raw))
+        if fits_ex_units?(tx, acc) and fits_ref_scripts?(tx, merged_utxo, acc) and
+             fits_body_size?(body_raw, wits_raw, aux_raw, tx.is_valid, acc) do
+          case safe_apply_tx(tx, %{acc.working_state | utxo: merged_utxo}, acc.ctx) do
+            {:ok, next_state} ->
+              tx_eu = tx_ex_units(tx)
+              tx_ref_sz = tx_ref_scripts_size(tx, merged_utxo)
+              spent = tx_spent_inputs(tx)
+              aux_delta = aux_entry_bytes(aux_raw, acc.selected_count)
 
-          next_acc = %{
-            acc
-            | working_state: next_state,
-              initial_fetched: Map.merge(acc.initial_fetched, fetched_for_tx),
-              spent_utxos: Enum.reduce(spent, acc.spent_utxos, &MapSet.put(&2, &1)),
-              ex_units: %{
-                mem: acc.ex_units.mem + tx_eu.mem,
-                steps: acc.ex_units.steps + tx_eu.steps
-              },
-              ref_scripts_size: acc.ref_scripts_size + tx_ref_sz,
-              bodies_bytes: acc.bodies_bytes + byte_size(body_raw),
-              wits_bytes: acc.wits_bytes + byte_size(wits_raw),
-              aux_bytes: acc.aux_bytes + aux_delta,
-              aux_count: acc.aux_count + if(aux_raw == nil, do: 0, else: 1),
-              invalid_count: acc.invalid_count + if(tx.is_valid, do: 0, else: 1),
-              invalid_bytes:
-                acc.invalid_bytes +
-                  if(tx.is_valid, do: 0, else: cbor_container_hdr_bytes(acc.selected_count)),
-              dijkstra_txs_bytes: acc.dijkstra_txs_bytes + dijkstra_tx_bytes,
-              selected_count: acc.selected_count + 1,
-              selected: [
-                %{
-                  tx_id: tx.tx_id,
-                  body_raw: body_raw,
-                  wits_raw: wits_raw,
-                  aux_raw: aux_raw,
-                  is_valid: tx.is_valid
-                }
-                | acc.selected
-              ]
-          }
+              dijkstra_tx_bytes =
+                2 + byte_size(body_raw) + byte_size(wits_raw) +
+                  if(aux_raw == nil, do: 1, else: byte_size(aux_raw))
+
+              next_acc = %{
+                acc
+                | working_state: next_state,
+                  initial_fetched: Map.merge(acc.initial_fetched, fetched_for_tx),
+                  spent_utxos: Enum.reduce(spent, acc.spent_utxos, &MapSet.put(&2, &1)),
+                  ex_units: %{
+                    mem: acc.ex_units.mem + tx_eu.mem,
+                    steps: acc.ex_units.steps + tx_eu.steps
+                  },
+                  ref_scripts_size: acc.ref_scripts_size + tx_ref_sz,
+                  bodies_bytes: acc.bodies_bytes + byte_size(body_raw),
+                  wits_bytes: acc.wits_bytes + byte_size(wits_raw),
+                  aux_bytes: acc.aux_bytes + aux_delta,
+                  aux_count: acc.aux_count + if(aux_raw == nil, do: 0, else: 1),
+                  invalid_count: acc.invalid_count + if(tx.is_valid, do: 0, else: 1),
+                  invalid_bytes:
+                    acc.invalid_bytes +
+                      if(tx.is_valid, do: 0, else: cbor_container_hdr_bytes(acc.selected_count)),
+                  dijkstra_txs_bytes: acc.dijkstra_txs_bytes + dijkstra_tx_bytes,
+                  selected_count: acc.selected_count + 1,
+                  selected: [
+                    %{
+                      tx_id: tx.tx_id,
+                      body_raw: body_raw,
+                      wits_raw: wits_raw,
+                      aux_raw: aux_raw,
+                      is_valid: tx.is_valid
+                    }
+                    | acc.selected
+                  ]
+              }
+
+              select_txs(rest, next_acc)
+
+            {:error, _reason} ->
+              select_txs(rest, %{acc | dropped_tx_ids: [tx.tx_id | acc.dropped_tx_ids]})
+          end
+        else
+          next_acc =
+            if acc.selected_count == 0 do
+              %{acc | dropped_tx_ids: [tx.tx_id | acc.dropped_tx_ids]}
+            else
+              acc
+            end
 
           select_txs(rest, next_acc)
+        end
 
-        {:error, _reason} ->
-          select_txs(rest, %{acc | dropped_tx_ids: [tx.tx_id | acc.dropped_tx_ids]})
-      end
-    else
-      false ->
+      _ ->
         select_txs(rest, acc)
     end
   end

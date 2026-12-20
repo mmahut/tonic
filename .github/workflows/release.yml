@@ -65,8 +65,13 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           RAW="${RELEASE_TAG:-${INPUT_TAG:-${REF_NAME}}}"
+          CLEAN="${RAW#v}"
+          if ! [[ "$CLEAN" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+            echo "Invalid release version '${CLEAN}': must match ^[0-9A-Za-z._+-]+$" >&2
+            exit 1
+          fi
           echo "raw=${RAW}" >> "$GITHUB_OUTPUT"
-          echo "clean=${RAW#v}" >> "$GITHUB_OUTPUT"
+          echo "clean=${CLEAN}" >> "$GITHUB_OUTPUT"
 
       - name: Cache pinned reference sources
         uses: actions/cache@v4

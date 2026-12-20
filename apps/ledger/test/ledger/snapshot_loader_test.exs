@@ -329,4 +329,37 @@ defmodule Ledger.SnapshotLoaderTest do
     assert Map.fetch!(st.snapshots.set.stake, {0, cred_hash}) == 1_000_000_000
     assert Map.fetch!(st.snapshots.go.delegations, {0, cred_hash}) == pid
   end
+
+  test "MED-11: returns structured errors for malformed NES CBOR and invalid UTxO entries" do
+    {:ok, bad_nes} = Cbor.decode(Cbor.encode({:array, [{:uint, 1}, {:uint, 2}, {:uint, 3}, {:uint, 4}, {:uint, 5}]}))
+    assert {:error, {:malformed_snapshot_state, _}} = SnapshotLoader.parse_new_epoch_state(bad_nes)
+
+    pp = encode_pparams_cbor()
+    empty_snap = {:array, [{:map, []}, {:map, []}]}
+    snaps = {:array, [empty_snap, empty_snap, empty_snap, {:uint, 0}]}
+    vstate = {:array, [{:map, []}, {:map, []}, {:uint, 0}]}
+    pstate = {:array, [{:map, []}, {:map, []}, {:map, []}, {:map, []}]}
+    dstate = {:array, [{:map, []}, {:map, []}, {:map, []}, {:map, []}]}
+    cert = {:array, [vstate, pstate, dstate]}
+
+    gov =
+      {:array,
+       [
+         {:array,
+          [{:array, [{:array, []}, {:array, []}, {:array, []}, {:array, []}]}, {:array, []}]},
+         {:array, []},
+         {:array, [{:array, [{:text, ""}, {:bytes, :binary.copy(<<0>>, 32)}]}, {:simple, 22}]},
+         pp,
+         pp
+       ]}
+
+    bad_utxo_map = {:map, [{{:bytes, <<1, 2, 3>>}, {:bytes, <<4, 5, 6>>}}]}
+    utxo_st = {:array, [bad_utxo_map, {:uint, 0}, {:uint, 0}, gov, {:map, []}, {:uint, 0}]}
+    es = {:array, [{:array, [{:uint, 0}, {:uint, 0}]}, {:array, [cert, utxo_st]}, snaps]}
+    nes_bytes = Cbor.encode({:array, [{:uint, 674}, {:map, []}, {:map, []}, es, {:array, []}]})
+    {:ok, nes_a} = Cbor.decode(nes_bytes)
+
+    assert {:error, {:invalid_snapshot_utxo_entry, _}} =
+             SnapshotLoader.parse_new_epoch_state(nes_a, decode_utxo: true)
+  end
 end

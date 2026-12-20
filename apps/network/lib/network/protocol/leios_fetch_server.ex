@@ -135,6 +135,13 @@ defmodule Network.Protocol.LeiosFetchServer do
     end
   end
 
+  @max_tx_request_indices 1_024
+  @max_tx_response_bytes 4_194_304
+
+  defp serve_eb_txs(_eb_hash, indices, _data) when length(indices) > @max_tx_request_indices do
+    {:error, :leios_too_many_tx_indices_requested}
+  end
+
   defp serve_eb_txs(eb_hash, indices, data) do
     with {:ok, %{refs: refs}} <- data.provider_mod.get_leios_eb(data.provider_arg, eb_hash),
          tx_count = length(refs),
@@ -149,14 +156,27 @@ defmodule Network.Protocol.LeiosFetchServer do
   end
 
   defp fetch_txs_for_indices(refs, indices, data) do
-    Enum.reduce_while(indices, {:ok, []}, fn idx, {:ok, acc} ->
+    Enum.reduce_while(indices, {:ok, {0, []}}, fn idx, {:ok, {acc_bytes, acc}} ->
       {tx_hash, _size} = Enum.at(refs, idx)
 
       case data.provider_mod.get_leios_tx(data.provider_arg, tx_hash) do
-        {:ok, raw_tx} when is_binary(raw_tx) -> {:cont, {:ok, [raw_tx | acc]}}
-        _ -> {:halt, {:error, :leios_txs_not_found}}
+        {:ok, raw_tx} when is_binary(raw_tx) ->
+          next_bytes = acc_bytes + byte_size(raw_tx)
+
+          if next_bytes > @max_tx_response_bytes do
+            {:halt, {:error, :leios_tx_response_too_large}}
+          else
+            {:cont, {:ok, {next_bytes, [raw_tx | acc]}}}
+          end
+
+        _ ->
+          {:halt, {:error, :leios_txs_not_found}}
       end
     end)
+    |> case do
+      {:ok, {_bytes, rev_txs}} -> {:ok, rev_txs}
+      {:error, _} = err -> err
+    end
   end
 
   defp safe_send(mux, payload) do

@@ -246,11 +246,14 @@ defmodule Codec.Conway.Helpers do
     end
   end
 
+  @max_rational_magnitude Bitwise.bsl(1, 2048)
+
   def decode_unit_interval(%Annotated{term: {:tag, 30, inner}}) do
     with {:ok, [n_ann, d_ann]} <- decode_array(inner),
          {:ok, n} <- decode_integer(n_ann),
          {:ok, d} <- decode_integer(d_ann),
          true <- d != 0,
+         true <- abs(n) < @max_rational_magnitude and abs(d) < @max_rational_magnitude,
          true <-
            not allow_indefinite?() or
              (n >= 0 and n <= @max_uint64 and d >= 1 and d <= @max_uint64),
@@ -269,6 +272,7 @@ defmodule Codec.Conway.Helpers do
          {:ok, n} <- decode_integer(n_ann),
          {:ok, d} <- decode_integer(d_ann),
          true <- d != 0,
+         true <- abs(n) < @max_rational_magnitude and abs(d) < @max_rational_magnitude,
          true <-
            not allow_indefinite?() or
              (n >= 0 and n <= @max_uint64 and d >= 1 and d <= @max_uint64),

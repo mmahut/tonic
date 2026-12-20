@@ -182,9 +182,23 @@ defmodule Ledger.StateHash do
       pp.gov_action_deposit,
       pp.drep_deposit,
       pp.drep_activity,
-      normalize_rat(pp.ref_script_base)
+      pp.ref_script_range,
+      normalize_rat(pp.ref_script_base),
+      normalize_rat(pp.ref_script_multiplier),
+      canonical_sorted_pairs(pp.unknown_cost_models || %{}),
+      canonical_leios_pparams(pp.leios)
     }
   end
+
+  defp canonical_leios_pparams(nil), do: nil
+
+  defp canonical_leios_pparams(%{} = leios) do
+    leios
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(fn {k, v} -> {k, normalize_rat(v)} end)
+  end
+
+  defp canonical_leios_pparams(other), do: other
 
   defp canonical_snapshots(snaps) do
     {

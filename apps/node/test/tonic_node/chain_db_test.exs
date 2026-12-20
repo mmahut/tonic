@@ -25,7 +25,7 @@ defmodule TonicNode.ChainDBTest do
       in1 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)
     }
 
-    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 2, validate_headers: false)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false)
 
     {:ok, db} =
       ChainDB.start_link(
@@ -102,7 +102,7 @@ defmodule TonicNode.ChainDBTest do
       in1 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)
     }
 
-    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 10, validate_headers: false)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 10, validate_headers: false)
 
     {:ok, db} =
       ChainDB.start_link(
@@ -146,7 +146,7 @@ defmodule TonicNode.ChainDBTest do
     in0 = {:binary.copy(<<20>>, 32), 0}
     init_utxos = %{in0 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)}
 
-    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 2, validate_headers: false)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false)
 
     {:ok, db} =
       ChainDB.start_link(
@@ -237,7 +237,7 @@ defmodule TonicNode.ChainDBTest do
       in1 => TestChainHelper.make_utxo_out(addr_a, 10_000_000)
     }
 
-    {:ok, cfg} = Config.load(network: :preprod, data_dir: tmp, k: 5, validate_headers: false)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 5, validate_headers: false)
 
     {:ok, db} =
       ChainDB.start_link(
@@ -302,8 +302,8 @@ defmodule TonicNode.ChainDBTest do
     File.mkdir_p!(dir_a)
     File.mkdir_p!(dir_b)
 
-    {:ok, cfg_a} = Config.load(network: :preprod, data_dir: dir_a, k: 8, validate_headers: false)
-    {:ok, cfg_b} = Config.load(network: :preprod, data_dir: dir_b, k: 8, validate_headers: false)
+    {:ok, cfg_a} = Config.load(network: :devnet, data_dir: dir_a, k: 8, validate_headers: false)
+    {:ok, cfg_b} = Config.load(network: :devnet, data_dir: dir_b, k: 8, validate_headers: false)
 
     ls = TestChainHelper.base_ledger_state()
 
@@ -789,7 +789,7 @@ defmodule TonicNode.ChainDBTest do
 
     {:ok, cfg} =
       Config.load(
-        network: :preprod,
+        network: :devnet,
         data_dir: Path.join(tmp, "n5_db"),
         k: 6,
         validate_headers: false
@@ -1057,7 +1057,7 @@ defmodule TonicNode.ChainDBTest do
   } do
     data_dir = Path.join(tmp, "byron_handoff_ckpt")
     File.mkdir_p!(data_dir)
-    {:ok, cfg} = Config.load(network: :preprod, data_dir: data_dir, k: 2, validate_headers: false)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: data_dir, k: 2, validate_headers: false)
 
     b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
     b2 = TestChainHelper.build_conway_block(2, 200, b1.hash, [])
@@ -1127,7 +1127,7 @@ defmodule TonicNode.ChainDBTest do
     b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
     data_dir = Path.join(tmp, "n11_sup")
     File.mkdir_p!(data_dir)
-    {:ok, cfg} = Config.load(network: :preprod, data_dir: data_dir, k: 2, validate_headers: false)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: data_dir, k: 2, validate_headers: false)
 
     Process.flag(:trap_exit, true)
 
@@ -1160,7 +1160,7 @@ defmodule TonicNode.ChainDBTest do
     File.mkdir_p!(tmp)
     on_exit(fn -> File.rm_rf!(tmp) end)
 
-    {:ok, prev_cfg} = Config.load(network: :preview, validate_headers: false, peers: [])
+    {:ok, prev_cfg} = Config.load(network: :preview, peers: [])
     cfg = %{prev_cfg | data_dir: tmp}
 
     p1 = :binary.copy(<<1>>, 28)
@@ -1235,7 +1235,7 @@ defmodule TonicNode.ChainDBTest do
     Process.flag(:trap_exit, true)
 
     {:ok, cfg_pub} =
-      Config.load(network: :preview, data_dir: tmp, validate_headers: false, peers: [])
+      Config.load(network: :preview, data_dir: tmp, peers: [])
 
     assert {:error, {:snapshot_required_for_public_network, :preview}} =
              ChainDB.start_link(config: cfg_pub)

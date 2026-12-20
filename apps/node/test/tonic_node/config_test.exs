@@ -152,7 +152,7 @@ defmodule TonicNode.ConfigTest do
     assert cfg.network == :mainnet
     assert cfg.network_magic == 764_824_073
     assert cfg.network_id == 1
-    assert cfg.listen_host == {0, 0, 0, 0}
+    assert cfg.listen_host == {127, 0, 0, 1}
     assert cfg.allow_mainnet_forging == true
     assert cfg.header_minor_version == 264_514
     assert :ok = Config.validate_config_forging(cfg)

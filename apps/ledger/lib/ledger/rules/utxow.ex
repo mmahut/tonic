@@ -173,8 +173,8 @@ defmodule Ledger.Rules.Utxow do
          {:ok, redeemers_map, used_plutus_langs} <-
            check_redeemers(tx, script_purposes, scripts_by_hash),
          :ok <- check_script_integrity_hash(tx, state.pparams, used_plutus_langs, pv_major) do
-      if Map.get(ctx, :skip_phase2, false) == true and tx.is_valid == true and top_is_valid do
-        {:ok, true}
+      if Map.get(ctx, :skip_phase2, false) == true do
+        {:ok, tx.is_valid == true and top_is_valid}
       else
         PlutusEval.evaluate_scripts(
           tx,

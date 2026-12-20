@@ -215,8 +215,7 @@ defmodule TonicNode.GenesisBootstrapTest do
         Config.load(
           network: :preprod,
           config_path: cfg_path,
-          data_dir: data_dir,
-          validate_headers: false
+          data_dir: data_dir
         )
 
       cfg = %{base_cfg | k: 1}
@@ -227,17 +226,25 @@ defmodule TonicNode.GenesisBootstrapTest do
       assert tip0.hash == ebb_hash
 
       {blk1_raw, blk1_hash} = build_empty_byron_block(ebb_hash, 0, 0, 1)
-      assert {:ok, :adopted, tip1} = ChainDB.add_block(db1, blk1_raw, sync: false)
+
+      assert {:ok, :adopted, tip1} =
+               ChainDB.add_block(db1, blk1_raw, sync: false, validate_header: false)
+
       assert tip1.hash == blk1_hash
       assert tip1.slot == 0
 
       {blk2_raw, blk2_hash} = build_empty_byron_block(blk1_hash, 0, 1, 2)
-      assert {:ok, :adopted, tip2} = ChainDB.add_block(db1, blk2_raw, sync: false)
+
+      assert {:ok, :adopted, tip2} =
+               ChainDB.add_block(db1, blk2_raw, sync: false, validate_header: false)
+
       assert tip2.hash == blk2_hash
       assert {:ok, %{point: {0, ^blk1_hash}, block_no: 1}} = ChainDB.immutable_tip(db1)
 
       {blk3_raw, blk3_hash} = build_empty_byron_block(blk2_hash, 0, 2, 3)
-      assert {:ok, :adopted, tip3} = ChainDB.add_block(db1, blk3_raw, sync: false)
+
+      assert {:ok, :adopted, tip3} =
+               ChainDB.add_block(db1, blk3_raw, sync: false, validate_header: false)
       assert tip3.hash == blk3_hash
 
       assert {:ok, %{point: {1, ^blk2_hash}, block_no: 2}} = ChainDB.immutable_tip(db1)

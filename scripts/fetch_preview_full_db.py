@@ -2,6 +2,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,14 +15,43 @@ AGGREGATOR = os.environ.get(
     "PREVIEW_MITHRIL_AGGREGATOR",
     "https://aggregator.testing-preview.api.mithril.network/aggregator",
 )
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_CHUNK_BYTES = 256 * 1024 * 1024
+MAX_ANCILLARY_BYTES = 4 * 1024 * 1024 * 1024
+MAX_IMMUTABLE_FILES = 500_000
+HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
 
 thread_local = threading.local()
 
 
+def validate_https_url(url):
+    if not isinstance(url, str) or not url or url.startswith("-"):
+        raise RuntimeError(f"Unsafe URL rejected: {url!r}")
+    if any(c in url for c in ("\r", "\n", "\x00")):
+        raise RuntimeError(f"Control characters in URL rejected: {url!r}")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise RuntimeError(f"Only clean HTTPS URLs are permitted: {url!r}")
+    return parsed
+
+
+class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        validate_https_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+OPENER = urllib.request.build_opener(HttpsOnlyRedirectHandler)
+
+
 def fetch_json(url):
+    validate_https_url(url)
     req = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    with OPENER.open(req, timeout=30) as resp:
+        data = resp.read(MAX_JSON_BYTES + 1)
+        if len(data) > MAX_JSON_BYTES:
+            raise RuntimeError(f"JSON response exceeds {MAX_JSON_BYTES} bytes for {url}")
+        return json.loads(data.decode("utf-8"))
 
 
 def get_conn(host, port):
@@ -39,21 +69,43 @@ def get_conn(host, port):
     return conn
 
 
-def download_bytes(url, retries=5):
-    parsed = urllib.parse.urlparse(url)
-    host = parsed.hostname
-    port = parsed.port or 443
-    path = parsed.path + ("?" + parsed.query if parsed.query else "")
+def download_bytes(url, retries=5, max_bytes=MAX_CHUNK_BYTES):
     last_err = None
     for attempt in range(retries):
         try:
-            conn = get_conn(host, port)
-            conn.request("GET", path, headers={"Connection": "keep-alive"})
-            resp = conn.getresponse()
-            body = resp.read()
-            if resp.status == 200:
-                return body
-            raise RuntimeError(f"HTTP {resp.status} for {url}")
+            cur_url = url
+            for _ in range(6):
+                parsed = validate_https_url(cur_url)
+                host = parsed.hostname
+                port = parsed.port or 443
+                path = parsed.path + ("?" + parsed.query if parsed.query else "")
+                conn = get_conn(host, port)
+                conn.request("GET", path, headers={"Connection": "keep-alive"})
+                resp = conn.getresponse()
+                if resp.status in (301, 302, 303, 307, 308):
+                    resp.read()
+                    loc = resp.getheader("Location")
+                    if not loc:
+                        raise RuntimeError(f"Redirect without Location for {cur_url}")
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    continue
+                if resp.status != 200:
+                    resp.read()
+                    raise RuntimeError(f"HTTP {resp.status} for {cur_url}")
+                chunks = []
+                total = 0
+                while True:
+                    blk = resp.read(1024 * 1024)
+                    if not blk:
+                        break
+                    total += len(blk)
+                    if total > max_bytes:
+                        conn.close()
+                        thread_local.conn = None
+                        raise RuntimeError(f"Download exceeds {max_bytes} bytes for {cur_url}")
+                    chunks.append(blk)
+                return b"".join(chunks)
+            raise RuntimeError(f"Too many redirects for {url}")
         except Exception as exc:
             last_err = exc
             try:
@@ -65,9 +117,32 @@ def download_bytes(url, retries=5):
     raise RuntimeError(f"Failed downloading {url}: {last_err}")
 
 
+def inspect_tar_stream(data=None, tar_path=None):
+    cmd = ["tar", "--zstd", "-tvf", tar_path if tar_path else "-"]
+    proc = subprocess.run(
+        cmd,
+        input=data,
+        capture_output=True,
+        check=True,
+    )
+    for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        ftype = line[0]
+        if ftype not in ("-", "d"):
+            raise RuntimeError(f"Disallowed tar entry type {ftype!r}: {line}")
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            raise RuntimeError(f"Unparseable tar listing entry: {line}")
+        name = parts[5]
+        if name.startswith("/") or ".." in name.replace("\\", "/").split("/") or "\x00" in name:
+            raise RuntimeError(f"Unsafe tar member path rejected: {name!r}")
+
+
 def extract_tar_zst_bytes(data, dest_dir):
+    inspect_tar_stream(data=data)
     subprocess.run(
-        ["tar", "--zstd", "--no-same-owner", "-xf", "-", "-C", dest_dir],
+        ["tar", "--zstd", "--no-same-owner", "--no-same-permissions", "-xf", "-", "-C", dest_dir],
         input=data,
         check=True,
     )
@@ -111,10 +186,17 @@ def main():
     with open(os.path.join(db_dir, "protocolMagicId"), "wb") as fh:
         fh.write(b"2")
 
+    validate_https_url(AGGREGATOR)
     artifacts = fetch_json(f"{AGGREGATOR}/artifact/cardano-database")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise RuntimeError("Empty Mithril cardano-database artifact list")
     latest_hash = artifacts[0]["hash"]
+    if not isinstance(latest_hash, str) or not HEX_HASH_RE.match(latest_hash):
+        raise RuntimeError(f"Invalid Mithril artifact hash rejected: {latest_hash!r}")
     detail = fetch_json(f"{AGGREGATOR}/artifact/cardano-database/{latest_hash}")
     last_imm = int(detail["beacon"]["immutable_file_number"])
+    if last_imm < 0 or last_imm > MAX_IMMUTABLE_FILES:
+        raise RuntimeError(f"Immutable file count out of bounds: {last_imm}")
 
     anc_uri = next(
         (loc["uri"] for loc in detail["ancillary"]["locations"] if "uri" in loc),
@@ -130,6 +212,8 @@ def main():
     )
     if not anc_uri or not imm_template:
         raise RuntimeError("Missing ancillary or immutable template URI in Mithril artifact")
+    validate_https_url(anc_uri)
+    validate_https_url(imm_template.replace("{immutable_file_number}", "00000"))
 
     missing = [f"{i:05d}" for i in range(last_imm + 1) if not chunk_complete(imm_dir, f"{i:05d}")]
     print(
@@ -154,10 +238,20 @@ def main():
     if not os.path.isfile(anc_done):
         print(f"Downloading ancillary snapshot from {anc_uri}...", flush=True)
         anc_tmp = os.path.join(out_dir, "ancillary.tar.zst.tmp")
-        with urllib.request.urlopen(anc_uri, timeout=180) as resp, open(anc_tmp, "wb") as fh:
-            shutil.copyfileobj(resp, fh, length=1024 * 1024)
+        req = urllib.request.Request(anc_uri, headers={"Accept-Encoding": "identity"})
+        total_anc = 0
+        with OPENER.open(req, timeout=180) as resp, open(anc_tmp, "wb") as fh:
+            while True:
+                buf = resp.read(1024 * 1024)
+                if not buf:
+                    break
+                total_anc += len(buf)
+                if total_anc > MAX_ANCILLARY_BYTES:
+                    raise RuntimeError(f"Ancillary archive exceeds {MAX_ANCILLARY_BYTES} bytes")
+                fh.write(buf)
+        inspect_tar_stream(tar_path=anc_tmp)
         subprocess.run(
-            ["tar", "--zstd", "--no-same-owner", "-xf", anc_tmp, "-C", db_dir],
+            ["tar", "--zstd", "--no-same-owner", "--no-same-permissions", "-xf", anc_tmp, "-C", db_dir],
             check=True,
         )
         os.remove(anc_tmp)

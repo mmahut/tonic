@@ -580,22 +580,28 @@ defmodule Mempool.MempoolTest do
 
     large_outs = for _ <- 1..5, do: {addr, 1_900_000}
 
+    {_tx_med_id, tx_med_raw} =
+      build_signed_tx([Enum.at(inputs, 3)], large_outs, 500_000, [seed])
+
     {_tx_big_id, tx_big_raw} =
       build_signed_tx([Enum.at(inputs, 1)], large_outs, 500_000, [seed])
 
     {tx_follow_id, tx_follow_raw} =
       build_signed_tx([Enum.at(inputs, 2)], [{addr, 9_800_000}], 200_000, [seed])
 
-    pp = base_pparams(%{max_block_body_size: 1_290})
+    pp = base_pparams(%{max_block_body_size: 1_450})
+    block_cap = Measure.block_capacity(pp)
     cap = Measure.mempool_capacity(pp)
 
     {mp, _agent, _base_state, _} =
       start_mempool(utxos, pparams: pp, drain_interval_ms: 5_000)
 
-    assert byte_size(tx_small_raw) + byte_size(tx_follow_raw) <= cap.bytes
-    assert byte_size(tx_small_raw) + byte_size(tx_big_raw) > cap.bytes
+    assert byte_size(tx_big_raw) + 4 <= block_cap.bytes
+    assert byte_size(tx_small_raw) + byte_size(tx_med_raw) + byte_size(tx_follow_raw) + 12 <= cap.bytes
+    assert byte_size(tx_small_raw) + byte_size(tx_med_raw) + byte_size(tx_big_raw) + 12 > cap.bytes
 
     assert {:ok, _} = Mempool.add_tx(mp, tx_small_raw)
+    assert {:ok, _} = Mempool.add_tx(mp, tx_med_raw)
 
     parent = self()
 

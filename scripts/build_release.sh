@@ -12,6 +12,10 @@ if [ -z "$VERSION" ]; then
   VERSION="0.1.0"
 fi
 VERSION="${VERSION#v}"
+if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+  echo "Invalid release VERSION '${VERSION}': must match ^[0-9A-Za-z._+-]+$" >&2
+  exit 1
+fi
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 RAW_ARCH="$(uname -m)"
@@ -87,7 +91,10 @@ if [ -z "\${RELEASE_COOKIE:-}" ]; then
   export RELEASE_COOKIE="\${RELEASE_COOKIE:-disabled}"
 fi
 export RELEASE_TMP="\${RELEASE_TMP:-\${TMPDIR:-/tmp}/tonic-rel}"
-export TONIC_RELEASE_VERSION="\${TONIC_RELEASE_VERSION:-${VERSION}}"
+if [ -z "\${TONIC_RELEASE_VERSION:-}" ]; then
+  TONIC_RELEASE_VERSION='${VERSION}'
+  export TONIC_RELEASE_VERSION
+fi
 export ELIXIR_ERL_OPTIONS="+fnu +P 1048576 +Q 65536 \${ELIXIR_ERL_OPTIONS:-}"
 
 exec "\$ROOT/lib/tonic/bin/tonic" eval 'TonicNode.CLI.main(System.argv())' "\$@"

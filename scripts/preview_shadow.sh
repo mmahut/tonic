@@ -176,6 +176,13 @@ do_start() {
     local snap_args=()
     if [ ! -f "$TONIC_DIR/ledger/CURRENT" ]; then
       snap_args=(--snapshot-dir "$snap_dir")
+      if [ ! -f "$snap_dir/ancillary_manifest.json" ]; then
+        snap_args+=(--allow-unverified-snapshot)
+      fi
+    fi
+    local soak_args=()
+    if [ -n "${SOAK_REPORT:-}" ]; then
+      soak_args=(--soak-report "$SOAK_REPORT")
     fi
     setsid mix node.run --no-compile \
       --shadow-forge \
@@ -193,7 +200,7 @@ do_start() {
       --producer-id "$PREVIEW_PRODUCER_ID" \
       "$cip_flag" \
       --print-leader-schedule \
-      --soak-report "$TONIC_DIR/shadow-soak.json" \
+      "${soak_args[@]}" \
       "${snap_args[@]}" \
       >>"$TONIC_LOG" 2>&1 </dev/null &
     echo "$!" >"$TONIC_PID_FILE"

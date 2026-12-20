@@ -258,6 +258,7 @@ defmodule TonicNode.ChainDB do
   @impl true
   def init(opts) do
     Process.flag(:trap_exit, true)
+    ensure_persisted_modules_loaded()
     config = Keyword.fetch!(opts, :config)
     metrics = Keyword.get(opts, :metrics)
     mempool = Keyword.get(opts, :mempool)
@@ -1255,7 +1256,7 @@ defmodule TonicNode.ChainDB do
         clock =
           case StoreAccess.get_extra(store, @extra_era_bounds) do
             {:ok, bin} ->
-              bounds = :erlang.binary_to_term(bin)
+              bounds = safe_binary_to_term(bin)
 
               case SlotClock.with_era_bounds(config.clock, bounds) do
                 {:ok, updated} -> updated
@@ -1266,16 +1267,16 @@ defmodule TonicNode.ChainDB do
               config.clock
           end
 
-        raw_ledger_state = attach_snapshots(:erlang.binary_to_term(ls_bin), store)
+        raw_ledger_state = attach_snapshots(safe_binary_to_term(ls_bin), store)
         ledger_state = sync_network_state_params(raw_ledger_state, config, clock, true)
-        praos_state = :erlang.binary_to_term(ps_bin)
+        praos_state = safe_binary_to_term(ps_bin)
         byron_state = get_optional_extra_term(store, @extra_byron_state)
         byron_pbft = get_optional_extra_term(store, @extra_byron_pbft)
         genesis_bundle = get_optional_extra_term(store, @extra_genesis_bundle)
 
         pool_distrs =
           case StoreAccess.get_extra(store, @extra_pool_distrs) do
-            {:ok, bin} -> :erlang.binary_to_term(bin)
+            {:ok, bin} -> safe_binary_to_term(bin)
             _ -> SnapshotUtil.pool_distrs_from_ledger_state(ledger_state)
           end
 
@@ -1283,7 +1284,7 @@ defmodule TonicNode.ChainDB do
 
         snapshot_tip =
           case StoreAccess.get_extra(store, @extra_snapshot_tip) do
-            {:ok, bin} -> :erlang.binary_to_term(bin)
+            {:ok, bin} -> safe_binary_to_term(bin)
             _ -> :origin
           end
 
@@ -1300,7 +1301,7 @@ defmodule TonicNode.ChainDB do
              {:ok, store_tip} <- LedgerStore.tip(store),
              ckpt_tip =
                (case StoreAccess.get_extra(store, @extra_ledger_state_tip) do
-                  {:ok, bin} -> :erlang.binary_to_term(bin)
+                  {:ok, bin} -> safe_binary_to_term(bin)
                   _ -> store_tip
                 end) do
           if store_tip == :origin and ckpt_tip == :origin and config.snapshot_dir != nil do
@@ -1325,7 +1326,7 @@ defmodule TonicNode.ChainDB do
             with ckpt_praos_decoded =
                    (case StoreAccess.get_extra(store, @extra_ckpt_praos_state) do
                       {:ok, ps_ckpt_bin} ->
-                        ps_ckpt_bin |> :erlang.binary_to_term() |> decode_ckpt_praos()
+                        ps_ckpt_bin |> safe_binary_to_term() |> decode_ckpt_praos()
 
                       _ when ckpt_tip == store_tip ->
                         {store_tip, praos_state}
@@ -1523,7 +1524,7 @@ defmodule TonicNode.ChainDB do
            ),
          {:ok, ^ckpt_tip} <- rollback_store_to(store, tip_hash_or_origin(ckpt_tip)),
          {:ok, ps_bin} <- StoreAccess.get_extra(store, @extra_praos_state),
-         restored_ps = :erlang.binary_to_term(ps_bin),
+         restored_ps = safe_binary_to_term(ps_bin),
          true <- praos_matches_tip?(restored_ps, ckpt_tip),
          :ok <- persist_checkpoint(store, ledger_state, ckpt_tip, restored_ps, pool_distrs, true) do
       Log.info("chain_db", "migrated_legacy_praos_checkpoint", %{
@@ -1540,26 +1541,26 @@ defmodule TonicNode.ChainDB do
   defp load_imm_tip_entry(store, snapshot_tip, fallback_ls, fallback_ps, fallback_pds) do
     imm_tip =
       case StoreAccess.get_extra(store, @extra_imm_tip) do
-        {:ok, bin} -> :erlang.binary_to_term(bin)
+        {:ok, bin} -> safe_binary_to_term(bin)
         _ -> snapshot_tip
       end
 
     imm_ls =
       case StoreAccess.get_extra(store, @extra_imm_ledger_state) do
-        {:ok, bin} -> bin |> :erlang.binary_to_term() |> normalize_persisted_state()
+        {:ok, bin} -> bin |> safe_binary_to_term() |> normalize_persisted_state()
         _ -> %{fallback_ls | utxo: %{}, snapshots: %{}}
       end
 
     imm_snaps =
       case StoreAccess.get_extra(store, @extra_imm_snapshots) do
-        {:ok, bin} -> :erlang.binary_to_term(bin)
+        {:ok, bin} -> safe_binary_to_term(bin)
         _ -> fallback_ls.snapshots
       end
 
     imm_ps =
       case StoreAccess.get_extra(store, @extra_imm_praos_state) do
         {:ok, bin} ->
-          :erlang.binary_to_term(bin)
+          safe_binary_to_term(bin)
 
         _ ->
           if(imm_tip == :origin,
@@ -1570,7 +1571,7 @@ defmodule TonicNode.ChainDB do
 
     imm_pds =
       case StoreAccess.get_extra(store, @extra_imm_pool_distrs) do
-        {:ok, bin} -> :erlang.binary_to_term(bin)
+        {:ok, bin} -> safe_binary_to_term(bin)
         _ -> fallback_pds
       end
 
@@ -1587,7 +1588,7 @@ defmodule TonicNode.ChainDB do
     case StoreAccess.list_prefix(store, @imm_slot_prefix) do
       {:ok, kvs} ->
         Enum.each(kvs, fn {<<@imm_slot_prefix, slot::64-big>>, val} ->
-          {block_no, hash} = :erlang.binary_to_term(val)
+          {block_no, hash} = safe_binary_to_term(val)
           :ets.insert(imm_by_slot, {slot, block_no, hash})
           :ets.insert(imm_by_hash, {hash, slot, block_no})
         end)
@@ -1600,7 +1601,7 @@ defmodule TonicNode.ChainDB do
            (if :ets.info(imm_by_slot, :size) == 0 do
               case StoreAccess.get_extra(store, @extra_immutable_index) do
                 {:ok, bin} ->
-                  legacy = :erlang.binary_to_term(bin)
+                  legacy = safe_binary_to_term(bin)
 
                   if is_list(legacy) and legacy != [] do
                     persist_imm_entries(store, imm_by_slot, imm_by_hash, legacy, true)
@@ -2092,7 +2093,8 @@ defmodule TonicNode.ChainDB do
 
         net_params = network_state_params(config, config.clock)
 
-        with {:ok, import_stats} <-
+        with :ok <- verify_snapshot_if_required(snap_dir, config),
+             {:ok, import_stats} <-
                Snapshot.import_snapshot(store, snap_dir,
                  batch_size: 16_384,
                  wipe: true,
@@ -2166,6 +2168,24 @@ defmodule TonicNode.ChainDB do
                imm_tip_entry: imm_entry
              }}
           end
+        end
+    end
+  end
+
+  defp verify_snapshot_if_required(snap_dir, config) do
+    cond do
+      config.allow_unverified_snapshot == true ->
+        :ok
+
+      config.network not in [:mainnet, :preview, :preprod] ->
+        :ok
+
+      true ->
+        with {:ok, mcfg} <- Storage.Mithril.network_config(config.network),
+             :ok <- Storage.Mithril.verify_cached_snapshot(snap_dir, mcfg.ancillary_vkey) do
+          :ok
+        else
+          {:error, reason} -> {:error, {:unverified_snapshot, reason}}
         end
     end
   end
@@ -4408,30 +4428,30 @@ defmodule TonicNode.ChainDB do
     with {:ok, restored_ls_bin} <- StoreAccess.get_extra(state.store, @extra_ledger_state) do
       restored_ls =
         restored_ls_bin
-        |> :erlang.binary_to_term()
+        |> safe_binary_to_term()
         |> attach_snapshots(state.store)
         |> sync_network_state_params(state.config, state.clock, true)
 
       restored_pd =
         case StoreAccess.get_extra(state.store, @extra_pool_distrs) do
-          {:ok, bin} -> :erlang.binary_to_term(bin)
+          {:ok, bin} -> safe_binary_to_term(bin)
           _ -> SnapshotUtil.pool_distrs_from_ledger_state(restored_ls)
         end
 
       ckpt_tip =
         case StoreAccess.get_extra(state.store, @extra_ledger_state_tip) do
-          {:ok, bin} -> :erlang.binary_to_term(bin)
+          {:ok, bin} -> safe_binary_to_term(bin)
           _ -> target_tip
         end
 
       ckpt_ps_decoded =
         case StoreAccess.get_extra(state.store, @extra_ckpt_praos_state) do
           {:ok, bin} ->
-            bin |> :erlang.binary_to_term() |> decode_ckpt_praos()
+            bin |> safe_binary_to_term() |> decode_ckpt_praos()
 
           _ ->
             case StoreAccess.get_extra(state.store, @extra_praos_state) do
-              {:ok, bin} -> bin |> :erlang.binary_to_term() |> decode_ckpt_praos()
+              {:ok, bin} -> bin |> safe_binary_to_term() |> decode_ckpt_praos()
               _ -> nil
             end
         end
@@ -6786,7 +6806,7 @@ defmodule TonicNode.ChainDB do
 
     snaps =
       case StoreAccess.get_extra(store, @extra_snapshots) do
-        {:ok, bin} -> :erlang.binary_to_term(bin)
+        {:ok, bin} -> safe_binary_to_term(bin)
         _ -> ls.snapshots
       end
 
@@ -7149,9 +7169,37 @@ defmodule TonicNode.ChainDB do
   defp extract_vrf_output(%{vrf_result: {out, _proof}}), do: out
   defp extract_vrf_output(%{leader_vrf: {out, _proof}}), do: out
 
+  defp ensure_persisted_modules_loaded do
+    Enum.each(
+      [
+        Ledger.State,
+        Ledger.PParams,
+        Ledger.Byron.State,
+        Ledger.Governance,
+        Ledger.Rational,
+        Ledger.TxDecoder,
+        Consensus.Praos.State,
+        Consensus.SlotClock,
+        Consensus.SlotClock.Era,
+        Consensus.Byron.State,
+        Consensus.Leios.Committee,
+        Consensus.ChainSelection,
+        Storage.Snapshot,
+        __MODULE__
+      ],
+      &Code.ensure_loaded/1
+    )
+
+    :ok
+  end
+
+  defp safe_binary_to_term(bin) when is_binary(bin) do
+    :erlang.binary_to_term(bin, [:safe])
+  end
+
   defp get_optional_extra_term(store, key) do
     case StoreAccess.get_extra(store, key) do
-      {:ok, bin} -> :erlang.binary_to_term(bin)
+      {:ok, bin} -> safe_binary_to_term(bin)
       _ -> nil
     end
   end

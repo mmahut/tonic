@@ -103,7 +103,8 @@ defmodule TonicNode.CLI do
           target_dynamic_peers: :integer,
           mempool_capacity_override: :integer,
           no_mempool_capacity_override: :boolean,
-          allow_whole_utxo: :boolean
+          allow_whole_utxo: :boolean,
+          allow_unverified_snapshot: :boolean
         ]
       )
 
@@ -153,6 +154,7 @@ defmodule TonicNode.CLI do
         |> maybe_put(:target_dynamic_peers, opts[:target_dynamic_peers])
         |> maybe_put(:capacity_override, capacity_override)
         |> maybe_put(:allow_whole_utxo, opts[:allow_whole_utxo])
+        |> maybe_put(:allow_unverified_snapshot, opts[:allow_unverified_snapshot])
         |> Keyword.put(:validate_headers, not Keyword.get(opts, :no_validate_headers, false))
 
       {:ok, node_opts, opts}

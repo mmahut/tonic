@@ -197,7 +197,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
             {:released, %{data | snap: nil, cursor: [], snap_sig: nil}}
 
           {:await_acquire, :st_acquiring} ->
-            snap = data.provider_mod.snapshot(data.provider_arg)
+            snap = fetch_snapshot(data)
             sig = snapshot_signature(snap)
 
             if sig != data.snap_sig do
@@ -207,11 +207,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
             end
 
           {:next_tx, {:st_busy, :next_tx}} ->
-            {reply, next_cursor} =
-              case data.cursor do
-                [] -> {encode_reply_next_tx(nil), []}
-                [entry | rest] -> {encode_reply_next_tx(entry), rest}
-              end
+            {reply, next_cursor} = pop_next_tx_reply(data.cursor, data)
 
             with {:ok, :st_acquired} <- transition({:st_busy, :next_tx}, {:send, :reply}),
                  :ok <- safe_send(data.mux, reply) do
@@ -231,7 +227,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
             sizes = %{
               capacity_bytes: data.snap.capacity.bytes,
               size_bytes: data.snap.used.bytes,
-              count: length(data.snap.entries)
+              count: Map.get_lazy(data.snap, :count, fn -> length(data.snap.entries) end)
             }
 
             with {:ok, :st_acquired} <- transition({:st_busy, :get_sizes}, {:send, :reply}),
@@ -244,7 +240,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
               {:error, {:unsupported_in_version, :get_measures, data.n2c_version}}
             else
               measures = %{
-                tx_count: length(data.snap.entries),
+                tx_count: Map.get_lazy(data.snap, :count, fn -> length(data.snap.entries) end),
                 measures: %{
                   "transaction_bytes" => {data.snap.used.bytes, data.snap.capacity.bytes},
                   "ex_units_memory" =>
@@ -293,7 +289,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
   end
 
   def st_acquiring(:info, {:mempool_updated, _summary}, data) do
-    snap = data.provider_mod.snapshot(data.provider_arg)
+    snap = fetch_snapshot(data)
     sig = snapshot_signature(snap)
 
     if sig != data.snap_sig do
@@ -330,23 +326,51 @@ defmodule Network.Protocol.LocalTxMonitorServer do
     {:stop, {:shutdown, {:agency_violation, :st_done, ann.raw}}, data}
   end
 
+  defp fetch_snapshot(data) do
+    if function_exported?(data.provider_mod, :snapshot_meta, 1) do
+      data.provider_mod.snapshot_meta(data.provider_arg)
+    else
+      data.provider_mod.snapshot(data.provider_arg)
+    end
+  end
+
   defp acquire_current_snapshot(data) do
-    snap = data.provider_mod.snapshot(data.provider_arg)
+    snap = fetch_snapshot(data)
     acquire_given_snapshot(snap, data)
   end
 
   defp acquire_given_snapshot(snap, data) do
     sig = snapshot_signature(snap)
 
+    cursor =
+      case Map.fetch(snap, :entries) do
+        {:ok, entries} -> entries
+        :error -> Map.get(snap, :ticket_nos, [])
+      end
+
     with {:ok, :st_acquired} <- transition(:st_acquiring, {:send, :acquired}),
          :ok <- safe_send(data.mux, encode_acquired(snap.slot)) do
-      next_data = %{data | snap: snap, cursor: snap.entries, snap_sig: sig}
+      next_data = %{data | snap: snap, cursor: cursor, snap_sig: sig}
       {:acquired, next_data}
     end
   end
 
+  defp pop_next_tx_reply([], _data), do: {encode_reply_next_tx(nil), []}
+
+  defp pop_next_tx_reply([ticket_no | rest], data) when is_integer(ticket_no) do
+    case data.provider_mod.lookup_tx(data.provider_arg, ticket_no) do
+      {:ok, entry} -> {encode_reply_next_tx(entry), rest}
+      :not_found -> pop_next_tx_reply(rest, data)
+    end
+  end
+
+  defp pop_next_tx_reply([entry | rest], _data), do: {encode_reply_next_tx(entry), rest}
+
   defp snapshot_signature(snap) do
-    {snap.slot, Map.get(snap, :ticket_nos, Enum.map(snap.entries, & &1.ticket_no))}
+    case Map.fetch(snap, :ticket_nos) do
+      {:ok, ticket_nos} -> {snap.slot, ticket_nos}
+      :error -> {snap.slot, Enum.map(snap.entries, & &1.ticket_no)}
+    end
   end
 
   defp safe_send(mux, payload) do

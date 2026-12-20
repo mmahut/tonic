@@ -50,7 +50,6 @@ defmodule Network.Protocol.TxSubmission2.Client do
           max_unacked: max_unacked,
           last_ticket: 0,
           unacked: [],
-          requested_ids: MapSet.new(),
           blocking_req: nil,
           stop_requested: false,
           stop_from: nil
@@ -154,14 +153,11 @@ defmodule Network.Protocol.TxSubmission2.Client do
            data.max_unacked
          ) do
       {:ok, _remaining} ->
-        {acked, kept_unacked} = Enum.split(data.unacked, ack_count)
-        acked_refs = MapSet.new(acked, fn entry -> {entry.era_idx, entry.tx_id} end)
-        requested_ids = MapSet.difference(data.requested_ids, acked_refs)
+        {_acked, kept_unacked} = Enum.split(data.unacked, ack_count)
 
         next_data = %{
           data
           | unacked: kept_unacked,
-            requested_ids: requested_ids,
             blocking_req: if(blocking, do: effective_req, else: nil)
         }
 
@@ -200,11 +196,9 @@ defmodule Network.Protocol.TxSubmission2.Client do
             end
           end)
 
-        requested_ids = Enum.reduce(tx_refs, data.requested_ids, &MapSet.put(&2, &1))
-
         with {:ok, :st_idle} <- TxSubmission2.transition(:st_txs, {:reply_txs, txs}),
              :ok <- safe_send(data.mux, TxSubmission2.encode_reply_txs(txs)) do
-          {:next_state, :st_idle, %{data | requested_ids: requested_ids}}
+          {:next_state, :st_idle, data}
         else
           {:error, reason} -> {:stop, {:shutdown, reason}, data}
         end

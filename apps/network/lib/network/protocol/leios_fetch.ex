@@ -145,7 +145,8 @@ defmodule Network.Protocol.LeiosFetch do
              %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, raw_eb}}}}
            ]}
       }) do
-    with {:ok, map_ann} <- Cbor.decode(raw_eb, max_depth: Cbor.block_max_depth()),
+    with {:ok, map_ann} <-
+           Cbor.decode(raw_eb, max_depth: Cbor.block_max_depth(), max_nodes: 262_144),
          {:ok, refs} <- decode_eb_map(map_ann) do
       {:ok, {:block, refs, raw_eb}}
     else
@@ -461,6 +462,12 @@ defmodule Network.Protocol.LeiosFetch do
     end
   end
 
+  @max_tx_items 4_096
+
+  defp decode_tx_items(tx_anns) when length(tx_anns) > @max_tx_items do
+    {:error, :leios_too_many_tx_items}
+  end
+
   defp decode_tx_items(tx_anns) do
     tx_anns
     |> Enum.reduce_while({:ok, []}, fn
@@ -480,7 +487,7 @@ defmodule Network.Protocol.LeiosFetch do
   end
 
   defp decode_raw_message(raw) do
-    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: 262_144) do
       decode_message(ann)
     end
   end

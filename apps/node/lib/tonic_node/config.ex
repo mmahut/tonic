@@ -11,6 +11,7 @@ defmodule TonicNode.Config do
 
   defstruct [
     :network,
+    :allow_unverified_snapshot,
     :network_magic,
     :network_id,
     :clock,
@@ -69,10 +70,11 @@ defmodule TonicNode.Config do
     forging? = forge != nil or Keyword.has_key?(opts, :credentials)
     validate_headers = Keyword.get(opts, :validate_headers, true)
     allow_whole_utxo = Keyword.get(opts, :allow_whole_utxo, false) == true
+    allow_unverified_snapshot = Keyword.get(opts, :allow_unverified_snapshot, false) == true
 
     listen_host =
       Keyword.get(opts, :listen_host) ||
-        if(shadow_forge, do: {127, 0, 0, 1}, else: {0, 0, 0, 0})
+        if(shadow_forge or forging?, do: {127, 0, 0, 1}, else: {0, 0, 0, 0})
 
     with {:ok, cfg_json, shelley_json, dijkstra_json} <-
            maybe_load_config_json(config_path, genesis_dir),
@@ -212,6 +214,7 @@ defmodule TonicNode.Config do
            target_dynamic_peers: target_dynamic_peers,
            use_ledger_after_slot: use_ledger_after_slot,
            peer_snapshot_peers: peer_snapshot_peers,
+           allow_unverified_snapshot: allow_unverified_snapshot,
            max_utxo_whole:
              Keyword.get(
                opts,
@@ -336,6 +339,11 @@ defmodule TonicNode.Config do
   defp validate_header_validation(network, magic, false, true)
        when network != :devnet or magic in @public_network_magics do
     {:error, :header_validation_required_for_public_forging}
+  end
+
+  defp validate_header_validation(network, magic, false, _forging?)
+       when network != :devnet or magic in @public_network_magics do
+    {:error, :header_validation_required_on_public_network}
   end
 
   defp validate_header_validation(_network, _magic, false, _forging?), do: :ok

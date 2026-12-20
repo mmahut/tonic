@@ -1397,7 +1397,7 @@ defmodule TonicNode.SyncManagerTest do
     cert = %{bitmap: <<1>>, agg_sig: :binary.copy(<<9>>, 48)}
     {_next_hash, next_raw} = build_dijkstra_raw.(101, 59_065, snap_hash, nil, cert)
 
-    {:ok, cfg} = Config.load(network: :musashi, data_dir: tmp, validate_headers: false, peers: [])
+    {:ok, cfg} = Config.load(network: :musashi, data_dir: tmp, peers: [])
 
     {:ok, db} =
       ChainDB.start_link(

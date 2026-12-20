@@ -422,4 +422,76 @@ defmodule Storage.MithrilTest do
       File.rm_rf(base)
     end
   end
+
+  test "MED-20 & hardening: validates HTTPS URLs, snapshot certificate binding, and chain network" do
+    assert :ok = Mithril.validate_https_url("https://aggregator.preprod.api.mithril.network/agg")
+    assert {:error, {:insecure_url, _}} = Mithril.validate_https_url("http://example.com/a.zst")
+    assert {:error, {:insecure_url, _}} = Mithril.validate_https_url("file:///dev/zero")
+    assert {:error, {:unsafe_url, _}} = Mithril.validate_https_url("-o /tmp/pwn https://a.b")
+
+    assert {:error, {:insecure_url, _}} =
+             Mithril.download_and_extract_zst("http://example.com/a.tar.zst", System.tmp_dir!())
+
+    assert {:error, {:insecure_url, _}} =
+             Mithril.fetch_latest_snapshot("http://example.com/aggregator")
+
+    root = String.duplicate("cd", 32)
+
+    snap = %{
+      "certificate_hash" => "cert-1",
+      "merkle_root" => root,
+      "beacon" => %{"epoch" => 200, "immutable_file_number" => 42}
+    }
+
+    leaf_cert = %{
+      "hash" => "cert-1",
+      "epoch" => 200,
+      "signed_entity_type" => %{
+        "CardanoDatabase" => %{"epoch" => 200, "immutable_file_number" => 42}
+      },
+      "metadata" => %{"network" => "preprod"},
+      "protocol_message" => %{
+        "message_parts" => %{"cardano_database_merkle_root" => root}
+      }
+    }
+
+    assert {:ok, 42} = Mithril.verify_snapshot_certificate_binding(snap, leaf_cert, :preprod)
+
+    assert {:error, {:certificate_network_mismatch, :mainnet, "preprod"}} =
+             Mithril.verify_snapshot_certificate_binding(snap, leaf_cert, :mainnet)
+
+    assert {:error, {:certificate_hash_binding_mismatch, "other-cert", "cert-1"}} =
+             Mithril.verify_snapshot_certificate_binding(
+               %{snap | "certificate_hash" => "other-cert"},
+               leaf_cert,
+               :preprod
+             )
+
+    assert {:error, {:immutable_file_number_mismatch, 99, 42}} =
+             Mithril.verify_snapshot_certificate_binding(
+               put_in(snap, ["beacon", "immutable_file_number"], 99),
+               leaf_cert,
+               :preprod
+             )
+
+    assert {:error, {:snapshot_merkle_root_mismatch, _, ^root}} =
+             Mithril.verify_snapshot_certificate_binding(
+               %{snap | "merkle_root" => String.duplicate("00", 32)},
+               leaf_cert,
+               :preprod
+             )
+
+    seed = :binary.copy(<<11>>, 32)
+    params = %{"k" => 1, "m" => 1, "phi_f" => 1.0}
+    {avk, _} = make_attacker_bls_avk_and_sig("init", 13, 100)
+    {gen_cert, gen_pk} = make_signed_genesis(seed, 196, avk, params)
+
+    assert {:error, {:certificate_network_mismatch, :mainnet, "preprod"}} =
+             Mithril.verify_certificate_chain(
+               gen_cert["hash"],
+               fn _ -> {:ok, gen_cert} end,
+               genesis_vkey: gen_pk,
+               expected_network: :mainnet
+             )
+  end
 end
