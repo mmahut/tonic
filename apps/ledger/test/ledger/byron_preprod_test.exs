@@ -106,11 +106,21 @@ defmodule Ledger.ByronPreprodTest do
     assert {:error, {:byron_missing_input, _}} = Rules.validate_tx(missing_tx, state)
 
     {r_tid, r_idx} = tx_in_r
-    r_in = {:array, [{:uint, 0}, {:tag, 24, {:bytes, Cbor.encode({:array, [{:bytes, r_tid}, {:uint, r_idx}]})}}]}
+
+    r_in =
+      {:array,
+       [
+         {:uint, 0},
+         {:tag, 24, {:bytes, Cbor.encode({:array, [{:bytes, r_tid}, {:uint, r_idx}]})}}
+       ]}
+
     r_out = {:array, [{:raw, dest_addr}, {:uint, 5_000_000}]}
     r_tx_raw = Cbor.encode({:array, [{:array, [r_in]}, {:array, [r_out]}, {:map, []}]})
     r_tx_id = Crypto.blake2b_256(r_tx_raw)
-    {:ok, r_sig} = Crypto.ed25519_sign(redeem_seed, <<0x02>> <> pm_raw <> Cbor.encode({:bytes, r_tx_id}))
+
+    {:ok, r_sig} =
+      Crypto.ed25519_sign(redeem_seed, <<0x02>> <> pm_raw <> Cbor.encode({:bytes, r_tx_id}))
+
     r_wit_inner = Cbor.encode({:array, [{:bytes, rvk}, {:bytes, r_sig}]})
     r_wits = {:array, [{:array, [{:uint, 2}, {:tag, 24, {:bytes, r_wit_inner}}]}]}
     {:ok, r_ann} = Cbor.decode(Cbor.encode({:array, [{:raw, r_tx_raw}, r_wits]}))
@@ -163,8 +173,7 @@ defmodule Ledger.ByronPreprodTest do
     if File.exists?(Path.join(imm_dir, "00000.chunk")) and File.exists?(genesis_path) do
       assert {:ok, genesis} =
                Genesis.load(genesis_path,
-                 expected_hash:
-                   "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937"
+                 expected_hash: "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937"
                )
 
       pbft0 = PbftState.from_genesis(genesis)
@@ -185,7 +194,9 @@ defmodule Ledger.ByronPreprodTest do
       {final_pbft, final_ledger, count} =
         Enum.reduce(raw_blocks, {pbft0, ledger0, 0}, fn {raw_blk, expected_hash},
                                                         {p_st, l_st, n} ->
-          assert {:ok, blk} = Byron.decode_wrapped_block(raw_blk, epoch_slots: genesis.epoch_slots)
+          assert {:ok, blk} =
+                   Byron.decode_wrapped_block(raw_blk, epoch_slots: genesis.epoch_slots)
+
           assert blk.header_hash == expected_hash
           assert {:ok, next_p} = Pbft.validate_block(blk, p_st)
           assert {:ok, next_l} = Rules.apply_block(blk, l_st)
@@ -218,8 +229,7 @@ defmodule Ledger.ByronPreprodTest do
     if File.exists?(mainnet_genesis) do
       assert {:ok, genesis} =
                Genesis.load(mainnet_genesis,
-                 expected_hash:
-                   "5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb"
+                 expected_hash: "5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb"
                )
 
       assert genesis.k == 2_160
@@ -232,5 +242,62 @@ defmodule Ledger.ByronPreprodTest do
       total = Enum.reduce(genesis.utxo, 0, fn {_k, v}, acc -> acc + v.coin end)
       assert total == 31_112_484_745_000_000
     end
+  end
+
+  test "accepts 0-lovelace Byron outputs, drops them on Shelley handoff, and rejects overflow" do
+    pm = 42
+    pm_raw = Cbor.encode({:uint, pm})
+    seed1 = :crypto.strong_rand_bytes(32)
+    {:ok, pk1} = Crypto.ed25519_derive_public(seed1)
+    xpub1 = pk1 <> :crypto.strong_rand_bytes(32)
+    addr1 = make_pk_addr(xpub1, pm)
+    dest_addr = make_pk_addr(:crypto.strong_rand_bytes(64), pm)
+    tx_in_1 = {Crypto.blake2b_256(addr1), 0}
+
+    state = make_test_state(%{tx_in_1 => %{address_raw: addr1, coin: 1_000_000}})
+
+    build_tx = fn coins ->
+      {tid, idx} = tx_in_1
+      in_inner = Cbor.encode({:array, [{:bytes, tid}, {:uint, idx}]})
+      tx_in = {:array, [{:uint, 0}, {:tag, 24, {:bytes, in_inner}}]}
+
+      tx_outs =
+        Enum.map(coins, fn coin ->
+          {:array, [{:raw, dest_addr}, {:uint, coin}]}
+        end)
+
+      tx_cbor = {:array, [{:array, [tx_in]}, {:array, tx_outs}, {:map, []}]}
+      tx_raw = Cbor.encode(tx_cbor)
+      tx_id = Crypto.blake2b_256(tx_raw)
+      sig_msg = <<0x01>> <> pm_raw <> Cbor.encode({:bytes, tx_id})
+      {:ok, real_sig} = Crypto.ed25519_sign(seed1, sig_msg)
+      wit_inner = Cbor.encode({:array, [{:bytes, xpub1}, {:bytes, real_sig}]})
+      wits_cbor = {:array, [{:array, [{:uint, 0}, {:tag, 24, {:bytes, wit_inner}}]}]}
+      {:ok, ann} = Cbor.decode(Cbor.encode({:array, [{:raw, tx_raw}, wits_cbor]}))
+      {:ok, tx_aux} = Byron.decode_tx_aux(ann)
+      tx_aux
+    end
+
+    zero_out_tx = build_tx.([0, 700_000])
+    assert :ok = Rules.validate_tx(zero_out_tx, state)
+
+    next_utxo =
+      state.utxo
+      |> Map.delete(tx_in_1)
+      |> Map.put({zero_out_tx.tx_id, 0}, %{address_raw: dest_addr, coin: 0})
+      |> Map.put({zero_out_tx.tx_id, 1}, %{address_raw: dest_addr, coin: 700_000})
+
+    handoff_state = %{state | utxo: next_utxo, shelley_transition_epoch: 1}
+    assert {:ok, handoff} = State.to_shelley_handoff(handoff_state)
+    assert map_size(handoff.utxo) == 1
+    refute Map.has_key?(handoff.utxo, {zero_out_tx.tx_id, 0})
+    assert Map.has_key?(handoff.utxo, {zero_out_tx.tx_id, 1})
+    assert handoff.total_utxo_lovelace == 700_000
+
+    too_large_tx = build_tx.([45_000_000_000_000_001])
+    assert {:error, :byron_invalid_output_coin} = Rules.validate_tx(too_large_tx, state)
+
+    overflow_tx = build_tx.([30_000_000_000_000_000, 30_000_000_000_000_000])
+    assert {:error, :byron_lovelace_overflow} = Rules.validate_tx(overflow_tx, state)
   end
 end

@@ -61,13 +61,19 @@ defmodule Ledger.Byron.Rules do
       Enum.uniq(inputs) |> length() != length(inputs) ->
         {:error, :byron_duplicate_inputs}
 
-      Enum.any?(outputs, fn out -> out.coin <= 0 end) ->
-        {:error, :byron_non_positive_output}
+      Enum.any?(outputs, fn out -> out.coin < 0 or out.coin > 45_000_000_000_000_000 end) ->
+        {:error, :byron_invalid_output_coin}
 
       true ->
         with {:ok, spent_outputs} <- resolve_inputs(inputs, state.utxo),
              :ok <- validate_outputs_addresses(outputs),
-             :ok <- validate_witnesses(state.protocol_magic_raw, tx_aux.tx_id, spent_outputs, tx_aux.witnesses),
+             :ok <-
+               validate_witnesses(
+                 state.protocol_magic_raw,
+                 tx_aux.tx_id,
+                 spent_outputs,
+                 tx_aux.witnesses
+               ),
              {:ok, sum_in} <- sum_coins(spent_outputs),
              {:ok, sum_out} <- sum_coins(outputs),
              :ok <- validate_fee(sum_in, sum_out, tx_aux.size, spent_outputs, state.bvd) do
@@ -132,7 +138,12 @@ defmodule Ledger.Byron.Rules do
     end)
   end
 
-  defp verify_witness(pm_raw, sig_data, %{type: 0, root: root, attrs_raw: attrs_raw}, {:pk_witness, xpub, sig}) do
+  defp verify_witness(
+         pm_raw,
+         sig_data,
+         %{type: 0, root: root, attrs_raw: attrs_raw},
+         {:pk_witness, xpub, sig}
+       ) do
     msg = <<0x01>> <> pm_raw <> sig_data
 
     cond do
@@ -147,7 +158,12 @@ defmodule Ledger.Byron.Rules do
     end
   end
 
-  defp verify_witness(pm_raw, sig_data, %{type: 2, root: root, attrs_raw: attrs_raw}, {:redeem_witness, vk, sig}) do
+  defp verify_witness(
+         pm_raw,
+         sig_data,
+         %{type: 2, root: root, attrs_raw: attrs_raw},
+         {:redeem_witness, vk, sig}
+       ) do
     msg = <<0x02>> <> pm_raw <> sig_data
 
     cond do
@@ -165,7 +181,13 @@ defmodule Ledger.Byron.Rules do
   defp verify_witness(_pm_raw, _sig_data, _addr, _wit), do: {:error, :byron_witness_mismatch}
 
   defp sum_coins(outputs) do
-    {:ok, Enum.reduce(outputs, 0, fn out, acc -> acc + out.coin end)}
+    sum = Enum.reduce(outputs, 0, fn out, acc -> acc + out.coin end)
+
+    if sum > 45_000_000_000_000_000 do
+      {:error, :byron_lovelace_overflow}
+    else
+      {:ok, sum}
+    end
   end
 
   defp validate_fee(sum_in, sum_out, tx_size, spent_outputs, bvd) do
