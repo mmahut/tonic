@@ -100,7 +100,8 @@ defmodule Codec.Conway.Transaction do
                  unique: conway?
                )
              end,
-             unique: conway?
+             unique: conway?,
+             nonempty: conway?
            ),
          ma = if(conway?, do: raw_ma, else: prune_zero_multiasset(raw_ma)),
          true <- multiasset_small_enough?(ma) do
@@ -360,7 +361,7 @@ defmodule Codec.Conway.Transaction do
     with {:ok, [vk_a, sig_a, cc_a, attr_a]} <- Helpers.decode_array(ann),
          {:ok, vk} <- Helpers.decode_fixed_bytes(vk_a, 32),
          {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 64),
-         {:ok, cc} <- Helpers.decode_bytes(cc_a),
+         {:ok, cc} <- Helpers.decode_fixed_bytes(cc_a, 32),
          {:ok, attr} <- Helpers.decode_bytes(attr_a) do
       {:ok, {vk, sig, cc, attr}}
     else
@@ -378,10 +379,21 @@ defmodule Codec.Conway.Transaction do
     modern? = era in [:conway, :dijkstra, :dijkstra_sub]
     allowed_keys = if era == :dijkstra, do: @dijkstra_tx_wits_keys, else: @tx_wits_keys
 
+    dijkstra? = era in [:dijkstra, :dijkstra_sub]
+
     list_or_set =
-      if modern?,
-        do: &Helpers.decode_nonempty_list_or_set/2,
-        else: &decode_list_or_set_any/2
+      cond do
+        dijkstra? ->
+          fn a, f, key_fn ->
+            Helpers.decode_set(a, f, nonempty: true, unique: true, key_fn: key_fn)
+          end
+
+        modern? ->
+          fn a, f, _key_fn -> Helpers.decode_nonempty_list_or_set(a, f) end
+
+        true ->
+          fn a, f, _key_fn -> decode_list_or_set_any(a, f) end
+      end
 
     set_dec = fn a, f ->
       Helpers.decode_set(a, f, nonempty: modern?, unique: modern?)
@@ -390,15 +402,15 @@ defmodule Codec.Conway.Transaction do
     with {:ok, fields} <- Helpers.decode_uint_map(ann, allowed_keys),
          {:ok, vkeys} <-
            decode_opt(fields, 0, fn a ->
-             list_or_set.(a, &decode_vkeywitness/1)
+             list_or_set.(a, &decode_vkeywitness/1, & &1)
            end),
          {:ok, native} <-
            decode_opt(fields, 1, fn a ->
-             list_or_set.(a, &Plutus.decode_native_script(&1, era))
+             list_or_set.(a, &Plutus.decode_native_script(&1, era), & &1.raw)
            end),
          {:ok, boots} <-
            decode_opt(fields, 2, fn a ->
-             list_or_set.(a, &decode_bootstrap_witness/1)
+             list_or_set.(a, &decode_bootstrap_witness/1, & &1)
            end),
          {:ok, pv1} <-
            decode_opt(fields, 3, fn a ->
@@ -406,7 +418,7 @@ defmodule Codec.Conway.Transaction do
            end),
          {:ok, datums} <-
            decode_opt(fields, 4, fn a ->
-             list_or_set.(a, &Plutus.decode_plutus_data/1)
+             list_or_set.(a, &Plutus.decode_plutus_data/1, & &1.raw)
            end),
          {:ok, redeemers} <-
            decode_opt(fields, 5, &Plutus.decode_redeemers(&1, era: era, nonempty: modern?)),
@@ -629,20 +641,25 @@ defmodule Codec.Conway.Transaction do
     )
   end
 
-  defp decode_account_balance_intervals(%Annotated{} = ann) do
+  def decode_account_balance_intervals(%Annotated{} = ann) do
+    key_dec =
+      if Helpers.allow_indefinite?(),
+        do: &Certificates.decode_credential/1,
+        else: &Address.decode_reward_account/1
+
     Helpers.decode_map_unique(
       ann,
-      &Address.decode_reward_account/1,
+      key_dec,
       &decode_account_balance_interval/1,
       nonempty: true
     )
   end
 
-  defp decode_account_balance_interval(%Annotated{term: {:uint, coin}}) do
+  def decode_account_balance_interval(%Annotated{term: {:uint, coin}}) do
     {:ok, {:exact, coin}}
   end
 
-  defp decode_account_balance_interval(%Annotated{} = ann) do
+  def decode_account_balance_interval(%Annotated{} = ann) do
     with {:ok, [low_a, high_a]} <- Helpers.decode_array(ann),
          {:ok, low} <- Helpers.decode_nullable(low_a, &Helpers.decode_uint/1),
          {:ok, high} <- Helpers.decode_nullable(high_a, &Helpers.decode_uint/1) do

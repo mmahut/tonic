@@ -280,13 +280,17 @@ defmodule Codec.Conway.Plutus do
     nonempty = Keyword.get(opts, :nonempty, true)
     era = Keyword.get(opts, :era, :conway)
 
-    res =
-      if nonempty,
-        do: Helpers.decode_nonempty_list(ann, &decode_redeemer(&1, era)),
-        else: Helpers.decode_list(ann, &decode_redeemer(&1, era))
+    if era in [:dijkstra, :dijkstra_sub] do
+      {:error, :legacy_array_redeemers_removed_in_dijkstra}
+    else
+      res =
+        if nonempty,
+          do: Helpers.decode_nonempty_list(ann, &decode_redeemer(&1, era)),
+          else: Helpers.decode_list(ann, &decode_redeemer(&1, era))
 
-    with {:ok, list} <- res do
-      {:ok, %{format: :array, entries: deduplicate_redeemers_last_wins(list), raw: raw}}
+      with {:ok, list} <- res do
+        {:ok, %{format: :array, entries: deduplicate_redeemers_last_wins(list), raw: raw}}
+      end
     end
   end
 

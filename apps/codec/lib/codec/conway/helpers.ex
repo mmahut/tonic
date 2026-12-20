@@ -43,6 +43,13 @@ defmodule Codec.Conway.Helpers do
   def encode_nullable(val, fun), do: fun.(val)
 
   def decode_bytes(%Annotated{term: {:bytes, b}}), do: {:ok, b}
+
+  def decode_bytes(%Annotated{term: {:bytes_indef, chunks}}) do
+    if allow_indefinite?(),
+      do: {:ok, IO.iodata_to_binary(chunks)},
+      else: {:error, :expected_definite_bytes}
+  end
+
   def decode_bytes(_), do: {:error, :expected_definite_bytes}
 
   def decode_fixed_bytes(%Annotated{} = ann, len) do
@@ -60,6 +67,13 @@ defmodule Codec.Conway.Helpers do
   end
 
   def decode_text(%Annotated{term: {:text, t}}), do: {:ok, t}
+
+  def decode_text(%Annotated{term: {:text_indef, chunks}}) do
+    if allow_indefinite?(),
+      do: {:ok, IO.iodata_to_binary(chunks)},
+      else: {:error, :expected_definite_text}
+  end
+
   def decode_text(_), do: {:error, :expected_definite_text}
 
   def decode_bounded_text(%Annotated{} = ann, max_bytes) do
@@ -93,7 +107,14 @@ defmodule Codec.Conway.Helpers do
   def decode_array(_), do: {:error, :expected_array}
 
   def decode_definite_array(%Annotated{term: {:array, items}}), do: {:ok, items}
+
+  def decode_definite_array(%Annotated{term: {:array_indef, items}}) do
+    if allow_indefinite?(), do: {:ok, items}, else: {:error, :expected_definite_array}
+  end
+
   def decode_definite_array(_), do: {:error, :expected_definite_array}
+
+  def allow_indefinite?, do: Process.get(:tonic_codec_allow_indefinite, false)
 
   def decode_map(%Annotated{term: {:map, entries}}), do: {:ok, entries}
   def decode_map(%Annotated{term: {:map_indef, entries}}), do: {:ok, entries}
@@ -230,6 +251,9 @@ defmodule Codec.Conway.Helpers do
          {:ok, n} <- decode_integer(n_ann),
          {:ok, d} <- decode_integer(d_ann),
          true <- d != 0,
+         true <-
+           not allow_indefinite?() or
+             (n >= 0 and n <= @max_uint64 and d >= 1 and d <= @max_uint64),
          {rn, rd} = reduce_signed_rational(n, d),
          true <- rn >= 0 and rn <= rd and rd <= @max_uint64 do
       {:ok, {rn, rd}}
@@ -245,6 +269,9 @@ defmodule Codec.Conway.Helpers do
          {:ok, n} <- decode_integer(n_ann),
          {:ok, d} <- decode_integer(d_ann),
          true <- d != 0,
+         true <-
+           not allow_indefinite?() or
+             (n >= 0 and n <= @max_uint64 and d >= 1 and d <= @max_uint64),
          {rn, rd} = reduce_signed_rational(n, d),
          true <- rn >= 0 and rn <= @max_uint64 and rd >= 1 and rd <= @max_uint64 do
       {:ok, {rn, rd}}

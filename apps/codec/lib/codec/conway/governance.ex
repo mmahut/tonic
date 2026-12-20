@@ -222,9 +222,11 @@ defmodule Codec.Conway.Governance do
      end)}
   end
 
-  def decode_protocol_version(%Annotated{} = ann) do
+  def decode_protocol_version(%Annotated{} = ann, era \\ :conway) do
+    max_maj = if era == :dijkstra, do: 13, else: 12
+
     with {:ok, [maj_ann, min_ann]} <- Helpers.decode_array(ann),
-         {:ok, maj} <- Helpers.decode_uint_range(maj_ann, 0, 12),
+         {:ok, maj} <- Helpers.decode_uint_range(maj_ann, 0, max_maj),
          {:ok, min} <- Helpers.decode_uint_range(min_ann, 0, Helpers.max_uint32()) do
       {:ok, {maj, min}}
     else
@@ -395,7 +397,7 @@ defmodule Codec.Conway.Governance do
 
         {1, [gaid_a, pv_a]} ->
           with {:ok, gaid} <- Helpers.decode_nullable(gaid_a, &decode_gov_action_id/1),
-               {:ok, pv} <- decode_protocol_version(pv_a) do
+               {:ok, pv} <- decode_protocol_version(pv_a, era) do
             {:ok, {:hard_fork, gaid, pv}}
           end
 

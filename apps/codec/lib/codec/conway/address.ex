@@ -112,12 +112,12 @@ defmodule Codec.Conway.Address do
   defp decode_byron_address(bytes) do
     with {:ok, %Annotated{term: {:array, [%Annotated{term: {:tag, 24, payload_ann}}, crc_ann]}}} <-
            Cbor.decode(bytes),
-         {:ok, payload} <- Helpers.decode_bytes(payload_ann),
+         %Annotated{term: {:bytes, payload}} <- payload_ann,
          {:ok, crc} <- Helpers.decode_uint_range(crc_ann, 0, Helpers.max_uint32()),
          true <- :erlang.crc32(payload) == crc,
          {:ok, %Annotated{term: {:array, [root_ann, attrs_ann, type_ann]}}} <-
            Cbor.decode(payload),
-         {:ok, root} <- Helpers.decode_fixed_bytes(root_ann, 28),
+         %Annotated{term: {:bytes, root}} when byte_size(root) == 28 <- root_ann,
          {:ok, attrs} <- decode_byron_attrs(attrs_ann),
          {:ok, addr_type} <- Helpers.decode_uint(type_ann),
          true <- addr_type in [0, 2] do
@@ -154,7 +154,7 @@ defmodule Codec.Conway.Address do
   defp decode_byron_attr_entries([{k_ann, v_ann} | rest], prev, acc) do
     with {:ok, k} <- Helpers.decode_uint_range(k_ann, 0, 255),
          true <- k > prev,
-         {:ok, v} <- Helpers.decode_bytes(v_ann),
+         %Annotated{term: {:bytes, v}} <- v_ann,
          :ok <- validate_byron_attr_value(k, v) do
       decode_byron_attr_entries(rest, k, [{k, v} | acc])
     else
