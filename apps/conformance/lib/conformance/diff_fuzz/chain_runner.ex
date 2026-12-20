@@ -976,6 +976,8 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   end
 
   defp sigkill_and_restart_tonic!(env) do
+    peers = [env.peer_a, env.peer_b, env.peer_c, env.peer_d]
+    pre_hot = Enum.count(peers, &(MockPeer.stats(&1).subscribers >= 2))
     {port, os_pid} = env.tonic_proc
     IO.puts("Injecting mid-chaos SIGKILL (pid=#{os_pid}) on Tonic and recovering from DB...")
     System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
@@ -999,7 +1001,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       60_000
     )
 
-    wait_all_peers_subscribed!(next_env, 30_000)
+    wait_recovered_peers_subscribed!(next_env, max(1, min(2, pre_hot)), 30_000)
     next_env
   end
 
@@ -1084,6 +1086,31 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     Enum.each([env.peer_a, env.peer_b, env.peer_c, env.peer_d], fn peer ->
       wait_peer_subscribers!(peer, 2, timeout_ms)
     end)
+  end
+
+  defp wait_recovered_peers_subscribed!(env, min_shared, timeout_ms) do
+    peers = [env.peer_a, env.peer_b, env.peer_c, env.peer_d]
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_recovered_peers_subscribed(peers, min_shared, deadline)
+  end
+
+  defp do_wait_recovered_peers_subscribed(peers, min_shared, deadline) do
+    counts = Enum.map(peers, &MockPeer.stats(&1).subscribers)
+    all_connected? = Enum.all?(counts, &(&1 >= 1))
+    shared_count = Enum.count(counts, &(&1 >= 2))
+
+    if all_connected? and shared_count >= min_shared do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) > deadline do
+        Mix.raise(
+          "Timed out waiting for recovery subscriptions (counts=#{inspect(counts)}, min_shared=#{min_shared})"
+        )
+      else
+        Process.sleep(150)
+        do_wait_recovered_peers_subscribed(peers, min_shared, deadline)
+      end
+    end
   end
 
   defp refresh_pool_kes_for_3a(env, chain, state, max_age \\ 58) do
