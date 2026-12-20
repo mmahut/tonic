@@ -262,12 +262,17 @@ defmodule Conformance.DiffFuzz.Devnet do
 
     snapshot = snapshot_frozen_ledger(next_env)
 
+    [tonic_port, tonic_metrics_port] = reserve_distinct_ports!(2)
+    env = %{env | tonic_port: tonic_port, tonic_metrics_port: tonic_metrics_port}
+
     isolated_tonic =
       start_tonic_process!(env, env.tonic_offline_topo_path, nil, append_log?: true)
 
     next_env =
       next_env
       |> Map.put(:tonic_proc, isolated_tonic)
+      |> Map.put(:tonic_port, tonic_port)
+      |> Map.put(:tonic_metrics_port, tonic_metrics_port)
       |> Map.merge(snapshot)
 
     wait_tonic_ready!(
@@ -286,6 +291,15 @@ defmodule Conformance.DiffFuzz.Devnet do
     stop_nodes_only!(env)
     File.rm(env.cnode_sock)
     File.rm(env.tonic_sock)
+
+    [cnode_port, tonic_port, tonic_metrics_port] = reserve_distinct_ports!(3)
+
+    env = %{
+      env
+      | cnode_port: cnode_port,
+        tonic_port: tonic_port,
+        tonic_metrics_port: tonic_metrics_port
+    }
 
     cnode_proc = start_cnode_process!(env, env.offline_topo_path, nil)
     wait_cnode_ready!(env.cli_bin, env.cnode_sock, 45_000)
@@ -703,6 +717,13 @@ defmodule Conformance.DiffFuzz.Devnet do
           System.cmd("kill", ["-TERM" | pids], stderr_to_stdout: true)
           Process.sleep(500)
           System.cmd("kill", ["-KILL" | pids], stderr_to_stdout: true)
+
+          Enum.each(pids, fn p ->
+            case Integer.parse(p) do
+              {pid_int, ""} -> wait_os_pid_gone!(pid_int, 2_000)
+              _ -> :ok
+            end
+          end)
         end
 
         :ok
@@ -2429,6 +2450,13 @@ defmodule Conformance.DiffFuzz.Devnet do
     {:ok, {_addr, port}} = :inet.sockname(sock)
     :ok = :gen_tcp.close(sock)
     port
+  end
+
+  defp reserve_distinct_ports!(count) when count > 0 do
+    Enum.reduce_while(1..(count * 10), MapSet.new(), fn _, acc ->
+      next = MapSet.put(acc, reserve_ephemeral_port!())
+      if MapSet.size(next) >= count, do: {:halt, MapSet.to_list(next)}, else: {:cont, next}
+    end)
   end
 
   def chmod_keys!(paths) do
