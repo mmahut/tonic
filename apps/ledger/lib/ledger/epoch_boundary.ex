@@ -409,17 +409,13 @@ defmodule Ledger.EpochBoundary do
       end
 
     if map_size(to_return) == 0 do
-      %{state | stashed_avvm_utxos: %{}}
+      Map.put(state, :stashed_avvm_utxos, %{})
     else
       return_coin = Enum.reduce(to_return, 0, fn {_k, c}, acc -> acc + c end)
       next_utxo = Map.drop(state.utxo, Map.keys(to_return))
 
-      %{
-        state
-        | utxo: next_utxo,
-          reserves: state.reserves + return_coin,
-          stashed_avvm_utxos: %{}
-      }
+      %{state | utxo: next_utxo, reserves: state.reserves + return_coin}
+      |> Map.put(:stashed_avvm_utxos, %{})
     end
   end
 

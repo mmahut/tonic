@@ -103,9 +103,19 @@ defmodule Ledger.Rules.Utxow do
 
     with {:ok, all_scripts} <- collect_batch_scripts_by_hash(tx, sub_txs, lookup_utxo, pv_major),
          {:ok, {script_purposes, _vk, _by}} <-
-           collect_needed_witnesses_safe(tx, lookup_utxo, inputs_list, state, pv_major, tx.is_valid) do
+           collect_needed_witnesses_safe(
+             tx,
+             lookup_utxo,
+             inputs_list,
+             state,
+             pv_major,
+             tx.is_valid
+           ) do
       Enum.any?(script_purposes, fn {_rk, sh, _info} ->
-        match?({lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3], Map.get(all_scripts, sh))
+        match?(
+          {lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3],
+          Map.get(all_scripts, sh)
+        )
       end)
     else
       _ -> false
@@ -507,7 +517,7 @@ defmodule Ledger.Rules.Utxow do
       sorted_inputs
       |> Enum.with_index()
       |> Enum.reduce_while({:ok, {[], MapSet.new(), MapSet.new()}}, fn {ref, ix},
-                                                                        {:ok, {sp, vk, by}} ->
+                                                                       {:ok, {sp, vk, by}} ->
         case Map.fetch(lookup_utxo, ref) do
           {:ok, out} ->
             next =
@@ -975,17 +985,20 @@ defmodule Ledger.Rules.Utxow do
 
     stashed = Map.get(state, :stashed_avvm_utxos, %{})
 
-    next_stashed =
-      if map_size(stashed) > 0, do: Map.drop(stashed, inputs), else: stashed
-
     next_state = %{
       state
       | utxo: utxo_after_ins,
         stake_distr: sd_after_ins,
         fees: state.fees + tx.body.fee,
-        donation: state.donation + donation,
-        stashed_avvm_utxos: next_stashed
+        donation: state.donation + donation
     }
+
+    next_state =
+      if map_size(stashed) > 0 do
+        Map.put(next_state, :stashed_avvm_utxos, Map.drop(stashed, inputs))
+      else
+        next_state
+      end
 
     if track_ptr?, do: Map.put(next_state, :ptr_stake_distr, psd_after_ins), else: next_state
   end
