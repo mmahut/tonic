@@ -269,6 +269,17 @@ defmodule Conformance.DiffFuzz.ChainForge do
     end)
   end
 
+  def find_same_slot_pair(state_a, state_b, min_slot) do
+    Enum.find_value(min_slot..(min_slot + 2_000), fn s ->
+      with {:ok, :pool1, s, vrf1, t1, ls1, pd1} <- find_next_winner_exact(state_a, :pool1, s),
+           {:ok, :pool2, s, vrf2, t2, ls2, pd2} <- find_next_winner_exact(state_b, :pool2, s) do
+        {:ok, s, {vrf1, t1, ls1, pd1}, {vrf2, t2, ls2, pd2}}
+      else
+        _ -> nil
+      end
+    end)
+  end
+
   def build_signed_tx(state, opts \\ []) do
     {in_tuple, in_coin} = Keyword.get(opts, :input, state.utxo1_lane)
     {in_txid, in_ix} = in_tuple

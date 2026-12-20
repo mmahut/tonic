@@ -641,24 +641,19 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     true = hd(ext_a0).hash != hd(ext_b0).hash
 
     tail_min = max(st_a0.tip.slot, st_b0.tip.slot) + 1
-    ep_a = SlotClock.slot_to_epoch(st_a0.clock, st_a0.tip.slot)
-    ep_b = SlotClock.slot_to_epoch(st_b0.clock, st_b0.tip.slot)
 
     {b_a, next_a, b_b, next_b} =
-      case if ep_a == ep_b, do: ChainForge.find_same_slot_pair(st_a0, tail_min), else: nil do
-        {:ok, s, vrf1, vrf2, t_ps, ls, pds}
-        when div(s, 100) == ep_a ->
+      case ChainForge.find_same_slot_pair(st_a0, st_b0, tail_min) do
+        {:ok, s, {vrf1, t1, ls1, pd1}, {vrf2, t2, ls2, pd2}} ->
           {:ok, t_a, s_a} =
-            ChainForge.forge_at_slot(st_a0, :pool1, s, vrf1, t_ps, ls, pds, [], [])
-
-          t_ps_b = Consensus.Praos.State.tick(st_b0.praos_state, s, st_b0.clock)
+            ChainForge.forge_at_slot(st_a0, :pool1, s, vrf1, t1, ls1, pd1, [], [])
 
           {:ok, t_b, s_b} =
-            ChainForge.forge_at_slot(st_b0, :pool2, s, vrf2, t_ps_b, ls, pds, [], [])
+            ChainForge.forge_at_slot(st_b0, :pool2, s, vrf2, t2, ls2, pd2, [], [])
 
           {t_a, s_a, t_b, s_b}
 
-        _ ->
+        nil ->
           {:ok, t_a, s_a} = ChainForge.forge_next(st_a0, pool: :pool1, min_slot: tail_min)
           {:ok, t_b, s_b} = ChainForge.forge_next(st_b0, pool: :pool2, min_slot: tail_min)
           {t_a, s_a, t_b, s_b}
