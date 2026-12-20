@@ -504,6 +504,155 @@ defmodule TonicNode.ChainDBTest do
     GenServer.stop(ref)
   end
 
+  test "rejects CandidateTooSparse fork past intersection forecast horizon and sparse forward extension",
+       %{tmp: tmp} do
+    alias Consensus.Praos.HeaderValidator
+    alias Consensus.SlotClock
+    alias TonicNode.Forge.{BlockBuilder, Credentials}
+
+    cold_seed = :binary.copy(<<61>>, 32)
+    vrf_seed = :binary.copy(<<62>>, 32)
+    kes_seed = :binary.copy(<<63>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, 0, 0))
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: {hot_vk, 0, 0, ocert_sig},
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: 1_700_000_000_000,
+        security_param: 2,
+        active_slot_coeff: {1, 1},
+        epoch_size: 200,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    forge_seq = fn slots, base_tip, base_ps, base_creds ->
+      Enum.reduce(slots, {[], base_tip, base_ps, base_creds}, fn slot,
+                                                                 {acc, tip, ps, cur_creds} ->
+        {:ok, :leader, vrf_res} =
+          Consensus.check_leader(cur_creds.vrf_skey, slot, ps.epoch_nonce, {1, 1}, {1, 1})
+
+        {:ok, built, next_creds} =
+          BlockBuilder.build_block(%{
+            credentials: cur_creds,
+            slot: slot,
+            tip: tip,
+            vrf_result: vrf_res,
+            raw_praos_state: ps,
+            ledger_state: ls,
+            pool_distrs: pds,
+            clock: clock,
+            era_history: era_history,
+            network_id: 0,
+            utxo_lookup: fn _ -> :not_found end,
+            mempool_entries: []
+          })
+
+        {:ok, hdr, _} = Consensus.decode_block_header(built.raw_wrapped)
+
+        {:ok, next_ps, _} =
+          Consensus.validate_header(hdr, ps, pds, clock: clock, expected_prev: tip, now_ms: nil)
+
+        next_tip = %{slot: slot, block_no: built.block_no, hash: built.header_hash}
+        {acc ++ [built.raw_wrapped], next_tip, next_ps, next_creds}
+      end)
+    end
+
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 2, validate_headers: true)
+
+    cfg_db = %{
+      base_cfg
+      | data_dir: Path.join(tmp, "sparse_db"),
+        clock: clock,
+        era_history: era_history
+    }
+
+    {:ok, db} =
+      ChainDB.start_link(config: cfg_db, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+    init_ps = :sys.get_state(db).chain.praos_state
+
+    {[b1], t1, ps1, c1} = forge_seq.([1], :origin, init_ps, creds)
+    {[a2, a3], t_a3, _ps_a3, _ca} = forge_seq.([2, 3], t1, ps1, c1)
+    {[s2, s3_sparse], _t_s3, _ps_s3, _cs} = forge_seq.([4, 8], t1, ps1, c1)
+    {[d2, d3, d4, d5_sparse], t_d5, _ps_d5, _cd} = forge_seq.([5, 6, 7, 15], t1, ps1, c1)
+
+    now_ms = SlotClock.slot_to_unix_ms(clock, 30)
+
+    for raw <- [b1, a2, a3] do
+      assert {:ok, :adopted, _} =
+               ChainDB.add_block(db, raw, validate_header: true, now_ms: now_ms)
+    end
+
+    assert {:ok, :kept_fork, kept_tip} =
+             ChainDB.add_block(db, s2, validate_header: true, now_ms: now_ms)
+
+    assert kept_tip.hash == t_a3.hash
+
+    assert {:ok, :kept_fork, kept_tip2} =
+             ChainDB.add_block(db, s3_sparse, validate_header: true, now_ms: now_ms)
+
+    assert kept_tip2.hash == t_a3.hash
+
+    assert {:ok, :kept_fork, _} =
+             ChainDB.add_block(db, d2, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, status_d3, _} =
+             ChainDB.add_block(db, d3, validate_header: true, now_ms: now_ms)
+
+    assert status_d3 in [:kept_fork, :switched_fork]
+
+    expected_d4_status = if status_d3 == :switched_fork, do: :adopted, else: :switched_fork
+
+    assert {:ok, ^expected_d4_status, switched_tip} =
+             ChainDB.add_block(db, d4, validate_header: true, now_ms: now_ms)
+
+    refute switched_tip.hash == t_d5.hash
+    assert switched_tip.block_no == 3
+
+    assert {:error, {:candidate_too_sparse, %{slot: 7, block_no: 3}, 15, 14}} =
+             ChainDB.add_block(db, d5_sparse,
+               validate_header: true,
+               enforce_forecast_horizon: true,
+               now_ms: now_ms
+             )
+
+    GenServer.stop(db)
+  end
+
   defmodule FailingWriteEngine do
     @behaviour Storage.Engine
 
@@ -682,8 +831,17 @@ defmodule TonicNode.ChainDBTest do
     assert {:ok, :fork_rollback_unavailable, _} =
              ChainDB.add_block(db2, f4.raw_wrapped, validate_header: false)
 
-    {:ok, db3} = ChainDB.start_link(config: cfg |> Map.put(:data_dir, Path.join(tmp, "n5_db_restore")), checkpoint_interval: 2, initial_ledger_state: ls, initial_utxos: init_utxos)
-    assert {:ok, :adopted, _} = ChainDB.add_block(db3, b1.raw_wrapped, validate_header: false, checkpoint: true)
+    {:ok, db3} =
+      ChainDB.start_link(
+        config: cfg |> Map.put(:data_dir, Path.join(tmp, "n5_db_restore")),
+        checkpoint_interval: 2,
+        initial_ledger_state: ls,
+        initial_utxos: init_utxos
+      )
+
+    assert {:ok, :adopted, _} =
+             ChainDB.add_block(db3, b1.raw_wrapped, validate_header: false, checkpoint: true)
+
     assert {:ok, :adopted, _} = ChainDB.add_block(db3, b2.raw_wrapped, validate_header: false)
     assert {:ok, :adopted, _} = ChainDB.add_block(db3, b3.raw_wrapped, validate_header: false)
     assert {:ok, :kept_fork, _} = ChainDB.add_block(db3, f2.raw_wrapped, validate_header: false)
@@ -1637,7 +1795,9 @@ defmodule TonicNode.ChainDBTest do
   end
 
   test "recovers truncated immutable tail on restart, reconciles store behind immutable, and stops on lock port loss" do
-    tmp = Path.join(System.tmp_dir!(), "tonic_cdb_crash_rec_#{System.unique_integer([:positive])}")
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_cdb_crash_rec_#{System.unique_integer([:positive])}")
+
     backup_ledger = Path.join(tmp, "ledger_origin_backup")
     on_exit(fn -> File.rm_rf!(tmp) end)
 
@@ -1681,6 +1841,7 @@ defmodule TonicNode.ChainDBTest do
     File.cp_r!(backup_ledger, Path.join(tmp, "ledger"))
 
     {:ok, db3} = ChainDB.start_link(config: cfg)
+
     assert %{immutable_tip: %{header_hash: ^h2}, tip: %{slot: 20, block_no: 2, hash: ^h2}} =
              ChainDB.state_summary(db3)
 
@@ -1992,7 +2153,9 @@ defmodule TonicNode.ChainDBTest do
         }
     }
 
-    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
     {:ok, db} = ChainDB.start_link(config: cfg, initial_ledger_state: ls)
     {:ok, acq} = ChainDB.acquire_state(db, :volatile_tip)
 
@@ -2234,7 +2397,10 @@ defmodule TonicNode.ChainDBTest do
     assert {:ok, :adopted, _} = ChainDB.add_block(db, b2_good.raw_wrapped, validate_header: false)
 
     tx_ok = TestChainHelper.build_signed_tx([in0], [{addr_b, 9_800_000}], 200_000, [seed_a])
-    tx_bad = TestChainHelper.build_signed_tx([in_missing], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
+    tx_bad =
+      TestChainHelper.build_signed_tx([in_missing], [{addr_b, 9_800_000}], 200_000, [seed_a])
+
     b2_fork = TestChainHelper.build_conway_block(2, 21, b1.hash, [tx_ok])
     b3_bad = TestChainHelper.build_conway_block(3, 30, b2_fork.hash, [tx_bad])
 

@@ -2748,6 +2748,7 @@ defmodule TonicNode.ChainDB do
 
   defp permanent_invalid_reason?({:slot_from_near_future, _}), do: false
   defp permanent_invalid_reason?(:slot_from_near_future), do: false
+  defp permanent_invalid_reason?({:candidate_too_sparse, _, _, _}), do: false
   defp permanent_invalid_reason?(:fork_exceeds_security_param), do: false
   defp permanent_invalid_reason?({:rollback_exceeds_k, _, _}), do: false
   defp permanent_invalid_reason?(:rollback_exceeds_k), do: false
@@ -3025,6 +3026,13 @@ defmodule TonicNode.ChainDB do
     hash = decoded_wrap.hash
 
     with :ok <- check_forward_slot_bound(validate_hdr?, state.clock, slot, opts),
+         :ok <-
+           check_forecast_range(
+             validate_hdr? and Keyword.get(opts, :enforce_forecast_horizon, false),
+             state.chain.tip,
+             slot,
+             state.clock
+           ),
          :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
          slot_epoch = SlotClock.slot_to_epoch(state.clock, slot),
          {st1, pool_distrs1, clock1} =
@@ -3523,85 +3531,31 @@ defmodule TonicNode.ChainDB do
             {bytes, hdr}
           end)
 
-        cand_headers = Enum.map(branch_blocks, &elem(&1, 1))
-
         validate_hdr? = Keyword.get(opts, :validate_header, state.config.validate_headers)
 
         fork_decision =
           if validate_hdr? do
-            {base_ls, base_pd} = resolve_fork_base_ledger(state, intersection_hash)
+            our_tip = ensure_selection_tip(state, state.chain.tip)
+            inter_tip = resolve_intersection_tip(state, intersection_hash)
 
-            max_fork_epoch =
-              cand_headers
-              |> Enum.map(&SlotClock.slot_to_epoch(state.clock, &1.body.slot))
-              |> Enum.max(fn -> base_ls.epoch end)
+            case check_fork_forecast_horizon(our_tip, inter_tip, branch_blocks, state.clock) do
+              :ok ->
+                eval_validated_fork_switch(intersection_hash, branch_blocks, opts, state)
 
-            {fork_ls, fork_pd, fork_clock} =
-              advance_epochs_distrs_and_clock(
-                base_ls,
-                base_pd,
-                max(max_fork_epoch, base_ls.epoch),
-                state.clock,
-                state.config.dijkstra_genesis
-              )
+              {:prefix, prefix_count} ->
+                eval_validated_fork_switch(
+                  intersection_hash,
+                  Enum.take(branch_blocks, prefix_count),
+                  opts,
+                  state
+                )
 
-            val_opts = [
-              clock: fork_clock,
-              now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
-              ledger_view: ledger_view_from_pp(fork_ls.pparams),
-              max_major_pv: fork_clock.max_major_pv,
-              gen_delegs: fork_ls.gen_delegs,
-              d: fork_ls.pparams.d,
-              extra_entropy: fork_ls.pparams.extra_entropy
-            ]
+              :too_sparse ->
+                Log.warning("chain_db", "fork_candidate_too_sparse", %{
+                  intersection: inspect(intersection_hash)
+                })
 
-            case ChainSelection.switch_fork(
-                   %{state.chain | clock: fork_clock},
-                   intersection_hash,
-                   cand_headers,
-                   fork_pd,
-                   val_opts
-                 ) do
-              {:ok, :switched, _next_chain} ->
-                {:switch, branch_blocks, state}
-
-              {:ok, :kept, _next_chain} ->
                 {:keep, state}
-
-              {:ok, :switched_prefix, next_chain, reason} ->
-                Log.warning("chain_db", "fork_prefix_selected", %{
-                  intersection: inspect(intersection_hash),
-                  tip_hash: Base.encode16(next_chain.tip.hash, case: :lower),
-                  reason: inspect(reason)
-                })
-
-                prefix_blocks = take_blocks_through_hash(branch_blocks, next_chain.tip.hash)
-
-                next_state =
-                  record_first_rejected_branch_block(
-                    state,
-                    branch_blocks,
-                    length(prefix_blocks),
-                    reason
-                  )
-
-                if prefix_blocks == [] do
-                  {:keep, next_state}
-                else
-                  {:switch, prefix_blocks, next_state}
-                end
-
-              {:error, {:slot_from_near_future, _} = err} ->
-                {:near_future, err}
-
-              {:error, reason} ->
-                Log.warning("chain_db", "fork_switch_rejected", %{
-                  intersection: inspect(intersection_hash),
-                  reason: inspect(reason)
-                })
-
-                next_state = record_first_rejected_branch_block(state, branch_blocks, 0, reason)
-                {:keep, next_state}
             end
           else
             cand_last = List.last(branch_infos)
@@ -3629,6 +3583,219 @@ defmodule TonicNode.ChainDB do
       :not_found ->
         {:ok, :stored_non_extending, state}
     end
+  end
+
+  defp eval_validated_fork_switch(intersection_hash, branch_blocks, opts, state) do
+    cand_headers = Enum.map(branch_blocks, &elem(&1, 1))
+    {base_ls, base_pd} = resolve_fork_base_ledger(state, intersection_hash)
+
+    max_fork_epoch =
+      cand_headers
+      |> Enum.map(&SlotClock.slot_to_epoch(state.clock, &1.body.slot))
+      |> Enum.max(fn -> base_ls.epoch end)
+
+    {fork_ls, fork_pd, fork_clock} =
+      advance_epochs_distrs_and_clock(
+        base_ls,
+        base_pd,
+        max(max_fork_epoch, base_ls.epoch),
+        state.clock,
+        state.config.dijkstra_genesis
+      )
+
+    val_opts = [
+      clock: fork_clock,
+      now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
+      ledger_view: ledger_view_from_pp(fork_ls.pparams),
+      max_major_pv: fork_clock.max_major_pv,
+      gen_delegs: fork_ls.gen_delegs,
+      d: fork_ls.pparams.d,
+      extra_entropy: fork_ls.pparams.extra_entropy
+    ]
+
+    case ChainSelection.switch_fork(
+           %{state.chain | clock: fork_clock},
+           intersection_hash,
+           cand_headers,
+           fork_pd,
+           val_opts
+         ) do
+      {:ok, :switched, _next_chain} ->
+        {:switch, branch_blocks, state}
+
+      {:ok, :kept, _next_chain} ->
+        {:keep, state}
+
+      {:ok, :switched_prefix, next_chain, reason} ->
+        Log.warning("chain_db", "fork_prefix_selected", %{
+          intersection: inspect(intersection_hash),
+          tip_hash: Base.encode16(next_chain.tip.hash, case: :lower),
+          reason: inspect(reason)
+        })
+
+        prefix_blocks = take_blocks_through_hash(branch_blocks, next_chain.tip.hash)
+
+        next_state =
+          record_first_rejected_branch_block(
+            state,
+            branch_blocks,
+            length(prefix_blocks),
+            reason
+          )
+
+        if prefix_blocks == [] do
+          {:keep, next_state}
+        else
+          {:switch, prefix_blocks, next_state}
+        end
+
+      {:error, {:slot_from_near_future, _} = err} ->
+        {:near_future, err}
+
+      {:error, reason} ->
+        Log.warning("chain_db", "fork_switch_rejected", %{
+          intersection: inspect(intersection_hash),
+          reason: inspect(reason)
+        })
+
+        next_state = record_first_rejected_branch_block(state, branch_blocks, 0, reason)
+        {:keep, next_state}
+    end
+  end
+
+  defp check_forecast_range(false, _tip, _slot, _clock), do: :ok
+
+  defp check_forecast_range(true, tip, slot, clock) do
+    max_for = forecast_max_for(tip, clock)
+
+    if slot < max_for do
+      :ok
+    else
+      {:error, {:candidate_too_sparse, tip, slot, max_for}}
+    end
+  end
+
+  defp forecast_max_for(:origin, clock) do
+    era = SlotClock.era_for_slot(clock, 0)
+    forecast_lookahead(era.name, clock)
+  end
+
+  defp forecast_max_for(%{slot: slot}, clock) do
+    era = SlotClock.era_for_slot(clock, slot)
+    slot + 1 + forecast_lookahead(era.name, clock)
+  end
+
+  defp forecast_lookahead(:byron, clock), do: 2 * clock.security_param
+  defp forecast_lookahead(_era_name, clock), do: SlotClock.stability_window(clock)
+
+  defp resolve_intersection_tip(_state, :origin), do: :origin
+
+  defp resolve_intersection_tip(state, intersection_hash) when is_binary(intersection_hash) do
+    case Enum.find(state.chain.history, fn entry ->
+           tip_map_key(entry.tip) == intersection_hash
+         end) do
+      %{tip: tip} ->
+        ensure_selection_tip(state, tip)
+
+      nil ->
+        case Volatile.get_info(state.vol, intersection_hash) do
+          {:ok, info} ->
+            leaf_selection_candidate(state.vol, info)
+
+          :not_found ->
+            case state.imm_tip_entry do
+              %{tip: %{hash: ^intersection_hash} = tip} -> ensure_selection_tip(state, tip)
+              _ -> ensure_selection_tip(state, state.chain.tip)
+            end
+        end
+    end
+  end
+
+  defp ensure_selection_tip(_state, :origin), do: :origin
+
+  defp ensure_selection_tip(state, %{hash: hash} = tip) do
+    if Map.has_key?(tip, :issuer_vkey) and tip.issuer_vkey != nil do
+      tip
+    else
+      leaf_selection_candidate(state.vol, tip)
+      |> then(fn cand ->
+        if Map.has_key?(cand, :issuer_vkey) do
+          cand
+        else
+          case Storage.Immutable.get_by_hash(state.imm, hash) do
+            {:ok, raw, _entry} ->
+              case Consensus.decode_block_header(raw) do
+                {:ok, hdr, _} -> selection_tip_from_header(hdr)
+                _ -> Map.merge(%{issuer_vkey: nil, ocert_seq_no: nil, vrf_output: nil}, cand)
+              end
+
+            _ ->
+              Map.merge(%{issuer_vkey: nil, ocert_seq_no: nil, vrf_output: nil}, cand)
+          end
+        end
+      end)
+    end
+  end
+
+  defp check_fork_forecast_horizon(our_tip, inter_tip, branch_blocks, clock) do
+    branch_blocks
+    |> Enum.with_index()
+    |> Enum.reduce_while({inter_tip, inter_tip, nil}, fn {{_bytes, hdr}, idx},
+                                                         {anchor_tip, prev_tip, pref_idx} ->
+      cand_tip = selection_tip_from_header(hdr)
+      max_for = forecast_max_for(anchor_tip, clock)
+
+      next_pref_idx =
+        if cand_strictly_preferable?(our_tip, prev_tip, clock) do
+          idx
+        else
+          pref_idx
+        end
+
+      if hdr.body.slot < max_for do
+        {:cont, {anchor_tip, cand_tip, next_pref_idx}}
+      else
+        if cand_strictly_preferable?(our_tip, prev_tip, clock) do
+          prev_max_for = forecast_max_for(prev_tip, clock)
+
+          if hdr.body.slot < prev_max_for do
+            {:cont, {prev_tip, cand_tip, idx}}
+          else
+            {:halt, {:prefix, idx}}
+          end
+        else
+          case next_pref_idx do
+            i when is_integer(i) and i > 0 -> {:halt, {:prefix, i}}
+            _ -> {:halt, :too_sparse}
+          end
+        end
+      end
+    end)
+    |> case do
+      {:prefix, count} -> {:prefix, count}
+      :too_sparse -> :too_sparse
+      {_anchor_tip, _prev_tip, _pref_idx} -> :ok
+    end
+  end
+
+  defp cand_strictly_preferable?(_ours, :origin, _clock), do: false
+
+  defp cand_strictly_preferable?(ours, cand, clock) do
+    ChainSelection.prefer_candidate?(ours, cand, clock)
+  end
+
+  defp selection_tip_from_header(hdr) do
+    {_hot_vk, seq_no, _c0, _sig} = hdr.body.operational_cert
+
+    %{
+      slot: hdr.body.slot,
+      block_no: hdr.body.block_number,
+      hash: Consensus.header_hash(hdr),
+      issuer_vkey: hdr.body.issuer_vkey,
+      ocert_seq_no: seq_no,
+      vrf_output: extract_vrf_output(hdr.body),
+      consensus_era: Map.get(hdr, :consensus_era, :praos)
+    }
   end
 
   defp resolve_fork_base_ledger(state, intersection_hash) do

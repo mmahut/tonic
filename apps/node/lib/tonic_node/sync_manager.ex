@@ -1272,6 +1272,13 @@ defmodule TonicNode.SyncManager do
         |> clear_non_extending(peer_pid)
         |> schedule_delayed_resync(peer_pid)
 
+      {:error, _bad_hash, {:candidate_too_sparse, _tip, slot, max_for}} ->
+        Log.warning("sync_manager", "candidate_too_sparse", %{slot: slot, max_for: max_for})
+
+        next
+        |> clear_non_extending(peer_pid)
+        |> schedule_delayed_resync(peer_pid)
+
       {:error, bad_hash, reason} ->
         next = clear_non_extending(next, peer_pid)
 
@@ -1498,7 +1505,11 @@ defmodule TonicNode.SyncManager do
   end
 
   defp apply_fetched_blocks(blocks, chain_db, validate_opts, _metrics) do
-    base_opts = Keyword.put(validate_opts, :sync_mempool, false)
+    base_opts =
+      validate_opts
+      |> Keyword.put(:sync_mempool, false)
+      |> Keyword.put_new(:enforce_forecast_horizon, true)
+
     last_idx = length(blocks) - 1
 
     result =

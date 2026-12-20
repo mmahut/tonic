@@ -289,6 +289,9 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {acc, cur_chain, cur_state} =
       scenario_equal_length_depth_k_vrf_tie(env, acc, cur_chain, cur_state)
 
+    {acc, cur_chain, cur_state} =
+      scenario_candidate_too_sparse_fork(env, acc, cur_chain, cur_state)
+
     {acc, cur_chain, cur_state} = scenario_ocert_tiebreaker(env, acc, cur_chain, cur_state)
 
     {acc, cur_chain, cur_state} =
@@ -629,38 +632,16 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   end
 
   defp scenario_equal_length_depth_k_vrf_tie(env, acc, base_chain, base_state) do
-    {:ok, a1, sa1} = ChainForge.forge_next(base_state, pool: :pool1)
-    {a_mid, st_a0} = ChainForge.forge_chain(sa1, 8, pool: :any)
-    ext_a0 = [a1 | a_mid]
+    {anchor_chain, _anchor_state, ext_a0, _st_a0, ext_b0, _st_b0, b_a, next_a, b_b, next_b} =
+      build_dense_depth_k_tie_pair(base_chain, base_state, 0)
 
-    {:ok, b1, sb1} = ChainForge.forge_next(base_state, pool: :pool2)
-    min_b2 = if b1.slot == a1.slot, do: b1.slot + 2, else: b1.slot + 1
-    {:ok, b2, sb2} = ChainForge.forge_next(sb1, pool: :any, min_slot: min_b2)
-    {b_mid, st_b0} = ChainForge.forge_chain(sb2, 7, pool: :any)
-    ext_b0 = [b1, b2 | b_mid]
-    true = hd(ext_a0).hash != hd(ext_b0).hash
+    if length(anchor_chain) > length(base_chain) do
+      set_all_peers(env, anchor_chain)
+      wait_both_at_hash!(env, List.last(anchor_chain).hash, 15_000)
+    end
 
-    tail_min = max(st_a0.tip.slot, st_b0.tip.slot) + 1
-
-    {b_a, next_a, b_b, next_b} =
-      case ChainForge.find_same_slot_pair(st_a0, st_b0, tail_min) do
-        {:ok, s, {vrf1, t1, ls1, pd1}, {vrf2, t2, ls2, pd2}} ->
-          {:ok, t_a, s_a} =
-            ChainForge.forge_at_slot(st_a0, :pool1, s, vrf1, t1, ls1, pd1, [], [])
-
-          {:ok, t_b, s_b} =
-            ChainForge.forge_at_slot(st_b0, :pool2, s, vrf2, t2, ls2, pd2, [], [])
-
-          {t_a, s_a, t_b, s_b}
-
-        nil ->
-          {:ok, t_a, s_a} = ChainForge.forge_next(st_a0, pool: :pool1, min_slot: tail_min)
-          {:ok, t_b, s_b} = ChainForge.forge_next(st_b0, pool: :pool2, min_slot: tail_min)
-          {t_a, s_a, t_b, s_b}
-      end
-
-    chain_a = base_chain ++ ext_a0 ++ [b_a]
-    chain_b = base_chain ++ ext_b0 ++ [b_b]
+    chain_a = anchor_chain ++ ext_a0 ++ [b_a]
+    chain_b = anchor_chain ++ ext_b0 ++ [b_b]
     {vrf_a_out, _} = b_a.header_body.vrf_result
     {vrf_b_out, _} = b_b.header_body.vrf_result
 
@@ -689,6 +670,105 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       )
 
     {acc, win_chain, win_state}
+  end
+
+  defp build_dense_depth_k_tie_pair(cur_chain, cur_state, attempt) do
+    sw = SlotClock.stability_window(cur_state.clock)
+    max_for = cur_state.tip.slot + 1 + sw
+    {:ok, a1, sa1} = ChainForge.forge_next(cur_state, pool: :pool1)
+    {a_mid, st_a0} = ChainForge.forge_chain(sa1, 8, pool: :any)
+    ext_a0 = [a1 | a_mid]
+
+    {:ok, b1, sb1} = ChainForge.forge_next(cur_state, pool: :pool2)
+    min_b2 = if b1.slot == a1.slot, do: b1.slot + 2, else: b1.slot + 1
+    {:ok, b2, sb2} = ChainForge.forge_next(sb1, pool: :any, min_slot: min_b2)
+    {b_mid, st_b0} = ChainForge.forge_chain(sb2, 7, pool: :any)
+    ext_b0 = [b1, b2 | b_mid]
+    true = hd(ext_a0).hash != hd(ext_b0).hash
+
+    tail_min = max(st_a0.tip.slot, st_b0.tip.slot) + 1
+
+    same_slot =
+      case ChainForge.find_same_slot_pair(st_a0, st_b0, tail_min) do
+        {:ok, s, {vrf1, t1, ls1, pd1}, {vrf2, t2, ls2, pd2}} when s < max_for ->
+          {:ok, t_a, s_a} =
+            ChainForge.forge_at_slot(st_a0, :pool1, s, vrf1, t1, ls1, pd1, [], [])
+
+          {:ok, t_b, s_b} =
+            ChainForge.forge_at_slot(st_b0, :pool2, s, vrf2, t2, ls2, pd2, [], [])
+
+          {:ok, t_a, s_a, t_b, s_b}
+
+        _ ->
+          :retry
+      end
+
+    case same_slot do
+      {:ok, b_a, next_a, b_b, next_b} ->
+        {cur_chain, cur_state, ext_a0, st_a0, ext_b0, st_b0, b_a, next_a, b_b, next_b}
+
+      :retry when attempt < 16 ->
+        {:ok, step_blk, step_st} = ChainForge.forge_next(cur_state, pool: :any)
+        build_dense_depth_k_tie_pair(cur_chain ++ [step_blk], step_st, attempt + 1)
+    end
+  end
+
+  defp scenario_candidate_too_sparse_fork(env, acc, base_chain, base_state) do
+    {anchor_chain, _anchor_state, ext_a, st_a, ext_b0, _st_b0, b10_sparse} =
+      build_sparse_depth_k_fork_pair(base_chain, base_state, 0)
+
+    if length(anchor_chain) > length(base_chain) do
+      set_all_peers(env, anchor_chain)
+      wait_both_at_hash!(env, List.last(anchor_chain).hash, 15_000)
+    end
+
+    first_chain = anchor_chain ++ ext_a
+    first_tip_hash = List.last(first_chain).hash
+    first_tip_hex = Base.encode16(first_tip_hash, case: :lower)
+    set_all_peers(env, first_chain)
+    wait_both_at_hash!(env, first_tip_hash, 15_000)
+
+    second_chain = anchor_chain ++ ext_b0 ++ [b10_sparse]
+    MockPeer.set_chain(env.peer_b, second_chain)
+    {ot, tt} = settle_and_read_tips(env, 3_500)
+
+    set_all_peers(env, first_chain)
+    wait_peer_subscribers!(env.peer_b, 2, 45_000)
+
+    expected_ok? = ot["hash"] == tt["hash"] and ot["hash"] == first_tip_hex
+
+    acc =
+      record_3a(
+        acc,
+        "candidate_too_sparse_depth_k_fork_rejected",
+        ot,
+        tt,
+        expected_ok?,
+        env.repros_dir
+      )
+
+    {acc, first_chain, st_a}
+  end
+
+  defp build_sparse_depth_k_fork_pair(cur_chain, cur_state, attempt) do
+    sw = SlotClock.stability_window(cur_state.clock)
+    max_for = cur_state.tip.slot + 1 + sw
+    {ext_a, st_a} = forge_dense_branch(cur_state, 10, :pool1)
+    {ext_b0, st_b0} = forge_dense_branch(cur_state, 9, :pool2)
+    true = hd(ext_a).hash != hd(ext_b0).hash
+
+    if st_a.tip.slot < max_for and st_b0.tip.slot < max_for do
+      {:ok, b10_sparse, _st_b10} = ChainForge.forge_next(st_b0, pool: :any, min_slot: max_for)
+      {cur_chain, cur_state, ext_a, st_a, ext_b0, st_b0, b10_sparse}
+    else
+      if attempt < 16 do
+        {:ok, step_blk, step_st} = ChainForge.forge_next(cur_state, pool: :any)
+        build_sparse_depth_k_fork_pair(cur_chain ++ [step_blk], step_st, attempt + 1)
+      else
+        {:ok, b10_sparse, _st_b10} = ChainForge.forge_next(st_b0, pool: :any, min_slot: max_for)
+        {cur_chain, cur_state, ext_a, st_a, ext_b0, st_b0, b10_sparse}
+      end
+    end
   end
 
   defp scenario_valid_prefix_invalid_leaf(env, acc, base_chain, base_state) do
