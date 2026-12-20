@@ -227,13 +227,27 @@ defmodule Network.Protocol.TxSubmission2.Server do
   end
 
   def st_done(:info, {:mux_raw, @protocol_id, raw}, data) do
-    Mux.ack(data.mux, @protocol_id, byte_size(raw), role: :responder)
-    {:stop, {:shutdown, {:agency_violation, :st_done, raw}}, data}
+    with {:ok, ann} <- decode_raw(raw),
+         {:ok, :init} <- TxSubmission2.decode_message(ann) do
+      {:next_state, :st_init, reset_session(data),
+       [{:next_event, :info, {:mux_msg, @protocol_id, ann}}]}
+    else
+      _ ->
+        Mux.ack(data.mux, @protocol_id, byte_size(raw), role: :responder)
+        {:stop, {:shutdown, {:agency_violation, :st_done, raw}}, data}
+    end
   end
 
   def st_done(:info, {:mux_msg, @protocol_id, ann}, data) do
-    Mux.ack(data.mux, @protocol_id, byte_size(ann.raw), role: :responder)
-    {:stop, {:shutdown, {:agency_violation, :st_done, ann.raw}}, data}
+    case TxSubmission2.decode_message(ann) do
+      {:ok, :init} ->
+        {:next_state, :st_init, reset_session(data),
+         [{:next_event, :info, {:mux_msg, @protocol_id, ann}}]}
+
+      _ ->
+        Mux.ack(data.mux, @protocol_id, byte_size(ann.raw), role: :responder)
+        {:stop, {:shutdown, {:agency_violation, :st_done, ann.raw}}, data}
+    end
   end
 
   defp handle_reply_tx_ids(ann, state, data) do
@@ -246,7 +260,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
          {:ok, next_state} <- TxSubmission2.transition(state, msg) do
       case {msg, next_state} do
         {:done, :st_done} ->
-          {:next_state, :st_done, data}
+          Mux.set_max_msg_size(data.mux, @protocol_id, @small_msg_limit, role: :responder)
+          {:next_state, :st_done, reset_session(data)}
 
         {{:reply_tx_ids, pairs}, :st_idle} ->
           new_total = length(data.unacked) + length(pairs)
@@ -462,6 +477,18 @@ defmodule Network.Protocol.TxSubmission2.Server do
   end
 
   defp drop_leading_done(rest, acc), do: {acc, rest}
+
+  defp reset_session(data) do
+    kill_worker(data.pending_worker)
+
+    %{
+      data
+      | unacked: [],
+        pending_req_count: 0,
+        requested_batch: %{},
+        pending_worker: nil
+    }
+  end
 
   defp safe_send(mux, payload) do
     Mux.send_payload(mux, @protocol_id, :responder, payload)

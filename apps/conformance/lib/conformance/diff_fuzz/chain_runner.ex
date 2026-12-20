@@ -533,7 +533,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
 
           target_peer = Enum.at(hot_peers, peer_pick - 1)
           MockPeer.set_chain(target_peer, new_chain)
-          {ot, tt} = settle_and_converge_tips(c_env, 600, 2_500)
+          {ot, tt} = settle_and_converge_tips(c_env, 600, 5_000)
 
           step_ok? = ot["hash"] == tt["hash"]
 

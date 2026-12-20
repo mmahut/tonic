@@ -99,8 +99,14 @@ defmodule Network.Protocol.BlockFetchServer do
   end
 
   def bf_done(:info, {:mux_msg, @protocol_id, ann}, data) do
-    Mux.ack(data.mux, @protocol_id, byte_size(ann.raw), role: :responder)
-    {:stop, {:shutdown, {:agency_violation, :bf_done, ann.raw}}, data}
+    case decode_client_msg(ann) do
+      {:ok, {:request_range, _from_pt, _to_pt}} ->
+        {:next_state, :bf_idle, data, [{:next_event, :info, {:mux_msg, @protocol_id, ann}}]}
+
+      _ ->
+        Mux.ack(data.mux, @protocol_id, byte_size(ann.raw), role: :responder)
+        {:stop, {:shutdown, {:agency_violation, :bf_done, ann.raw}}, data}
+    end
   end
 
   defp handle_request_range(:origin, _to_pt, data), do: send_no_blocks(data)

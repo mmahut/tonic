@@ -280,8 +280,7 @@ defmodule Conformance.DiffFuzz.MarathonRunner do
         [
           seed: round_seed + 1,
           iterations: cfg.plutus_iterations,
-          work_dir: Path.join(round_dir, "plutus"),
-          keep_work_dir: false
+          work_dir: Path.join(round_dir, "plutus")
         ]
 
       :fuzz_tx ->
@@ -289,16 +288,14 @@ defmodule Conformance.DiffFuzz.MarathonRunner do
           seed: round_seed + 2,
           chaos_iterations: cfg.chaos_iterations,
           semantic_iterations: cfg.semantic_iterations,
-          work_dir: Path.join(round_dir, "fuzz_tx"),
-          keep_work_dir: false
+          work_dir: Path.join(round_dir, "fuzz_tx")
         ]
 
       :fuzz_chain ->
         [
           seed: round_seed + 3,
           fork_steps: cfg.fork_steps,
-          work_dir: Path.join(round_dir, "fuzz_chain"),
-          keep_work_dir: false
+          work_dir: Path.join(round_dir, "fuzz_chain")
         ]
 
       :fuzz_soak ->
@@ -307,8 +304,7 @@ defmodule Conformance.DiffFuzz.MarathonRunner do
           epochs: cfg.soak_epochs,
           epoch_length: cfg.soak_epoch_length,
           enactment_mode: true,
-          work_dir: Path.join(round_dir, "fuzz_soak"),
-          keep_work_dir: false
+          work_dir: Path.join(round_dir, "fuzz_soak")
         ]
     end
   end

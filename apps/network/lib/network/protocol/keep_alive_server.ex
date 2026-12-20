@@ -92,8 +92,14 @@ defmodule Network.Protocol.KeepAliveServer do
   end
 
   def st_done(:info, {:mux_msg, @protocol_id, ann}, data) do
-    Mux.ack(data.mux, @protocol_id, byte_size(ann.raw), role: :responder)
-    {:stop, {:shutdown, {:agency_violation, :st_done, ann.raw}}, data}
+    case KeepAlive.decode_message(ann) do
+      {:ok, {:keep_alive, _cookie}} ->
+        {:next_state, :st_client, data, [{:next_event, :info, {:mux_msg, @protocol_id, ann}}]}
+
+      _ ->
+        Mux.ack(data.mux, @protocol_id, byte_size(ann.raw), role: :responder)
+        {:stop, {:shutdown, {:agency_violation, :st_done, ann.raw}}, data}
+    end
   end
 
   defp timeout_actions(:infinity), do: []

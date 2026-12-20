@@ -78,13 +78,7 @@ defmodule Network.Protocol.ChainSyncServer do
         :ok = provider_mod.subscribe(provider_arg, self())
         provider_ref = monitor_provider(provider_arg)
 
-        init_cursor =
-          if Code.ensure_loaded?(provider_mod) and
-               function_exported?(provider_mod, :initial_cursor, 1) do
-            provider_mod.initial_cursor(provider_arg)
-          else
-            :origin
-          end
+        init_cursor = provider_initial_cursor(provider_mod, provider_arg)
 
         data = %{
           mux: mux,
@@ -92,6 +86,7 @@ defmodule Network.Protocol.ChainSyncServer do
           provider_mod: provider_mod,
           provider_arg: provider_arg,
           provider_ref: provider_ref,
+          subscribed?: true,
           mode: mode,
           idle_timeout_ms: idle_timeout_ms,
           on_served: on_served,
@@ -109,7 +104,7 @@ defmodule Network.Protocol.ChainSyncServer do
 
   @impl :gen_statem
   def terminate(_reason, _state, data) do
-    data.provider_mod.unsubscribe(data.provider_arg, self())
+    ensure_unsubscribed(data)
     :ok
   catch
     _, _ -> :ok
@@ -130,7 +125,7 @@ defmodule Network.Protocol.ChainSyncServer do
 
         {:done, :st_done} ->
           Mux.ack(data.mux, proto_id, msg_bytes, role: :responder)
-          {:next_state, :st_done, data}
+          {:next_state, :st_done, ensure_unsubscribed(data)}
       end
     else
       {:error, reason} ->
@@ -235,8 +230,25 @@ defmodule Network.Protocol.ChainSyncServer do
   end
 
   def st_done(:info, {:mux_msg, proto_id, ann}, %{protocol_id: proto_id} = data) do
-    Mux.ack(data.mux, proto_id, byte_size(ann.raw), role: :responder)
-    {:stop, {:shutdown, {:agency_violation, :st_done, ann.raw}}, data}
+    case decode_client_msg(ann) do
+      {:ok, msg} when msg != :done ->
+        init_cursor = provider_initial_cursor(data.provider_mod, data.provider_arg)
+
+        restarted =
+          %{
+            data
+            | cursor: init_cursor,
+              pending_rollback: init_cursor,
+              awaiting_ack_bytes: nil
+          }
+          |> ensure_subscribed()
+
+        {:next_state, :st_idle, restarted, [{:next_event, :info, {:mux_msg, proto_id, ann}}]}
+
+      _ ->
+        Mux.ack(data.mux, proto_id, byte_size(ann.raw), role: :responder)
+        {:stop, {:shutdown, {:agency_violation, :st_done, ann.raw}}, data}
+    end
   end
 
   defp handle_find_intersect(points, data) when length(points) > @max_intersect_points do
@@ -381,6 +393,31 @@ defmodule Network.Protocol.ChainSyncServer do
   end
 
   defp monitor_provider(_), do: nil
+
+  defp provider_initial_cursor(provider_mod, provider_arg) do
+    if Code.ensure_loaded?(provider_mod) and
+         function_exported?(provider_mod, :initial_cursor, 1) do
+      provider_mod.initial_cursor(provider_arg)
+    else
+      :origin
+    end
+  end
+
+  defp ensure_subscribed(%{subscribed?: true} = data), do: data
+
+  defp ensure_subscribed(data) do
+    :ok = data.provider_mod.subscribe(data.provider_arg, self())
+    %{data | subscribed?: true}
+  end
+
+  defp ensure_unsubscribed(%{subscribed?: false} = data), do: data
+
+  defp ensure_unsubscribed(data) do
+    data.provider_mod.unsubscribe(data.provider_arg, self())
+    %{data | subscribed?: false}
+  catch
+    _, _ -> %{data | subscribed?: false}
+  end
 
   defp safe_send(mux, proto_id, payload) do
     Mux.send_payload(mux, proto_id, :responder, payload)

@@ -661,6 +661,61 @@ defmodule Network.N2NResponderTest do
     GenServer.stop(server)
   end
 
+  test "N2N responders unsubscribe on MsgDone and restart cleanly on Warm-to-Hot promotion on same Mux" do
+    b1 = make_dummy_block(1, 100, nil)
+    b2 = make_dummy_block(2, 120, b1.hash)
+    {:ok, provider} = MockChainProvider.start_link([b1, b2])
+
+    {:ok, server} =
+      Network.N2N.Server.start_link(
+        host: {127, 0, 0, 1},
+        port: 0,
+        network_magic: 1,
+        chain_provider: {MockChainProvider, provider}
+      )
+
+    port = Network.N2N.Server.port(server)
+
+    {:ok, mux} =
+      Mux.start_link(host: "127.0.0.1", port: port, network_magic: 1, initiator_only: true)
+
+    {:ok, ka} = KeepAlive.start_link(mux: mux, auto_ping: false)
+    {:ok, cs} = ChainSync.start_link(mux: mux, consumer: self())
+    {:ok, bf} = BlockFetch.start_link(mux: mux)
+    :ok = Mux.activate(mux)
+
+    pt1 = {b1.slot, b1.hash}
+    pt2 = {b2.slot, b2.hash}
+
+    assert {:ok, _} = KeepAlive.ping(ka)
+    assert {:ok, {:found, ^pt1, %{block_no: 2}}} = ChainSync.find_intersect(cs, [pt1, :origin])
+    assert {:ok, [_]} = BlockFetch.fetch_range(bf, pt1, pt1)
+    assert MapSet.size(:sys.get_state(provider).subscribers) == 1
+
+    :ok = KeepAlive.stop(ka)
+    :ok = BlockFetch.stop(bf)
+    :ok = ChainSync.stop(cs)
+
+    Process.sleep(50)
+    assert MapSet.size(:sys.get_state(provider).subscribers) == 0
+
+    {:ok, ka2} = KeepAlive.start_link(mux: mux, auto_ping: false)
+    {:ok, cs2} = ChainSync.start_link(mux: mux, consumer: self())
+    {:ok, bf2} = BlockFetch.start_link(mux: mux)
+
+    assert {:ok, _} = KeepAlive.ping(ka2)
+    assert {:ok, {:found, ^pt2, %{block_no: 2}}} = ChainSync.find_intersect(cs2, [pt2, :origin])
+    assert {:ok, fetched2} = BlockFetch.fetch_range(bf2, pt1, pt2)
+    assert Enum.map(fetched2, & &1.hash) == [b1.hash, b2.hash]
+    assert MapSet.size(:sys.get_state(provider).subscribers) == 1
+
+    :ok = KeepAlive.stop(ka2)
+    :ok = BlockFetch.stop(bf2)
+    :ok = ChainSync.stop(cs2)
+    Mux.close(mux)
+    GenServer.stop(server)
+  end
+
   defp wait_until_peer_connected(peer, attempts \\ 40)
   defp wait_until_peer_connected(_peer, 0), do: flunk("peer failed to connect")
 
