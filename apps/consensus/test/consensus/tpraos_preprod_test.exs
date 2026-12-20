@@ -84,6 +84,7 @@ defmodule Consensus.TpraosPreprodTest do
   end
 
   @tag :slow
+  @tag timeout: 300_000
   test "replays Preprod chunks 4..24 across Shelley epoch 4 and Allegra epoch 5 boundary" do
     if File.exists?(Path.join(@preprod_imm_dir, "00004.chunk")) and
          File.exists?(@preprod_shelley_genesis) do

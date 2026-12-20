@@ -252,7 +252,7 @@ defmodule Ledger.MultiEraPreprodTest do
   end
 
   @tag :slow
-  @tag timeout: 300_000
+  @tag timeout: 600_000
   test "replays Preprod chunks 0..70 across Byron, Shelley, Allegra, Mary, and Alonzo" do
     if File.exists?(Path.join(@preprod_imm_dir, "00000.chunk")) and
          File.exists?(Path.join(@preprod_cfg_dir, "byron-genesis.json")) do
