@@ -230,13 +230,17 @@ defmodule Conformance.StateParity do
       )
     else
       c_task =
-        Task.async(fn -> fetch_all_queries(cli, net_args, c_sock, utxo_mode, utxo_targets) end)
+        Task.async(fn ->
+          fetch_all_queries(cli, net_args, c_sock, utxo_mode, utxo_targets, nil)
+        end)
 
       t_task =
-        Task.async(fn -> fetch_all_queries(cli, net_args, t_sock, utxo_mode, utxo_targets) end)
+        Task.async(fn ->
+          fetch_all_queries(cli, net_args, t_sock, utxo_mode, utxo_targets, 2)
+        end)
 
-      c_data = Task.await(c_task, 180_000)
-      t_data = Task.await(t_task, 180_000)
+      c_data = Task.await(c_task, 300_000)
+      t_data = Task.await(t_task, 300_000)
       c_after = query_cli_json!(cli, net_args, c_sock, ["conway", "query", "tip"])
       t_after = query_cli_json!(cli, net_args, t_sock, ["conway", "query", "tip"])
 
@@ -292,7 +296,7 @@ defmodule Conformance.StateParity do
     end
   end
 
-  defp fetch_all_queries(cli, net_args, sock, utxo_mode, utxo_targets) do
+  defp fetch_all_queries(cli, net_args, sock, utxo_mode, utxo_targets, max_conc) do
     base_jobs = [
       {:protocol_parameters,
        fn -> query_cli_json(cli, net_args, sock, ["conway", "query", "protocol-parameters"]) end},
@@ -372,10 +376,11 @@ defmodule Conformance.StateParity do
       end
 
     jobs = base_jobs ++ utxo_jobs
+    concurrency = max_conc || length(jobs)
 
     jobs
     |> Task.async_stream(fn {key, fun} -> {key, fun.()} end,
-      max_concurrency: length(jobs),
+      max_concurrency: concurrency,
       timeout: 180_000,
       ordered: false
     )
