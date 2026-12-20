@@ -1362,25 +1362,25 @@ defmodule Conformance.Gate do
       meta_checksum: 3_554_054_806,
       tip_hash: "42c085cbb668ec9ea4e9807e0e0589c3acb61e56f220596b8fcce5f649a9f697",
       utxo_hash: "efbac550977778fca8fe3432b843863d13bdc6a1473ea31a1064274de861f530",
-      ledger_state_hash: "0cfafbc8357531fb91419eca9f1b05c68f2854ef0a8d642dfc15aa27f2c197f3"
+      ledger_state_hash: "526987898fdd7bb711513c35ed1281fc5bb19f487e264f855f0be8b557a9c8a5"
     },
     140_486_500 => %{
       meta_checksum: 1_597_845_759,
       tip_hash: "e0cff624d87ed7b32fb77aa9aecec4de199ae7e7eaeb2b0960c6ac8f0ef9fa65",
       utxo_hash: "480613186e98173652c64ff49e42a306059c5957c868bdb9cc958d03092146dd",
-      ledger_state_hash: "bc57eed6dd354db6bffaa73b0b81ae59e900d8c5147376df05a4359f33e4fe14"
+      ledger_state_hash: "599ae0c873e8dc1abe1ba7490976c307edfa4ae2253a448ed4509bdf326fe5a9"
     },
     140_850_012 => %{
       meta_checksum: 3_320_607_609,
       tip_hash: "0b63c096287221178142a65641e0c8f45c989a57dd7b661bc825532b9e908eab",
       utxo_hash: "7d8dd7b5a4a0e2679f53bf1d80d402cdc082d84f01311be6e82ce9e1a075a463",
-      ledger_state_hash: "530b4fb8c2988548f0f87ba030b75d12114c894f1c2a627e2ae6d78672a0bec4"
+      ledger_state_hash: "23243c17d5af379cf96dd5d13bff2fe05ff575af7f0f8358152a22fcc74b3774"
     },
     140_918_523 => %{
       meta_checksum: 726_948_896,
       tip_hash: "9077f5dc700a1dc6c6a57e1c794b718e68c273de6138d31e5af7f1b3c7dac743",
       utxo_hash: "e81eeca7e89d69d5dfbc2a7f14e1a044d3841551d4ab508cb8d866e1a13e1b9e",
-      ledger_state_hash: "863a18879c74d734c77c75f7249ba0e01a2b9c0cb61c3d747c12d8f19a987e38"
+      ledger_state_hash: "dfd768fcf833d601dd54c5a8adc69d9d6730fe9998db968959908f839305056f"
     }
   }
 
