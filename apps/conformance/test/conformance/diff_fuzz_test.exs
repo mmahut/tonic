@@ -215,4 +215,87 @@ defmodule Conformance.DiffFuzzTest do
       assert {:error, _} = Plutus.evaluate_program_value(applied_bad, version, 10)
     end
   end
+
+  test "MarathonRunner rotates all 4 stages, writes report, and halts with repro bundle on divergence" do
+    base =
+      Path.join(
+        System.tmp_dir!(),
+        "tonic_marathon_test_#{System.unique_integer([:positive])}"
+      )
+
+    on_exit(fn -> File.rm_rf(base) end)
+
+    pass_work = Path.join(base, "pass_work")
+    pass_repros = Path.join(base, "pass_repros")
+
+    pass_report =
+      Conformance.DiffFuzz.MarathonRunner.run(
+        seed: 42,
+        duration_minutes: 0,
+        max_rounds: 1,
+        work_dir: pass_work,
+        repro_bundle_dir: pass_repros,
+        runners: %{
+          plutus: fn _ ->
+            %{total_divergences: 0, corpus_cases: 10, random_cases: 5, budget_edge_probes: 2}
+          end,
+          fuzz_tx: fn _ ->
+            %{
+              total_divergences: 0,
+              suite_b_chaos: %{counts: %{"both_reject" => 5}},
+              suite_e_semantic: %{counts: %{"both_accept" => 5}}
+            }
+          end,
+          fuzz_chain: fn _ ->
+            %{total_divergences: 0, suite_2a: %{divergences: 0}, suite_3a: %{divergences: 0}}
+          end,
+          fuzz_soak: fn _ ->
+            %{
+              total_divergences: 0,
+              invariants_passed?: true,
+              target_epochs: 12,
+              tx_divergences: 0,
+              state_divergences: 0,
+              tonic_metrics: %{
+                tonic_forge_blocks_forged_total: 10,
+                tonic_blocks_rejected_total: 0
+              }
+            }
+          end
+        }
+      )
+
+    assert pass_report.status == "passed"
+    assert pass_report.total_divergences == 0
+    assert pass_report.rounds_completed == 1
+    assert File.exists?(Path.join(pass_work, "marathon_report.json"))
+    refute File.exists?(pass_repros)
+
+    fail_work = Path.join(base, "fail_work")
+    fail_repros = Path.join(base, "fail_repros")
+
+    fail_report =
+      Conformance.DiffFuzz.MarathonRunner.run(
+        seed: 42,
+        duration_minutes: 60,
+        max_rounds: 3,
+        work_dir: fail_work,
+        repro_bundle_dir: fail_repros,
+        runners: %{
+          plutus: fn _ -> %{total_divergences: 0} end,
+          fuzz_tx: fn opts ->
+            File.write!(Path.join(opts[:work_dir], "fuzz_report.json"), ~s({"marker":"repro"}))
+            %{total_divergences: 1}
+          end,
+          fuzz_chain: fn _ -> flunk("should have halted before fuzz_chain") end,
+          fuzz_soak: fn _ -> flunk("should have halted before fuzz_soak") end
+        }
+      )
+
+    assert fail_report.status == "halted_on_divergence"
+    assert fail_report.total_divergences == 1
+    assert is_binary(fail_report.repro_bundle)
+    assert File.exists?(Path.join(fail_report.repro_bundle, "marathon_failure.json"))
+    assert File.exists?(Path.join(fail_report.repro_bundle, "work_dir/fuzz_report.json"))
+  end
 end

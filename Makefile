@@ -67,7 +67,7 @@ MUSASHI_EPOCH ?=
 RELEASE_VERSION ?=
 export PREPROD_DATA PREPROD_LOG PREPROD_CONFIG PREPROD_TOPOLOGY PREPROD_PORT PREPROD_METRICS_PORT MAINNET_DATA MAINNET_PRODUCER_LOG MAINNET_CONFIG MAINNET_TOPOLOGY MAINNET_PORT MAINNET_METRICS_PORT MAINNET_HOST MAINNET_KEYS MAINNET_PRODUCER_ID MAINNET_CIP0203 MAINNET_EPOCH PREVIEW_DATA PREVIEW_LOG PREVIEW_CONFIG PREVIEW_TOPOLOGY PREVIEW_PORT PREVIEW_METRICS_PORT PREVIEW_PRODUCER_ID PREVIEW_CIP0203 PREVIEW_RELAY_DATA PREVIEW_RELAY_LOG PREVIEW_RELAY_PORT PREVIEW_RELAY_METRICS_PORT SNAPSHOT_DIR SOAK_REPORT PREVIEW_SHADOW_DATA PREVIEW_SHADOW_PORT PREVIEW_SHADOW_METRICS_PORT PREVIEW_SHADOW_CNODE_PORT MUSASHI_DATA MUSASHI_LOG MUSASHI_CONFIG MUSASHI_TOPOLOGY MUSASHI_PORT MUSASHI_METRICS_PORT MUSASHI_PRODUCER_DATA MUSASHI_PRODUCER_LOG MUSASHI_PRODUCER_PORT MUSASHI_PRODUCER_METRICS_PORT MUSASHI_KEYS MUSASHI_PRODUCER_ID MUSASHI_CIP0203 MUSASHI_EPOCH RELEASE_VERSION
 
-.PHONY: all build release deps compile test format check-format sources conformance fuzz-tx fuzz-chain validate-reports gate gate-only ci-check clean help oracle-start oracle-stop oracle-status follow-preprod storage-bench run-relay run-preprod-relay run-preview-relay run-musashi-relay musashi-relay musashi-schedule run-musashi-producer musashi-producer mainnet-snapshot run-mainnet-relay mainnet-schedule run-mainnet-producer mainnet-producer preview-snapshot preview-schedule run-preview-producer preview-producer preview-shadow-bootstrap preview-shadow-start preview-shadow-stop preview-shadow-status preview-shadow-verify p2p-soak-start p2p-soak-stop p2p-soak-status p2p-soak-verify
+.PHONY: all build release deps compile test format check-format sources conformance fuzz-tx fuzz-plutus fuzz-chain fuzz-soak fuzz-marathon validate-reports gate gate-only ci-check clean help oracle-start oracle-stop oracle-status follow-preprod storage-bench run-relay run-preprod-relay run-preview-relay run-musashi-relay musashi-relay musashi-schedule run-musashi-producer musashi-producer mainnet-snapshot run-mainnet-relay mainnet-schedule run-mainnet-producer mainnet-producer preview-snapshot preview-schedule run-preview-producer preview-producer preview-shadow-bootstrap preview-shadow-start preview-shadow-stop preview-shadow-status preview-shadow-verify p2p-soak-start p2p-soak-stop p2p-soak-status p2p-soak-verify
 
 all: build test
 
@@ -100,8 +100,17 @@ conformance:
 fuzz-tx:
 	$(NIX) mix conformance.fuzz_tx $(FUZZ_ARGS)
 
+fuzz-plutus:
+	$(NIX) mix conformance.fuzz_plutus $(FUZZ_ARGS)
+
 fuzz-chain:
 	$(NIX) mix conformance.fuzz_chain $(FUZZ_ARGS)
+
+fuzz-soak:
+	$(NIX) mix conformance.fuzz_soak $(FUZZ_ARGS)
+
+fuzz-marathon:
+	$(NIX) mix conformance.fuzz_marathon $(FUZZ_ARGS)
 
 validate-reports:
 	$(NIX) python3 scripts/validate_reports.py
@@ -219,6 +228,11 @@ help:
 	@printf "Conformance & Gates:\n"
 	@printf "  make sources                   Fetch pinned upstream reference sources\n"
 	@printf "  make conformance               Run conformance suites and write reports\n"
+	@printf "  make fuzz-tx                   Run differential tx fuzzer\n"
+	@printf "  make fuzz-plutus               Run differential Plutus fuzzer\n"
+	@printf "  make fuzz-chain                Run differential chain/fork fuzzer\n"
+	@printf "  make fuzz-soak                 Run multi-epoch soak parity test\n"
+	@printf "  make fuzz-marathon             Run continuous rotating fuzz marathon\n"
 	@printf "  make validate-reports          Validate generated JSON reports\n"
 	@printf "  make gate MILESTONE=m5         Run conformance, report validation, and milestone gate\n"
 	@printf "  make gate-only MILESTONE=m5    Run milestone gate check only\n"
