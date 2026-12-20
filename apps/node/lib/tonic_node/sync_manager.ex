@@ -262,6 +262,9 @@ defmodule TonicNode.SyncManager do
       is_binary(header.hash) and MapSet.member?(state.invalid_hashes, header.hash) ->
         {:noreply, schedule_delayed_resync(state, peer_pid)}
 
+      is_integer(header.slot) and header_behind_immutable?(state.chain_db, header.slot) ->
+        {:noreply, handle_peer_behind_immutable(state, peer_pid, header, server_tip)}
+
       is_integer(header.slot) and is_binary(header.hash) ->
         count = Map.get(state.pending_counts, peer_pid, 0)
         max_pending = max_pending_for_peer(state)
@@ -1352,6 +1355,44 @@ defmodule TonicNode.SyncManager do
 
   defp clear_non_extending(state, peer_pid) do
     %{state | non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)}
+  end
+
+  defp header_behind_immutable?(chain_db, slot) when is_integer(slot) do
+    imm_slot = ChainDB.immutable_slot(chain_db)
+    is_integer(imm_slot) and imm_slot > 0 and slot < imm_slot
+  end
+
+  defp handle_peer_behind_immutable(state, peer_pid, header, server_tip) do
+    imm_slot = ChainDB.immutable_slot(state.chain_db)
+
+    Log.warning("sync_manager", "peer_behind_immutable_tip", %{
+      peer_slot: header.slot,
+      immutable_slot: imm_slot,
+      server_tip_block_no: server_tip.block_no
+    })
+
+    if Map.has_key?(state.dynamic_peers, peer_pid) do
+      if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
+      {_wait_ms, next} = bump_peer_backoff(state, peer_pid)
+
+      next_genesis =
+        if next.genesis != nil, do: Genesis.remove_peer(next.genesis, peer_pid), else: nil
+
+      Task.start(fn ->
+        if Process.alive?(peer_pid), do: Process.exit(peer_pid, :shutdown)
+      end)
+
+      %{
+        next
+        | peer_paused: MapSet.put(next.peer_paused, peer_pid),
+          pending_by_peer: Map.delete(next.pending_by_peer, peer_pid),
+          pending_counts: Map.delete(next.pending_counts, peer_pid),
+          timer_refs: Map.delete(next.timer_refs, peer_pid),
+          genesis: next_genesis
+      }
+    else
+      schedule_delayed_resync(state, peer_pid)
+    end
   end
 
   defp cacheable_invalid_reason?(:fork_invalid_reverted), do: true

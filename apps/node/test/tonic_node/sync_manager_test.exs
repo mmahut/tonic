@@ -905,7 +905,10 @@ defmodule TonicNode.SyncManagerTest do
       )
 
     fake_peer = spawn(fn -> Process.sleep(5_000) end)
-    :sys.replace_state(mgr, fn s -> %{s | peers: %{fake_peer => %{host: "127.0.0.1", port: 39_999}}} end)
+
+    :sys.replace_state(mgr, fn s ->
+      %{s | peers: %{fake_peer => %{host: "127.0.0.1", port: 39_999}}}
+    end)
 
     good = TonicNode.TestChainHelper.build_conway_block(1, 10, nil, [])
     {:ok, dw} = Network.Point.decode_wrapped_block(good.raw_wrapped)
@@ -916,7 +919,13 @@ defmodule TonicNode.SyncManagerTest do
          [
            {:uint, 7},
            {:array,
-            [{:raw, dw.raw_header}, {:array, [{:uint, 1}]}, {:array, []}, {:map, []}, {:array, []}]}
+            [
+              {:raw, dw.raw_header},
+              {:array, [{:uint, 1}]},
+              {:array, []},
+              {:map, []},
+              {:array, []}
+            ]}
          ]}
       )
 
@@ -1002,7 +1011,8 @@ defmodule TonicNode.SyncManagerTest do
         s
         | pending_by_peer: %{good_peer => rev},
           pending_counts: %{good_peer => 4},
-          peer_last_progress_ms: Map.put(s.peer_last_progress_ms, good_peer, System.monotonic_time(:millisecond))
+          peer_last_progress_ms:
+            Map.put(s.peer_last_progress_ms, good_peer, System.monotonic_time(:millisecond))
       }
     end)
 
@@ -1015,9 +1025,17 @@ defmodule TonicNode.SyncManagerTest do
     ctr_err_hash = :binary.copy(<<0xE2>>, 32)
 
     capture_log(fn ->
-      send(mgr, {:batch_applied, good_peer, {:error, tx_err_hash, {:tx_failed, 0, "BadInputsUTxO"}}})
+      send(
+        mgr,
+        {:batch_applied, good_peer, {:error, tx_err_hash, {:tx_failed, 0, "BadInputsUTxO"}}}
+      )
+
       _ = :sys.get_state(mgr)
-      :sys.replace_state(mgr, fn s -> %{s | peer_paused: MapSet.delete(s.peer_paused, good_peer)} end)
+
+      :sys.replace_state(mgr, fn s ->
+        %{s | peer_paused: MapSet.delete(s.peer_paused, good_peer)}
+      end)
+
       send(mgr, {:batch_applied, good_peer, {:error, ctr_err_hash, {:counter_too_small, 0, 1}}})
       _ = :sys.get_state(mgr)
       send(mgr, {:batch_applied, good_peer, {:ok, true, true, true}})
@@ -1072,10 +1090,22 @@ defmodule TonicNode.SyncManagerTest do
     :sys.replace_state(mgr, fn s -> %{s | peer_paused: MapSet.delete(s.peer_paused, bad_peer)} end)
 
     capture_log(fn ->
-      send(mgr, {:batch_applied, bad_peer, {:error, :binary.copy(<<0xF1>>, 32), {:tx_failed, 0, "e1"}}})
+      send(
+        mgr,
+        {:batch_applied, bad_peer, {:error, :binary.copy(<<0xF1>>, 32), {:tx_failed, 0, "e1"}}}
+      )
+
       _ = :sys.get_state(mgr)
-      :sys.replace_state(mgr, fn s -> %{s | peer_paused: MapSet.delete(s.peer_paused, bad_peer)} end)
-      send(mgr, {:batch_applied, bad_peer, {:error, :binary.copy(<<0xF2>>, 32), {:tx_failed, 0, "e2"}}})
+
+      :sys.replace_state(mgr, fn s ->
+        %{s | peer_paused: MapSet.delete(s.peer_paused, bad_peer)}
+      end)
+
+      send(
+        mgr,
+        {:batch_applied, bad_peer, {:error, :binary.copy(<<0xF2>>, 32), {:tx_failed, 0, "e2"}}}
+      )
+
       _ = :sys.get_state(mgr)
     end)
 
@@ -1308,10 +1338,29 @@ defmodule TonicNode.SyncManagerTest do
     hon_b4 = <<214::256>>
     hon_b5 = <<215::256>>
 
-    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, %{block_no: 10}}})
-    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, %{block_no: 10}}})
-    send(mgr, {:network_peer, adv, {:roll_forward, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, %{block_no: 10}}})
-    send(mgr, {:network_peer, adv, {:roll_forward, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, %{block_no: 10}}})
+    send(
+      mgr,
+      {:network_peer, honest,
+       {:roll_forward, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, %{block_no: 10}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, honest,
+       {:roll_forward, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, %{block_no: 10}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, adv,
+       {:roll_forward, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, %{block_no: 10}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, adv,
+       {:roll_forward, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, %{block_no: 10}}}
+    )
 
     :sys.replace_state(mgr, fn s ->
       %{
@@ -1322,9 +1371,24 @@ defmodule TonicNode.SyncManagerTest do
       }
     end)
 
-    send(mgr, {:network_peer, adv, {:roll_forward, %{slot: 70, block_no: 3, hash: adv_b3, prev_hash: h2}, %{block_no: 10}}})
-    send(mgr, {:network_peer, adv, {:roll_forward, %{slot: 120, block_no: 4, hash: adv_b4, prev_hash: adv_b3}, %{block_no: 10}}})
-    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 40, block_no: 3, hash: hon_b3, prev_hash: h2}, %{block_no: 10}}})
+    send(
+      mgr,
+      {:network_peer, adv,
+       {:roll_forward, %{slot: 70, block_no: 3, hash: adv_b3, prev_hash: h2}, %{block_no: 10}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, adv,
+       {:roll_forward, %{slot: 120, block_no: 4, hash: adv_b4, prev_hash: adv_b3},
+        %{block_no: 10}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, honest,
+       {:roll_forward, %{slot: 40, block_no: 3, hash: hon_b3, prev_hash: h2}, %{block_no: 10}}}
+    )
 
     st_loe = :sys.get_state(mgr)
     assert Consensus.Genesis.diverged?(st_loe.genesis)
@@ -1332,13 +1396,23 @@ defmodule TonicNode.SyncManagerTest do
     refute MapSet.member?(st_loe.fetch_inflight, honest)
     refute MapSet.member?(st_loe.fetch_inflight, adv)
 
-    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 80, block_no: 4, hash: hon_b4, prev_hash: hon_b3}, %{block_no: 10}}})
+    send(
+      mgr,
+      {:network_peer, honest,
+       {:roll_forward, %{slot: 80, block_no: 4, hash: hon_b4, prev_hash: hon_b3}, %{block_no: 10}}}
+    )
+
     st_mid = :sys.get_state(mgr)
     assert Map.has_key?(st_mid.peers, adv)
     refute MapSet.member?(st_mid.fetch_inflight, honest)
     assert st_mid.pending_counts[honest] == 2
 
-    send(mgr, {:network_peer, honest, {:roll_forward, %{slot: 120, block_no: 5, hash: hon_b5, prev_hash: hon_b4}, %{block_no: 10}}})
+    send(
+      mgr,
+      {:network_peer, honest,
+       {:roll_forward, %{slot: 120, block_no: 5, hash: hon_b5, prev_hash: hon_b4},
+        %{block_no: 10}}}
+    )
 
     wait_until(1_000, fn ->
       not Process.alive?(adv)
@@ -1393,7 +1467,10 @@ defmodule TonicNode.SyncManagerTest do
     eb_slot = snap_slot
     eb_raw = Cbor.Encoder.encode({:array, [{:uint, eb_slot}, {:array, []}]})
     eb_hash = Crypto.blake2b_256(eb_raw)
-    {snap_hash, snap_raw} = build_dijkstra_raw.(100, snap_slot, :binary.copy(<<0>>, 32), {eb_hash, 815}, nil)
+
+    {snap_hash, snap_raw} =
+      build_dijkstra_raw.(100, snap_slot, :binary.copy(<<0>>, 32), {eb_hash, 815}, nil)
+
     cert = %{bitmap: <<1>>, agg_sig: :binary.copy(<<9>>, 48)}
     {_next_hash, next_raw} = build_dijkstra_raw.(101, 59_065, snap_hash, nil, cert)
 
@@ -1433,7 +1510,8 @@ defmodule TonicNode.SyncManagerTest do
       spawn_link(fn ->
         loop = fn f ->
           receive do
-            {:"$gen_call", from, {:fetch_range, pt, pt, _timeout}} when pt == {snap_slot, snap_hash} ->
+            {:"$gen_call", from, {:fetch_range, pt, pt, _timeout}}
+            when pt == {snap_slot, snap_hash} ->
               send(test_pid, {:fetched_anchor_block, pt})
               GenServer.reply(from, {:ok, [snap_raw]})
               f.(f)
@@ -1453,10 +1531,87 @@ defmodule TonicNode.SyncManagerTest do
     assert :ok = SyncManager.prefetch_batch_ebs([next_raw], fake_peer, db, metrics)
     assert_receive {:fetched_anchor_block, {^snap_slot, ^snap_hash}}, 500
     assert_receive {:fetched_eb, {^eb_slot, ^eb_hash}}, 500
+
     assert {:ok, %{slot: ^snap_slot, eb_hash: ^eb_hash, size: 815}} =
              ChainDB.get_leios_announcement(db, snap_hash)
+
     assert {:ok, %{refs: [], raw_eb: ^eb_raw}} = ChainDB.get_leios_eb(db, eb_hash)
 
+    GenServer.stop(db)
+  end
+
+  test "drops dynamic peers and pauses static peers rolling forward below immutable_slot without rejecting",
+       %{tmp: tmp} do
+    alias TonicNode.TestChainHelper
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 200, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 300, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 400, b3.hash, [])
+
+    {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    {:ok, :adopted, _} = ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+    {:ok, :adopted, _} = ChainDB.add_block(db, b3.raw_wrapped, validate_header: false)
+    {:ok, :adopted, _} = ChainDB.add_block(db, b4.raw_wrapped, validate_header: false)
+
+    assert ChainDB.immutable_slot(db) >= 100
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        initial_backoff_ms: 5_000,
+        max_backoff_ms: 20_000
+      )
+
+    static_peer = spawn(fn -> Process.sleep(10_000) end)
+    dyn_peer = spawn(fn -> Process.sleep(10_000) end)
+    dyn_ref = Process.monitor(dyn_peer)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{
+            static_peer => %{host: "127.0.0.1", port: 39_101},
+            dyn_peer => %{host: "127.0.0.1", port: 39_102}
+          },
+          dynamic_peers: %{dyn_peer => %{ip: {127, 0, 0, 1}, port: 39_102, source: :ledger}}
+      }
+    end)
+
+    lag_hdr = %{slot: 0, block_no: 0, hash: :binary.copy(<<9>>, 32), prev_hash: nil}
+
+    log =
+      capture_log(fn ->
+        send(mgr, {:network_peer, static_peer, {:roll_forward, lag_hdr, %{block_no: 10}}})
+        send(mgr, {:network_peer, dyn_peer, {:roll_forward, lag_hdr, %{block_no: 10}}})
+        assert_receive {:DOWN, ^dyn_ref, :process, ^dyn_peer, _}, 1_000
+      end)
+
+    assert log =~ "peer_behind_immutable_tip"
+    refute log =~ "block_rejected"
+    assert Metrics.prometheus_text(metrics) =~ "tonic_blocks_rejected_total 0"
+
+    mgr_state = :sys.get_state(mgr)
+    assert MapSet.member?(mgr_state.peer_paused, static_peer)
+    assert Map.get(mgr_state.pending_counts, static_peer, 0) == 0
+
+    Process.exit(static_peer, :kill)
+    GenServer.stop(mgr)
     GenServer.stop(db)
   end
 

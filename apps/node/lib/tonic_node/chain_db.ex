@@ -2441,6 +2441,10 @@ defmodule TonicNode.ChainDB do
         known_invalid_block?(state, decoded_wrap.prev_hash) ->
           {:error, {:extends_invalid_block, hash}}
 
+        immutable_slot_from_view(state) > 0 and
+            decoded_wrap.slot < immutable_slot_from_view(state) ->
+          {:error, :below_immutable_tip}
+
         true ->
           if decoded_wrap.era_tag in [0, 1] do
             apply_byron_block(raw_wrapped, decoded_wrap, validate_hdr?, opts, state)

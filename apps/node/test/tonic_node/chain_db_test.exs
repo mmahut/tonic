@@ -2653,4 +2653,33 @@ defmodule TonicNode.ChainDBTest do
 
     GenServer.stop(db)
   end
+
+  test "returns :below_immutable_tip for unknown blocks older than immutable_slot", %{tmp: tmp} do
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 200, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 300, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 400, b3.hash, [])
+
+    {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    {:ok, :adopted, _} = ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+    {:ok, :adopted, _} = ChainDB.add_block(db, b3.raw_wrapped, validate_header: false)
+    {:ok, :adopted, _} = ChainDB.add_block(db, b4.raw_wrapped, validate_header: false)
+
+    assert ChainDB.immutable_slot(db) >= 100
+    old_blk = TestChainHelper.build_conway_block(0, 10, nil, [])
+
+    assert {:error, :below_immutable_tip} =
+             ChainDB.add_block(db, old_blk.raw_wrapped, validate_header: false)
+
+    GenServer.stop(db)
+  end
 end
