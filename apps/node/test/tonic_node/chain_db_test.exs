@@ -2610,4 +2610,47 @@ defmodule TonicNode.ChainDBTest do
 
     GenServer.stop(db)
   end
+
+  test "query_state executes in-GenServer ledger queries and caller-process UTxO snapshot queries cleanly" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-query-split-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+    key = :crypto.strong_rand_bytes(32)
+    {_, _, addr} = TestChainHelper.key_addr(:binary.copy(<<0xC3>>, 32))
+    out = TestChainHelper.make_utxo_out(addr, 7_500_000)
+    init_utxos = %{{key, 0} => out}
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    {:ok, acq} = ChainDB.acquire_state(db, :volatile_tip)
+
+    assert {:ok, :origin} = ChainDB.query_state(db, acq, :get_chain_block_no)
+
+    assert {:ok, %{treasury: 0, reserves: 0}} =
+             ChainDB.query_state(db, acq, {:shelley, :get_account_state})
+
+    assert {:ok, by_in} =
+             ChainDB.query_state(db, acq, {:shelley, {:get_utxo_by_tx_in, [{key, 0}]}})
+
+    assert Map.has_key?(by_in, {key, 0})
+    assert {:ok, whole} = ChainDB.query_state(db, acq, {:shelley, :get_utxo_whole})
+    assert map_size(whole) == 1
+    assert {:error, :unsupported_query} = ChainDB.query_state(db, acq, :unknown_query)
+
+    :ok = ChainDB.release_state(db, acq)
+    assert {:error, :not_acquired} = ChainDB.query_state(db, acq, :get_chain_block_no)
+
+    assert {:error, :not_acquired} =
+             ChainDB.query_state(db, acq, {:shelley, :get_utxo_whole})
+
+    GenServer.stop(db)
+  end
 end

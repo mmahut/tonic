@@ -36,9 +36,10 @@ defmodule Network.Mux do
     GenServer.call(mux, {:send_payload, protocol_id, :initiator, payload})
   end
 
-  def send_payload(mux, protocol_id, local_role, payload)
-      when local_role in [:initiator, :responder] and is_binary(payload) do
-    GenServer.call(mux, {:send_payload, protocol_id, local_role, payload})
+  def send_payload(mux, protocol_id, local_role, payload, timeout_ms \\ 5_000)
+      when local_role in [:initiator, :responder] and is_binary(payload) and
+             ((is_integer(timeout_ms) and timeout_ms > 0) or timeout_ms == :infinity) do
+    GenServer.call(mux, {:send_payload, protocol_id, local_role, payload}, timeout_ms)
   end
 
   def close(mux), do: GenServer.call(mux, :close)

@@ -100,11 +100,24 @@ defmodule TonicNode.ChainDB do
   def acquire_state(db, target), do: GenServer.call(db, {:acquire_state, target}, 30_000)
   def release_state(db, handle), do: GenServer.call(db, {:release_state, handle}, 30_000)
 
+  def query_state(db, handle, {:shelley, :get_utxo_whole} = query),
+    do: query_utxo_snapshot(db, handle, query)
+
+  def query_state(db, handle, {:shelley, {:get_utxo_by_tx_in, _}} = query),
+    do: query_utxo_snapshot(db, handle, query)
+
+  def query_state(db, handle, {:shelley, {:get_utxo_by_address, _}} = query),
+    do: query_utxo_snapshot(db, handle, query)
+
   def query_state(db, handle, query) do
-    case GenServer.call(db, {:get_acquired, handle}, 30_000) do
-      {:ok, store, acq} ->
+    GenServer.call(db, {:query_state, handle, query}, 30_000)
+  end
+
+  defp query_utxo_snapshot(db, handle, query) do
+    case GenServer.call(db, {:get_acquired_utxo_snap, handle}, 30_000) do
+      {:ok, store, utxo_acq} ->
         try do
-          run_state_query(store, acq, query)
+          run_state_query(store, utxo_acq, query)
         rescue
           e -> {:error, {:query_error, Exception.message(e)}}
         end
@@ -750,6 +763,16 @@ defmodule TonicNode.ChainDB do
     end
   end
 
+  def handle_call({:get_acquired_utxo_snap, handle}, _from, state) do
+    case Map.get(state.acquired, handle) do
+      nil ->
+        {:reply, {:error, :not_acquired}, state}
+
+      acq ->
+        {:reply, {:ok, state.store, %{snap: acq.snap, utxo_overlay: acq.utxo_overlay}}, state}
+    end
+  end
+
   def handle_call({:release_state, handle}, _from, state) do
     {:reply, :ok, release_acquired_handle(state, handle)}
   end
@@ -759,10 +782,20 @@ defmodule TonicNode.ChainDB do
   end
 
   def handle_call({:query_state, handle, query}, _from, state) do
-    case Map.get(state.acquired, handle) do
-      nil -> {:reply, {:error, :not_acquired}, state}
-      acq -> {:reply, run_state_query(state.store, acq, query), state}
-    end
+    reply =
+      case Map.get(state.acquired, handle) do
+        nil ->
+          {:error, :not_acquired}
+
+        acq ->
+          try do
+            run_state_query(state.store, acq, query)
+          rescue
+            e -> {:error, {:query_error, Exception.message(e)}}
+          end
+      end
+
+    {:reply, reply, state}
   end
 
   def handle_call({:subscribe, pid}, _from, state) do

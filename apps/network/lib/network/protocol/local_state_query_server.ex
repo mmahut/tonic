@@ -407,7 +407,7 @@ defmodule Network.Protocol.LocalStateQueryServer do
   end
 
   defp safe_send(mux, payload) do
-    Mux.send_payload(mux, @protocol_id, :responder, payload)
+    Mux.send_payload(mux, @protocol_id, :responder, payload, 300_000)
   catch
     :exit, reason -> {:error, {:mux_exit, reason}}
   end

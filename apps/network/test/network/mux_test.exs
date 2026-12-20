@@ -81,8 +81,11 @@ defmodule Network.MuxTest do
     big_payload = :binary.copy(<<0x42>>, 55_000)
     small_payload = <<1, 2, 3, 4>>
 
-    t_big = Task.async(fn -> Network.Mux.send_payload(mux, 3, :initiator, big_payload) end)
-    t_small = Task.async(fn -> Network.Mux.send_payload(mux, 8, :initiator, small_payload) end)
+    t_big =
+      Task.async(fn -> Network.Mux.send_payload(mux, 3, :initiator, big_payload, 10_000) end)
+
+    t_small =
+      Task.async(fn -> Network.Mux.send_payload(mux, 8, :initiator, small_payload, :infinity) end)
 
     assert :ok = Task.await(t_big, 5_000)
     assert :ok = Task.await(t_small, 5_000)
