@@ -6516,6 +6516,11 @@ defmodule TonicNode.ChainDB do
   defp decode_ckpt_praos(%PraosState{} = ps), do: ps
   defp decode_ckpt_praos(_), do: nil
 
+  defp ckpt_praos_matches_tip?({stored_tip, %PraosState{last_slot: :origin} = ps}, tip)
+       when stored_tip == tip do
+    ps.epoch_nonce != :neutral or tip == :origin
+  end
+
   defp ckpt_praos_matches_tip?({stored_tip, %PraosState{} = ps}, tip) do
     stored_tip == tip and praos_matches_tip?(ps, tip)
   end

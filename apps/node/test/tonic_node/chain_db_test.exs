@@ -1052,6 +1052,57 @@ defmodule TonicNode.ChainDBTest do
     GenServer.stop(ref)
   end
 
+  test "recovers from Byron-to-Shelley handoff checkpoint with origin PraosState last_slot", %{
+    tmp: tmp
+  } do
+    data_dir = Path.join(tmp, "byron_handoff_ckpt")
+    File.mkdir_p!(data_dir)
+    {:ok, cfg} = Config.load(network: :preprod, data_dir: data_dir, k: 2, validate_headers: false)
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 200, b1.hash, [])
+
+    {:ok, db1} =
+      ChainDB.start_link(
+        config: cfg,
+        checkpoint_interval: 10,
+        initial_ledger_state: TestChainHelper.base_ledger_state()
+      )
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db1, b1.raw_wrapped, validate_header: false)
+    db1_state = :sys.get_state(db1)
+    tip1 = db1_state.tip
+    net_tip1 = ChainDB.tip(db1)
+    init_ps = db1_state.chain.praos_state
+    GenServer.stop(db1)
+
+    {:ok, store} = Storage.LedgerStore.open(Path.join(data_dir, "ledger"), k: 2)
+
+    handoff_ps = %{init_ps | last_slot: :origin, epoch_nonce: {:nonce, <<1::256>>}}
+
+    :ok =
+      TonicNode.StoreAccess.put_extra_batch(
+        store,
+        [
+          {"node:ledger_state_tip", :erlang.term_to_binary(tip1)},
+          {"node:ckpt_praos_state", :erlang.term_to_binary({tip1, handoff_ps})}
+        ],
+        sync: true
+      )
+
+    Storage.LedgerStore.close(store)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg, checkpoint_interval: 10)
+    assert ChainDB.tip(db2) == net_tip1
+    assert {:ok, :adopted, _} = ChainDB.add_block(db2, b2.raw_wrapped, validate_header: false)
+    net_tip2 = ChainDB.tip(db2)
+    GenServer.stop(db2)
+
+    {:ok, db3} = ChainDB.start_link(config: cfg, checkpoint_interval: 10)
+    assert ChainDB.tip(db3) == net_tip2
+    GenServer.stop(db3)
+  end
+
   test "N11: TonicNode.Supervisor stops cleanly once on ChainDB storage write failure shutdown",
        %{
          tmp: tmp
