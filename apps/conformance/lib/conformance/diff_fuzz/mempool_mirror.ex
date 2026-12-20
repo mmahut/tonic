@@ -1,0 +1,524 @@
+defmodule Conformance.DiffFuzz.MempoolMirror do
+  @moduledoc """
+  Live shadow-mempool differential tap comparing cardano-node and Tonic over N2C.
+  """
+
+  alias Cbor.Annotated
+  alias Conformance.DiffFuzz.{LtmClient, N2CClient}
+
+  @magics %{mainnet: 764_824_073, preview: 2, preprod: 1, devnet: 42}
+
+  @doc "Runs the live mempool mirror and returns the summary report map."
+  def run(opts \\ []) do
+    network = normalize_network(Keyword.get(opts, :network, :mainnet))
+
+    magic =
+      Keyword.get_lazy(opts, :network_magic, fn ->
+        Map.fetch!(@magics, network)
+      end)
+
+    cnode_socket = Keyword.fetch!(opts, :cnode_socket)
+    tonic_socket = Keyword.fetch!(opts, :tonic_socket)
+    duration_minutes = Keyword.get(opts, :duration_minutes, 15)
+    max_txs = Keyword.get(opts, :max_txs, 200)
+    mutate? = Keyword.get(opts, :mutate, true)
+    repro_dir = Path.expand(Keyword.get(opts, :repro_dir, "tmp/mempool-mirror-repros"))
+    report_path = Path.expand(Keyword.get(opts, :report_path, "data/mempool-mirror/report.json"))
+
+    File.mkdir_p!(Path.dirname(report_path))
+    File.mkdir_p!(repro_dir)
+
+    started_ms = System.monotonic_time(:millisecond)
+    deadline_ms = started_ms + trunc(duration_minutes * 60_000)
+
+    state = %{
+      network: network,
+      network_magic: magic,
+      cnode_socket: cnode_socket,
+      tonic_socket: tonic_socket,
+      mutate?: mutate?,
+      max_txs: max_txs,
+      deadline_ms: deadline_ms,
+      started_ms: started_ms,
+      started_at: iso_now(),
+      repro_dir: repro_dir,
+      report_path: report_path,
+      oracle_ltm: LtmClient.new(:oracle_ltm, cnode_socket, network_magic: magic),
+      tonic_ltm: LtmClient.new(:tonic_ltm, tonic_socket, network_magic: magic),
+      oracle_n2c: N2CClient.new(:oracle_n2c, cnode_socket, network_magic: magic),
+      tonic_n2c: N2CClient.new(:tonic_n2c, tonic_socket, network_magic: magic),
+      seen: MapSet.new(),
+      live_seen: 0,
+      both_accept_n2n: 0,
+      both_accept_n2c: 0,
+      skipped_already_mined: 0,
+      mutated_tested: 0,
+      mutated_counts: %{},
+      divergences: []
+    }
+
+    final_state =
+      try do
+        run_loop(state)
+      after
+        :ok
+      end
+
+    close_all_clients(final_state)
+    report = build_report(final_state)
+    write_report!(report_path, report)
+    print_scoreboard(report)
+    report
+  end
+
+  @doc "Generates deterministic adversarial CBOR mutations from a raw transaction."
+  def build_mutations(raw_tx) when is_binary(raw_tx) do
+    base = [{"trailing_byte", raw_tx <> <<0xFF>>}]
+
+    case Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()) do
+      {:ok, %Annotated{term: {:array, [body_ann, wit_ann | rest]}}} ->
+        body_muts = mutate_body(body_ann, wit_ann, rest)
+        wit_muts = mutate_witness_set(body_ann, wit_ann, rest)
+        (Enum.reverse(base) ++ body_muts ++ wit_muts) |> Enum.reverse()
+
+      _ ->
+        base
+    end
+  end
+
+  defp mutate_body(
+         %Annotated{term: {:map, entries}},
+         wit_ann,
+         rest
+       ) do
+    case Enum.find_index(entries, fn {k_ann, v_ann} ->
+           k_ann.term == {:uint, 2} and match?({:uint, fee} when fee > 0, v_ann.term)
+         end) do
+      nil ->
+        []
+
+      idx ->
+        {k_ann, %Annotated{term: {:uint, fee}}} = Enum.at(entries, idx)
+
+        raw_entries =
+          entries
+          |> List.replace_at(idx, {{:raw, k_ann.raw}, {:uint, fee - 1}})
+          |> Enum.map(fn
+            {k, %Annotated{raw: vr}} when is_binary(vr) -> {{:raw, k.raw}, {:raw, vr}}
+            pair -> pair
+          end)
+
+        tail = Enum.map(rest, &{:raw, &1.raw})
+        mut_raw = Cbor.encode({:array, [{:map, raw_entries}, {:raw, wit_ann.raw} | tail]})
+        [{"fee_minus_1", mut_raw}]
+    end
+  end
+
+  defp mutate_body(_body_ann, _wit_ann, _rest), do: []
+
+  defp mutate_witness_set(body_ann, %Annotated{term: {:map, wit_entries}}, rest) do
+    tail = Enum.map(rest, &{:raw, &1.raw})
+
+    drop_mut =
+      if Enum.any?(wit_entries, fn {k_ann, _v} -> k_ann.term == {:uint, 0} end) do
+        kept =
+          wit_entries
+          |> Enum.reject(fn {k_ann, _v} -> k_ann.term == {:uint, 0} end)
+          |> Enum.map(fn {k, v} -> {{:raw, k.raw}, {:raw, v.raw}} end)
+
+        mut_raw = Cbor.encode({:array, [{:raw, body_ann.raw}, {:map, kept} | tail]})
+        [{"drop_vkey_wits", mut_raw}]
+      else
+        []
+      end
+
+    sig_muts =
+      case Enum.find_index(wit_entries, fn {k_ann, _v} -> k_ann.term == {:uint, 0} end) do
+        nil ->
+          []
+
+        idx ->
+          {k_ann, v_ann} = Enum.at(wit_entries, idx)
+
+          [
+            {"sig_truncated_63b", fn sig -> binary_part(sig, 0, 63) end},
+            {"sig_corrupt_1bit",
+             fn <<b, tail_bytes::binary>> -> <<Bitwise.bxor(b, 1), tail_bytes::binary>> end}
+          ]
+          |> Enum.flat_map(fn {label, mut_fn} ->
+            case mutate_first_vk_sig(v_ann, mut_fn) do
+              {:ok, mutated_v} ->
+                raw_wits =
+                  wit_entries
+                  |> Enum.map(fn {k, v} -> {{:raw, k.raw}, {:raw, v.raw}} end)
+                  |> List.replace_at(idx, {{:raw, k_ann.raw}, mutated_v})
+
+                mut_raw = Cbor.encode({:array, [{:raw, body_ann.raw}, {:map, raw_wits} | tail]})
+                [{label, mut_raw}]
+
+              :none ->
+                []
+            end
+          end)
+      end
+
+    drop_mut ++ sig_muts
+  end
+
+  defp mutate_witness_set(_body_ann, _wit_ann, _rest), do: []
+
+  defp mutate_first_vk_sig(
+         %Annotated{term: {:tag, 258, %Annotated{term: {:array, items}}}},
+         mut_fn
+       ) do
+    case mutate_first_vk_list(items, mut_fn) do
+      {:ok, mutated_items} -> {:ok, {:tag, 258, {:array, mutated_items}}}
+      :none -> :none
+    end
+  end
+
+  defp mutate_first_vk_sig(%Annotated{term: {:array, items}}, mut_fn) do
+    case mutate_first_vk_list(items, mut_fn) do
+      {:ok, mutated_items} -> {:ok, {:array, mutated_items}}
+      :none -> :none
+    end
+  end
+
+  defp mutate_first_vk_sig(_, _mut_fn), do: :none
+
+  defp mutate_first_vk_list(
+         [%Annotated{term: {:array, [vk_ann, %Annotated{term: {:bytes, sig}}]}} | rest],
+         mut_fn
+       )
+       when byte_size(sig) == 64 do
+    mut_first = {:array, [{:raw, vk_ann.raw}, {:bytes, mut_fn.(sig)}]}
+    {:ok, [mut_first | Enum.map(rest, &{:raw, &1.raw})]}
+  end
+
+  defp mutate_first_vk_list(_, _mut_fn), do: :none
+
+  defp run_loop(state) do
+    if stop?(state) do
+      state
+    else
+      case acquire_initial_or_await(state) do
+        {:ok, oracle_slot, entries, next_state} ->
+          processed_state = process_entries(entries, oracle_slot, next_state)
+          maybe_flush_report(processed_state)
+          run_loop(processed_state)
+
+        {:timeout, next_state} ->
+          run_loop(next_state)
+
+        {:error, reason, next_state} ->
+          IO.puts("MempoolMirror reconnecting oracle_ltm after #{inspect(reason)}...")
+          Process.sleep(500)
+          closed_oracle = LtmClient.close(next_state.oracle_ltm)
+          run_loop(%{next_state | oracle_ltm: closed_oracle})
+      end
+    end
+  end
+
+  defp acquire_initial_or_await(state) do
+    case state.oracle_ltm.state do
+      :idle ->
+        with {:ok, slot, ltm1} <- LtmClient.acquire(state.oracle_ltm, 15_000),
+             {:ok, entries, ltm2} <- LtmClient.drain_snapshot(ltm1, 15_000) do
+          {:ok, slot, entries, %{state | oracle_ltm: ltm2}}
+        else
+          {:error, :timeout, ltm_err} -> {:timeout, %{state | oracle_ltm: ltm_err}}
+          {:error, reason, ltm_err} -> {:error, reason, %{state | oracle_ltm: ltm_err}}
+        end
+
+      :acquired ->
+        remaining =
+          max(1_000, min(20_000, state.deadline_ms - System.monotonic_time(:millisecond)))
+
+        with {:ok, slot, ltm1} <- LtmClient.await_acquire(state.oracle_ltm, remaining),
+             {:ok, entries, ltm2} <- LtmClient.drain_snapshot(ltm1, 15_000) do
+          {:ok, slot, entries, %{state | oracle_ltm: ltm2}}
+        else
+          {:error, :timeout, ltm_err} -> {:timeout, %{state | oracle_ltm: ltm_err}}
+          {:error, reason, ltm_err} -> {:error, reason, %{state | oracle_ltm: ltm_err}}
+        end
+    end
+  end
+
+  defp process_entries([], _oracle_slot, state), do: state
+
+  defp process_entries([entry | rest], oracle_slot, state) do
+    if stop?(state) do
+      state
+    else
+      tx_id = compute_tx_id(entry.raw_tx)
+
+      next_state =
+        if MapSet.member?(state.seen, tx_id) do
+          state
+        else
+          state
+          |> Map.update!(:seen, &MapSet.put(&1, tx_id))
+          |> Map.update!(:live_seen, &(&1 + 1))
+          |> verify_live_tx(entry, tx_id, oracle_slot)
+          |> maybe_run_mutations(entry, tx_id)
+        end
+
+      process_entries(rest, oracle_slot, next_state)
+    end
+  end
+
+  defp verify_live_tx(state, %{era_idx: era_idx, raw_tx: raw_tx}, tx_id, oracle_slot) do
+    case check_tonic_has_tx(state.tonic_ltm, era_idx, tx_id, oracle_slot, 3_000) do
+      {:ok, true, tonic_ltm2} ->
+        %{state | tonic_ltm: tonic_ltm2, both_accept_n2n: state.both_accept_n2n + 1}
+
+      {:ok, false, tonic_ltm2} ->
+        submit_live_fallback(
+          %{state | tonic_ltm: tonic_ltm2},
+          era_idx,
+          raw_tx,
+          tx_id,
+          oracle_slot
+        )
+
+      {:error, _reason, tonic_ltm2} ->
+        submit_live_fallback(
+          %{state | tonic_ltm: tonic_ltm2},
+          era_idx,
+          raw_tx,
+          tx_id,
+          oracle_slot
+        )
+    end
+  end
+
+  defp check_tonic_has_tx(tonic_ltm, era_idx, tx_id, oracle_slot, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_check_tonic_has_tx(tonic_ltm, era_idx, tx_id, oracle_slot, deadline)
+  end
+
+  defp do_check_tonic_has_tx(tonic_ltm, era_idx, tx_id, oracle_slot, deadline) do
+    with {:ok, t_slot, ltm1} <- LtmClient.acquire(tonic_ltm, 5_000),
+         {:ok, has?, ltm2} <- LtmClient.has_tx?(ltm1, era_idx, tx_id, 5_000),
+         {:ok, ltm3} <- LtmClient.release(ltm2, 5_000) do
+      cond do
+        has? ->
+          {:ok, true, ltm3}
+
+        t_slot >= oracle_slot or System.monotonic_time(:millisecond) >= deadline ->
+          {:ok, false, ltm3}
+
+        true ->
+          Process.sleep(150)
+          do_check_tonic_has_tx(ltm3, era_idx, tx_id, oracle_slot, deadline)
+      end
+    else
+      {:error, reason, closed_ltm} ->
+        {:error, reason, closed_ltm}
+    end
+  end
+
+  defp submit_live_fallback(state, era_idx, raw_tx, tx_id, oracle_slot) do
+    case N2CClient.submit_tx(state.tonic_n2c, era_idx, raw_tx, 15_000) do
+      {:accept, nil, next_tonic_n2c} ->
+        %{state | tonic_n2c: next_tonic_n2c, both_accept_n2c: state.both_accept_n2c + 1}
+
+      {outcome, reason_raw, next_tonic_n2c} ->
+        updated = %{state | tonic_n2c: next_tonic_n2c}
+
+        case check_oracle_still_has(updated.oracle_ltm, era_idx, tx_id, oracle_slot) do
+          {:mined_race, next_oracle_ltm} ->
+            %{
+              updated
+              | oracle_ltm: next_oracle_ltm,
+                skipped_already_mined: updated.skipped_already_mined + 1
+            }
+
+          {:confirmed, next_oracle_ltm} ->
+            tx_hex = Base.encode16(tx_id, case: :lower)
+            {label, detail} = summarize_outcome(outcome, reason_raw)
+
+            div_entry = %{
+              type: "oracle_accept_vs_tonic_reject",
+              tx_id: tx_hex,
+              era_idx: era_idx,
+              oracle_slot: oracle_slot,
+              tonic_outcome: Atom.to_string(outcome),
+              tonic_reason: label,
+              tonic_detail: detail
+            }
+
+            dump_live_repro!(updated.repro_dir, tx_hex, raw_tx, div_entry)
+            IO.puts("DIVERGENCE live tx #{tx_hex}: tonic=#{outcome} (#{label})")
+
+            %{
+              updated
+              | oracle_ltm: next_oracle_ltm,
+                divergences: [div_entry | updated.divergences]
+            }
+        end
+    end
+  end
+
+  defp check_oracle_still_has(oracle_ltm, era_idx, tx_id, prev_slot) do
+    with {:ok, new_slot, ltm1} <- LtmClient.acquire(oracle_ltm, 10_000),
+         {:ok, has?, ltm2} <- LtmClient.has_tx?(ltm1, era_idx, tx_id, 10_000) do
+      if not has? and new_slot > prev_slot do
+        {:mined_race, ltm2}
+      else
+        {:confirmed, ltm2}
+      end
+    else
+      {:error, _reason, closed_ltm} ->
+        {:confirmed, closed_ltm}
+    end
+  end
+
+  defp maybe_run_mutations(%{mutate?: false} = state, _entry, _tx_id), do: state
+
+  defp maybe_run_mutations(state, %{era_idx: era_idx, raw_tx: raw_tx}, tx_id) do
+    tx_hex = Base.encode16(tx_id, case: :lower)
+
+    raw_tx
+    |> build_mutations()
+    |> Enum.reduce(state, fn {mut_name, mut_raw}, acc ->
+      {res, next_o, next_t} =
+        N2CClient.submit_both(acc.oracle_n2c, acc.tonic_n2c, era_idx, mut_raw, 15_000)
+
+      status_key = Atom.to_string(res.status)
+
+      acc2 = %{
+        acc
+        | oracle_n2c: next_o,
+          tonic_n2c: next_t,
+          mutated_tested: acc.mutated_tested + 1,
+          mutated_counts: Map.update(acc.mutated_counts, status_key, 1, &(&1 + 1))
+      }
+
+      if res.divergence? do
+        div_entry = %{
+          type: "mutation_divergence",
+          mutation: mut_name,
+          orig_tx_id: tx_hex,
+          era_idx: era_idx,
+          status: status_key,
+          oracle_outcome: Atom.to_string(res.oracle_outcome),
+          oracle_reason: res.oracle_reason,
+          oracle_detail: res.oracle_detail,
+          tonic_outcome: Atom.to_string(res.tonic_outcome),
+          tonic_reason: res.tonic_reason,
+          tonic_detail: res.tonic_detail
+        }
+
+        dump_mutation_repro!(acc2.repro_dir, "#{tx_hex}_#{mut_name}", raw_tx, mut_raw, div_entry)
+        IO.puts("DIVERGENCE mutation #{mut_name} on #{tx_hex}: #{status_key}")
+        %{acc2 | divergences: [div_entry | acc2.divergences]}
+      else
+        acc2
+      end
+    end)
+  end
+
+  defp summarize_outcome(:disconnect, reason),
+    do: {"disconnect:#{inspect(reason)}", [inspect(reason)]}
+
+  defp summarize_outcome(:reject, ann), do: N2CClient.classify_tonic(ann)
+
+  defp compute_tx_id(raw_tx) do
+    case Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()) do
+      {:ok, %Annotated{term: {:array, [body_ann | _]}}} -> Crypto.blake2b_256(body_ann.raw)
+      _ -> Crypto.blake2b_256(raw_tx)
+    end
+  end
+
+  defp dump_live_repro!(repro_dir, id, raw_tx, meta) do
+    dir = Path.join(repro_dir, id)
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, "tx.cbor"), raw_tx)
+    File.write!(Path.join(dir, "meta.json"), JSON.encode!(meta))
+  end
+
+  defp dump_mutation_repro!(repro_dir, id, orig_tx, mut_tx, meta) do
+    dir = Path.join(repro_dir, id)
+    File.mkdir_p!(dir)
+    File.write!(Path.join(dir, "orig_tx.cbor"), orig_tx)
+    File.write!(Path.join(dir, "mutated_tx.cbor"), mut_tx)
+    File.write!(Path.join(dir, "meta.json"), JSON.encode!(meta))
+  end
+
+  defp stop?(state) do
+    time_up? = System.monotonic_time(:millisecond) >= state.deadline_ms
+    count_up? = state.max_txs != nil and state.live_seen >= state.max_txs
+    time_up? or count_up?
+  end
+
+  defp maybe_flush_report(state) do
+    if state.live_seen > 0 and rem(state.live_seen, 10) == 0 do
+      write_report!(state.report_path, build_report(state))
+    end
+  end
+
+  defp build_report(state) do
+    elapsed_s = Float.round((System.monotonic_time(:millisecond) - state.started_ms) / 1_000.0, 2)
+
+    %{
+      network: Atom.to_string(state.network),
+      network_magic: state.network_magic,
+      started_at: state.started_at,
+      updated_at: iso_now(),
+      elapsed_seconds: elapsed_s,
+      live_seen: state.live_seen,
+      both_accept_n2n: state.both_accept_n2n,
+      both_accept_n2c: state.both_accept_n2c,
+      skipped_already_mined: state.skipped_already_mined,
+      mutated_tested: state.mutated_tested,
+      mutated_counts: state.mutated_counts,
+      total_divergences: length(state.divergences),
+      divergences: Enum.reverse(state.divergences)
+    }
+  end
+
+  defp write_report!(path, report) do
+    File.write!(path, JSON.encode!(report))
+  end
+
+  defp close_all_clients(state) do
+    LtmClient.close(state.oracle_ltm)
+    LtmClient.close(state.tonic_ltm)
+    N2CClient.close(state.oracle_n2c)
+    N2CClient.close(state.tonic_n2c)
+    :ok
+  end
+
+  defp print_scoreboard(report) do
+    IO.puts("\n=== LIVE MEMPOOL MIRROR SCOREBOARD ===")
+
+    IO.puts(
+      "Network: #{report.network} | Elapsed: #{report.elapsed_seconds}s | Live seen: #{report.live_seen}"
+    )
+
+    IO.puts(
+      "Live Parity: both_accept_n2n=#{report.both_accept_n2n} both_accept_n2c=#{report.both_accept_n2c} skipped_mined=#{report.skipped_already_mined}"
+    )
+
+    IO.puts("Mutations: tested=#{report.mutated_tested} counts=#{inspect(report.mutated_counts)}")
+
+    IO.puts("TOTAL DIVERGENCES: #{report.total_divergences}")
+  end
+
+  defp normalize_network(net) when is_atom(net) and is_map_key(@magics, net), do: net
+
+  defp normalize_network(net) when is_binary(net) do
+    case String.downcase(net) do
+      "mainnet" -> :mainnet
+      "preview" -> :preview
+      "preprod" -> :preprod
+      "devnet" -> :devnet
+      other -> raise ArgumentError, "Unsupported network: #{inspect(other)}"
+    end
+  end
+
+  defp iso_now do
+    DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+  end
+end
