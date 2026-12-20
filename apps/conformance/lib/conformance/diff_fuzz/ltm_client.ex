@@ -217,7 +217,9 @@ defmodule Conformance.DiffFuzz.LtmClient do
     if remaining <= 0 do
       {:error, :timeout, close(client)}
     else
-      case :gen_tcp.recv(client.sock, 0, remaining) do
+      chunk_ms = min(remaining, 5_000)
+
+      case :gen_tcp.recv(client.sock, 0, chunk_ms) do
         {:ok, data} ->
           combined = client.tcp_buf <> data
 
@@ -227,6 +229,15 @@ defmodule Conformance.DiffFuzz.LtmClient do
 
             {:error, reason} ->
               {:error, {:sdu_decode_error, reason}, close(client)}
+          end
+
+        {:error, :timeout} ->
+          remaining_after = deadline - System.monotonic_time(:millisecond)
+
+          if remaining_after <= 0 do
+            {:error, :timeout, close(client)}
+          else
+            do_recv_msg(client, deadline)
           end
 
         {:error, reason} ->

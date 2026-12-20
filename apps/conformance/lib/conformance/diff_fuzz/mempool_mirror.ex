@@ -232,7 +232,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
 
       :acquired ->
         remaining =
-          max(1_000, min(20_000, state.deadline_ms - System.monotonic_time(:millisecond)))
+          max(1_000, min(60_000, state.deadline_ms - System.monotonic_time(:millisecond)))
 
         with {:ok, slot, ltm1} <- LtmClient.await_acquire(state.oracle_ltm, remaining),
              {:ok, entries, ltm2} <- LtmClient.drain_snapshot(ltm1, 15_000) do
