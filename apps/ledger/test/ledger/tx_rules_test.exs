@@ -697,6 +697,36 @@ defmodule Ledger.TxRulesTest do
     assert st3.vrf_key_hashes[vrf2] == 1
   end
 
+  test "Shelley WrongNetworkPOOL activates at PV 5 and PoolMetadataHashTooBig at PV > 4.0" do
+    pool = :binary.copy(<<0x33>>, 28)
+    vrf = :binary.copy(<<0xB1>>, 32)
+    testnet_rew = <<0xE0, pool::binary>>
+    big_meta = {"https://x", :binary.copy(<<9>>, 64)}
+    cert = {:pool_reg, pool, vrf, 0, 340_000_000, {1, 100}, testnet_rew, [], [], big_meta}
+
+    st_pv2 = %State{epoch: 208, network_id: 1, pparams: base_pparams(%{protocol_version: {2, 0}})}
+    assert {:ok, _, _} = Certs.apply_certs(st_pv2, [cert])
+
+    st_pv4_0 = %State{
+      epoch: 250,
+      network_id: 1,
+      pparams: base_pparams(%{protocol_version: {4, 0}})
+    }
+
+    assert {:ok, _, _} = Certs.apply_certs(st_pv4_0, [cert])
+
+    st_pv4_1 = %State{
+      epoch: 251,
+      network_id: 1,
+      pparams: base_pparams(%{protocol_version: {4, 1}})
+    }
+
+    assert {:error, "PoolMetadataHashTooBig"} = Certs.apply_certs(st_pv4_1, [cert])
+
+    st_pv5 = %State{epoch: 290, network_id: 1, pparams: base_pparams(%{protocol_version: {5, 0}})}
+    assert {:error, "WrongNetworkPOOL"} = Certs.apply_certs(st_pv5, [cert])
+  end
+
   test "B4, M10 & m8: security group SPO voting, PV9 bootstrap restrictions, and multi-cold committee hot key" do
     pool = :binary.copy(<<0x44>>, 28)
     ret_cred = {0, :binary.copy(<<0x55>>, 28)}

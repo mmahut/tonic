@@ -451,13 +451,14 @@ defmodule Ledger.Rules.Certs do
          {:pool_reg, pool_id, vrf, pledge, cost, margin, reward_acct, owners, relays, meta}
        ) do
     {reward_net, reward_cred} = TxDecoder.parse_reward_account(reward_acct)
-    pv_major = elem(st.pparams.protocol_version, 0)
+    {pv_major, pv_minor} = st.pparams.protocol_version
+    restrict_meta_hash? = pv_major > 4 or (pv_major == 4 and pv_minor > 0)
 
     cond do
-      reward_net != st.network_id ->
+      pv_major >= 5 and reward_net != st.network_id ->
         {:error, "WrongNetworkPOOL"}
 
-      pool_metadata_hash_too_big?(meta) ->
+      restrict_meta_hash? and pool_metadata_hash_too_big?(meta) ->
         {:error, "PoolMetadataHashTooBig"}
 
       cost < st.pparams.min_pool_cost ->
