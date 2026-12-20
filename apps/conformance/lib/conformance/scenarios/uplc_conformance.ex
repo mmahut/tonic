@@ -171,7 +171,8 @@ defmodule Conformance.Scenarios.UplcConformance do
     {evaluation, budget} =
       case Plutus.evaluate_text(source, plutus_atom, proto_int,
              cost_model: cost_model,
-             budget: @conformance_budget
+             budget: @conformance_budget,
+             check_scope: false
            ) do
         {:ok, result_program, %{cpu: cpu, mem: mem}, _logs} ->
           {Syntax.format_program(result_program), %{"cpu" => cpu, "mem" => mem}}

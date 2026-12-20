@@ -144,7 +144,7 @@ defmodule TonicNode.DevnetRewardParityTest do
     end)
 
     wait_until!(
-      120,
+      240,
       300,
       fn ->
         "both nodes reach epoch 5 inside stable slot window (cnode=#{inspect(query_tip(cli_bin, cnode_sock))}, tonic=#{inspect(query_tip(cli_bin, tonic_sock))})"

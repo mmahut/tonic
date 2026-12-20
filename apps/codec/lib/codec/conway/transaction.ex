@@ -80,6 +80,10 @@ defmodule Codec.Conway.Transaction do
   def decode_multiasset_positive_coin(%Annotated{} = ann, opts \\ []) do
     conway? = Keyword.get(opts, :era, :conway) in [:conway, :dijkstra, :dijkstra_sub]
 
+    dijkstra? =
+      Helpers.allow_indefinite?() or
+        Keyword.get(opts, :era, :conway) in [:dijkstra, :dijkstra_sub]
+
     amt_dec =
       if conway? do
         &Helpers.decode_uint_range(&1, 1, Helpers.max_uint64())
@@ -101,7 +105,7 @@ defmodule Codec.Conway.Transaction do
                )
              end,
              unique: conway?,
-             nonempty: conway?
+             nonempty: dijkstra?
            ),
          ma = if(conway?, do: raw_ma, else: prune_zero_multiasset(raw_ma)),
          true <- multiasset_small_enough?(ma) do
@@ -357,15 +361,23 @@ defmodule Codec.Conway.Transaction do
 
   def encode_vkeywitness({vk, sig}), do: {:array, [{:bytes, vk}, {:bytes, sig}]}
 
-  def decode_bootstrap_witness(%Annotated{} = ann) do
+  def decode_bootstrap_witness(%Annotated{} = ann, era \\ :conway) do
     with {:ok, [vk_a, sig_a, cc_a, attr_a]} <- Helpers.decode_array(ann),
          {:ok, vk} <- Helpers.decode_fixed_bytes(vk_a, 32),
          {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 64),
-         {:ok, cc} <- Helpers.decode_fixed_bytes(cc_a, 32),
+         {:ok, cc} <- decode_bootstrap_chain_code(cc_a, era),
          {:ok, attr} <- Helpers.decode_bytes(attr_a) do
       {:ok, {vk, sig, cc, attr}}
     else
       _ -> {:error, :invalid_bootstrap_witness}
+    end
+  end
+
+  defp decode_bootstrap_chain_code(cc_a, era) do
+    if Helpers.allow_indefinite?() or era in [:dijkstra, :dijkstra_sub] do
+      Helpers.decode_fixed_bytes(cc_a, 32)
+    else
+      Helpers.decode_bytes(cc_a)
     end
   end
 
@@ -410,7 +422,7 @@ defmodule Codec.Conway.Transaction do
            end),
          {:ok, boots} <-
            decode_opt(fields, 2, fn a ->
-             list_or_set.(a, &decode_bootstrap_witness/1, & &1)
+             list_or_set.(a, &decode_bootstrap_witness(&1, era), & &1)
            end),
          {:ok, pv1} <-
            decode_opt(fields, 3, fn a ->

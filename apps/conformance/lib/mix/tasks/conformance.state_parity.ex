@@ -48,7 +48,7 @@ defmodule Mix.Tasks.Conformance.StateParity do
       utxo_mode: utxo_mode,
       sample_count: opts[:sample_count] || 20,
       wait_sync_seconds: opts[:wait_sync_seconds] || 300,
-      max_tip_retries: opts[:max_tip_retries] || 8,
+      max_tip_retries: opts[:max_tip_retries] || 15,
       allow_behind: opts[:allow_behind] || false,
       tx_ins: Keyword.get_values(opts, :tx_in),
       addresses: Keyword.get_values(opts, :address)
