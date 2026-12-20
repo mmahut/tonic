@@ -112,7 +112,7 @@ fuzz-soak:
 fuzz-marathon:
 	$(NIX) mix conformance.fuzz_marathon $(FUZZ_ARGS)
 
-.PHONY: ndc-pr31 state-parity
+.PHONY: ndc-pr31 state-parity upstream-conformance
 ndc-pr31:
 	$(NIX) mix conformance.ndc_pr31
 
@@ -121,6 +121,11 @@ state-parity:
 
 mempool-mirror:
 	$(NIX) mix conformance.mempool_mirror $(MIRROR_ARGS)
+
+upstream-conformance:
+	$(NIX) mix conformance.upstream_plutus
+	$(NIX) mix conformance.cbor_dijkstra
+	$(NIX) mix conformance.upstream_ledger
 
 validate-reports:
 	$(NIX) python3 scripts/validate_reports.py
