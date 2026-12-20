@@ -527,6 +527,77 @@ defmodule Network.AdversarialTest do
     def unsubscribe(_arg, _pid), do: :ok
   end
 
+  test "BlockFetch returns valid prefix as partial_batch when a trailing block fails body check" do
+    Process.flag(:trap_exit, true)
+    empty_list_hash = Crypto.blake2b_256(<<0x80>>)
+    empty_map_hash = Crypto.blake2b_256(<<0xA0>>)
+
+    valid_body_hash =
+      Crypto.blake2b_256(empty_list_hash <> empty_list_hash <> empty_map_hash <> empty_list_hash)
+
+    hdr_body =
+      {:array,
+       [
+         {:uint, 1},
+         {:uint, 10},
+         {:simple, 22},
+         {:bytes, :binary.copy(<<1>>, 32)},
+         {:bytes, :binary.copy(<<2>>, 32)},
+         {:array, [{:bytes, :binary.copy(<<3>>, 64)}, {:bytes, :binary.copy(<<4>>, 80)}]},
+         {:uint, 4},
+         {:bytes, valid_body_hash},
+         {:bytes, :binary.copy(<<6>>, 32)},
+         {:uint, 0},
+         {:uint, 0},
+         {:bytes, :binary.copy(<<7>>, 64)},
+         {:uint, 10},
+         {:uint, 0}
+       ]}
+
+    hdr_good = Cbor.encode({:array, [hdr_body, {:bytes, :binary.copy(<<8>>, 448)}]})
+    hash_good = Crypto.blake2b_256(hdr_good)
+
+    good_wrapped =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 7},
+           {:array, [{:raw, hdr_good}, {:array, []}, {:array, []}, {:map, []}, {:array, []}]}
+         ]}
+      )
+
+    bad_wrapped =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 7},
+           {:array,
+            [{:raw, hdr_good}, {:array, [{:uint, 1}]}, {:array, []}, {:map, []}, {:array, []}]}
+         ]}
+      )
+
+    vd = Handshake.version_data(network_magic: 1)
+
+    {port, server} =
+      start_mock_server(fn sock ->
+        {:ok, {:initiator, 0, _}} = recv_one_sdu(sock)
+        send_sdu(sock, 0, :responder, Handshake.encode_accept_version(15, vd))
+        {:ok, {:initiator, 3, _}} = recv_one_sdu(sock)
+        send_sdu(sock, 3, :responder, BlockFetch.encode_start_batch())
+        send_sdu(sock, 3, :responder, BlockFetch.encode_block(good_wrapped))
+        send_sdu(sock, 3, :responder, BlockFetch.encode_block(bad_wrapped))
+      end)
+
+    {:ok, mux} = Mux.start_link(host: "127.0.0.1", port: port, network_magic: 1)
+    {:ok, bf} = BlockFetch.start_link(mux: mux)
+    :ok = Mux.activate(mux)
+
+    assert {:error, {:partial_batch, [%{hash: ^hash_good}], {:block_body_size_mismatch, 4, _}}} =
+             BlockFetch.fetch_range(bf, {10, hash_good}, {11, :binary.copy(<<9>>, 32)})
+
+    Task.await(server, 5_000)
+  end
+
   test "ChainSyncServer rejects FindIntersect exceeding max points" do
     Process.flag(:trap_exit, true)
     {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])

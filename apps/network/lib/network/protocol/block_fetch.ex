@@ -368,10 +368,33 @@ defmodule Network.Protocol.BlockFetch do
         else
           {:error, reason} ->
             Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @small_msg_limit)
-            reply_if_present(data.pending_from, {:error, reason})
+            reply_error_with_prefix(data, reason)
             {:stop, {:shutdown, reason}, data}
         end
     end
+  end
+
+  defp reply_error_with_prefix(%{blocks: []} = data, reason) do
+    reply_if_present(data.pending_from, {:error, reason})
+  end
+
+  defp reply_error_with_prefix(
+         %{blocks: rev_blocks, requested_range: {from_pt, _}} = data,
+         reason
+       ) do
+    prefix = Enum.reverse(rev_blocks)
+
+    with :ok <- check_point_hash(hd(prefix), from_pt, :first_block_hash_mismatch),
+         :ok <- check_chain_links(prefix) do
+      reply_if_present(data.pending_from, {:error, {:partial_batch, prefix, reason}})
+    else
+      _ ->
+        reply_if_present(data.pending_from, {:error, reason})
+    end
+  end
+
+  defp reply_error_with_prefix(data, reason) do
+    reply_if_present(data.pending_from, {:error, reason})
   end
 
   defp decode_raw_message(raw) do

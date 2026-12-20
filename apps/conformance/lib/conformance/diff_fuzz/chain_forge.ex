@@ -713,7 +713,8 @@ defmodule Conformance.DiffFuzz.ChainForge do
 
     need_auto_rotate? =
       not mutate_only? and base_creds != nil and
-        abs_kes_period >= base_creds.start_kes_period + 58 and
+        (Keyword.get(opts, :force_rotate, false) or
+           abs_kes_period >= base_creds.start_kes_period + 58) and
         not Keyword.has_key?(opts, :override_start_kes_period) and
         not Keyword.has_key?(opts, :sign_kes_slot) and
         kes_sk_ov == nil

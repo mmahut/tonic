@@ -15,7 +15,8 @@ defmodule Mix.Tasks.Conformance.FuzzSoak do
           slot_length: :float,
           epoch_length: :integer,
           security_param: :integer,
-          slots_per_kes_period: :integer
+          slots_per_kes_period: :integer,
+          enactment_mode: :boolean
         ]
       )
 

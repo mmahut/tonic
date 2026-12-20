@@ -1,5 +1,14 @@
 defmodule Conformance.DiffFuzz.ChainRunner do
-  alias Conformance.DiffFuzz.{BlockMutators, ChainForge, Devnet, MockPeer, ReproBundle}
+  alias Conformance.DiffFuzz.{
+    BlockMutators,
+    ChainForge,
+    Devnet,
+    MockPeer,
+    ReproBundle,
+    SoakRunner
+  }
+
+  alias Consensus.SlotClock
 
   def run(opts \\ []) do
     seed = Keyword.get(opts, :seed, 20_261_219)
@@ -32,7 +41,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
 
     start_dt =
       DateTime.utc_now()
-      |> DateTime.add(-650, :second)
+      |> DateTime.add(-1400, :second)
       |> DateTime.truncate(:second)
 
     start_iso = DateTime.to_iso8601(start_dt)
@@ -56,13 +65,21 @@ defmodule Conformance.DiffFuzz.ChainRunner do
 
     {:ok, peer_a} = MockPeer.start_link(network_magic: Devnet.testnet_magic())
     {:ok, peer_b} = MockPeer.start_link(network_magic: Devnet.testnet_magic())
+    {:ok, peer_c} = MockPeer.start_link(network_magic: Devnet.testnet_magic())
+    {:ok, peer_d} = MockPeer.start_link(network_magic: Devnet.testnet_magic())
     peer_a_port = MockPeer.port(peer_a)
     peer_b_port = MockPeer.port(peer_b)
+    peer_c_port = MockPeer.port(peer_c)
+    peer_d_port = MockPeer.port(peer_d)
 
     cnode_cfg_path = Path.join(work_dir, "cnode-config.json")
-    topo_path = Path.join(work_dir, "dual-peer-topology.json")
+    topo_path = Path.join(work_dir, "quad-peer-topology.json")
     Devnet.write_cnode_config!(config_dir, genesis_dir, cnode_cfg_path)
-    Devnet.write_multi_peer_topology!([peer_a_port, peer_b_port], topo_path)
+
+    Devnet.write_multi_peer_topology!(
+      [peer_a_port, peer_b_port, peer_c_port, peer_d_port],
+      topo_path
+    )
 
     cnode_port = Devnet.reserve_ephemeral_port!()
     tonic_port = Devnet.reserve_ephemeral_port!()
@@ -84,29 +101,31 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       cnode_log: cnode_log,
       tonic_log: tonic_log,
       cnode_cfg_path: cnode_cfg_path,
+      topo_path: topo_path,
       cnode_port: cnode_port,
       tonic_port: tonic_port,
       tonic_metrics_port: tonic_metrics_port,
       peer_a: peer_a,
       peer_b: peer_b,
+      peer_c: peer_c,
+      peer_d: peer_d,
       cnode_proc: nil,
       tonic_proc: nil
     }
 
     try do
-      IO.puts("Booting Phase 2 dual-feed MockPeer harness in #{work_dir} (seed=#{seed})...")
+      IO.puts("Booting Phase 2 quad-peer MockPeer harness in #{work_dir} (seed=#{seed})...")
       cnode_proc = Devnet.start_cnode_process!(env, topo_path, nil)
       tonic_proc = Devnet.start_tonic_process!(env, topo_path, nil, append_log?: false)
       env = %{env | cnode_proc: cnode_proc, tonic_proc: tonic_proc}
 
       Devnet.wait_cnode_ready!(cli_bin, cnode_sock, 60_000)
       Devnet.wait_tonic_ready!(cli_bin, tonic_sock, tonic_metrics_port, tonic_log, 60_000)
-      wait_peers_subscribed!(peer_a, peer_b, 30_000)
+      wait_all_peers_subscribed!(env, 30_000)
 
       forge0 = ChainForge.init!(genesis_dir)
       {base_chain, base_state} = ChainForge.forge_chain(forge0, 5)
-      MockPeer.set_chain(peer_a, base_chain)
-      MockPeer.set_chain(peer_b, base_chain)
+      set_all_peers(env, base_chain)
 
       base_tip = List.last(base_chain)
       wait_both_at_hash!(env, base_tip.hash, 30_000)
@@ -118,12 +137,12 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       {suite_2a, chain_after_2a, state_after_2a} =
         run_suite_2a(env, base_chain, base_state)
 
-      {suite_3a, final_oracle_tip, final_tonic_tip} =
+      {suite_3a, env, final_oracle_tip, final_tonic_tip} =
         if suite_2a.divergences == [] do
           run_suite_3a(env, chain_after_2a, state_after_2a, seed, fork_steps)
         else
           {ot, tt} = settle_and_read_tips(env, 500)
-          {%{scenarios: [], divergences: [], skipped_due_to_2a_divergence: true}, ot, tt}
+          {%{scenarios: [], divergences: [], skipped_due_to_2a_divergence: true}, env, ot, tt}
         end
 
       total_divergences =
@@ -166,8 +185,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     Devnet.stop_nodes_only!(env)
     File.rm(env.cnode_sock)
     File.rm(env.tonic_sock)
-    MockPeer.stop(env.peer_a)
-    MockPeer.stop(env.peer_b)
+    Enum.each([env.peer_a, env.peer_b, env.peer_c, env.peer_d], &MockPeer.stop/1)
     :ok
   end
 
@@ -191,6 +209,8 @@ defmodule Conformance.DiffFuzz.ChainRunner do
         case outcome do
           {:both_adopt, ot, tt} ->
             MockPeer.set_chain(env.peer_b, cur_chain ++ [mut_entry])
+            MockPeer.set_chain(env.peer_c, cur_chain ++ [mut_entry])
+            MockPeer.set_chain(env.peer_d, cur_chain ++ [mut_entry])
             _ = {ot, tt}
             IO.puts("  [2A] #{mut_case.name}: both_adopt (expected=#{mut_case.expect_valid?})")
 
@@ -227,8 +247,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
             {:cont, {next_acc, cur_chain, cur_state}}
 
           {:divergence, ot, tt} ->
-            MockPeer.set_chain(env.peer_a, cur_chain)
-            MockPeer.set_chain(env.peer_b, cur_chain)
+            set_all_peers(env, cur_chain)
 
             next_acc =
               record_2a(
@@ -258,8 +277,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   defp run_suite_3a(env, base_chain, base_state, seed, fork_steps) do
     IO.puts("Running Suite 3A (consensus tip & fork scenarios, fork_steps=#{fork_steps})...")
     {base_chain, base_state} = refresh_pool_kes_for_3a(env, base_chain, base_state)
-    MockPeer.set_chain(env.peer_a, base_chain)
-    MockPeer.set_chain(env.peer_b, base_chain)
+    set_all_peers(env, base_chain)
     base_tip = List.last(base_chain)
     wait_both_at_hash!(env, base_tip.hash, 15_000)
 
@@ -267,11 +285,22 @@ defmodule Conformance.DiffFuzz.ChainRunner do
 
     {acc, cur_chain, cur_state} = scenario_longer_reorg(env, acc, base_chain, base_state)
     {acc, cur_chain, cur_state} = scenario_equal_length_vrf_tie(env, acc, cur_chain, cur_state)
-    {acc, cur_chain, cur_state} = scenario_ocert_tiebreaker(env, acc, cur_chain, cur_state)
-    {acc, cur_chain, cur_state} = scenario_k_exact(env, acc, cur_chain, cur_state)
-    {acc, cur_chain, cur_state} = scenario_epoch_rollback(env, acc, cur_chain, cur_state)
 
     {acc, cur_chain, cur_state} =
+      scenario_equal_length_depth_k_vrf_tie(env, acc, cur_chain, cur_state)
+
+    {acc, cur_chain, cur_state} = scenario_ocert_tiebreaker(env, acc, cur_chain, cur_state)
+
+    {acc, cur_chain, cur_state} =
+      scenario_valid_prefix_invalid_leaf(env, acc, cur_chain, cur_state)
+
+    {acc, cur_chain, cur_state} = scenario_blockfetch_interruption(env, acc, cur_chain, cur_state)
+    {acc, cur_chain, cur_state} = scenario_k_exact(env, acc, cur_chain, cur_state)
+    {acc, cur_chain, cur_state} = scenario_epoch_rollback(env, acc, cur_chain, cur_state)
+    {acc, cur_chain, cur_state} = scenario_cross_epoch_ping_pong(env, acc, cur_chain, cur_state)
+    {acc, cur_chain, cur_state} = scenario_4kf_empty_end_epoch(env, acc, cur_chain, cur_state)
+
+    {acc, env, cur_chain, cur_state} =
       scenario_chaos_forks(env, acc, cur_chain, cur_state, seed, fork_steps)
 
     {acc, _cur_chain, _cur_state} =
@@ -284,7 +313,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       divergences: Enum.reverse(acc.divergences)
     }
 
-    {res, ot, tt}
+    {res, env, ot, tt}
   end
 
   defp scenario_longer_reorg(env, acc, base_chain, base_state) do
@@ -358,13 +387,12 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   end
 
   defp scenario_ocert_tiebreaker(env, acc, base_chain, base_state) do
-    {:ok, cand, _} = ChainForge.forge_next(base_state, pool: :pool1, mutate_only: true)
-    seq_cur = cand.ocert_seq_no
+    {base_chain, base_state} = refresh_pool_kes_for_3a(env, base_chain, base_state, 40)
+    seq_cur = base_state.pools.pool1.base_creds.ocert_seq_no
     {:ok, b_low, _s_low} = ChainForge.forge_next(base_state, pool: :pool1, ocert_seq_no: seq_cur)
     chain_low = base_chain ++ [b_low]
 
-    MockPeer.set_chain(env.peer_a, chain_low)
-    MockPeer.set_chain(env.peer_b, chain_low)
+    set_all_peers(env, chain_low)
     wait_both_at_hash!(env, b_low.hash, 15_000)
 
     {:ok, b_high, st_high} =
@@ -374,27 +402,32 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     MockPeer.set_chain(env.peer_b, chain_high)
     {ot, tt} = settle_and_read_tips(env, 3_500)
 
-    MockPeer.set_chain(env.peer_a, chain_high)
+    set_all_peers(env, chain_high)
     b_high_hex = Base.encode16(b_high.hash, case: :lower)
     expected_ok? = ot["hash"] == tt["hash"] and ot["hash"] == b_high_hex
     acc = record_3a(acc, "same_slot_ocert_seq_tiebreaker", ot, tt, expected_ok?, env.repros_dir)
     {acc, chain_high, st_high}
   end
 
+  defp forge_dense_branch(anchor_state, len, first_pool) when len >= 1 do
+    {:ok, b1, s1} = ChainForge.forge_next(anchor_state, pool: first_pool)
+    {rest, s_end} = ChainForge.forge_chain(s1, len - 1, pool: :any)
+    {[b1 | rest], s_end}
+  end
+
   defp scenario_k_exact(env, acc, anchor_chain, anchor_state) do
-    {ext_10, _} = ChainForge.forge_chain(anchor_state, 10, pool: :pool1)
+    {ext_10, _} = forge_dense_branch(anchor_state, 10, :pool1)
     chain_10 = anchor_chain ++ ext_10
-    MockPeer.set_chain(env.peer_a, chain_10)
-    MockPeer.set_chain(env.peer_b, chain_10)
+    set_all_peers(env, chain_10)
     wait_both_at_hash!(env, List.last(chain_10).hash, 15_000)
 
-    {ext_11, st_11} = ChainForge.forge_chain(anchor_state, 11, pool: :pool2)
+    {ext_11, st_11} = forge_dense_branch(anchor_state, 11, :pool2)
     true = hd(ext_10).hash != hd(ext_11).hash
 
     chain_11 = anchor_chain ++ ext_11
     MockPeer.set_chain(env.peer_b, chain_11)
     {ot_k, tt_k} = wait_both_at_hash!(env, List.last(chain_11).hash, 15_000)
-    MockPeer.set_chain(env.peer_a, chain_11)
+    set_all_peers(env, chain_11)
 
     acc =
       record_3a(
@@ -410,18 +443,17 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   end
 
   defp scenario_k_over_refused(env, acc, base2, st_11) do
-    {deep_12, deep_state_12} = ChainForge.forge_chain(st_11, 12, pool: :pool1)
+    {deep_12, deep_state_12} = forge_dense_branch(st_11, 12, :pool1)
     chain_deep = base2 ++ deep_12
-    MockPeer.set_chain(env.peer_a, chain_deep)
-    MockPeer.set_chain(env.peer_b, chain_deep)
+    set_all_peers(env, chain_deep)
     deep_hash = List.last(chain_deep).hash
     wait_both_at_hash!(env, deep_hash, 15_000)
 
-    {illegal_14, _} = ChainForge.forge_chain(st_11, 14, pool: :pool2)
+    {illegal_14, _} = forge_dense_branch(st_11, 14, :pool2)
     true = hd(deep_12).hash != hd(illegal_14).hash
     MockPeer.set_chain(env.peer_b, base2 ++ illegal_14)
     {ot_gt, tt_gt} = settle_and_read_tips(env, 3_500)
-    MockPeer.set_chain(env.peer_b, chain_deep)
+    set_all_peers(env, chain_deep)
 
     deep_hex = Base.encode16(deep_hash, case: :lower)
     refused_ok? = ot_gt["hash"] == tt_gt["hash"] and ot_gt["hash"] == deep_hex
@@ -466,67 +498,528 @@ defmodule Conformance.DiffFuzz.ChainRunner do
   defp scenario_chaos_forks(env, acc, cur_chain, cur_state, seed, fork_steps) do
     rand0 = :rand.seed(:exsss, {seed, 31, 77})
     history = [{cur_chain, cur_state}]
+    sigkill_step = if fork_steps >= 10, do: div(fork_steps, 2), else: -1
+    peers = [env.peer_a, env.peer_b, env.peer_c, env.peer_d]
+    init_best = {cur_chain, cur_state}
 
-    {final_acc, final_hist, _r} =
-      Enum.reduce(1..max(fork_steps, 0)//1, {acc, history, rand0}, fn step_idx,
-                                                                      {c_acc, hist, r} ->
+    {final_acc, final_env, final_hist, final_best, _r} =
+      Enum.reduce(1..max(fork_steps, 0)//1, {acc, env, history, init_best, rand0}, fn step_idx,
+                                                                                      {c_acc,
+                                                                                       c_env,
+                                                                                       hist,
+                                                                                       {best_c,
+                                                                                        best_s},
+                                                                                       r} ->
         if fork_steps == 0 do
-          {c_acc, hist, r}
+          {c_acc, c_env, hist, {best_c, best_s}, r}
         else
           max_back = min(length(hist) - 1, 3)
           {back_idx, r1} = :rand.uniform_s(max_back + 1, r)
           {anc_chain, anc_state} = Enum.at(hist, back_idx - 1)
           {len, r2} = :rand.uniform_s(3, r1)
-          {peer_pick, r3} = :rand.uniform_s(2, r2)
+
+          hot_peers =
+            case Enum.filter(peers, &(MockPeer.stats(&1).subscribers >= 2)) do
+              [] -> peers
+              list -> list
+            end
+
+          {peer_pick, r3} = :rand.uniform_s(length(hot_peers), r2)
           {slot_bump, r4} = :rand.uniform_s(2, r3)
 
           min_s = anc_state.tip.slot + slot_bump
           {new_blks, next_st} = ChainForge.forge_chain(anc_state, len, min_slot: min_s)
           new_chain = anc_chain ++ new_blks
 
-          target_peer = if peer_pick == 1, do: env.peer_a, else: env.peer_b
+          target_peer = Enum.at(hot_peers, peer_pick - 1)
           MockPeer.set_chain(target_peer, new_chain)
-          {ot, tt} = settle_and_read_tips(env, 2_500)
+          {ot, tt} = settle_and_converge_tips(c_env, 600, 2_500)
 
           step_ok? = ot["hash"] == tt["hash"]
 
-          next_acc =
+          c_acc =
             record_3a(
               c_acc,
               "chaos_fork_step_#{step_idx}",
               ot,
               tt,
               step_ok?,
-              env.repros_dir
+              c_env.repros_dir
             )
 
-          next_hist = [{new_chain, next_st} | Enum.take(hist, 16)]
-          {next_acc, next_hist, r4}
+          {c_acc, next_env} =
+            if step_idx == sigkill_step do
+              restarted_env = sigkill_and_restart_tonic!(c_env)
+              {ot_r, tt_r} = wait_tips_converge!(restarted_env, 30_000)
+
+              r_acc =
+                record_3a(
+                  c_acc,
+                  "chaos_sigkill_recovery",
+                  ot_r,
+                  tt_r,
+                  ot_r["hash"] == tt_r["hash"],
+                  restarted_env.repros_dir
+                )
+
+              {r_acc, restarted_env}
+            else
+              {c_acc, c_env}
+            end
+
+          candidates = [{new_chain, next_st} | hist]
+
+          {next_best_c, next_best_s} =
+            Enum.find(candidates, fn {c, _} -> to_hex(List.last(c).hash) == ot["hash"] end) ||
+              if(length(new_chain) > length(best_c),
+                do: {new_chain, next_st},
+                else: {best_c, best_s}
+              )
+
+          next_hist =
+            candidates
+            |> Enum.filter(fn {c, _} -> shares_recent_anchor?(c, next_best_c, 7) end)
+            |> Enum.uniq_by(fn {c, _} -> List.last(c).hash end)
+            |> Enum.take(32)
+
+          next_hist =
+            if next_hist == [], do: [{next_best_c, next_best_s}], else: next_hist
+
+          {c_acc, next_env, next_hist, {next_best_c, next_best_s}, r4}
         end
       end)
 
-    {ot, _tt} = settle_and_read_tips(env, 1_500)
+    {ot, _tt} = settle_and_converge_tips(final_env, 800, 2_500)
 
     {win_chain, win_state} =
       Enum.find(final_hist, fn {c, _} -> to_hex(List.last(c).hash) == ot["hash"] end) ||
-        Enum.max_by(final_hist, fn {c, _} -> length(c) end)
+        final_best
 
-    MockPeer.set_chain(env.peer_a, win_chain)
-    MockPeer.set_chain(env.peer_b, win_chain)
-    wait_both_at_hash!(env, List.last(win_chain).hash, 15_000)
-    {final_acc, win_chain, win_state}
+    set_all_peers(final_env, win_chain)
+    wait_both_at_hash!(final_env, List.last(win_chain).hash, 15_000)
+    {final_acc, final_env, win_chain, win_state}
   end
 
-  defp refresh_pool_kes_for_3a(env, chain, state) do
+  defp shares_recent_anchor?(chain, best_chain, max_depth) do
+    anchor_idx = max(length(best_chain) - max_depth - 1, 0)
+
+    case {Enum.at(chain, anchor_idx), Enum.at(best_chain, anchor_idx)} do
+      {%{hash: h1}, %{hash: h2}} -> h1 == h2
+      _ -> false
+    end
+  end
+
+  defp settle_and_converge_tips(env, min_wait_ms, max_wait_ms) do
+    Process.sleep(min_wait_ms)
+    deadline = System.monotonic_time(:millisecond) + max(max_wait_ms - min_wait_ms, 0)
+    do_settle_converge_tips(env, deadline)
+  end
+
+  defp do_settle_converge_tips(env, deadline) do
+    ot = Devnet.query_tip!(env.cli_bin, env.cnode_sock)
+    tt = Devnet.query_tip!(env.cli_bin, env.tonic_sock)
+
+    if (ot["hash"] != nil and ot["hash"] == tt["hash"]) or
+         System.monotonic_time(:millisecond) >= deadline do
+      {ot, tt}
+    else
+      Process.sleep(150)
+      do_settle_converge_tips(env, deadline)
+    end
+  end
+
+  defp scenario_equal_length_depth_k_vrf_tie(env, acc, base_chain, base_state) do
+    {:ok, a1, sa1} = ChainForge.forge_next(base_state, pool: :pool1)
+    {a_mid, st_a0} = ChainForge.forge_chain(sa1, 8, pool: :any)
+    ext_a0 = [a1 | a_mid]
+
+    {:ok, b1, sb1} = ChainForge.forge_next(base_state, pool: :pool2)
+    min_b2 = if b1.slot == a1.slot, do: b1.slot + 2, else: b1.slot + 1
+    {:ok, b2, sb2} = ChainForge.forge_next(sb1, pool: :any, min_slot: min_b2)
+    {b_mid, st_b0} = ChainForge.forge_chain(sb2, 7, pool: :any)
+    ext_b0 = [b1, b2 | b_mid]
+    true = hd(ext_a0).hash != hd(ext_b0).hash
+
+    tail_min = max(st_a0.tip.slot, st_b0.tip.slot) + 1
+    ep_a = SlotClock.slot_to_epoch(st_a0.clock, st_a0.tip.slot)
+    ep_b = SlotClock.slot_to_epoch(st_b0.clock, st_b0.tip.slot)
+
+    {b_a, next_a, b_b, next_b} =
+      case if ep_a == ep_b, do: ChainForge.find_same_slot_pair(st_a0, tail_min), else: nil do
+        {:ok, s, vrf1, vrf2, t_ps, ls, pds}
+        when div(s, 100) == ep_a ->
+          {:ok, t_a, s_a} =
+            ChainForge.forge_at_slot(st_a0, :pool1, s, vrf1, t_ps, ls, pds, [], [])
+
+          t_ps_b = Consensus.Praos.State.tick(st_b0.praos_state, s, st_b0.clock)
+
+          {:ok, t_b, s_b} =
+            ChainForge.forge_at_slot(st_b0, :pool2, s, vrf2, t_ps_b, ls, pds, [], [])
+
+          {t_a, s_a, t_b, s_b}
+
+        _ ->
+          {:ok, t_a, s_a} = ChainForge.forge_next(st_a0, pool: :pool1, min_slot: tail_min)
+          {:ok, t_b, s_b} = ChainForge.forge_next(st_b0, pool: :pool2, min_slot: tail_min)
+          {t_a, s_a, t_b, s_b}
+      end
+
+    chain_a = base_chain ++ ext_a0 ++ [b_a]
+    chain_b = base_chain ++ ext_b0 ++ [b_b]
+    {vrf_a_out, _} = b_a.header_body.vrf_result
+    {vrf_b_out, _} = b_b.header_body.vrf_result
+
+    {first_chain, second_chain, win_chain, win_state} =
+      if vrf_b_out < vrf_a_out do
+        {chain_a, chain_b, chain_b, next_b}
+      else
+        {chain_b, chain_a, chain_a, next_a}
+      end
+
+    MockPeer.set_chain(env.peer_a, first_chain)
+    wait_both_at_hash!(env, List.last(first_chain).hash, 15_000)
+
+    MockPeer.set_chain(env.peer_b, second_chain)
+    {ot, tt} = wait_both_at_hash!(env, List.last(win_chain).hash, 15_000)
+    set_all_peers(env, win_chain)
+
+    acc =
+      record_3a(
+        acc,
+        "equal_length_depth_k10_vrf_tiebreaker",
+        ot,
+        tt,
+        ot["hash"] == tt["hash"],
+        env.repros_dir
+      )
+
+    {acc, win_chain, win_state}
+  end
+
+  defp scenario_valid_prefix_invalid_leaf(env, acc, base_chain, base_state) do
+    {a_blks, _st_a} = ChainForge.forge_chain(base_state, 3, pool: :pool1)
+    chain_a = base_chain ++ a_blks
+    set_all_peers(env, chain_a)
+    wait_both_at_hash!(env, List.last(chain_a).hash, 15_000)
+
+    {f_prefix, st_f3} = ChainForge.forge_chain(base_state, 3, pool: :pool2)
+    {:ok, f4_good, st_f4} = ChainForge.forge_next(st_f3, pool: :pool2)
+    {:ok, f5_good, st_f5} = ChainForge.forge_next(st_f4, pool: :pool1)
+
+    <<b0, rest::binary>> = f4_good.header_body.block_body_hash
+    bad_hash = <<Bitwise.bxor(b0, 1)>> <> rest
+
+    {:ok, f4_bad, _} =
+      ChainForge.forge_at_slot(
+        st_f3,
+        f4_good.pool_key,
+        f4_good.slot,
+        f4_good.header_body.vrf_result,
+        st_f3.praos_state,
+        st_f3.ledger_state,
+        st_f3.pool_distrs,
+        [],
+        mutate_only: true,
+        override_body_hash: bad_hash
+      )
+
+    MockPeer.set_chain(env.peer_b, base_chain ++ f_prefix ++ [f4_bad])
+    {ot_mid, tt_mid} = settle_and_read_tips(env, 2_500)
+    mid_ok? = ot_mid["hash"] == tt_mid["hash"]
+
+    chain_b_good = base_chain ++ f_prefix ++ [f4_good, f5_good]
+    MockPeer.set_chain(env.peer_b, chain_b_good)
+    {ot, tt} = wait_both_at_hash!(env, f5_good.hash, 15_000)
+    set_all_peers(env, chain_b_good)
+
+    acc =
+      record_3a(
+        acc,
+        "valid_prefix_invalid_leaf_not_poisoned",
+        ot,
+        tt,
+        mid_ok? and ot["hash"] == tt["hash"],
+        env.repros_dir
+      )
+
+    {acc, chain_b_good, st_f5}
+  end
+
+  defp scenario_blockfetch_interruption(env, acc, base_chain, base_state) do
+    {ext_blks, next_st} = ChainForge.forge_chain(base_state, 4)
+    full_chain = base_chain ++ ext_blks
+    tip_hash = List.last(full_chain).hash
+
+    MockPeer.set_fault_mode(env.peer_c, :truncate_one)
+    MockPeer.set_chain(env.peer_c, full_chain)
+    Process.sleep(800)
+
+    MockPeer.set_fault_mode(env.peer_c, :none)
+    MockPeer.set_chain(env.peer_d, full_chain)
+    {ot, tt} = wait_both_at_hash!(env, tip_hash, 25_000)
+    set_all_peers(env, full_chain)
+
+    acc =
+      record_3a(
+        acc,
+        "blockfetch_truncate_failover",
+        ot,
+        tt,
+        ot["hash"] == tt["hash"],
+        env.repros_dir
+      )
+
+    {acc, full_chain, next_st}
+  end
+
+  defp scenario_cross_epoch_ping_pong(env, acc, cur_chain, cur_state) do
+    cur_slot = cur_state.tip.slot
+    cur_ep = SlotClock.slot_to_epoch(cur_state.clock, cur_slot)
+    target_boundary = SlotClock.epoch_first_slot(cur_state.clock, cur_ep + 1)
+
+    pre_blocks = max(target_boundary - cur_slot, 1)
+    {pre_blks, anchor_state} = forge_until_slot_lt(cur_state, target_boundary, pre_blocks)
+    anchor_chain = cur_chain ++ pre_blks
+    set_all_peers(env, anchor_chain)
+    wait_both_at_hash!(env, List.last(anchor_chain).hash, 15_000)
+
+    {:ok, a1, s_a1} = ChainForge.forge_next(anchor_state, min_slot: target_boundary, pool: :pool1)
+    tx_a = ChainForge.build_signed_tx(s_a1, send_coin: 3_000_000, fee: 200_000)
+    {:ok, a2, s_a2} = ChainForge.forge_next(s_a1, pool: :pool1, txs: [tx_a])
+    {:ok, a3, s_a3} = ChainForge.forge_next(s_a2, pool: :pool1)
+    chain_a = anchor_chain ++ [a1, a2, a3]
+
+    MockPeer.set_chain(env.peer_a, chain_a)
+    wait_both_at_hash!(env, a3.hash, 15_000)
+
+    tx_b = ChainForge.build_signed_tx(anchor_state, send_coin: 4_500_000, fee: 220_000)
+
+    {:ok, b1, s_b1} =
+      ChainForge.forge_next(anchor_state,
+        min_slot: target_boundary + 1,
+        pool: :pool2,
+        txs: [tx_b]
+      )
+
+    {b_rest, _s_b5} = ChainForge.forge_chain(s_b1, 4, pool: :pool2)
+    chain_b = anchor_chain ++ [b1 | b_rest]
+
+    MockPeer.set_chain(env.peer_b, chain_b)
+    wait_both_at_hash!(env, List.last(chain_b).hash, 15_000)
+
+    {a_ext, s_a7} = ChainForge.forge_chain(s_a3, 4, pool: :pool1)
+    chain_a2 = chain_a ++ a_ext
+    MockPeer.set_chain(env.peer_a, chain_a2)
+    {ot, tt} = wait_both_at_hash!(env, List.last(chain_a2).hash, 15_000)
+    set_all_peers(env, chain_a2)
+
+    lsq_ok? = compare_lsq_equal?(env)
+
+    acc =
+      record_3a(
+        acc,
+        "cross_epoch_ping_pong_lsq_parity",
+        ot,
+        tt,
+        ot["hash"] == tt["hash"] and lsq_ok?,
+        env.repros_dir
+      )
+
+    {acc, chain_a2, s_a7}
+  end
+
+  defp scenario_4kf_empty_end_epoch(env, acc, cur_chain, cur_state) do
+    cur_slot = cur_state.tip.slot
+    cur_ep = SlotClock.slot_to_epoch(cur_state.clock, cur_slot)
+    next_ep_start = SlotClock.epoch_first_slot(cur_state.clock, cur_ep + 1)
+    rsw = SlotClock.randomness_stabilisation_window(cur_state.clock, cur_slot)
+    freeze_slot = next_ep_start - rsw
+
+    {pre_state, pre_chain} =
+      if cur_slot < freeze_slot - 2 do
+        need = max(freeze_slot - cur_slot, 1)
+        {blks, st} = forge_until_slot_lt(cur_state, freeze_slot - 1, need)
+        {st, cur_chain ++ blks}
+      else
+        ep2_start = SlotClock.epoch_first_slot(cur_state.clock, cur_ep + 2)
+        ep1_rsw = SlotClock.randomness_stabilisation_window(cur_state.clock, next_ep_start)
+        next_freeze = ep2_start - ep1_rsw
+
+        {blks_to_e1, st1} =
+          forge_until_slot_lt(cur_state, next_ep_start, max(next_ep_start - cur_slot, 1))
+
+        {:ok, e1_0, st2} = ChainForge.forge_next(st1, min_slot: next_ep_start)
+
+        {blks_pre_f, st3} =
+          forge_until_slot_lt(st2, next_freeze - 1, max(next_freeze - e1_0.slot, 1))
+
+        {st3, cur_chain ++ blks_to_e1 ++ [e1_0 | blks_pre_f]}
+      end
+
+    set_all_peers(env, pre_chain)
+    wait_both_at_hash!(env, List.last(pre_chain).hash, 15_000)
+
+    ep_here = SlotClock.slot_to_epoch(pre_state.clock, pre_state.tip.slot)
+    ep_end_next = SlotClock.epoch_first_slot(pre_state.clock, ep_here + 1)
+    rsw_here = SlotClock.randomness_stabilisation_window(pre_state.clock, pre_state.tip.slot)
+    f_slot = ep_end_next - rsw_here
+
+    {:ok, a_pre, sa1} =
+      ChainForge.forge_next(pre_state, min_slot: max(pre_state.tip.slot + 1, f_slot - 4))
+
+    {:ok, a_post, _sa2} = ChainForge.forge_next(sa1, min_slot: f_slot + 25)
+    chain_a = pre_chain ++ [a_pre, a_post]
+
+    MockPeer.set_chain(env.peer_a, chain_a)
+    wait_both_at_hash!(env, a_post.hash, 15_000)
+
+    {:ok, b_mid, sb1} = ChainForge.forge_next(pre_state, min_slot: f_slot + 2)
+    {:ok, b_sparse1, sb2} = ChainForge.forge_next(sb1, min_slot: f_slot + 20)
+    {:ok, b_sparse2, sb3} = ChainForge.forge_next(sb2, min_slot: f_slot + 35)
+    chain_b = pre_chain ++ [b_mid, b_sparse1, b_sparse2]
+
+    MockPeer.set_chain(env.peer_b, chain_b)
+    wait_both_at_hash!(env, b_sparse2.hash, 15_000)
+    set_all_peers(env, chain_b)
+
+    {:ok, b_next1, sb4} = ChainForge.forge_next(sb3, min_slot: ep_end_next + 1)
+    chain_b_ep6 = chain_b ++ [b_next1]
+    set_all_peers(env, chain_b_ep6)
+    {ot, tt} = wait_both_at_hash!(env, b_next1.hash, 15_000)
+
+    acc =
+      record_3a(
+        acc,
+        "4kf_nonce_freeze_and_empty_end_rollback",
+        ot,
+        tt,
+        ot["hash"] == tt["hash"],
+        env.repros_dir
+      )
+
+    {acc, chain_b_ep6, sb4}
+  end
+
+  defp sigkill_and_restart_tonic!(env) do
+    {port, os_pid} = env.tonic_proc
+    IO.puts("Injecting mid-chaos SIGKILL (pid=#{os_pid}) on Tonic and recovering from DB...")
+    System.cmd("kill", ["-9", Integer.to_string(os_pid)], stderr_to_stdout: true)
+
+    try do
+      if Port.info(port) != nil, do: Port.close(port)
+    catch
+      _, _ -> :ok
+    end
+
+    Process.sleep(400)
+    File.rm(env.tonic_sock)
+    restarted = Devnet.start_tonic_process!(env, env.topo_path, nil, append_log?: true)
+    next_env = %{env | tonic_proc: restarted}
+
+    Devnet.wait_tonic_ready!(
+      next_env.cli_bin,
+      next_env.tonic_sock,
+      next_env.tonic_metrics_port,
+      next_env.tonic_log,
+      60_000
+    )
+
+    wait_all_peers_subscribed!(next_env, 30_000)
+    next_env
+  end
+
+  defp wait_tips_converge!(env, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_wait_tips_converge(env, deadline)
+  end
+
+  defp do_wait_tips_converge(env, deadline) do
+    ot = Devnet.query_tip!(env.cli_bin, env.cnode_sock)
+    tt = Devnet.query_tip!(env.cli_bin, env.tonic_sock)
+
+    if ot["hash"] != nil and ot["hash"] == tt["hash"] do
+      {ot, tt}
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        {ot, tt}
+      else
+        Process.sleep(250)
+        do_wait_tips_converge(env, deadline)
+      end
+    end
+  end
+
+  defp compare_lsq_equal?(env) do
+    cli = env.cli_bin
+    cs = env.cnode_sock
+    ts = env.tonic_sock
+
+    queries = [
+      {:tip, ["conway", "query", "tip"]},
+      {:protocol_parameters, ["conway", "query", "protocol-parameters"]},
+      {:stake_distribution, ["conway", "query", "stake-distribution"]},
+      {:stake_snapshot, ["conway", "query", "stake-snapshot", "--all-stake-pools"]},
+      {:gov_state, ["conway", "query", "gov-state"]},
+      {:drep_state, ["conway", "query", "drep-state", "--all-dreps"]},
+      {:utxo_whole, ["conway", "query", "utxo", "--whole-utxo", "--output-json"]}
+    ]
+
+    queries_ok? =
+      Enum.all?(queries, fn {q_name, args} ->
+        o_val = query_cli_json!(cli, cs, args)
+        t_val = query_cli_json!(cli, ts, args)
+        match?({:ok, _}, SoakRunner.diff_state_maps(q_name, o_val, t_val))
+      end)
+
+    treas_ok? =
+      query_cli_text!(cli, cs, ["conway", "query", "treasury"]) ==
+        query_cli_text!(cli, ts, ["conway", "query", "treasury"])
+
+    queries_ok? and treas_ok?
+  end
+
+  defp query_cli_json!(cli_bin, sock_path, args) do
+    query_cli_text!(cli_bin, sock_path, args) |> JSON.decode!()
+  end
+
+  defp query_cli_text!(cli_bin, sock_path, args) do
+    {out, 0} =
+      System.cmd(
+        cli_bin,
+        args ++
+          [
+            "--testnet-magic",
+            Integer.to_string(Devnet.testnet_magic()),
+            "--socket-path",
+            sock_path
+          ],
+        stderr_to_stdout: true
+      )
+
+    String.trim(out)
+  end
+
+  defp set_all_peers(env, chain) do
+    Enum.each([env.peer_a, env.peer_b, env.peer_c, env.peer_d], fn peer ->
+      MockPeer.set_chain(peer, chain)
+    end)
+  end
+
+  defp wait_all_peers_subscribed!(env, timeout_ms) do
+    Enum.each([env.peer_a, env.peer_b, env.peer_c, env.peer_d], fn peer ->
+      wait_peer_subscribers!(peer, 2, timeout_ms)
+    end)
+  end
+
+  defp refresh_pool_kes_for_3a(env, chain, state, max_age \\ 58) do
     Enum.reduce([:pool1, :pool2], {chain, state}, fn pkey, {cur_chain, cur_state} ->
       creds = cur_state.pools[pkey].base_creds
       abs_kp = Consensus.SlotClock.slot_to_kes_period(cur_state.clock, cur_state.tip.slot)
 
-      if abs_kp >= creds.start_kes_period + 58 do
-        {:ok, blk, next_st} = ChainForge.forge_next(cur_state, pool: pkey)
+      if abs_kp >= creds.start_kes_period + max_age do
+        {:ok, blk, next_st} = ChainForge.forge_next(cur_state, pool: pkey, force_rotate: true)
         next_chain = cur_chain ++ [blk]
-        MockPeer.set_chain(env.peer_a, next_chain)
-        MockPeer.set_chain(env.peer_b, next_chain)
+        set_all_peers(env, next_chain)
         wait_both_at_hash!(env, blk.hash, 15_000)
         {next_chain, next_st}
       else
@@ -545,11 +1038,6 @@ defmodule Conformance.DiffFuzz.ChainRunner do
           {:halt, {acc, st}}
       end
     end)
-  end
-
-  defp wait_peers_subscribed!(peer_a, peer_b, timeout_ms) do
-    wait_peer_subscribers!(peer_a, 2, timeout_ms)
-    wait_peer_subscribers!(peer_b, 2, timeout_ms)
   end
 
   defp wait_peer_subscribers!(peer, min_count, timeout_ms) do

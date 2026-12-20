@@ -83,7 +83,10 @@ defmodule TonicNode.SyncManager do
     now_ms = System.monotonic_time(:millisecond)
 
     target_dynamic_peers =
-      max(Keyword.get(opts, :target_dynamic_peers, Map.get(config, :target_dynamic_peers, 0) || 0), 0)
+      max(
+        Keyword.get(opts, :target_dynamic_peers, Map.get(config, :target_dynamic_peers, 0) || 0),
+        0
+      )
 
     governor_interval_ms = Keyword.get(opts, :governor_interval_ms, 30_000)
     peer_sharing_refresh_ms = Keyword.get(opts, :peer_sharing_refresh_ms, 300_000)
@@ -495,7 +498,12 @@ defmodule TonicNode.SyncManager do
 
   def handle_info({:network_peer, peer_pid, {:at_tip, _tip}}, state) do
     now_ms = System.monotonic_time(:millisecond)
-    state = %{state | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms)}
+
+    state = %{
+      state
+      | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms)
+    }
+
     {:noreply, flush_pending_peer(state, peer_pid)}
   end
 
@@ -610,7 +618,8 @@ defmodule TonicNode.SyncManager do
               | pending_by_peer: %{},
                 pending_counts: %{},
                 sync_throttled: MapSet.new(),
-                genesis: if(state.genesis != nil, do: Genesis.reset_peers(state.genesis), else: nil),
+                genesis:
+                  if(state.genesis != nil, do: Genesis.reset_peers(state.genesis), else: nil),
                 last_tip_advance_ms: now_ms,
                 peer_last_progress_ms: reset_progress
             }
@@ -967,7 +976,8 @@ defmodule TonicNode.SyncManager do
             dynamic_peer_cooldown_until: Map.delete(state.dynamic_peer_cooldown_until, key)
         }
       else
-        wait_ms = min(state.initial_backoff_ms * trunc(:math.pow(2, failures - 1)), state.max_backoff_ms)
+        wait_ms =
+          min(state.initial_backoff_ms * trunc(:math.pow(2, failures - 1)), state.max_backoff_ms)
 
         %{
           state
@@ -1092,22 +1102,16 @@ defmodule TonicNode.SyncManager do
           :exit, reason -> {:error, {:exit, reason}}
         end
 
-      res =
-        if musashi? and match?({:ok, blocks} when is_list(blocks), res) do
-          {:ok, blocks} = res
-
-          case prefetch_batch_ebs(blocks, peer_pid, chain_db, metrics) do
-            :ok -> {:ok, blocks}
-            {:error, _} = err -> err
-          end
-        else
-          res
-        end
+      res = maybe_prefetch_batch_ebs(musashi?, res, peer_pid, chain_db, metrics)
 
       case res do
         {:ok, blocks} when is_list(blocks) ->
           applied = apply_fetched_blocks(blocks, chain_db, validate_opts, metrics)
           send(mgr, {:batch_applied, peer_pid, applied})
+
+        {:error, {:partial_batch, blocks, reason}} when is_list(blocks) and blocks != [] ->
+          applied = apply_fetched_blocks(blocks, chain_db, validate_opts, metrics)
+          send(mgr, {:batch_fetched, peer_pid, from_pt, to_pt, {:partial_error, applied, reason}})
 
         other ->
           send(mgr, {:batch_fetched, peer_pid, from_pt, to_pt, other})
@@ -1123,6 +1127,30 @@ defmodule TonicNode.SyncManager do
     }
     |> maybe_unthrottle_peer(peer_pid)
   end
+
+  defp maybe_prefetch_batch_ebs(true, {:ok, blocks}, peer_pid, chain_db, metrics)
+       when is_list(blocks) do
+    case prefetch_batch_ebs(blocks, peer_pid, chain_db, metrics) do
+      :ok -> {:ok, blocks}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp maybe_prefetch_batch_ebs(
+         true,
+         {:error, {:partial_batch, blocks, reason}},
+         peer_pid,
+         chain_db,
+         metrics
+       )
+       when is_list(blocks) and blocks != [] do
+    case prefetch_batch_ebs(blocks, peer_pid, chain_db, metrics) do
+      :ok -> {:error, {:partial_batch, blocks, reason}}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp maybe_prefetch_batch_ebs(_musashi?, res, _peer_pid, _chain_db, _metrics), do: res
 
   defp eligible_pending([], _loe_limit), do: []
   defp eligible_pending(pending_rev, nil), do: Enum.reverse(pending_rev)
@@ -1151,6 +1179,19 @@ defmodule TonicNode.SyncManager do
     Log.warning("sync_manager", "no_blocks", %{})
     next = %{state | fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid)}
     resync_peer(next, peer_pid)
+  end
+
+  defp handle_batch_result({:partial_error, applied, reason}, peer_pid, state) do
+    state1 =
+      if Map.has_key?(state.peers, peer_pid) do
+        handle_applied_result(applied, peer_pid, state)
+      else
+        state
+      end
+
+    Log.warning("sync_manager", "fetch_range_failed", %{reason: inspect(reason)})
+    next = %{state1 | fetch_inflight: MapSet.delete(state1.fetch_inflight, peer_pid)}
+    if Map.has_key?(next.peers, peer_pid), do: resync_peer(next, peer_pid), else: next
   end
 
   defp handle_batch_result({:error, reason}, peer_pid, state) do
@@ -1388,7 +1429,11 @@ defmodule TonicNode.SyncManager do
 
   defp maybe_unthrottle_peer(state, peer_pid) do
     count = Map.get(state.pending_counts, peer_pid, 0)
-    low_water = if pending_high_water(state) > @pending_high_water, do: @pending_high_water, else: @pending_low_water
+
+    low_water =
+      if pending_high_water(state) > @pending_high_water,
+        do: @pending_high_water,
+        else: @pending_low_water
 
     if count <= low_water and MapSet.member?(state.sync_throttled, peer_pid) do
       if Map.has_key?(state.peers, peer_pid) and Process.alive?(peer_pid) do
@@ -1571,7 +1616,12 @@ defmodule TonicNode.SyncManager do
     case gsm_event do
       {:transition, new_gsm} ->
         Log.info("sync_manager", "gsm_transition", %{state: new_gsm, tip_slot: tip_slot})
-        Metrics.set_gauge(state.metrics, :tonic_genesis_caught_up, if(new_gsm == :caught_up, do: 1, else: 0))
+
+        Metrics.set_gauge(
+          state.metrics,
+          :tonic_genesis_caught_up,
+          if(new_gsm == :caught_up, do: 1, else: 0)
+        )
 
       :unchanged ->
         :ok
@@ -2024,7 +2074,9 @@ defmodule TonicNode.SyncManager do
         missing =
           refs
           |> Enum.with_index()
-          |> Enum.reject(fn {{tx_hash, _sz}, _idx} -> ChainDB.has_leios_tx?(chain_db, tx_hash) end)
+          |> Enum.reject(fn {{tx_hash, _sz}, _idx} ->
+            ChainDB.has_leios_tx?(chain_db, tx_hash)
+          end)
 
         if missing == [] do
           :ok

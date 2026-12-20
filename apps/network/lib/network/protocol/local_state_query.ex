@@ -1000,29 +1000,26 @@ defmodule Network.Protocol.LocalStateQuery do
 
   defp encode_future_pparams(gs) do
     solidified? = Map.get(gs, :future_pparams_solidified, true)
+    predicted? = Map.get(gs, :future_pparams_predicted, true)
 
-    case Map.get(gs, :drep_pulser_ratify) do
-      %{ratify_state: %{enact_state: %{cur_pparams: next_pp}}} when not is_nil(next_pp) ->
-        cond do
-          solidified? and next_pp != gs.cur_pparams ->
-            {:array, [{:uint, 1}, encode_pparams(next_pp)]}
+    next_pp =
+      case Map.get(gs, :drep_pulser_ratify) do
+        %{ratify_state: %{enact_state: %{cur_pparams: pp}}} when not is_nil(pp) -> pp
+        _ -> nil
+      end
 
-          solidified? ->
-            {:array, [{:uint, 0}]}
+    cond do
+      solidified? and next_pp != nil and next_pp != gs.cur_pparams ->
+        {:array, [{:uint, 1}, encode_pparams(next_pp)]}
 
-          next_pp != gs.cur_pparams ->
-            {:array, [{:uint, 2}, {:array, [encode_pparams(next_pp)]}]}
+      solidified? ->
+        {:array, [{:uint, 0}]}
 
-          true ->
-            {:array, [{:uint, 2}, {:array, []}]}
-        end
+      predicted? and next_pp != nil and next_pp != gs.cur_pparams ->
+        {:array, [{:uint, 2}, {:array, [encode_pparams(next_pp)]}]}
 
-      _ ->
-        if solidified? do
-          {:array, [{:uint, 0}]}
-        else
-          {:array, [{:uint, 2}, {:array, []}]}
-        end
+      true ->
+        {:array, [{:uint, 2}, {:array, []}]}
     end
   end
 

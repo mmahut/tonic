@@ -18,9 +18,10 @@ defmodule Conformance.DiffFuzz.SoakRunner do
   def run(opts \\ []) do
     seed = Keyword.get(opts, :seed, 20_261_219)
     target_epochs = Keyword.get(opts, :epochs, 5)
+    enactment_mode = Keyword.get(opts, :enactment_mode, false)
     slot_length = Keyword.get(opts, :slot_length, 0.25)
-    epoch_length = Keyword.get(opts, :epoch_length, 120)
-    security_param = Keyword.get(opts, :security_param, 6)
+    epoch_length = Keyword.get(opts, :epoch_length, if(enactment_mode, do: 160, else: 120))
+    security_param = Keyword.get(opts, :security_param, if(enactment_mode, do: 14, else: 6))
     slots_per_kes_period = Keyword.get(opts, :slots_per_kes_period, 60)
     keep_work_dir_opt = Keyword.get(opts, :keep_work_dir, nil)
 
@@ -31,7 +32,7 @@ defmodule Conformance.DiffFuzz.SoakRunner do
     work_dir = Path.expand(work_dir)
 
     IO.puts(
-      "Booting multi-epoch cross-forging soak devnet in #{work_dir} (seed=#{seed}, epochs=#{target_epochs}, epoch_length=#{epoch_length}, slot_length=#{slot_length}s, slots_per_kes=#{slots_per_kes_period})..."
+      "Booting multi-epoch cross-forging soak devnet in #{work_dir} (seed=#{seed}, epochs=#{target_epochs}, epoch_length=#{epoch_length}, slot_length=#{slot_length}s, slots_per_kes=#{slots_per_kes_period}, enactment=#{enactment_mode})..."
     )
 
     devnet =
@@ -40,7 +41,8 @@ defmodule Conformance.DiffFuzz.SoakRunner do
         epoch_length: epoch_length,
         security_param: security_param,
         slots_per_kes_period: slots_per_kes_period,
-        lane_count: 140
+        lane_count: 140,
+        enactment_mode: enactment_mode
       )
 
     try do
@@ -48,9 +50,21 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       epoch_timeout_ms = trunc(max(epoch_length * slot_length * 2_500, 60_000))
       wait_equal_epoch!(devnet, 0, 45_000)
       wait_bidirectional_peering!(devnet, 35_000)
+
+      devnet =
+        if enactment_mode do
+          Conformance.DiffFuzz.EnactmentDriver.bootstrap_chain_state!(devnet)
+        else
+          devnet
+        end
+
       initial_metrics = read_tonic_metrics(devnet.tonic_metrics_port)
       start_kes_period = Map.get(initial_metrics, "tonic_forge_kes_period", 0)
-      restart_epoch = if target_epochs >= 2, do: div(target_epochs, 2), else: -1
+
+      restart_epochs =
+        if enactment_mode,
+          do: [3, 6],
+          else: if(target_epochs >= 2, do: [div(target_epochs, 2)], else: [])
 
       initial_state = %{
         devnet: devnet,
@@ -69,13 +83,25 @@ defmodule Conformance.DiffFuzz.SoakRunner do
             {c_tip, t_tip} = wait_equal_epoch!(st.devnet, epoch_idx, epoch_timeout_ms)
 
             st =
-              if epoch_idx == restart_epoch and not st.restart_recovery.performed do
+              if epoch_idx in restart_epochs do
                 perform_restart_recovery!(st)
               else
                 st
               end
 
-            run_epoch_wave(st, epoch_idx, c_tip, t_tip)
+            st_after_wave = run_epoch_wave(st, epoch_idx, c_tip, t_tip)
+
+            if enactment_mode do
+              next_devnet =
+                Conformance.DiffFuzz.EnactmentDriver.run_epoch_actions!(
+                  st_after_wave.devnet,
+                  epoch_idx
+                )
+
+              %{st_after_wave | devnet: next_devnet}
+            else
+              st_after_wave
+            end
           end
         end)
 
@@ -109,6 +135,15 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       tx_divergences = length(tx_stats.divergences)
 
       lsq_diff = compare_all_lsq!(frozen_devnet)
+
+      enact_divs =
+        if frozen_devnet.enactment != nil do
+          Conformance.DiffFuzz.EnactmentDriver.verify_final_parity!(frozen_devnet)
+        else
+          0
+        end
+
+      lsq_diff = %{lsq_diff | state_divergences: lsq_diff.state_divergences + enact_divs}
       cnode_block_errors = scan_cnode_block_errors(frozen_devnet.cnode_log)
 
       invariants =
@@ -271,7 +306,7 @@ defmodule Conformance.DiffFuzz.SoakRunner do
 
     Devnet.stop_proc!(devnet.tonic_proc)
     File.rm(devnet.tonic_sock)
-    Process.sleep(3_000)
+    Process.sleep(1_000)
 
     recovered_proc =
       Devnet.start_tonic_process!(devnet, devnet.tonic_topo_path, devnet.pool2, append_log?: true)
@@ -286,12 +321,14 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       60_000
     )
 
-    tip_after = Runner.wait_for_equal_tip!(next_devnet, 45_000)
+    tip_after = Runner.wait_for_equal_tip!(next_devnet, 60_000)
     wait_bidirectional_peering!(next_devnet, 35_000)
+
+    prev_ok = if st.restart_recovery.performed, do: st.restart_recovery.ok, else: true
 
     recovery_info = %{
       performed: true,
-      ok: tip_after["block"] >= tip_before["block"],
+      ok: prev_ok and tip_after["block"] >= tip_before["block"],
       forged_before: forged_before,
       tip_before: tip_before,
       tip_after: tip_after
@@ -486,6 +523,20 @@ defmodule Conformance.DiffFuzz.SoakRunner do
     primary = if rem(epoch_idx, 2) == 0, do: :tonic, else: :oracle
     secondary = if primary == :tonic, do: :oracle, else: :tonic
 
+    gov_submissions =
+      if devnet.enactment != nil and epoch_idx >= 5 do
+        []
+      else
+        [
+          {"e#{epoch_idx}_vote_drep", :gov_vote_drep_yes, raw_dv, txid_dv_hex, true,
+           {:single, primary}},
+          {"e#{epoch_idx}_vote_spo", :gov_vote_spo_yes, raw_sv, txid_sv_hex, true,
+           {:single, secondary}},
+          {"e#{epoch_idx}_info_proposal", :gov_proposal_info, raw_prop, next_prop_txid_hex, true,
+           {:single, primary}}
+        ]
+      end
+
     submissions =
       [
         {"e#{epoch_idx}_plain_4elem", :plain_ada, raw_p4, txid_p4_hex, true, {:single, primary}},
@@ -494,24 +545,21 @@ defmodule Conformance.DiffFuzz.SoakRunner do
         {"e#{epoch_idx}_chain_tx_a", :plain_ada, raw_ca, txid_ca_hex, false, {:single, primary}},
         {"e#{epoch_idx}_chain_tx_b", :plain_ada, raw_cb, txid_cb_hex, true, {:single, primary}},
         {"e#{epoch_idx}_treasury_donation", :conway_treasury_donation, raw_treas, txid_treas_hex,
-         true, {:single, secondary}},
-        {"e#{epoch_idx}_vote_drep", :gov_vote_drep_yes, raw_dv, txid_dv_hex, true,
-         {:single, primary}},
-        {"e#{epoch_idx}_vote_spo", :gov_vote_spo_yes, raw_sv, txid_sv_hex, true,
-         {:single, secondary}},
-        {"e#{epoch_idx}_info_proposal", :gov_proposal_info, raw_prop, next_prop_txid_hex, true,
-         {:single, primary}},
-        {"e#{epoch_idx}_plutus_p1_create", :plain_ada, raw_pl1, txid_pl1_hex, false,
-         {:single, primary}},
-        {"e#{epoch_idx}_adv_plutus_wrong_redeemer", :plutus_v3_spend, raw_adv_redeemer, nil,
-         false, :both},
-        {"e#{epoch_idx}_plutus_p2_spend", :plutus_v3_spend, raw_pl2, txid_pl2_hex, true,
-         {:single, primary}},
-        {"e#{epoch_idx}_adv_double_spend_tx_a", :plain_ada, raw_adv_ds, nil, false, :both},
-        {"e#{epoch_idx}_adv_bad_fee_tx_b", :plain_ada, raw_adv_fee, nil, false, :both},
-        {"e#{epoch_idx}_adv_wrong_signer", :plain_ada, raw_adv_badsig, nil, false, :both},
-        {"e#{epoch_idx}_adv_truncated_cbor", :plain_ada, raw_adv_trunc, nil, false, :both}
+         true, {:single, secondary}}
       ] ++
+        gov_submissions ++
+        [
+          {"e#{epoch_idx}_plutus_p1_create", :plain_ada, raw_pl1, txid_pl1_hex, false,
+           {:single, primary}},
+          {"e#{epoch_idx}_adv_plutus_wrong_redeemer", :plutus_v3_spend, raw_adv_redeemer, nil,
+           false, :both},
+          {"e#{epoch_idx}_plutus_p2_spend", :plutus_v3_spend, raw_pl2, txid_pl2_hex, true,
+           {:single, primary}},
+          {"e#{epoch_idx}_adv_double_spend_tx_a", :plain_ada, raw_adv_ds, nil, false, :both},
+          {"e#{epoch_idx}_adv_bad_fee_tx_b", :plain_ada, raw_adv_fee, nil, false, :both},
+          {"e#{epoch_idx}_adv_wrong_signer", :plain_ada, raw_adv_badsig, nil, false, :both},
+          {"e#{epoch_idx}_adv_truncated_cbor", :plain_ada, raw_adv_trunc, nil, false, :both}
+        ] ++
         (epoch0_seeds
          |> Enum.with_index()
          |> Enum.map(fn {{k, s}, idx} ->

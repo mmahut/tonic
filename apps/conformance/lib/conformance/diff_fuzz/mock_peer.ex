@@ -24,6 +24,7 @@ defmodule Conformance.DiffFuzz.MockPeer do
   def stats(pid), do: GenServer.call(pid, :stats)
   def set_chain(pid, blocks), do: GenServer.call(pid, {:set_chain, blocks})
   def append_block(pid, block), do: GenServer.call(pid, {:append_block, block})
+  def set_fault_mode(pid, mode), do: GenServer.call(pid, {:set_fault_mode, mode})
 
   def subscribe(pid, sub_pid), do: GenServer.call(pid, {:subscribe, sub_pid})
   def unsubscribe(pid, sub_pid), do: GenServer.call(pid, {:unsubscribe, sub_pid})
@@ -79,7 +80,8 @@ defmodule Conformance.DiffFuzz.MockPeer do
       blocks_by_point: %{},
       hash_to_point: %{},
       subscribers: %{},
-      disconnect_reasons: []
+      disconnect_reasons: [],
+      fault_mode: :none
     }
 
     {:ok, apply_chain(state, init_blocks)}
@@ -119,6 +121,10 @@ defmodule Conformance.DiffFuzz.MockPeer do
     next = apply_chain(state, state.chain ++ [block])
     broadcast_update(next)
     {:reply, :ok, next}
+  end
+
+  def handle_call({:set_fault_mode, mode}, _from, state) do
+    {:reply, :ok, %{state | fault_mode: mode}}
   end
 
   def handle_call({:subscribe, sub_pid}, _from, state) do
@@ -196,7 +202,26 @@ defmodule Conformance.DiffFuzz.MockPeer do
   end
 
   def handle_call({:get_block_range_points, from_pt, to_pt}, _from, state) do
-    {:reply, resolve_range_points(state, from_pt, to_pt), state}
+    reply =
+      case state.fault_mode do
+        :drop_range ->
+          :not_found
+
+        :truncate_one ->
+          case resolve_range_points(state, from_pt, to_pt) do
+            {:ok, [first, _second | _]} -> {:ok, [first, :missing_fault_pt]}
+            other -> other
+          end
+
+        _ ->
+          resolve_range_points(state, from_pt, to_pt)
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call({:get_block_by_point, :missing_fault_pt}, _from, state) do
+    {:reply, :not_found, state}
   end
 
   def handle_call({:get_block_by_point, pt}, _from, state) do

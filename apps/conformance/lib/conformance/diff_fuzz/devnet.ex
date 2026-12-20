@@ -52,6 +52,13 @@ defmodule Conformance.DiffFuzz.Devnet do
     maybe_patch_constitution_script!(genesis_dir, Keyword.get(opts, :constitution_script_hash))
     normalize_alonzo_ex_units!(genesis_dir)
 
+    enactment =
+      if Keyword.get(opts, :enactment_mode, false) do
+        Conformance.DiffFuzz.EnactmentDriver.setup_genesis!(work_dir, cli_bin, genesis_dir)
+      else
+        nil
+      end
+
     pool1_kes = Path.join([genesis_dir, "pools-keys", "pool1", "kes.skey"])
     pool1_vrf = Path.join([genesis_dir, "pools-keys", "pool1", "vrf.skey"])
     pool1_ocert = Path.join([genesis_dir, "pools-keys", "pool1", "opcert.cert"])
@@ -193,7 +200,8 @@ defmodule Conformance.DiffFuzz.Devnet do
         extra_skey: extra_skey
       },
       cnode_proc: nil,
-      tonic_proc: nil
+      tonic_proc: nil,
+      enactment: enactment
     }
 
     env = start_connected_forging(env_base, append_log?: false, tonic_forge?: false)

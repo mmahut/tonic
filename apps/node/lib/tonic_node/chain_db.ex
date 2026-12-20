@@ -2332,7 +2332,9 @@ defmodule TonicNode.ChainDB do
               state.byron_state != nil ->
                 with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
                      {:ok, vol2, _info} <-
-                       Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
+                       Volatile.put_block(state.vol, vol_meta,
+                         sync: Keyword.get(opts, :sync, true)
+                       )
                        |> check_storage_write(:volatile_put_block, state.vol.dir) do
                   {:ok, :stored_non_extending, %{state | vol: vol2}}
                 end
@@ -2342,7 +2344,12 @@ defmodule TonicNode.ChainDB do
                        Consensus.decode_block_header(raw_wrapped),
                      {:ok, _bbody_decoded} <- Bbody.decode_block_raw(raw_wrapped),
                      :ok <-
-                       check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
+                       check_forward_slot_bound(
+                         validate_hdr?,
+                         state.clock,
+                         decoded_wrap.slot,
+                         opts
+                       ),
                      :ok <- validate_forward_body(validate_hdr?, consensus_hdr, body_parts),
                      :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
                      :ok <-
@@ -2354,7 +2361,9 @@ defmodule TonicNode.ChainDB do
                          state
                        ),
                      {:ok, vol2, _info} <-
-                       Volatile.put_block(state.vol, vol_meta, sync: Keyword.get(opts, :sync, true))
+                       Volatile.put_block(state.vol, vol_meta,
+                         sync: Keyword.get(opts, :sync, true)
+                       )
                        |> check_storage_write(:volatile_put_block, state.vol.dir) do
                   state_with_vol = %{state | vol: vol2}
 
@@ -3567,7 +3576,14 @@ defmodule TonicNode.ChainDB do
                 })
 
                 prefix_blocks = take_blocks_through_hash(branch_blocks, next_chain.tip.hash)
-                next_state = record_first_rejected_branch_block(state, branch_blocks, length(prefix_blocks), reason)
+
+                next_state =
+                  record_first_rejected_branch_block(
+                    state,
+                    branch_blocks,
+                    length(prefix_blocks),
+                    reason
+                  )
 
                 if prefix_blocks == [] do
                   {:keep, next_state}
@@ -3810,7 +3826,8 @@ defmodule TonicNode.ChainDB do
 
           case restore_old_branch_after_failed_fork(state, rollback_tip, old_tip, rolled_state) do
             :ok ->
-              {:ok, :fork_invalid_reverted, maybe_record_invalid_block(state, failed_hash, reason)}
+              {:ok, :fork_invalid_reverted,
+               maybe_record_invalid_block(state, failed_hash, reason)}
 
             {:error, {:storage_write_failed, _op, _reason} = err} ->
               {:error, err}
@@ -5246,7 +5263,11 @@ defmodule TonicNode.ChainDB do
     era = SlotClock.era_for_slot(acq.clock, tip_slot)
     slot_in_epoch = SlotClock.slot_in_epoch(acq.clock, tip_slot)
     sw = SlotClock.stability_window(acq.clock)
-    future_pparams_solidified = ls.epoch == 0 or slot_in_epoch >= era.epoch_size - 2 * sw
+    blocks_in_epoch = Enum.reduce(ls.blocks_cur || %{}, 0, fn {_k, v}, acc -> acc + v end)
+    future_pparams_predicted = ls.epoch == 0 or blocks_in_epoch >= 2
+
+    future_pparams_solidified =
+      ls.epoch == 0 or (blocks_in_epoch >= 2 and slot_in_epoch >= era.epoch_size - 2 * sw)
 
     {:ok,
      %{
@@ -5259,6 +5280,7 @@ defmodule TonicNode.ChainDB do
        cur_pparams: ls.pparams,
        prev_pparams: ls.prev_pparams,
        drep_pulser_ratify: ls.drep_pulser_ratify,
+       future_pparams_predicted: future_pparams_predicted,
        future_pparams_solidified: future_pparams_solidified,
        dreps: ls.dreps,
        treasury: ls.treasury
