@@ -1,7 +1,7 @@
 defmodule Ledger.SnapshotLoader do
   alias Cbor.Annotated
   alias Codec.Conway.{Certificates, Governance}
-  alias Ledger.{PParams, State}
+  alias Ledger.{PParams, State, TxDecoder}
   alias Storage.Snapshot
 
   @spec load(String.t(), keyword()) ::
@@ -68,7 +68,39 @@ defmodule Ledger.SnapshotLoader do
     end
   end
 
-  defp parse_nes(nes_a, era, network_id, slots_per_epoch, active_slot_coeff, max_lovelace_supply) do
+  @spec parse_new_epoch_state(Annotated.t(), keyword()) ::
+          {:ok, State.t(), map()} | {:error, term()}
+  def parse_new_epoch_state(%Annotated{} = nes_a, opts \\ []) do
+    era = Keyword.get(opts, :era, :conway)
+    network_id = Keyword.get(opts, :network_id, 0)
+    slots_per_epoch = Keyword.get(opts, :slots_per_epoch, 432_000)
+    active_slot_coeff = Keyword.get(opts, :active_slot_coeff, {1, 20})
+    max_lovelace_supply = Keyword.get(opts, :max_lovelace_supply, 45_000_000_000_000_000)
+    decode_utxo? = Keyword.get(opts, :decode_utxo, true)
+    pparams_dir = Keyword.get(opts, :pparams_dir)
+
+    parse_nes(
+      nes_a,
+      era,
+      network_id,
+      slots_per_epoch,
+      active_slot_coeff,
+      max_lovelace_supply,
+      decode_utxo?,
+      pparams_dir
+    )
+  end
+
+  defp parse_nes(
+         nes_a,
+         era,
+         network_id,
+         slots_per_epoch,
+         active_slot_coeff,
+         max_lovelace_supply,
+         decode_utxo? \\ false,
+         pparams_dir \\ nil
+       ) do
     {epoch_idx, bp_idx, bc_idx, es_idx, ru_idx, min_len} =
       if era == :dijkstra, do: {1, 2, 3, 4, 5, 6}, else: {0, 1, 2, 3, 4, 5}
 
@@ -85,20 +117,31 @@ defmodule Ledger.SnapshotLoader do
          {:array, utxo_fields} when length(utxo_fields) >= 6 <- unwrap(utxo_st_a),
          {:uint, deposited} <- unwrap(Enum.at(utxo_fields, 1)),
          {:uint, fees} <- unwrap(Enum.at(utxo_fields, 2)),
-         {:ok, gov} <- parse_gov_state(Enum.at(utxo_fields, 3), era),
+         {:ok, gov} <- parse_gov_state(Enum.at(utxo_fields, 3), era, pparams_dir),
          stake_distr = parse_stake_distr(Enum.at(utxo_fields, 4)),
          {:uint, donation} <- unwrap(Enum.at(utxo_fields, 5)),
          {:ok, snaps, set_seats} <- parse_snapshots(Enum.at(es_fields, 2), era) do
+      classic_nes? = pparams_dir != nil
       {dreps, committee_state, dormant} = parse_vstate(vstate_a)
-      {vrf_key_hashes, pools, future_pools, retiring, pool_bls_keys} = parse_pstate(pstate_a, era)
-      accounts = parse_dstate_accounts(dstate_a)
+
+      {vrf_key_hashes, pools, future_pools, retiring, pool_bls_keys} =
+        parse_pstate(pstate_a, era, classic_nes?)
+
+      accounts = parse_dstate_accounts(dstate_a, classic_nes?)
       ru = parse_reward_update(Enum.at(nes_fields, ru_idx))
+
+      utxo =
+        if decode_utxo? do
+          parse_utxo_map(Enum.at(utxo_fields, 0), network_id)
+        else
+          %{}
+        end
 
       state = %State{
         era: era,
         epoch: epoch,
         network_id: network_id,
-        utxo: %{},
+        utxo: utxo,
         stake_distr: stake_distr,
         accounts: accounts,
         pools: pools,
@@ -138,6 +181,18 @@ defmodule Ledger.SnapshotLoader do
       {:error, reason} -> {:error, reason}
       _ -> {:error, :invalid_nes_cbor}
     end
+  end
+
+  defp parse_utxo_map(utxo_a, network_id) do
+    map_entries(utxo_a)
+    |> Enum.reduce(%{}, fn {in_a, out_a}, acc ->
+      with {:ok, tx_in} <- TxDecoder.decode_utxo_input(in_a.raw),
+           {:ok, tx_out} <- TxDecoder.decode_utxo_output(out_a.raw, network_id: network_id) do
+        Map.put(acc, tx_in, tx_out)
+      else
+        _ -> acc
+      end
+    end)
   end
 
   defp parse_blocks_made(map_a) do
@@ -183,7 +238,49 @@ defmodule Ledger.SnapshotLoader do
     {dreps, committee_state, dormant}
   end
 
-  defp parse_pstate(pstate_a, era) do
+  defp parse_pstate(pstate_a, _era, true) do
+    {:array, [pools_a, future_a, retiring_a, deposits_a | _]} = unwrap(pstate_a)
+
+    deposits =
+      map_entries(deposits_a)
+      |> Map.new(fn {pid_a, coin_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        {:uint, dep} = unwrap(coin_a)
+        {pid, dep}
+      end)
+
+    pools =
+      map_entries(pools_a)
+      |> Map.new(fn {pid_a, pp_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        pool = parse_future_pool(pid, pp_a)
+        {pid, Map.put(pool, :deposit, Map.get(deposits, pid, 0))}
+      end)
+
+    vrf_key_hashes =
+      Enum.reduce(pools, %{}, fn {_pid, pool}, acc ->
+        Map.update(acc, pool.vrf, 1, &(&1 + 1))
+      end)
+
+    future_pools =
+      map_entries(future_a)
+      |> Map.new(fn {pid_a, fp_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        {pid, parse_future_pool(pid, fp_a)}
+      end)
+
+    retiring =
+      map_entries(retiring_a)
+      |> Map.new(fn {pid_a, ep_a} ->
+        {:bytes, pid} = unwrap(pid_a)
+        {:uint, ep} = unwrap(ep_a)
+        {pid, ep}
+      end)
+
+    {vrf_key_hashes, pools, future_pools, retiring, %{}}
+  end
+
+  defp parse_pstate(pstate_a, era, false) do
     {:array, [vrfs_a, pools_a, future_a, retiring_a | _]} = unwrap(pstate_a)
 
     vrf_key_hashes =
@@ -314,7 +411,46 @@ defmodule Ledger.SnapshotLoader do
     }
   end
 
-  defp parse_dstate_accounts(dstate_a) do
+  defp parse_dstate_accounts(dstate_a, true) do
+    {:array, [um_a | _]} = unwrap(dstate_a)
+    {:array, [elems_a, _ptrs_a]} = unwrap(um_a)
+
+    map_entries(elems_a)
+    |> Enum.reduce(%{}, fn {cred_a, val_a}, acc ->
+      cred = parse_cred(cred_a)
+      {:array, [rd_opt_a, _ptrs_set_a, pool_opt_a, drep_opt_a]} = unwrap(val_a)
+
+      case unwrap_strict_maybe(rd_opt_a) do
+        nil ->
+          acc
+
+        rd_pair_a ->
+          {:array, [rew_a, dep_a]} = unwrap(rd_pair_a)
+          {:uint, rewards} = unwrap(rew_a)
+          {:uint, deposit} = unwrap(dep_a)
+
+          pool =
+            case unwrap_strict_maybe(pool_opt_a) do
+              nil -> nil
+              pid_a -> elem(unwrap(pid_a), 1)
+            end
+
+          drep =
+            case unwrap_strict_maybe(drep_opt_a) do
+              nil ->
+                nil
+
+              d_a ->
+                {:ok, d} = Governance.decode_drep(d_a)
+                d
+            end
+
+          Map.put(acc, cred, %{rewards: rewards, deposit: deposit, pool: pool, drep: drep})
+      end
+    end)
+  end
+
+  defp parse_dstate_accounts(dstate_a, false) do
     {:array, [accts_a | _]} = unwrap(dstate_a)
 
     map_entries(accts_a)
@@ -344,9 +480,25 @@ defmodule Ledger.SnapshotLoader do
     end)
   end
 
+  defp unwrap_strict_maybe(a) do
+    case unwrap(a) do
+      {:array, []} -> nil
+      {:array, [inner]} -> inner
+      {:array_indef, []} -> nil
+      {:array_indef, [inner]} -> inner
+      _ -> nil
+    end
+  end
+
   defp parse_stake_distr(sd_a) do
-    map_entries(sd_a)
-    |> Map.new(fn {cred_a, val_a} ->
+    entries =
+      case unwrap(sd_a) do
+        {:array, [cred_map_a | _]} -> map_entries(cred_map_a)
+        {:array_indef, [cred_map_a | _]} -> map_entries(cred_map_a)
+        _ -> map_entries(sd_a)
+      end
+
+    Map.new(entries, fn {cred_a, val_a} ->
       cred = parse_cred(cred_a)
       {:uint, coin} = unwrap(val_a)
       {cred, coin}
@@ -411,16 +563,35 @@ defmodule Ledger.SnapshotLoader do
   end
 
   defp parse_one_snapshot(snap_a, _era) do
-    {:array, [stake_a, pools_a]} = unwrap(snap_a)
+    {stake, delegations, pools_a} =
+      case unwrap(snap_a) do
+        {:array, [stake_a, delegs_a, pools_a]} ->
+          s =
+            Map.new(map_entries(stake_a), fn {cred_a, coin_a} ->
+              {:uint, coin} = unwrap(coin_a)
+              {parse_cred(cred_a), coin}
+            end)
 
-    {stake, delegations} =
-      Enum.reduce(map_entries(stake_a), {%{}, %{}}, fn {cred_a, val_a}, {s, d} ->
-        cred = parse_cred(cred_a)
-        {:array, [coin_a, pid_a]} = unwrap(val_a)
-        {:uint, coin} = unwrap(coin_a)
-        {:bytes, pid} = unwrap(pid_a)
-        {Map.put(s, cred, coin), Map.put(d, cred, pid)}
-      end)
+          d =
+            Map.new(map_entries(delegs_a), fn {cred_a, pid_a} ->
+              {:bytes, pid} = unwrap(pid_a)
+              {parse_cred(cred_a), pid}
+            end)
+
+          {s, d, pools_a}
+
+        {:array, [stake_a, pools_a]} ->
+          {s, d} =
+            Enum.reduce(map_entries(stake_a), {%{}, %{}}, fn {cred_a, val_a}, {s, d} ->
+              cred = parse_cred(cred_a)
+              {:array, [coin_a, pid_a]} = unwrap(val_a)
+              {:uint, coin} = unwrap(coin_a)
+              {:bytes, pid} = unwrap(pid_a)
+              {Map.put(s, cred, coin), Map.put(d, cred, pid)}
+            end)
+
+          {s, d, pools_a}
+      end
 
     pools =
       map_entries(pools_a)
@@ -481,20 +652,23 @@ defmodule Ledger.SnapshotLoader do
   defp unwrap_array_any(%Annotated{term: {:array, xs}}), do: xs
   defp unwrap_array_any(%Annotated{term: {:array_indef, xs}}), do: xs
 
-  defp parse_gov_state(gov_a, era) do
+  defp parse_gov_state(gov_a, era, pparams_dir) do
     {:array, gov_fields} = unwrap(gov_a)
     [props_a, comm_a, const_a, cur_pp_a, prev_pp_a | rest] = gov_fields
 
-    with {:ok, cur_pp} <- PParams.from_cbor_list(array_items(cur_pp_a)),
-         {:ok, prev_pp} <- PParams.from_cbor_list(array_items(prev_pp_a)) do
+    with {:ok, cur_pp} <- parse_pparams_entry(cur_pp_a, pparams_dir),
+         {:ok, prev_pp} <- parse_pparams_entry(prev_pp_a, pparams_dir) do
       {roots, proposals} = parse_proposals(props_a, era)
       {comm_present, comm_members, comm_quorum} = parse_committee(comm_a)
       constitution = parse_constitution(const_a)
 
       pulser =
         case rest do
-          [_future_pp_a, pulser_a | _] -> parse_drep_pulsing_state(pulser_a, era)
-          _ -> nil
+          [_future_pp_a, pulser_a | _] ->
+            parse_drep_pulsing_state(pulser_a, era, pparams_dir, cur_pp, prev_pp)
+
+          _ ->
+            nil
         end
 
       {:ok,
@@ -510,6 +684,20 @@ defmodule Ledger.SnapshotLoader do
          drep_pulser_ratify: pulser
        }}
     end
+  end
+
+  defp parse_pparams_entry(%Annotated{term: {:bytes, hash}}, pparams_dir)
+       when is_binary(pparams_dir) do
+    path = Path.join(pparams_dir, Base.encode16(hash, case: :lower))
+
+    with {:ok, raw} <- File.read(path),
+         {:ok, ann} <- Cbor.decode(raw) do
+      PParams.from_cbor_list(array_items(ann))
+    end
+  end
+
+  defp parse_pparams_entry(pp_a, _pparams_dir) do
+    PParams.from_cbor_list(array_items(pp_a))
   end
 
   defp parse_drep_state(val_a) do
@@ -534,7 +722,7 @@ defmodule Ledger.SnapshotLoader do
     end
   end
 
-  defp parse_drep_pulsing_state(pulser_a, era) do
+  defp parse_drep_pulsing_state(pulser_a, era, pparams_dir, fallback_cur_pp, fallback_prev_pp) do
     {:array, [psnap_a, rstate_a]} = unwrap(pulser_a)
     {:array, [ps_props_a, ps_drep_distr_a, ps_drep_state_a, ps_pool_distr_a]} = unwrap(psnap_a)
     {:array, [enact_a, enacted_a, expired_a, delayed_a]} = unwrap(rstate_a)
@@ -561,7 +749,9 @@ defmodule Ledger.SnapshotLoader do
         {pid, coin}
       end)
 
-    enact_state = parse_enact_state(enact_a)
+    enact_state =
+      parse_enact_state(enact_a, pparams_dir, fallback_cur_pp, fallback_prev_pp)
+
     enacted = array_items(enacted_a) |> Enum.map(&parse_proposal_state(&1, era))
 
     expired =
@@ -594,12 +784,31 @@ defmodule Ledger.SnapshotLoader do
     }
   end
 
-  defp parse_enact_state(enact_a) do
+  defp parse_enact_state(enact_a, pparams_dir, fallback_cur_pp, fallback_prev_pp) do
     {:array, [comm_a, const_a, cur_pp_a, prev_pp_a, treas_a, wdrls_a, roots_a]} = unwrap(enact_a)
     {comm_present, comm_members, comm_quorum} = parse_committee(comm_a)
     constitution = parse_constitution(const_a)
-    {:ok, cur_pp} = PParams.from_cbor_list(array_items(cur_pp_a))
-    {:ok, prev_pp} = PParams.from_cbor_list(array_items(prev_pp_a))
+
+    cur_pp =
+      case parse_pparams_entry(cur_pp_a, pparams_dir) do
+        {:ok, pp} ->
+          if pparams_dir != nil and
+               PParams.major_version(fallback_cur_pp) > PParams.major_version(pp) do
+            fallback_cur_pp
+          else
+            pp
+          end
+
+        {:error, :enoent} ->
+          fallback_cur_pp
+      end
+
+    prev_pp =
+      case parse_pparams_entry(prev_pp_a, pparams_dir) do
+        {:ok, pp} -> pp
+        {:error, :enoent} -> fallback_prev_pp
+      end
+
     {:uint, treasury} = unwrap(treas_a)
 
     withdrawals =
