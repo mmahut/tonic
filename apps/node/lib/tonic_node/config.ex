@@ -711,7 +711,8 @@ defmodule TonicNode.Config do
       network_cfg =
         %{
           "PeerSharing" => false,
-          "ExperimentalProtocolsEnabled" => false
+          "ExperimentalProtocolsEnabled" => false,
+          "TxSubmissionInitDelay" => 0
         }
         |> maybe_put_peer_targets(Keyword.get(opts, :include_peer_targets?, true))
 

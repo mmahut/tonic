@@ -343,7 +343,16 @@ defmodule TonicNode.Supervisor do
 
         scheduler_opts =
           opts
-          |> Keyword.take([:credentials, :auto_tick, :print_leader_schedule])
+          |> Keyword.take([
+            :credentials,
+            :auto_tick,
+            :print_leader_schedule,
+            :max_consecutive_orphaned
+          ])
+          |> Keyword.put_new(
+            :max_consecutive_orphaned,
+            if(config.network == :devnet, do: 50, else: 5)
+          )
           |> Keyword.merge(
             forge: config.forge,
             guard: guard_name,

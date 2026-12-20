@@ -599,4 +599,45 @@ defmodule TonicNode.ConfigTest do
     assert {:ok, _} = TonicNode.ChainDB.get_utxo(db, {Crypto.blake2b_256(addr_raw), 0})
     GenServer.stop(db, :normal)
   end
+
+  test "devnet_cnode_config sets TxSubmissionInitDelay 0 in Configuration.Network" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-devnet-cnode-cfg-#{System.unique_integer([:positive])}")
+    genesis_dir = Path.join(tmp, "genesis")
+    File.mkdir_p!(genesis_dir)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    byron_file = Path.join(genesis_dir, "byron-genesis.json")
+    shelley_file = Path.join(genesis_dir, "shelley-genesis.json")
+    alonzo_file = Path.join(genesis_dir, "alonzo-genesis.json")
+    conway_file = Path.join(genesis_dir, "conway-genesis.json")
+
+    File.write!(shelley_file, ~s({"networkMagic":42}))
+    File.write!(alonzo_file, ~s({}))
+    File.write!(conway_file, ~s({}))
+
+    base = %{
+      "Version" => 2,
+      "Configuration" => %{
+        "HermodTracing" => %{"TraceOptions" => %{"" => %{"severity" => "Notice"}}},
+        "Storage" => %{}
+      }
+    }
+
+    cli_bin = System.find_executable("cardano-cli")
+
+    if cli_bin do
+      preprod_byron =
+        cli_bin
+        |> Path.dirname()
+        |> Path.join("../share/cardano-node/preprod/byron-genesis.json")
+        |> Path.expand()
+
+      if File.exists?(preprod_byron) do
+        File.cp!(preprod_byron, byron_file)
+        cfg = Config.devnet_cnode_config(base, genesis_dir, cli_bin: cli_bin)
+        assert get_in(cfg, ["Configuration", "Network", "TxSubmissionInitDelay"]) == 0
+        assert get_in(cfg, ["Configuration", "Network", "PeerSharing"]) == false
+      end
+    end
+  end
 end

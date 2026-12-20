@@ -120,7 +120,8 @@ defmodule Conformance.DiffFuzz.SoakRunner do
 
       recovery_ok =
         if soak_state.restart_recovery.performed do
-          soak_state.restart_recovery.ok and forged_total > 0
+          forged_after_recovery = Map.get(soak_state.restart_recovery, :forged_after_recovery, 0)
+          soak_state.restart_recovery.ok and forged_total > forged_after_recovery
         else
           true
         end
@@ -323,6 +324,8 @@ defmodule Conformance.DiffFuzz.SoakRunner do
 
     tip_after = Runner.wait_for_equal_tip!(next_devnet, 60_000)
     wait_bidirectional_peering!(next_devnet, 35_000)
+    metrics_after_recovery = read_tonic_metrics(next_devnet.tonic_metrics_port)
+    forged_after_recovery = Map.get(metrics_after_recovery, "tonic_forge_blocks_forged_total", 0)
 
     prev_ok = if st.restart_recovery.performed, do: st.restart_recovery.ok, else: true
 
@@ -330,6 +333,7 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       performed: true,
       ok: prev_ok and tip_after["block"] >= tip_before["block"],
       forged_before: forged_before,
+      forged_after_recovery: forged_after_recovery,
       tip_before: tip_before,
       tip_after: tip_after
     }
@@ -555,7 +559,6 @@ defmodule Conformance.DiffFuzz.SoakRunner do
            false, :both},
           {"e#{epoch_idx}_plutus_p2_spend", :plutus_v3_spend, raw_pl2, txid_pl2_hex, true,
            {:single, primary}},
-          {"e#{epoch_idx}_adv_double_spend_tx_a", :plain_ada, raw_adv_ds, nil, false, :both},
           {"e#{epoch_idx}_adv_bad_fee_tx_b", :plain_ada, raw_adv_fee, nil, false, :both},
           {"e#{epoch_idx}_adv_wrong_signer", :plain_ada, raw_adv_badsig, nil, false, :both},
           {"e#{epoch_idx}_adv_truncated_cbor", :plain_ada, raw_adv_trunc, nil, false, :both}
@@ -605,6 +608,34 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       Devnet.wait_tx_confirmed!(devnet.cli_bin, devnet.cnode_sock, txid, 45_000)
       Devnet.wait_tx_confirmed!(devnet.cli_bin, devnet.tonic_sock, txid, 45_000)
     end)
+
+    oc_ds =
+      N2CClient.new("oracle_soak_e#{epoch_idx}_ds", devnet.cnode_sock,
+        network_magic: Devnet.testnet_magic()
+      )
+
+    tc_ds =
+      N2CClient.new("tonic_soak_e#{epoch_idx}_ds", devnet.tonic_sock,
+        network_magic: Devnet.testnet_magic()
+      )
+
+    {ds_res, oc_ds2, tc_ds2} = N2CClient.submit_both(oc_ds, tc_ds, 6, raw_adv_ds, 15_000)
+    N2CClient.close(oc_ds2)
+    N2CClient.close(tc_ds2)
+
+    tx_stats =
+      Runner.record_result(
+        tx_stats,
+        "e#{epoch_idx}_adv_double_spend_tx_a",
+        :plain_ada,
+        raw_adv_ds,
+        ds_res,
+        devnet.repros_dir,
+        %{
+          epoch: epoch_idx,
+          suite: "fuzz_soak"
+        }
+      )
 
     next_proposal =
       if prop_accepted? do
