@@ -81,7 +81,16 @@ defmodule Codec.Conway.Block do
     with {:ok, [body_a, sig_a]} <- Helpers.decode_definite_array(ann),
          {:ok, body} <- decode_header_body(body_a),
          {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448) do
-      {:ok, %{body: body, body_signature: sig, body_raw: body_a.raw, raw: raw}}
+      non_canonical_body? = body_a.raw != Cbor.encode(encode_header_body(body))
+
+      {:ok,
+       %{
+         body: body,
+         body_signature: sig,
+         body_raw: body_a.raw,
+         non_canonical_body?: non_canonical_body?,
+         raw: raw
+       }}
     else
       _ -> {:error, :invalid_header}
     end
@@ -89,7 +98,9 @@ defmodule Codec.Conway.Block do
 
   def encode_header(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 
-  def decode_block(%Annotated{} = ann) do
+  def decode_block(%Annotated{} = ann, opts \\ []) do
+    aux_era = if Keyword.get(opts, :strict_aux?, true), do: :conway_strict, else: :conway
+
     with {:ok, [hdr_a, bodies_a, wits_a, aux_a, invalid_a]} <- Helpers.decode_array(ann),
          {:ok, hdr} <- decode_header(hdr_a),
          {:ok, bodies} <- Helpers.decode_list(bodies_a, &Transaction.decode_transaction_body/1),
@@ -100,7 +111,7 @@ defmodule Codec.Conway.Block do
            Helpers.decode_map_unique(
              aux_a,
              &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16()),
-             &Metadata.decode_auxiliary_data/1
+             &Metadata.decode_auxiliary_data(&1, aux_era)
            ),
          {:ok, invalid} <-
            Helpers.decode_list(invalid_a, &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16())),

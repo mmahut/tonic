@@ -373,7 +373,7 @@ defmodule Ledger.MemPackTxOut do
 
   defp read_script(<<0, rest::binary>>) do
     with {:ok, native_raw, tail} <- read_sbs(rest),
-         {:ok, ann} <- Cbor.decode(native_raw),
+         {:ok, ann} <- Cbor.decode(native_raw, max_depth: Cbor.block_max_depth()),
          {:ok, native} <- Plutus.decode_native_script(ann, :dijkstra) do
       {:ok, {{:native, native}, Cbor.encode({:array, [{:uint, 0}, {:raw, native_raw}]})}, tail}
     end

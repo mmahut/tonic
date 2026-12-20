@@ -4,7 +4,7 @@ defmodule Ledger.BbodyAndMempackTest do
   alias Ledger.{MemPackTxOut, PParams, State}
   alias Ledger.Rules.Bbody
 
-  test "BBODY allows header protocol_version major > cur_major + 1 matching Haskell Conway Bbody" do
+  test "BBODY rejects header protocol_version major > cur_major + 1 on Mainnet Conway" do
     block = %{
       header: %{
         body: %{
@@ -21,11 +21,16 @@ defmodule Ledger.BbodyAndMempackTest do
       computed_body_hash: Crypto.blake2b_256(:binary.copy(Crypto.blake2b_256(<<0x80>>), 4))
     }
 
-    st_main = %State{network_id: 1, pparams: %PParams{protocol_version: {10, 0}}}
-    assert {:ok, next_main} = Bbody.apply_block(block, st_main, %{})
+    st_main = %State{network_id: 1, era: :conway, pparams: %PParams{protocol_version: {10, 0}}}
+
+    assert {:error, {:header_prot_ver_too_high, 12, 11}} =
+             Bbody.apply_block(block, st_main, %{})
+
+    ok_block = put_in(block, [:header, :body, :protocol_version], {11, 0})
+    assert {:ok, next_main} = Bbody.apply_block(ok_block, st_main, %{})
     assert next_main.blocks_cur[Crypto.blake2b_224(:binary.copy(<<0x11>>, 32))] == 1
 
-    st_test = %State{network_id: 0, pparams: %PParams{protocol_version: {10, 0}}}
+    st_test = %State{network_id: 0, era: :conway, pparams: %PParams{protocol_version: {10, 0}}}
     assert {:ok, next_test} = Bbody.apply_block(block, st_test, %{})
     assert next_test.blocks_cur[Crypto.blake2b_224(:binary.copy(<<0x11>>, 32))] == 1
   end

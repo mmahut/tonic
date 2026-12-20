@@ -122,6 +122,7 @@ defmodule Consensus.Praos.HeaderValidator do
          :ok <- check_kes_period(clock, slot, start_kes_period),
          :ok <-
            check_ocert_signature(body.issuer_vkey, hot_vk, seq_no, start_kes_period, ocert_sig),
+         :ok <- check_canonical_header_body(header),
          :ok <-
            check_kes_signature(
              hot_vk,
@@ -474,6 +475,10 @@ defmodule Consensus.Praos.HeaderValidator do
       {:error, :invalid_ocert_signature}
     end
   end
+
+  @doc false
+  def check_canonical_header_body(%{non_canonical_body?: true}), do: {:error, :invalid_kes_signature}
+  def check_canonical_header_body(_header), do: :ok
 
   @doc false
   def check_kes_signature(hot_vk, kes_t, body_raw, kes_sig) do

@@ -5,7 +5,7 @@ defmodule Plutus.Data do
   @max_chunk_bytes 64
 
   def from_cbor(binary) when is_binary(binary) do
-    with {:ok, annotated} <- Cbor.decode(binary, max_depth: 10_000) do
+    with {:ok, annotated} <- Cbor.decode(binary, max_depth: Cbor.block_max_depth()) do
       from_annotated(annotated)
     end
   end

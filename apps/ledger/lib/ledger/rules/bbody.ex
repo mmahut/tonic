@@ -146,7 +146,8 @@ defmodule Ledger.Rules.Bbody do
     pp = state.pparams
     pv_major = PParams.major_version(pp)
 
-    with :ok <- check_leios_cert_consistency(hb, decoded_block),
+    with :ok <- check_header_prot_ver_too_high(hb, state, pv_major),
+         :ok <- check_leios_cert_consistency(hb, decoded_block),
          :ok <- check_body_size(decoded_block, hb, pp),
          :ok <- check_body_hash(decoded_block, hb),
          :ok <- check_block_ex_units(decoded_block.txs, pp, pv_major),
@@ -162,6 +163,13 @@ defmodule Ledger.Rules.Bbody do
       end
     end
   end
+
+  defp check_header_prot_ver_too_high(%{protocol_version: {bh_major, _}}, %State{network_id: 1, era: :conway}, pv_major)
+       when bh_major > pv_major + 1 do
+    {:error, {:header_prot_ver_too_high, bh_major, pv_major + 1}}
+  end
+
+  defp check_header_prot_ver_too_high(_hb, _state, _pv_major), do: :ok
 
   defp check_leios_cert_consistency(%{has_leios_cert: has_cert?}, %{leios_cert: cert}) do
     if has_cert? == (cert != nil) do

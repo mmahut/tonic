@@ -744,12 +744,15 @@ defmodule Codec.Conway.Transaction do
 
   def encode_transaction_body(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 
-  def decode_transaction(%Annotated{} = ann) do
+  def decode_transaction(%Annotated{} = ann, opts \\ []) do
+    aux_era = if Keyword.get(opts, :strict_aux?, true), do: :conway_strict, else: :conway
+
     with {:ok, [body_a, wits_a, valid_a, aux_a]} <- Helpers.decode_array(ann),
          {:ok, body} <- decode_transaction_body(body_a),
          {:ok, wits} <- decode_transaction_witness_set(wits_a),
          {:ok, is_valid} <- Helpers.decode_bool(valid_a),
-         {:ok, aux} <- Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data/1) do
+         {:ok, aux} <-
+           Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, aux_era)) do
       {:ok, %{body: body, witness_set: wits, is_valid: is_valid, auxiliary_data: aux}}
     else
       _ -> {:error, :invalid_transaction}

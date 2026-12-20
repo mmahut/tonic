@@ -1664,7 +1664,7 @@ defmodule Ledger.TxRulesTest do
       |> Map.put("tokenPrice", 100)
 
     ma_5000 = %{
-      pid1 => %{:binary.copy(<<0x55>>, 32) => 1},
+      pid1 => %{:binary.copy(<<0x55>>, 31) => 1},
       pid2 => assets500
     }
 

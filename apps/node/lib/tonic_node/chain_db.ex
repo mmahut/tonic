@@ -4536,8 +4536,15 @@ defmodule TonicNode.ChainDB do
     |> Enum.uniq()
     |> Enum.reduce(%{}, fn tx_in, acc ->
       case StoreAccess.get_utxo_decoded(store, tx_in) do
-        {:ok, out} -> Map.put(acc, tx_in, out)
-        :not_found -> acc
+        {:ok, out} ->
+          Map.put(acc, tx_in, out)
+
+        :not_found ->
+          acc
+
+        {:error, reason} ->
+          Log.warning("chain_db", "utxo_decode_failed", %{reason: inspect(reason)})
+          acc
       end
     end)
   end
@@ -4987,8 +4994,15 @@ defmodule TonicNode.ChainDB do
 
         true ->
           case StoreAccess.get_utxo_decoded(store, tx_in) do
-            {:ok, out} -> Map.put(acc, tx_in, out)
-            :not_found -> acc
+            {:ok, out} ->
+              Map.put(acc, tx_in, out)
+
+            :not_found ->
+              acc
+
+            {:error, reason} ->
+              Log.warning("chain_db", "utxo_decode_failed", %{reason: inspect(reason)})
+              acc
           end
       end
     end)

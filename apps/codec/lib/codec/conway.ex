@@ -157,7 +157,7 @@ defmodule Codec.Conway do
     do: Transaction.decode_babbage_transaction_output(ann)
 
   defp decode_rule("big-int", ann), do: Plutus.decode_big_int(ann)
-  defp decode_rule("block", ann), do: Block.decode_block(ann)
+  defp decode_rule("block", ann), do: Block.decode_block(ann, strict_aux?: false)
   defp decode_rule("block-number", ann), do: Helpers.decode_uint(ann)
   defp decode_rule("bootstrap-witness", ann), do: Transaction.decode_bootstrap_witness(ann)
   defp decode_rule("bounded-bytes", ann), do: Plutus.decode_bounded_bytes(ann)
@@ -235,7 +235,10 @@ defmodule Codec.Conway do
   defp decode_rule("signature", ann), do: Helpers.decode_fixed_bytes(ann, 64)
   defp decode_rule("slot", ann), do: Helpers.decode_uint(ann)
   defp decode_rule("stake-credential", ann), do: Certificates.decode_credential(ann)
-  defp decode_rule("transaction", ann), do: Transaction.decode_transaction(ann)
+
+  defp decode_rule("transaction", ann),
+    do: Transaction.decode_transaction(ann, strict_aux?: false)
+
   defp decode_rule("transaction-body", ann), do: Transaction.decode_transaction_body(ann)
   defp decode_rule("transaction-id", ann), do: Helpers.decode_fixed_bytes(ann, 32)
   defp decode_rule("transaction-input", ann), do: Transaction.decode_transaction_input(ann)

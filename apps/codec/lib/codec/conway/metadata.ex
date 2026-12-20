@@ -65,7 +65,14 @@ defmodule Codec.Conway.Metadata do
   end
 
   def decode_auxiliary_data_array(%Annotated{} = ann, era \\ :conway) do
-    with {:ok, [meta_ann, scripts_ann]} <- Helpers.decode_array(ann),
+    arr_res =
+      if era == :conway_strict do
+        Helpers.decode_definite_array(ann)
+      else
+        Helpers.decode_array(ann)
+      end
+
+    with {:ok, [meta_ann, scripts_ann]} <- arr_res,
          {:ok, meta} <- decode_metadata(meta_ann),
          {:ok, scripts} <- Plutus.decode_auxiliary_scripts(scripts_ann, era) do
       {:ok, %{metadata: meta, scripts: scripts}}
@@ -138,8 +145,15 @@ defmodule Codec.Conway.Metadata do
     end
   end
 
+  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann, :conway_strict)
+      when k == :array do
+    with {:ok, val} <- decode_auxiliary_data_array(ann, :conway_strict) do
+      {:ok, %{format: :array, value: val, raw: raw}}
+    end
+  end
+
   def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann, era)
-      when k in [:array, :array_indef] do
+      when era != :conway_strict and k in [:array, :array_indef] do
     with {:ok, val} <- decode_auxiliary_data_array(ann, era) do
       {:ok, %{format: :array, value: val, raw: raw}}
     end

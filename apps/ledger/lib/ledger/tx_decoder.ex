@@ -52,7 +52,8 @@ defmodule Ledger.TxDecoder do
       when arr_kind in [:array, :array_indef] ->
         with {:ok, body} <- Transaction.decode_transaction_body(body_a),
              {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a),
-             {:ok, aux} <- Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data/1) do
+             {:ok, aux} <-
+               Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, :conway_strict)) do
           aux_raw = if aux == nil, do: nil, else: aux_a.raw
 
           {:ok,
@@ -291,8 +292,7 @@ defmodule Ledger.TxDecoder do
   @spec bootstrap_address_root(binary(), binary(), binary()) :: <<_::224>>
   def bootstrap_address_root(vkey, chain_code, attrs_raw)
       when byte_size(vkey) == 32 and is_binary(chain_code) and is_binary(attrs_raw) do
-    key_bytes = Cbor.encode({:bytes, vkey <> chain_code})
-    addr_root_cbor = <<0x83, 0x00, 0x82, 0x00>> <> key_bytes <> attrs_raw
+    addr_root_cbor = <<0x83, 0x00, 0x82, 0x00, 0x58, 0x40>> <> vkey <> chain_code <> attrs_raw
     Crypto.blake2b_224(Crypto.sha3_256(addr_root_cbor))
   end
 

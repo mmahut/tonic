@@ -977,8 +977,8 @@ defmodule Ledger.PlutusEval do
   defp to_sc_gov_action({:treasury_withdrawals, withdrawals, policy_hash}) do
     w =
       Enum.map(withdrawals, fn {raw_acct, coin} ->
-        {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
-        {to_sc_cred(cred), coin}
+        {net, cred} = TxDecoder.parse_reward_account(raw_acct)
+        {net, to_sc_cred(cred), coin}
       end)
 
     {:treasury_withdrawals, w, policy_hash}

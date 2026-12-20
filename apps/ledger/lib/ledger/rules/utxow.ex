@@ -542,6 +542,9 @@ defmodule Ledger.Rules.Utxow do
         TxDecoder.bootstrap_address_root(vk, cc, attrs)
       end)
 
+    provided_keys = MapSet.union(provided_vkeys, provided_byron)
+    needed_keys = MapSet.union(needed_vkeys, needed_byron)
+
     mir_ok? =
       if pv_major >= 9 do
         true
@@ -557,7 +560,7 @@ defmodule Ledger.Rules.Utxow do
             |> Map.values()
             |> MapSet.new(& &1.delegate)
 
-          MapSet.size(MapSet.intersection(provided_vkeys, del_hashes)) >= state.update_quorum
+          MapSet.size(MapSet.intersection(provided_keys, del_hashes)) >= state.update_quorum
         else
           true
         end
@@ -567,8 +570,7 @@ defmodule Ledger.Rules.Utxow do
       not mir_ok? ->
         {:error, "MIRInsufficientGenesisSigsUTXOW"}
 
-      MapSet.subset?(needed_vkeys, provided_vkeys) and
-          MapSet.subset?(needed_byron, provided_byron) ->
+      MapSet.subset?(needed_keys, provided_keys) ->
         :ok
 
       true ->

@@ -477,5 +477,103 @@ defmodule Consensus.HeaderValidatorTest do
     assert ext.set_seats == [%{weight: {1, 2}, bls_vkey: bls_pk}]
   end
 
+  test "MED-06: Praos and TPraos KES verification uses canonical header body encoding" do
+    clock = %{SlotClock.preprod() | active_slot_coeff: {1, 1}}
+    keys = make_keys(77)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("med06-nonce")}
+    slot = 140_100_120
+    prev_hash = Crypto.blake2b_256("prev-med06")
+    prev = %{slot: slot - 1, block_no: 0, hash: prev_hash}
+    state = base_state(slot - 1, epoch_nonce, %{})
+
+    canon_hdr =
+      build_valid_header(keys,
+        clock: clock,
+        slot: slot,
+        block_no: 1,
+        prev_hash: prev_hash,
+        epoch_nonce: epoch_nonce
+      )
+
+    non_min_body_raw =
+      binary_part(canon_hdr.body_raw, 0, 1) <> <<0x18, 0x01>> <> binary_part(canon_hdr.body_raw, 2, byte_size(canon_hdr.body_raw) - 2)
+
+    {:ok, bad_kes_sig} = Crypto.kes_sign(keys.kes_sk, non_min_body_raw)
+    non_min_raw = Cbor.encode({:array, [{:raw, non_min_body_raw}, {:bytes, bad_kes_sig}]})
+    {:ok, non_min_hdr} = HeaderValidator.decode_header(non_min_raw)
+
+    assert {:error, :invalid_kes_signature} =
+             HeaderValidator.validate_header(non_min_hdr, state, %{}, clock: clock, expected_prev: prev)
+
+    pool_id = Crypto.blake2b_224(keys.cold_vk)
+    pool_distr = %{SlotClock.slot_to_epoch(clock, slot) => %{pool_id => %{stake: 1, total_stake: 1, vrf_hash: Crypto.blake2b_256(keys.vrf_vk)}}}
+    assert {:ok, _, _} = HeaderValidator.validate_header(canon_hdr, state, pool_distr, clock: clock, expected_prev: prev)
+  end
+
+  test "MED-06 & MED-07: TPraos rejects header declaring PV major > max_major_pv and non-canonical KES" do
+    clock = SlotClock.preprod()
+    keys = make_keys(88)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("med07-nonce")}
+    slot = 100
+    prev_hash = Crypto.blake2b_256("prev-med07")
+    prev = %{slot: slot - 1, block_no: 0, hash: prev_hash}
+    state = base_state(slot - 1, epoch_nonce, %{})
+
+    {:ok, nv_out, nv_proof} =
+      Consensus.Tpraos.Vrf.prove_nonce_vrf(keys.vrf_sk, slot, epoch_nonce) |> then(fn {:ok, pair} -> {:ok, elem(pair, 0), elem(pair, 1)} end)
+
+    {:ok, lv_out, lv_proof} =
+      Consensus.Tpraos.Vrf.prove_leader_vrf(keys.vrf_sk, slot, epoch_nonce) |> then(fn {:ok, pair} -> {:ok, elem(pair, 0), elem(pair, 1)} end)
+
+    ocert_msg = HeaderValidator.ocert_signable(keys.kes_vk, 0, 0)
+    {:ok, ocert_sig} = Crypto.ed25519_sign(keys.cold_sk, ocert_msg)
+
+    bad_pv_body = %{
+      block_number: 1,
+      slot: slot,
+      prev_hash: prev_hash,
+      issuer_vkey: keys.cold_vk,
+      vrf_vkey: keys.vrf_vk,
+      nonce_vrf: {nv_out, nv_proof},
+      leader_vrf: {lv_out, lv_proof},
+      block_body_size: 4,
+      block_body_hash: Crypto.blake2b_256("body"),
+      operational_cert: {keys.kes_vk, 0, 0, ocert_sig},
+      protocol_version: {99, 0}
+    }
+
+    bad_pv_raw = Cbor.encode(Codec.MultiEra.Block.encode_tpraos_header_body(bad_pv_body))
+    {:ok, bad_pv_kes} = Crypto.kes_sign(keys.kes_sk, bad_pv_raw)
+
+    assert {:error, {:unsupported_protocol_version, 99, 11}} =
+             Consensus.Tpraos.HeaderValidator.validate_header(
+               %{body: bad_pv_body, body_raw: bad_pv_raw, body_signature: bad_pv_kes, raw: Cbor.encode({:array, [{:raw, bad_pv_raw}, {:bytes, bad_pv_kes}]})},
+               state,
+               %{},
+               clock: clock,
+               expected_prev: prev,
+               max_major_pv: 11,
+               ledger_view: %{max_header_size: 1100, max_body_size: 90_112, protocol_version_major: 9}
+             )
+
+    ok_body = %{bad_pv_body | protocol_version: {2, 0}}
+    canon_raw = Cbor.encode(Codec.MultiEra.Block.encode_tpraos_header_body(ok_body))
+    non_min_raw = binary_part(canon_raw, 0, 1) <> <<0x18, 0x01>> <> binary_part(canon_raw, 2, byte_size(canon_raw) - 2)
+    {:ok, non_min_kes} = Crypto.kes_sign(keys.kes_sk, non_min_raw)
+    {:ok, tpraos_ann} = Cbor.decode(Cbor.encode({:array, [{:raw, non_min_raw}, {:bytes, non_min_kes}]}))
+    {:ok, decoded_tpraos_hdr} = Codec.MultiEra.Block.decode_tpraos_header(tpraos_ann)
+
+    assert {:error, :invalid_kes_signature} =
+             Consensus.Tpraos.HeaderValidator.validate_header(
+               decoded_tpraos_hdr,
+               state,
+               %{},
+               clock: clock,
+               expected_prev: prev,
+               max_major_pv: 11,
+               ledger_view: %{max_header_size: 1100, max_body_size: 90_112, protocol_version_major: 2}
+             )
+  end
+
   defp flip(<<b::8, rest::binary>>), do: <<Bitwise.bxor(b, 0xFF)::8, rest::binary>>
 end

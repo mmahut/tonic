@@ -29,9 +29,16 @@ defmodule Consensus.Tpraos.HeaderValidator do
     epoch = SlotClock.slot_to_epoch(clock, slot)
     epoch_first_slot = SlotClock.epoch_first_slot(clock, epoch)
 
+    {hdr_pv_major, _} = body.protocol_version
+
     with :ok <- HeaderValidator.check_future_slot(clock, slot, now_ms),
          :ok <- HeaderValidator.check_continuity(body, expected_prev),
-         :ok <- HeaderValidator.check_envelope(header, ledger_view, max_major_pv),
+         :ok <-
+           HeaderValidator.check_envelope(
+             header,
+             %{ledger_view | protocol_version_major: hdr_pv_major},
+             max_major_pv
+           ),
          ticked = State.tick(state, slot, clock, extra_entropy),
          :ok <- HeaderValidator.check_kes_period(clock, slot, start_kes_period),
          :ok <-
@@ -42,6 +49,7 @@ defmodule Consensus.Tpraos.HeaderValidator do
              start_kes_period,
              ocert_sig
            ),
+         :ok <- HeaderValidator.check_canonical_header_body(header),
          :ok <-
            HeaderValidator.check_kes_signature(
              hot_vk,

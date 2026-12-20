@@ -120,7 +120,8 @@ defmodule Codec.Conway.Address do
          %Annotated{term: {:bytes, root}} when byte_size(root) == 28 <- root_ann,
          {:ok, attrs} <- decode_byron_attrs(attrs_ann),
          {:ok, addr_type} <- Helpers.decode_uint(type_ann),
-         true <- addr_type in [0, 2] do
+         true <- addr_type in [0, 2],
+         true <- Cbor.encode({:uint, addr_type}) == type_ann.raw do
       canonical_payload =
         Cbor.encode(
           {:array,
@@ -164,15 +165,21 @@ defmodule Codec.Conway.Address do
 
   defp validate_byron_attr_value(1, v) do
     case Cbor.decode(v) do
-      {:ok, %Annotated{term: {:bytes, _}}} -> :ok
-      _ -> {:error, :invalid_byron_path}
+      {:ok, %Annotated{term: {:bytes, inner}, raw: raw}} ->
+        if Cbor.encode({:bytes, inner}) == raw, do: :ok, else: {:error, :non_canonical_byron_path}
+
+      _ ->
+        {:error, :invalid_byron_path}
     end
   end
 
   defp validate_byron_attr_value(2, v) do
     case Cbor.decode(v) do
-      {:ok, %Annotated{term: {:uint, n}}} when n <= 4_294_967_295 -> :ok
-      _ -> {:error, :invalid_byron_magic}
+      {:ok, %Annotated{term: {:uint, n}, raw: raw}} when n <= 4_294_967_295 ->
+        if Cbor.encode({:uint, n}) == raw, do: :ok, else: {:error, :non_canonical_byron_magic}
+
+      _ ->
+        {:error, :invalid_byron_magic}
     end
   end
 

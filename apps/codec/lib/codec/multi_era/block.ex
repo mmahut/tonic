@@ -91,16 +91,45 @@ defmodule Codec.MultiEra.Block do
     end
   end
 
+  def encode_tpraos_header_body(hb) do
+    {nvrf_out, nvrf_proof} = hb.nonce_vrf
+    {lvrf_out, lvrf_proof} = hb.leader_vrf
+    {hvk, seq_no, kes_period, osig} = hb.operational_cert
+    {pv_maj, pv_min} = hb.protocol_version
+
+    {:array,
+     [
+       {:uint, hb.block_number},
+       {:uint, hb.slot},
+       Helpers.encode_nullable(hb.prev_hash, &{:bytes, &1}),
+       {:bytes, hb.issuer_vkey},
+       {:bytes, hb.vrf_vkey},
+       {:array, [{:bytes, nvrf_out}, {:bytes, nvrf_proof}]},
+       {:array, [{:bytes, lvrf_out}, {:bytes, lvrf_proof}]},
+       {:uint, hb.block_body_size},
+       {:bytes, hb.block_body_hash},
+       {:bytes, hvk},
+       {:uint, seq_no},
+       {:uint, kes_period},
+       {:bytes, osig},
+       {:uint, pv_maj},
+       {:uint, pv_min}
+     ]}
+  end
+
   def decode_tpraos_header(%Annotated{raw: raw} = ann) do
     with {:ok, [body_a, sig_a]} <- Helpers.decode_definite_array(ann),
          {:ok, body} <- decode_tpraos_header_body(body_a),
          {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448) do
+      non_canonical_body? = body_a.raw != Cbor.encode(encode_tpraos_header_body(body))
+
       {:ok,
        %{
          consensus_era: :tpraos,
          body: body,
          body_signature: sig,
          body_raw: body_a.raw,
+         non_canonical_body?: non_canonical_body?,
          hash: Crypto.blake2b_256(raw),
          raw: raw
        }}
@@ -179,7 +208,7 @@ defmodule Codec.MultiEra.Block do
            Helpers.decode_map_unique(
              aux_a,
              &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16()),
-             &Metadata.decode_auxiliary_data/1
+             &Metadata.decode_auxiliary_data(&1, :conway_strict)
            ),
          tx_count = length(bodies),
          true <- Enum.all?(aux, fn {idx, _} -> idx < tx_count end) do
@@ -215,7 +244,7 @@ defmodule Codec.MultiEra.Block do
            Helpers.decode_map_unique(
              aux_a,
              &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16()),
-             &Metadata.decode_auxiliary_data/1
+             &Metadata.decode_auxiliary_data(&1, :conway_strict)
            ),
          {:ok, invalid} <-
            Helpers.decode_list(invalid_a, &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16())),

@@ -111,7 +111,7 @@ defmodule CodecTest do
 
   test "preserves exact wire bytes for Byron addresses in CompactAddr and TxOut" do
     key_hash = :binary.copy(<<0x22>>, 28)
-    non_minimal_payload = <<0x83, 0x58, 28>> <> key_hash <> <<0xA0, 0x18, 0x00>>
+    non_minimal_payload = <<0x98, 0x03, 0x58, 28>> <> key_hash <> <<0xA0, 0x00>>
     crc = :erlang.crc32(non_minimal_payload)
     byron_wire = Cbor.encode({:array, [{:tag, 24, {:bytes, non_minimal_payload}}, {:uint, crc}]})
     wrapped = Cbor.encode({:bytes, byron_wire})
