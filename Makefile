@@ -112,9 +112,12 @@ fuzz-soak:
 fuzz-marathon:
 	$(NIX) mix conformance.fuzz_marathon $(FUZZ_ARGS)
 
-.PHONY: ndc-pr31
+.PHONY: ndc-pr31 state-parity
 ndc-pr31:
 	$(NIX) mix conformance.ndc_pr31
+
+state-parity:
+	$(NIX) mix conformance.state_parity $(PARITY_ARGS)
 
 mempool-mirror:
 	$(NIX) mix conformance.mempool_mirror $(MIRROR_ARGS)

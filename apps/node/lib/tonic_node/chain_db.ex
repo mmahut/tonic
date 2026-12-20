@@ -5472,7 +5472,7 @@ defmodule TonicNode.ChainDB do
   end
 
   defp run_shelley_query(store, acq, :get_utxo_whole) do
-    StoreAccess.snapshot_all_utxos(store, acq.snap, 10_000, Map.get(acq, :utxo_overlay))
+    StoreAccess.snapshot_all_utxos(store, acq.snap, :infinity, Map.get(acq, :utxo_overlay))
   end
 
   defp run_shelley_query(_store, acq, {:get_proposals, filter_ids}) do

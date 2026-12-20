@@ -2533,4 +2533,32 @@ defmodule TonicNode.ChainDBTest do
     GenServer.stop(mp)
     GenServer.stop(db)
   end
+
+  test "get_utxo_whole returns more than 10,000 UTxOs without an artificial limit" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-whole-utxo-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {_, _, addr} = TestChainHelper.key_addr(:binary.copy(<<0xC1>>, 32))
+    out = TestChainHelper.make_utxo_out(addr, 1_000_000)
+    tx_id = :binary.copy(<<0xC2>>, 32)
+    init_utxos = Map.new(0..10_049, fn i -> {{tx_id, i}, out} end)
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 4, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: init_utxos
+      )
+
+    {:ok, acq} = ChainDB.acquire_state(db, :volatile_tip)
+    assert {:ok, whole} = ChainDB.query_state(db, acq, {:shelley, :get_utxo_whole})
+    assert map_size(whole) == 10_050
+    :ok = ChainDB.release_state(db, acq)
+
+    GenServer.stop(db)
+  end
 end
