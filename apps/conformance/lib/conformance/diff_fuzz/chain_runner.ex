@@ -888,7 +888,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {ot, tt} = wait_both_at_hash!(env, List.last(chain_a2).hash, 15_000)
     set_all_peers(env, chain_a2)
 
-    lsq_ok? = compare_lsq_equal?(env)
+    {lsq_ok?, lsq_diffs} = compare_lsq(env)
 
     acc =
       record_3a(
@@ -897,7 +897,8 @@ defmodule Conformance.DiffFuzz.ChainRunner do
         ot,
         tt,
         ot["hash"] == tt["hash"] and lsq_ok?,
-        env.repros_dir
+        env.repros_dir,
+        lsq_diffs
       )
 
     {acc, chain_a2, s_a7}
@@ -1026,7 +1027,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     end
   end
 
-  defp compare_lsq_equal?(env) do
+  defp compare_lsq(env) do
     cli = env.cli_bin
     cs = env.cnode_sock
     ts = env.tonic_sock
@@ -1041,18 +1042,29 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       {:utxo_whole, ["conway", "query", "utxo", "--whole-utxo", "--output-json"]}
     ]
 
-    queries_ok? =
-      Enum.all?(queries, fn {q_name, args} ->
+    query_diffs =
+      Enum.flat_map(queries, fn {q_name, args} ->
         o_val = query_cli_json!(cli, cs, args)
         t_val = query_cli_json!(cli, ts, args)
-        match?({:ok, _}, SoakRunner.diff_state_maps(q_name, o_val, t_val))
+
+        case SoakRunner.diff_state_maps(q_name, o_val, t_val) do
+          {:ok, _} -> []
+          {:mismatch, diff} -> [%{query: q_name, oracle: diff.oracle, tonic: diff.tonic}]
+        end
       end)
 
-    treas_ok? =
-      query_cli_text!(cli, cs, ["conway", "query", "treasury"]) ==
-        query_cli_text!(cli, ts, ["conway", "query", "treasury"])
+    o_treas = query_cli_text!(cli, cs, ["conway", "query", "treasury"])
+    t_treas = query_cli_text!(cli, ts, ["conway", "query", "treasury"])
 
-    queries_ok? and treas_ok?
+    treas_diffs =
+      if o_treas == t_treas do
+        []
+      else
+        [%{query: :treasury, oracle: o_treas, tonic: t_treas}]
+      end
+
+    diffs = query_diffs ++ treas_diffs
+    {diffs == [], diffs}
   end
 
   defp query_cli_json!(cli_bin, sock_path, args) do
@@ -1260,13 +1272,17 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     %{acc | counts: counts, divergences: divs, cases: [entry | acc.cases]}
   end
 
-  defp record_3a(acc, name, ot, tt, ok?, repros_dir) do
-    entry = %{
-      name: name,
-      matched: ok?,
-      oracle_tip: ot,
-      tonic_tip: tt
-    }
+  defp record_3a(acc, name, ot, tt, ok?, repros_dir, lsq_diffs \\ []) do
+    entry =
+      %{
+        name: name,
+        matched: ok?,
+        oracle_tip: ot,
+        tonic_tip: tt
+      }
+      |> then(fn m ->
+        if lsq_diffs == [], do: m, else: Map.put(m, :lsq_diffs, lsq_diffs)
+      end)
 
     divs =
       if ok? do

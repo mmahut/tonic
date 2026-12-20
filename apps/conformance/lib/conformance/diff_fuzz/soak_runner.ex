@@ -285,6 +285,12 @@ defmodule Conformance.DiffFuzz.SoakRunner do
     |> Enum.sort_by(&JSON.encode!/1)
   end
 
+  def canonical_json(map, :tip) when is_map(map) do
+    map
+    |> Map.delete("syncProgress")
+    |> Map.new(fn {k, v} -> {k, canonical_json(v, nil)} end)
+  end
+
   def canonical_json(map, query_name) when is_map(map) do
     Map.new(map, fn {k, v} -> {k, canonical_json(v, query_name)} end)
   end
