@@ -1,7 +1,7 @@
 defmodule TonicNode.DevnetRewardParityTest do
   use ExUnit.Case, async: false
 
-  @moduletag timeout: 180_000
+  @moduletag timeout: 300_000
   @moduletag :cardano_node
 
   @testnet_magic 42

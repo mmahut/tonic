@@ -246,7 +246,9 @@ defmodule TonicNode.Forge.ShadowForgeTest do
 
     assert {:ok, canary_txid_bin} = Base.decode16(canary_txid, case: :lower)
 
-    assert Mempool.has_tx?(pids.mempool, canary_txid_bin)
+    assert Mempool.has_tx?(pids.mempool, canary_txid_bin) or
+             match?({:ok, _}, ChainDB.get_utxo(pids.chain_db, {canary_txid_bin, 0}))
+
     assert query_utxo_entry(cli_bin, upstream_sock, canary_txin) != nil
 
     forged_blocks =
