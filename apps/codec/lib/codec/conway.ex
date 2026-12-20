@@ -129,7 +129,7 @@ defmodule Codec.Conway do
     cbor_opts = Keyword.put_new(opts, :max_depth, Cbor.block_max_depth())
 
     with {:ok, ann} <- Cbor.decode(binary, cbor_opts) do
-      decode_rule(rule, ann)
+      decode_rule(rule, ann, opts)
     end
   end
 
@@ -139,127 +139,168 @@ defmodule Codec.Conway do
     |> Cbor.encode()
   end
 
-  defp decode_rule("addr-keyhash", ann), do: Helpers.decode_fixed_bytes(ann, 28)
-  defp decode_rule("address", ann), do: Address.decode_address(ann)
+  def decode_rule(rule, ann, opts \\ [])
 
-  defp decode_rule("alonzo-transaction-output", ann),
-    do: Transaction.decode_alonzo_transaction_output(ann)
+  def decode_rule("addr-keyhash", ann, opts), do: Helpers.decode_fixed_bytes(ann, 28, opts)
+  def decode_rule("address", ann, opts), do: Address.decode_address(ann, opts)
 
-  defp decode_rule("anchor", ann), do: Governance.decode_anchor(ann)
-  defp decode_rule("asset-name", ann), do: Helpers.decode_bounded_bytes_len(ann, 32)
-  defp decode_rule("auxiliary-data", ann), do: Metadata.decode_auxiliary_data(ann)
-  defp decode_rule("auxiliary-data-array", ann), do: Metadata.decode_auxiliary_data_array(ann)
-  defp decode_rule("auxiliary-data-hash", ann), do: Helpers.decode_fixed_bytes(ann, 32)
-  defp decode_rule("auxiliary-data-map", ann), do: Metadata.decode_auxiliary_data_map(ann)
-  defp decode_rule("auxiliary-scripts", ann), do: Plutus.decode_auxiliary_scripts(ann)
+  def decode_rule("alonzo-transaction-output", ann, opts),
+    do: Transaction.decode_alonzo_transaction_output(ann, opts)
 
-  defp decode_rule("babbage-transaction-output", ann),
-    do: Transaction.decode_babbage_transaction_output(ann)
+  def decode_rule("anchor", ann, opts), do: Governance.decode_anchor(ann, opts)
+  def decode_rule("asset-name", ann, opts), do: Helpers.decode_bounded_bytes_len(ann, 32, opts)
+  def decode_rule("auxiliary-data", ann, opts), do: Metadata.decode_auxiliary_data(ann, opts)
 
-  defp decode_rule("big-int", ann), do: Plutus.decode_big_int(ann)
-  defp decode_rule("block", ann), do: Block.decode_block(ann, strict_aux?: false)
-  defp decode_rule("block-number", ann), do: Helpers.decode_uint(ann)
-  defp decode_rule("bootstrap-witness", ann), do: Transaction.decode_bootstrap_witness(ann)
-  defp decode_rule("bounded-bytes", ann), do: Plutus.decode_bounded_bytes(ann)
-  defp decode_rule("certificate", ann), do: Certificates.decode_certificate(ann)
-  defp decode_rule("certificates", ann), do: Certificates.decode_certificates(ann)
-  defp decode_rule("coin", ann), do: Helpers.decode_uint(ann)
-  defp decode_rule("committee-cold-credential", ann), do: Certificates.decode_credential(ann)
-  defp decode_rule("committee-hot-credential", ann), do: Certificates.decode_credential(ann)
-  defp decode_rule("constitution", ann), do: Governance.decode_constitution(ann)
-  defp decode_rule("constr-plutus-data", ann), do: Plutus.decode_constr_plutus_data(ann)
-  defp decode_rule("cost-models", ann), do: Governance.decode_cost_models(ann)
-  defp decode_rule("credential", ann), do: Certificates.decode_credential(ann)
-  defp decode_rule("data", ann), do: Plutus.decode_data(ann)
-  defp decode_rule("datum-option", ann), do: Transaction.decode_datum_option(ann)
-  defp decode_rule("dns-name", ann), do: Helpers.decode_bounded_text(ann, 128)
-  defp decode_rule("drep", ann), do: Governance.decode_drep(ann)
-  defp decode_rule("drep-credential", ann), do: Certificates.decode_credential(ann)
+  def decode_rule("auxiliary-data-array", ann, opts),
+    do: Metadata.decode_auxiliary_data_array(ann, opts)
 
-  defp decode_rule("drep-voting-thresholds", ann),
-    do: Governance.decode_drep_voting_thresholds(ann)
+  def decode_rule("auxiliary-data-hash", ann, opts), do: Helpers.decode_fixed_bytes(ann, 32, opts)
 
-  defp decode_rule("epoch", ann), do: Helpers.decode_uint(ann)
-  defp decode_rule("ex-unit-prices", ann), do: Governance.decode_ex_unit_prices(ann)
-  defp decode_rule("ex-units", ann), do: Plutus.decode_ex_units(ann)
-  defp decode_rule("gov-action", ann), do: Governance.decode_gov_action(ann)
-  defp decode_rule("gov-action-id", ann), do: Governance.decode_gov_action_id(ann)
-  defp decode_rule("guardrails-script-hash", ann), do: Helpers.decode_fixed_bytes(ann, 28)
-  defp decode_rule("hash28", ann), do: Helpers.decode_fixed_bytes(ann, 28)
-  defp decode_rule("hash32", ann), do: Helpers.decode_fixed_bytes(ann, 32)
-  defp decode_rule("header", ann), do: Block.decode_header(ann)
-  defp decode_rule("header-body", ann), do: Block.decode_header_body(ann)
-  defp decode_rule("ipv4", ann), do: Helpers.decode_fixed_bytes(ann, 4)
-  defp decode_rule("ipv6", ann), do: Helpers.decode_fixed_bytes(ann, 16)
-  defp decode_rule("kes-period", ann), do: Helpers.decode_uint(ann)
-  defp decode_rule("kes-vkey", ann), do: Helpers.decode_fixed_bytes(ann, 32)
-  defp decode_rule("language", ann), do: Helpers.decode_uint_range(ann, 0, 2)
-  defp decode_rule("major-protocol-version", ann), do: Helpers.decode_uint_range(ann, 0, 12)
-  defp decode_rule("metadata", ann), do: Metadata.decode_metadata(ann)
-  defp decode_rule("metadatum", ann), do: Metadata.decode_metadatum(ann)
-  defp decode_rule("mint", ann), do: Transaction.decode_mint(ann)
+  def decode_rule("auxiliary-data-map", ann, opts),
+    do: Metadata.decode_auxiliary_data_map(ann, opts)
 
-  defp decode_rule("multiasset-positive-coin", ann),
-    do: Transaction.decode_multiasset_positive_coin(ann)
+  def decode_rule("auxiliary-scripts", ann, opts), do: Plutus.decode_auxiliary_scripts(ann, opts)
 
-  defp decode_rule("native-script", ann), do: Plutus.decode_native_script(ann)
-  defp decode_rule("network-id", ann), do: Helpers.decode_uint_range(ann, 0, 1)
-  defp decode_rule("nonnegative-interval", ann), do: Helpers.decode_nonnegative_interval(ann)
-  defp decode_rule("nonzero-int64", ann), do: Helpers.decode_nonzero_int64(ann)
-  defp decode_rule("operational-cert", ann), do: Block.decode_operational_cert(ann)
-  defp decode_rule("plutus-data", ann), do: Plutus.decode_plutus_data(ann)
-  defp decode_rule("plutus-v1-script", ann), do: Plutus.decode_plutus_script(ann)
-  defp decode_rule("plutus-v2-script", ann), do: Plutus.decode_plutus_script(ann)
-  defp decode_rule("plutus-v3-script", ann), do: Plutus.decode_plutus_script(ann)
-  defp decode_rule("policy-id", ann), do: Helpers.decode_fixed_bytes(ann, 28)
-  defp decode_rule("pool-keyhash", ann), do: Helpers.decode_fixed_bytes(ann, 28)
-  defp decode_rule("pool-metadata", ann), do: Certificates.decode_pool_metadata(ann)
+  def decode_rule("babbage-transaction-output", ann, opts),
+    do: Transaction.decode_babbage_transaction_output(ann, opts)
 
-  defp decode_rule("pool-voting-thresholds", ann),
-    do: Governance.decode_pool_voting_thresholds(ann)
+  def decode_rule("big-int", ann, _opts), do: Plutus.decode_big_int(ann)
+  def decode_rule("block", ann, _opts), do: Block.decode_block(ann, strict_aux?: false)
+  def decode_rule("block-number", ann, _opts), do: Helpers.decode_uint(ann)
 
-  defp decode_rule("positive-coin", ann),
+  def decode_rule("bootstrap-witness", ann, opts),
+    do: Transaction.decode_bootstrap_witness(ann, opts)
+
+  def decode_rule("bounded-bytes", ann, _opts), do: Plutus.decode_bounded_bytes(ann)
+  def decode_rule("certificate", ann, opts), do: Certificates.decode_certificate(ann, opts)
+  def decode_rule("certificates", ann, opts), do: Certificates.decode_certificates(ann, opts)
+  def decode_rule("coin", ann, _opts), do: Helpers.decode_uint(ann)
+
+  def decode_rule("committee-cold-credential", ann, opts),
+    do: Certificates.decode_credential(ann, opts)
+
+  def decode_rule("committee-hot-credential", ann, opts),
+    do: Certificates.decode_credential(ann, opts)
+
+  def decode_rule("constitution", ann, opts), do: Governance.decode_constitution(ann, opts)
+  def decode_rule("constr-plutus-data", ann, _opts), do: Plutus.decode_constr_plutus_data(ann)
+  def decode_rule("cost-models", ann, _opts), do: Governance.decode_cost_models(ann)
+  def decode_rule("credential", ann, opts), do: Certificates.decode_credential(ann, opts)
+  def decode_rule("data", ann, opts), do: Plutus.decode_data(ann, opts)
+  def decode_rule("datum-option", ann, opts), do: Transaction.decode_datum_option(ann, opts)
+  def decode_rule("dns-name", ann, opts), do: Helpers.decode_bounded_text(ann, 128, opts)
+  def decode_rule("drep", ann, opts), do: Governance.decode_drep(ann, opts)
+  def decode_rule("drep-credential", ann, opts), do: Certificates.decode_credential(ann, opts)
+
+  def decode_rule("drep-voting-thresholds", ann, opts),
+    do: Governance.decode_drep_voting_thresholds(ann, opts)
+
+  def decode_rule("epoch", ann, _opts), do: Helpers.decode_uint(ann)
+  def decode_rule("ex-unit-prices", ann, opts), do: Governance.decode_ex_unit_prices(ann, opts)
+  def decode_rule("ex-units", ann, opts), do: Plutus.decode_ex_units(ann, opts)
+  def decode_rule("gov-action", ann, opts), do: Governance.decode_gov_action(ann, opts)
+  def decode_rule("gov-action-id", ann, opts), do: Governance.decode_gov_action_id(ann, opts)
+
+  def decode_rule("guardrails-script-hash", ann, opts),
+    do: Helpers.decode_fixed_bytes(ann, 28, opts)
+
+  def decode_rule("hash28", ann, opts), do: Helpers.decode_fixed_bytes(ann, 28, opts)
+  def decode_rule("hash32", ann, opts), do: Helpers.decode_fixed_bytes(ann, 32, opts)
+  def decode_rule("header", ann, opts), do: Block.decode_header(ann, opts)
+  def decode_rule("header-body", ann, opts), do: Block.decode_header_body(ann, opts)
+  def decode_rule("ipv4", ann, opts), do: Helpers.decode_fixed_bytes(ann, 4, opts)
+  def decode_rule("ipv6", ann, opts), do: Helpers.decode_fixed_bytes(ann, 16, opts)
+  def decode_rule("kes-period", ann, _opts), do: Helpers.decode_uint(ann)
+  def decode_rule("kes-vkey", ann, opts), do: Helpers.decode_fixed_bytes(ann, 32, opts)
+  def decode_rule("language", ann, _opts), do: Helpers.decode_uint_range(ann, 0, 2)
+  def decode_rule("major-protocol-version", ann, _opts), do: Helpers.decode_uint_range(ann, 0, 12)
+  def decode_rule("metadata", ann, _opts), do: Metadata.decode_metadata(ann)
+  def decode_rule("metadatum", ann, _opts), do: Metadata.decode_metadatum(ann)
+  def decode_rule("mint", ann, opts), do: Transaction.decode_mint(ann, opts)
+
+  def decode_rule("multiasset-positive-coin", ann, opts),
+    do: Transaction.decode_multiasset_positive_coin(ann, opts)
+
+  def decode_rule("native-script", ann, opts), do: Plutus.decode_native_script(ann, opts)
+  def decode_rule("network-id", ann, _opts), do: Helpers.decode_uint_range(ann, 0, 1)
+
+  def decode_rule("nonnegative-interval", ann, opts),
+    do: Helpers.decode_nonnegative_interval(ann, opts)
+
+  def decode_rule("nonzero-int64", ann, _opts), do: Helpers.decode_nonzero_int64(ann)
+  def decode_rule("operational-cert", ann, opts), do: Block.decode_operational_cert(ann, opts)
+  def decode_rule("plutus-data", ann, _opts), do: Plutus.decode_plutus_data(ann)
+  def decode_rule("plutus-v1-script", ann, opts), do: Plutus.decode_plutus_script(ann, opts)
+  def decode_rule("plutus-v2-script", ann, opts), do: Plutus.decode_plutus_script(ann, opts)
+  def decode_rule("plutus-v3-script", ann, opts), do: Plutus.decode_plutus_script(ann, opts)
+  def decode_rule("policy-id", ann, opts), do: Helpers.decode_fixed_bytes(ann, 28, opts)
+  def decode_rule("pool-keyhash", ann, opts), do: Helpers.decode_fixed_bytes(ann, 28, opts)
+  def decode_rule("pool-metadata", ann, opts), do: Certificates.decode_pool_metadata(ann, opts)
+
+  def decode_rule("pool-voting-thresholds", ann, opts),
+    do: Governance.decode_pool_voting_thresholds(ann, opts)
+
+  def decode_rule("positive-coin", ann, _opts),
     do: Helpers.decode_uint_range(ann, 1, Helpers.max_uint64())
 
-  defp decode_rule("proposal-procedure", ann), do: Governance.decode_proposal_procedure(ann)
-  defp decode_rule("proposal-procedures", ann), do: Governance.decode_proposal_procedures(ann)
-  defp decode_rule("protocol-param-update", ann), do: Governance.decode_protocol_param_update(ann)
-  defp decode_rule("protocol-version", ann), do: Governance.decode_protocol_version(ann)
-  defp decode_rule("redeemer", ann), do: Plutus.decode_redeemer(ann)
-  defp decode_rule("redeemers", ann), do: Plutus.decode_redeemers(ann)
-  defp decode_rule("relay", ann), do: Certificates.decode_relay(ann)
-  defp decode_rule("reward-account", ann), do: Address.decode_reward_account(ann)
-  defp decode_rule("script", ann), do: Plutus.decode_script(ann)
-  defp decode_rule("script-data-hash", ann), do: Helpers.decode_fixed_bytes(ann, 32)
-  defp decode_rule("script-hash", ann), do: Helpers.decode_fixed_bytes(ann, 28)
-  defp decode_rule("signature", ann), do: Helpers.decode_fixed_bytes(ann, 64)
-  defp decode_rule("slot", ann), do: Helpers.decode_uint(ann)
-  defp decode_rule("stake-credential", ann), do: Certificates.decode_credential(ann)
+  def decode_rule("proposal-procedure", ann, opts),
+    do: Governance.decode_proposal_procedure(ann, opts)
 
-  defp decode_rule("transaction", ann),
+  def decode_rule("proposal-procedures", ann, opts),
+    do: Governance.decode_proposal_procedures(ann, opts)
+
+  def decode_rule("protocol-param-update", ann, opts),
+    do: Governance.decode_protocol_param_update(ann, opts)
+
+  def decode_rule("protocol-version", ann, opts),
+    do: Governance.decode_protocol_version(ann, opts)
+
+  def decode_rule("redeemer", ann, opts), do: Plutus.decode_redeemer(ann, opts)
+  def decode_rule("redeemers", ann, opts), do: Plutus.decode_redeemers(ann, opts)
+  def decode_rule("relay", ann, opts), do: Certificates.decode_relay(ann, opts)
+  def decode_rule("reward-account", ann, opts), do: Address.decode_reward_account(ann, opts)
+  def decode_rule("script", ann, opts), do: Plutus.decode_script(ann, opts)
+  def decode_rule("script-data-hash", ann, opts), do: Helpers.decode_fixed_bytes(ann, 32, opts)
+  def decode_rule("script-hash", ann, opts), do: Helpers.decode_fixed_bytes(ann, 28, opts)
+  def decode_rule("signature", ann, opts), do: Helpers.decode_fixed_bytes(ann, 64, opts)
+  def decode_rule("slot", ann, _opts), do: Helpers.decode_uint(ann)
+  def decode_rule("stake-credential", ann, opts), do: Certificates.decode_credential(ann, opts)
+
+  def decode_rule("transaction", ann, _opts),
     do: Transaction.decode_transaction(ann, strict_aux?: false)
 
-  defp decode_rule("transaction-body", ann), do: Transaction.decode_transaction_body(ann)
-  defp decode_rule("transaction-id", ann), do: Helpers.decode_fixed_bytes(ann, 32)
-  defp decode_rule("transaction-input", ann), do: Transaction.decode_transaction_input(ann)
-  defp decode_rule("transaction-output", ann), do: Transaction.decode_transaction_output(ann)
+  def decode_rule("transaction-body", ann, opts),
+    do: Transaction.decode_transaction_body(ann, opts)
 
-  defp decode_rule("transaction-witness-set", ann),
-    do: Transaction.decode_transaction_witness_set(ann)
+  def decode_rule("transaction-id", ann, opts), do: Helpers.decode_fixed_bytes(ann, 32, opts)
 
-  defp decode_rule("unit-interval", ann), do: Helpers.decode_unit_interval(ann)
-  defp decode_rule("url", ann), do: Helpers.decode_bounded_text(ann, 128)
-  defp decode_rule("value", ann), do: Transaction.decode_value(ann)
-  defp decode_rule("vkey", ann), do: Helpers.decode_fixed_bytes(ann, 32)
-  defp decode_rule("vkeywitness", ann), do: Transaction.decode_vkeywitness(ann)
-  defp decode_rule("vote", ann), do: Governance.decode_vote(ann)
-  defp decode_rule("voter", ann), do: Governance.decode_voter(ann)
-  defp decode_rule("voting-procedure", ann), do: Governance.decode_voting_procedure(ann)
-  defp decode_rule("voting-procedures", ann), do: Governance.decode_voting_procedures(ann)
-  defp decode_rule("vrf-keyhash", ann), do: Helpers.decode_fixed_bytes(ann, 32)
-  defp decode_rule("vrf-vkey", ann), do: Helpers.decode_fixed_bytes(ann, 32)
-  defp decode_rule("withdrawals", ann), do: Certificates.decode_withdrawals(ann)
-  defp decode_rule(rule, _ann), do: {:error, {:unknown_rule, rule}}
+  def decode_rule("transaction-input", ann, opts),
+    do: Transaction.decode_transaction_input(ann, opts)
+
+  def decode_rule("transaction-output", ann, opts),
+    do: Transaction.decode_transaction_output(ann, opts)
+
+  def decode_rule("transaction-witness-set", ann, opts),
+    do: Transaction.decode_transaction_witness_set(ann, opts)
+
+  def decode_rule("unit-interval", ann, opts), do: Helpers.decode_unit_interval(ann, opts)
+  def decode_rule("url", ann, opts), do: Helpers.decode_bounded_text(ann, 128, opts)
+  def decode_rule("value", ann, opts), do: Transaction.decode_value(ann, opts)
+  def decode_rule("vkey", ann, opts), do: Helpers.decode_fixed_bytes(ann, 32, opts)
+  def decode_rule("vkeywitness", ann, opts), do: Transaction.decode_vkeywitness(ann, opts)
+  def decode_rule("vote", ann, _opts), do: Governance.decode_vote(ann)
+  def decode_rule("voter", ann, opts), do: Governance.decode_voter(ann, opts)
+
+  def decode_rule("voting-procedure", ann, opts),
+    do: Governance.decode_voting_procedure(ann, opts)
+
+  def decode_rule("voting-procedures", ann, opts),
+    do: Governance.decode_voting_procedures(ann, opts)
+
+  def decode_rule("vrf-keyhash", ann, opts), do: Helpers.decode_fixed_bytes(ann, 32, opts)
+  def decode_rule("vrf-vkey", ann, opts), do: Helpers.decode_fixed_bytes(ann, 32, opts)
+  def decode_rule("withdrawals", ann, opts), do: Certificates.decode_withdrawals(ann, opts)
+  def decode_rule(rule, _ann, _opts), do: {:error, {:unknown_rule, rule}}
 
   defp encode_rule("addr-keyhash", b), do: {:bytes, b}
   defp encode_rule("address", b), do: Address.encode_address(b)

@@ -155,15 +155,39 @@ defmodule Ledger.Rules.Bbody do
          {:ok, next_state, total_ref_size} <-
            apply_txs(decoded_block.txs, state, Map.put(ctx, :slot, hb.slot)),
          :ok <- check_block_ref_scripts_size(total_ref_size, pp, pv_major) do
-      if Map.get(ctx, :is_overlay, false) do
-        {:ok, next_state}
-      else
-        pool_id = Crypto.blake2b_224(hb.issuer_vkey)
-        blocks_cur = Map.update(next_state.blocks_cur, pool_id, 1, &(&1 + 1))
-        {:ok, %{next_state | blocks_cur: blocks_cur}}
-      end
+      next_state2 =
+        if Map.get(ctx, :is_overlay, false) do
+          next_state
+        else
+          pool_id = Crypto.blake2b_224(hb.issuer_vkey)
+          blocks_cur = Map.update(next_state.blocks_cur, pool_id, 1, &(&1 + 1))
+          %{next_state | blocks_cur: blocks_cur}
+        end
+
+      {:ok, maybe_update_eb_announcement(next_state2, decoded_block, hb)}
     end
   end
+
+  defp maybe_update_eb_announcement(state, %{era: :dijkstra} = decoded_block, hb) do
+    next_ann =
+      case Map.get(decoded_block, :eb_announcement) do
+        {eb_hash, eb_size} when is_binary(eb_hash) and is_integer(eb_size) ->
+          %{
+            eb_hash: eb_hash,
+            eb_size: eb_size,
+            slot: hb.slot,
+            block_header_hash: Map.get(decoded_block, :header_hash),
+            eb_is_applied: false
+          }
+
+        _ ->
+          nil
+      end
+
+    %{state | last_eb_announcement: next_ann}
+  end
+
+  defp maybe_update_eb_announcement(state, _decoded_block, _hb), do: state
 
   defp check_header_prot_ver_too_high(%{protocol_version: {bh_major, _}}, %State{network_id: 1, era: :conway}, pv_major)
        when bh_major > pv_major + 1 do
@@ -172,12 +196,39 @@ defmodule Ledger.Rules.Bbody do
 
   defp check_header_prot_ver_too_high(_hb, _state, _pv_major), do: :ok
 
-  defp check_leios_cert_consistency(%{has_leios_cert: has_cert?}, %{leios_cert: cert}) do
-    if has_cert? == (cert != nil) do
-      :ok
-    else
-      {:error, {:inconsistent_leios_cert_flag, has_cert?, cert != nil}}
+  defp check_leios_cert_consistency(%{has_leios_cert: has_cert?}, %{
+         leios_cert: cert,
+         txs: txs
+       }) do
+    cond do
+      has_cert? != (cert != nil) ->
+        {:error, {:inconsistent_leios_cert_flag, has_cert?, cert != nil}}
+
+      cert != nil and txs != [] ->
+        {:error, :leios_cert_block_body_has_txs}
+
+      true ->
+        :ok
     end
+  end
+
+  defp check_leios_cert_consistency(%{has_leios_cert: _}, _decoded_block) do
+    {:error, {:inconsistent_leios_cert_flag, :missing_fields, false}}
+  end
+
+  defp check_leios_cert_consistency(_hb, %{era: :dijkstra, leios_cert: nil} = decoded_block) do
+    if Map.get(decoded_block, :has_leios_cert, false) do
+      {:error, {:inconsistent_leios_cert_flag, false, true}}
+    else
+      :ok
+    end
+  end
+
+  defp check_leios_cert_consistency(_hb, %{era: :dijkstra}),
+    do: {:error, {:inconsistent_leios_cert_flag, false, true}}
+
+  defp check_leios_cert_consistency(_hb, %{leios_cert: cert}) when not is_nil(cert) do
+    {:error, :unexpected_leios_cert}
   end
 
   defp check_leios_cert_consistency(_hb, _decoded_block), do: :ok
@@ -208,8 +259,12 @@ defmodule Ledger.Rules.Bbody do
   defp check_block_ex_units(txs, %PParams{max_block_ex_units: max_eu}, _pv_major) do
     total =
       Enum.reduce(txs, %{mem: 0, steps: 0}, fn tx, acc ->
-        eu = tx.witness_set.redeemers |> TxDecoder.normalize_redeemers() |> Utxo.total_ex_units()
-        %{mem: acc.mem + eu.mem, steps: acc.steps + eu.steps}
+        sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
+
+        Enum.reduce([tx | sub_txs], acc, fn t, sub_acc ->
+          eu = t.witness_set.redeemers |> TxDecoder.normalize_redeemers() |> Utxo.total_ex_units()
+          %{mem: sub_acc.mem + eu.mem, steps: sub_acc.steps + eu.steps}
+        end)
       end)
 
     if total.mem <= max_eu.mem and total.steps <= max_eu.steps do
@@ -238,16 +293,7 @@ defmodule Ledger.Rules.Bbody do
     |> Enum.with_index()
     |> Enum.reduce_while({:ok, state, 0}, fn {tx, tx_idx}, {:ok, st, ref_acc} ->
       sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
-
-      inputs =
-        TxDecoder.unwrap_set(tx.body.inputs) ++
-          Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.inputs))
-
-      ref_inputs =
-        TxDecoder.unwrap_set(tx.body.reference_inputs) ++
-          Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.reference_inputs))
-
-      ref_sz = Utxo.compute_ref_scripts_size(inputs, ref_inputs, st.utxo)
+      ref_sz = Utxo.compute_batch_ref_scripts_size(tx, sub_txs, st.utxo)
 
       case LedgerRule.apply_tx(tx, st, Map.put(ctx, :tx_idx, tx_idx)) do
         {:ok, next_st} -> {:cont, {:ok, next_st, ref_acc + ref_sz}}

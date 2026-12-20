@@ -1373,7 +1373,7 @@ defmodule TonicNode.SyncManagerTest do
           prev_hash: prev_hash,
           issuer_vkey: :binary.copy(<<1>>, 32),
           vrf_vkey: :binary.copy(<<2>>, 32),
-          vrf_result: {:binary.copy(<<3>>, 32), :binary.copy(<<4>>, 80)},
+          vrf_result: {:binary.copy(<<3>>, 64), :binary.copy(<<4>>, 80)},
           block_body_size: byte_size(body_bin),
           block_body_hash: Crypto.blake2b_256(body_bin),
           operational_cert: {:binary.copy(<<5>>, 32), 0, 0, :binary.copy(<<6>>, 64)},
@@ -1383,8 +1383,8 @@ defmodule TonicNode.SyncManagerTest do
         })
 
       hdr_cbor = {:array, [hb_cbor, {:bytes, :binary.copy(<<7>>, 448)}]}
-      hdr_bin = Cbor.Encoder.encode(hdr_cbor)
-      hash = Crypto.blake2b_256(hdr_bin)
+      hb_bin = Cbor.Encoder.encode(hb_cbor)
+      hash = Crypto.blake2b_256(hb_bin <> :binary.copy(<<7>>, 448))
       raw_wrapped = Cbor.Encoder.encode({:array, [{:uint, 8}, {:array, [hdr_cbor, body_cbor]}]})
       {hash, raw_wrapped}
     end

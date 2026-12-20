@@ -58,7 +58,11 @@ defmodule Ledger.State do
             pool_bls_keys: %{},
             leios_set_seats: [],
             leios_seen_txs: MapSet.new(),
-            leios_pending_ebs: %{}
+            leios_pending_ebs: %{},
+            last_eb_announcement: nil,
+            max_kes_evolutions: 62,
+            slots_per_kes_period: 129_600,
+            stashed_avvm_utxos: %{}
 
   @type t :: %__MODULE__{}
 
@@ -81,10 +85,29 @@ defmodule Ledger.State do
   def from_byron_handoff(%Byron.State{} = byron_state, shelley_genesis, opts \\ [])
       when is_map(shelley_genesis) and is_list(opts) do
     with {:ok, handoff} <- Byron.State.to_shelley_handoff(byron_state) do
+      stashed = collect_byron_redeem_utxos(handoff.utxo)
       base = build_shelley_base(shelley_genesis, handoff.transition_epoch, handoff.utxo, opts)
-      {:ok, base}
+      {:ok, %{base | stashed_avvm_utxos: stashed}}
     end
   end
+
+  @spec collect_byron_redeem_utxos(map()) :: map()
+  def collect_byron_redeem_utxos(utxo) when is_map(utxo) do
+    Enum.reduce(utxo, %{}, fn {tx_in, out}, acc ->
+      if byron_redeem_address?(Map.get(out, :address_raw)) do
+        Map.put(acc, tx_in, out.value.coin)
+      else
+        acc
+      end
+    end)
+  end
+
+  @spec byron_redeem_address?(binary() | nil) :: boolean()
+  def byron_redeem_address?(<<0x82, _::binary>> = raw) do
+    match?({:ok, %{type: 2}}, Codec.Byron.Address.decode(raw))
+  end
+
+  def byron_redeem_address?(_), do: false
 
   @spec from_shelley_genesis(map(), keyword()) :: t()
   def from_shelley_genesis(shelley_genesis, opts \\ [])
@@ -128,6 +151,8 @@ defmodule Ledger.State do
 
     asc = parse_active_slot_coeff(Map.get(shelley_genesis, "activeSlotsCoeff", {1, 20}))
     slots_per_epoch = Map.get(shelley_genesis, "epochLength", 432_000)
+    max_kes_evolutions = Map.get(shelley_genesis, "maxKESEvolutions", 62)
+    slots_per_kes_period = Map.get(shelley_genesis, "slotsPerKESPeriod", 129_600)
     update_quorum = Map.get(shelley_genesis, "updateQuorum", 5)
     alonzo_genesis = Keyword.get(opts, :alonzo_genesis)
     conway_genesis = Keyword.get(opts, :conway_genesis)
@@ -183,6 +208,17 @@ defmodule Ledger.State do
           |> PParams.upgrade_to_babbage()
           |> PParams.upgrade_to_conway(conway_genesis)
 
+        :dijkstra ->
+          {maj, min} = base_pp.protocol_version
+          pv = if maj < 12, do: {12, 0}, else: {maj, min}
+
+          base_pp
+          |> Map.put(:protocol_version, pv)
+          |> PParams.upgrade_to_alonzo(alonzo_genesis)
+          |> PParams.upgrade_to_babbage()
+          |> PParams.upgrade_to_conway(conway_genesis)
+          |> PParams.upgrade_to_dijkstra()
+
         _ ->
           base_pp
       end
@@ -202,6 +238,8 @@ defmodule Ledger.State do
       max_lovelace_supply: max_supply,
       active_slot_coeff: asc,
       slots_per_epoch: slots_per_epoch,
+      max_kes_evolutions: max_kes_evolutions,
+      slots_per_kes_period: slots_per_kes_period,
       pparams: pp,
       prev_pparams: pp
     }

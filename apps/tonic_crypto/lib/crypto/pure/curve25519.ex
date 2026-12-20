@@ -281,42 +281,54 @@ defmodule Crypto.Pure.Curve25519 do
     if y >= @p do
       {:error, :invalid_point}
     else
-      y2 = fe_sq(y)
-      u = fe_sub(y2, 1)
-      v = fe_add(fe_mul(@d, y2), 1)
-      v3 = fe_mul(fe_sq(v), v)
-      v7 = fe_mul(fe_sq(v3), v)
-      uv3 = fe_mul(u, v3)
-      uv7 = fe_mul(u, v7)
-      cand = fe_mul(uv3, fe_pow(uv7, @p_minus_5_div_8))
-      vx2 = fe_mul(v, fe_sq(cand))
-
-      x_opt =
-        cond do
-          vx2 == u -> {:ok, cand}
-          vx2 == fe_neg(u) -> {:ok, fe_mul(cand, @sqrt_m1)}
-          true -> :not_square
-        end
-
-      case x_opt do
-        {:ok, 0} ->
-          if sign == 1 do
-            {:error, :invalid_point}
-          else
-            {:ok, {0, y, 1, 0}}
-          end
-
-        {:ok, x} ->
-          ax = if band(x, 1) == sign, do: x, else: @p - x
-          {:ok, {ax, y, 1, fe_mul(ax, y)}}
-
-        :not_square ->
-          {:error, :invalid_point}
-      end
+      decode_with_y(y, sign)
     end
   end
 
   def decode(_), do: {:error, :invalid_point}
+
+  def decode_permissive(<<prefix::binary-size(31), last>>) do
+    sign = bsr(last, 7)
+    y = prefix |> Kernel.<>(<<band(last, 0x7F)>>) |> :binary.decode_unsigned(:little) |> fe_mod()
+    decode_with_y(y, sign)
+  end
+
+  def decode_permissive(_), do: {:error, :invalid_point}
+
+  defp decode_with_y(y, sign) do
+    y2 = fe_sq(y)
+    u = fe_sub(y2, 1)
+    v = fe_add(fe_mul(@d, y2), 1)
+    v3 = fe_mul(fe_sq(v), v)
+    v7 = fe_mul(fe_sq(v3), v)
+    uv3 = fe_mul(u, v3)
+    uv7 = fe_mul(u, v7)
+    cand = fe_mul(uv3, fe_pow(uv7, @p_minus_5_div_8))
+    vx2 = fe_mul(v, fe_sq(cand))
+
+    x_opt =
+      cond do
+        vx2 == u -> {:ok, cand}
+        vx2 == fe_neg(u) -> {:ok, fe_mul(cand, @sqrt_m1)}
+        true -> :not_square
+      end
+
+    case x_opt do
+      {:ok, 0} ->
+        if sign == 1 do
+          {:error, :invalid_point}
+        else
+          {:ok, {0, y, 1, 0}}
+        end
+
+      {:ok, x} ->
+        ax = if band(x, 1) == sign, do: x, else: @p - x
+        {:ok, {ax, y, 1, fe_mul(ax, y)}}
+
+      :not_square ->
+        {:error, :invalid_point}
+    end
+  end
 
   def base_mul(scalar) when is_integer(scalar) do
     s = rem_l(scalar)

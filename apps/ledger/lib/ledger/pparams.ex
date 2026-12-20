@@ -337,12 +337,18 @@ defmodule Ledger.PParams do
           %{acc | coins_per_utxo_byte: v}
 
         18 ->
-          {known_cms, unknown_cms} = split_update_cms(v)
+          {known_cms, unknown_cms} = split_update_cms(v, acc.protocol_version)
+          new_cost_models = Map.merge(acc.cost_models, known_cms)
+
+          new_unknown_cost_models =
+            acc.unknown_cost_models
+            |> Map.merge(unknown_cms)
+            |> drop_known_cost_model_keys(new_cost_models)
 
           %{
             acc
-            | cost_models: Map.merge(acc.cost_models, known_cms),
-              unknown_cost_models: Map.merge(acc.unknown_cost_models, unknown_cms)
+            | cost_models: new_cost_models,
+              unknown_cost_models: new_unknown_cost_models
           }
 
         19 ->
@@ -588,6 +594,18 @@ defmodule Ledger.PParams do
     }
   end
 
+  @spec upgrade_to_dijkstra(t()) :: t()
+  def upgrade_to_dijkstra(%__MODULE__{} = pp) do
+    case Map.pop(pp.unknown_cost_models, 3) do
+      {nil, _} ->
+        pp
+
+      {v4_vals, rest_unknown} ->
+        cms = Map.put_new(pp.cost_models, :v4, v4_vals)
+        %{pp | cost_models: cms, unknown_cost_models: rest_unknown}
+    end
+  end
+
   defp to_rat({n, d}), do: Rational.new(n, d)
 
   defp update_prices(acc, {pm, ps}), do: %{acc | price_mem: to_rat(pm), price_step: to_rat(ps)}
@@ -597,7 +615,10 @@ defmodule Ledger.PParams do
   defp normalize_ex_units([mem, steps]), do: %{mem: mem, steps: steps}
   defp normalize_ex_units(%{mem: mem, steps: steps}), do: %{mem: mem, steps: steps}
 
-  defp split_update_cms(cm_entries) when is_list(cm_entries) or is_map(cm_entries) do
+  defp split_update_cms(cm_entries, {pv_maj, _})
+       when is_list(cm_entries) or is_map(cm_entries) do
+    v4_known? = pv_maj >= 12
+
     Enum.reduce(cm_entries, {%{}, %{}}, fn
       {0, vals}, {known, unknown} ->
         {Map.put(known, :v1, vals), unknown}
@@ -608,6 +629,9 @@ defmodule Ledger.PParams do
       {2, vals}, {known, unknown} ->
         {Map.put(known, :v3, vals), unknown}
 
+      {3, vals}, {known, unknown} when v4_known? ->
+        {Map.put(known, :v4, vals), unknown}
+
       {:v1, vals}, {known, unknown} ->
         {Map.put(known, :v1, vals), unknown}
 
@@ -617,12 +641,28 @@ defmodule Ledger.PParams do
       {:v3, vals}, {known, unknown} ->
         {Map.put(known, :v3, vals), unknown}
 
+      {:v4, vals}, {known, unknown} when v4_known? ->
+        {Map.put(known, :v4, vals), unknown}
+
       {k, vals}, {known, unknown} when is_integer(k) and k >= 3 and k <= 255 and is_list(vals) ->
         {known, Map.put(unknown, k, vals)}
 
       _, acc ->
         acc
     end)
+  end
+
+  defp drop_known_cost_model_keys(unknown, known) do
+    known_int_keys =
+      Enum.reduce(known, [], fn
+        {:v1, _}, acc -> [0 | acc]
+        {:v2, _}, acc -> [1 | acc]
+        {:v3, _}, acc -> [2 | acc]
+        {:v4, _}, acc -> [3 | acc]
+        _, acc -> acc
+      end)
+
+    Map.drop(unknown, known_int_keys)
   end
 
   defp map_pool_vt([a, b, c, d, e]), do: map_pool_vt({a, b, c, d, e})

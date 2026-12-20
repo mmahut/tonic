@@ -359,6 +359,8 @@ defmodule Ledger.SnapshotLoader do
       margin = parse_rat(Enum.at(fields, 4))
       reward_cred = parse_cred(Enum.at(fields, 5))
       owners = parse_bytes_set(Enum.at(fields, 6))
+      relays = parse_pool_relays(Enum.at(fields, 7))
+      metadata = parse_pool_metadata(Enum.at(fields, 8))
       {:uint, deposit} = unwrap(Enum.at(fields, 9))
 
       {%{
@@ -369,6 +371,8 @@ defmodule Ledger.SnapshotLoader do
          margin: margin,
          reward_cred: reward_cred,
          owners: owners,
+         relays: relays,
+         metadata: metadata,
          deposit: deposit
        }, bls}
     else
@@ -377,6 +381,8 @@ defmodule Ledger.SnapshotLoader do
       margin = parse_rat(Enum.at(fields, 3))
       reward_cred = parse_cred(Enum.at(fields, 4))
       owners = parse_bytes_set(Enum.at(fields, 5))
+      relays = parse_pool_relays(Enum.at(fields, 6))
+      metadata = parse_pool_metadata(Enum.at(fields, 7))
       {:uint, deposit} = unwrap(Enum.at(fields, 8))
 
       {%{
@@ -387,6 +393,8 @@ defmodule Ledger.SnapshotLoader do
          margin: margin,
          reward_cred: reward_cred,
          owners: owners,
+         relays: relays,
+         metadata: metadata,
          deposit: deposit
        }, nil}
     end
@@ -425,6 +433,8 @@ defmodule Ledger.SnapshotLoader do
     {:bytes, reward_acct} = unwrap(Enum.at(fields, 5 + off))
     {_net, reward_cred} = Ledger.TxDecoder.parse_reward_account(reward_acct)
     owners = parse_bytes_set(Enum.at(fields, 6 + off))
+    relays = parse_pool_relays(Enum.at(fields, 7 + off))
+    metadata = parse_pool_metadata(Enum.at(fields, 8 + off))
 
     %{
       id: pid,
@@ -433,7 +443,9 @@ defmodule Ledger.SnapshotLoader do
       cost: cost,
       margin: margin,
       reward_cred: reward_cred,
-      owners: owners
+      owners: owners,
+      relays: relays,
+      metadata: metadata
     }
   end
 
@@ -1030,6 +1042,36 @@ defmodule Ledger.SnapshotLoader do
     {:uint, n} = unwrap(n_a)
     {:uint, d} = unwrap(d_a)
     {n, d}
+  end
+
+  defp parse_pool_relays(nil), do: []
+
+  defp parse_pool_relays(a) do
+    unwrap_tag258_list(a)
+    |> Enum.map(fn r_a ->
+      {:ok, r} = Certificates.decode_relay(r_a)
+      r
+    end)
+  end
+
+  defp parse_pool_metadata(nil), do: nil
+
+  defp parse_pool_metadata(a) do
+    case unwrap(a) do
+      {:simple, 22} ->
+        nil
+
+      {:array, []} ->
+        nil
+
+      {:array, [m_a]} ->
+        {:ok, m} = Certificates.decode_pool_metadata(m_a)
+        m
+
+      {:array, [_, _]} ->
+        {:ok, m} = Certificates.decode_pool_metadata(a)
+        m
+    end
   end
 
   defp parse_bytes_set(a) do

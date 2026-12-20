@@ -31,14 +31,15 @@ defmodule Ledger.Rules.Utxo do
          :ok <- check_all_inputs_exist(inputs, state.utxo),
          :ok <- check_all_inputs_exist(all_inputs, all_ref_inputs, coll_inputs, original_utxo),
          :ok <- check_max_tx_size(tx, pp),
-         ref_scripts_size = compute_ref_scripts_size(all_inputs, all_ref_inputs, original_utxo),
+         ref_scripts_size = compute_batch_ref_scripts_size(tx, sub_txs, original_utxo),
          :ok <- check_min_fee(tx, all_redeemers, ref_scripts_size, pp),
          :ok <- check_max_ex_units(all_redeemers, pp, pv_major),
+         :ok <- check_no_ptr_in_collateral_return(body.collateral_return_norm, pv_major),
          :ok <-
            check_outputs(body.outputs_norm, body.collateral_return_norm, state.network_id, pp),
          :ok <- check_network_ids(body, state.network_id),
          :ok <- check_collateral(body, coll_inputs, has_redeemers, original_utxo, pp, pv_major),
-         :ok <- check_value_conservation(tx, sub_txs, state, original_utxo, opts) do
+         :ok <- maybe_check_value_conservation(tx, sub_txs, state, original_utxo, opts, pv_major) do
       :ok
     end
   end
@@ -55,11 +56,23 @@ defmodule Ledger.Rules.Utxo do
          :ok <- check_disjoint_ref_inputs(inputs, ref_inputs, pv_major),
          :ok <- check_validity_interval(body.validity_start, body.ttl, slot, pv_major),
          :ok <- check_all_inputs_exist(inputs, state.utxo),
-         :ok <- check_all_inputs_exist(ref_inputs, original_utxo),
+         :ok <- check_all_inputs_exist(inputs, ref_inputs, [], original_utxo),
          :ok <- check_outputs(body.outputs_norm, nil, state.network_id, pp),
          :ok <- check_network_ids(body, state.network_id) do
       :ok
     end
+  end
+
+  @spec compute_batch_ref_scripts_size(map(), [map()], map()) :: non_neg_integer()
+  def compute_batch_ref_scripts_size(tx, sub_txs, utxo) do
+    Enum.reduce([tx | sub_txs], 0, fn t, acc ->
+      acc +
+        compute_ref_scripts_size(
+          TxDecoder.unwrap_set(t.body.inputs),
+          TxDecoder.unwrap_set(t.body.reference_inputs),
+          utxo
+        )
+    end)
   end
 
   @spec compute_ref_scripts_size(list(), list(), map()) :: non_neg_integer()
@@ -180,6 +193,13 @@ defmodule Ledger.Rules.Utxo do
     end
   end
 
+  defp check_no_ptr_in_collateral_return(%{address_info: %{type: :pointer}}, pv_major)
+       when pv_major >= 12 do
+    {:error, "PtrPresentInCollateralReturn"}
+  end
+
+  defp check_no_ptr_in_collateral_return(_coll_return, _pv_major), do: :ok
+
   defp check_outputs(outputs, coll_return, expected_net, pp) do
     pv_major = PParams.major_version(pp)
     all_outs = if coll_return, do: outputs ++ [coll_return], else: outputs
@@ -295,6 +315,26 @@ defmodule Ledger.Rules.Utxo do
           true ->
             :ok
         end
+    end
+  end
+
+  defp maybe_check_value_conservation(tx, _sub_txs, _state, _original_utxo, _opts, pv_major)
+       when pv_major >= 12 and not tx.is_valid do
+    :ok
+  end
+
+  defp maybe_check_value_conservation(tx, sub_txs, state, original_utxo, opts, pv_major) do
+    with :ok <- check_value_conservation(tx, sub_txs, state, original_utxo, opts) do
+      if pv_major >= 12 and Map.get(opts, :plutus_legacy_mode, false) and sub_txs != [] do
+        post_subs_state = Map.get(opts, :post_subs_state, state)
+
+        case check_value_conservation(tx, [], state, original_utxo, %{initial_state: post_subs_state}) do
+          :ok -> :ok
+          {:error, _} -> {:error, "ValueNotConservedInLegacyMode"}
+        end
+      else
+        :ok
+      end
     end
   end
 

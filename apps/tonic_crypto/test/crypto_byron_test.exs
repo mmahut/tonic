@@ -47,4 +47,32 @@ defmodule Crypto.ByronTest do
     assert Crypto.ed25519_verify_byron(issuer_pk, msg, cert)
     refute Crypto.ed25519_verify_byron(delegate_pk, msg, cert)
   end
+
+  test "ed25519_verify_byron matches Donna semantics for s >= L, high-bit bound, small-order, and non-canonical points" do
+    seed = :crypto.strong_rand_bytes(32)
+    {:ok, pk} = Crypto.ed25519_derive_public(seed)
+    msg = "Byron signature scalar reduction"
+    {:ok, sig} = Crypto.ed25519_sign(seed, msg)
+
+    <<r_bytes::binary-size(32), s_bytes::binary-size(32)>> = sig
+    s = :binary.decode_unsigned(s_bytes, :little)
+    s_plus_l = s + Crypto.Pure.Curve25519.l()
+    s_plus_l_bytes = <<s_plus_l::little-unsigned-size(256)>>
+    assert Bitwise.band(:binary.at(s_plus_l_bytes, 31), 0xE0) == 0
+
+    sig_plus_l = r_bytes <> s_plus_l_bytes
+    refute Crypto.ed25519_verify(pk, msg, sig_plus_l)
+    assert Crypto.ed25519_verify_byron(pk, msg, sig_plus_l)
+
+    <<prefix::binary-size(63), last>> = sig
+    sig_bad_bits = prefix <> <<Bitwise.bor(last, 0x20)>>
+    refute Crypto.ed25519_verify_byron(pk, msg, sig_bad_bits)
+
+    identity = <<1>> <> :binary.copy(<<0>>, 31)
+    assert Crypto.ed25519_verify_byron(identity, "legacy", identity <> :binary.copy(<<0>>, 32))
+
+    identity_nc = <<0xEE>> <> :binary.copy(<<0xFF>>, 30) <> <<0x7F>>
+    refute Crypto.ed25519_verify_byron(identity, "legacy", identity_nc <> :binary.copy(<<0>>, 32))
+    assert Crypto.ed25519_verify_byron(identity_nc, "legacy", identity <> :binary.copy(<<0>>, 32))
+  end
 end

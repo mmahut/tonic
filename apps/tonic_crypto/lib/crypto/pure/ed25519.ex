@@ -67,15 +67,17 @@ defmodule Crypto.Pure.Ed25519 do
   def verify_byron(pk, msg, sig)
       when byte_size(pk) == 32 and is_binary(msg) and byte_size(sig) == 64 do
     <<r_bytes::binary-size(32), s_bytes::binary-size(32)>> = sig
-    s = :binary.decode_unsigned(s_bytes, :little)
 
-    if s >= @l do
+    if band(:binary.at(sig, 63), 0xE0) != 0 do
       false
     else
-      if :crypto.verify(:eddsa, :none, msg, sig, [pk, :ed25519]) do
+      s = :binary.decode_unsigned(s_bytes, :little)
+
+      if s < @l and valid_point_bytes?(pk) and valid_point_bytes?(r_bytes) and
+           :crypto.verify(:eddsa, :none, msg, sig, [pk, :ed25519]) do
         true
       else
-        case Curve25519.decode(pk) do
+        case Curve25519.decode_permissive(pk) do
           {:ok, a_pt} ->
             c =
               :crypto.hash(:sha512, r_bytes <> pk <> msg)
@@ -84,6 +86,7 @@ defmodule Crypto.Pure.Ed25519 do
 
             r_calc =
               s
+              |> rem(@l)
               |> Curve25519.double_scalar_mul_base(c, Curve25519.point_neg(a_pt))
               |> Curve25519.encode()
 

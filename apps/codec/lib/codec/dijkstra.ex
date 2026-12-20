@@ -131,25 +131,15 @@ defmodule Codec.Dijkstra do
   def byte_exact?(rule), do: MapSet.member?(@byte_exact_rules, rule)
 
   def decode(rule, binary, opts \\ [])
-
-  def decode(rule, binary, opts) when is_binary(rule) and is_binary(binary) do
+      when is_binary(rule) and is_binary(binary) and is_list(opts) do
     cbor_opts =
-      if Keyword.get(opts, :allow_trailing, false),
-        do: [allow_trailing: true],
-        else: []
+      [
+        max_depth: Keyword.get(opts, :max_depth, Cbor.block_max_depth()),
+        allow_trailing: Keyword.get(opts, :allow_trailing, false)
+      ]
 
-    prev = Process.get(:tonic_codec_allow_indefinite)
-    Process.put(:tonic_codec_allow_indefinite, true)
-
-    try do
-      with {:ok, ann} <- Cbor.decode(binary, cbor_opts) do
-        decode_rule(rule, ann)
-      end
-    after
-      case prev do
-        nil -> Process.delete(:tonic_codec_allow_indefinite)
-        val -> Process.put(:tonic_codec_allow_indefinite, val)
-      end
+    with {:ok, ann} <- Cbor.decode(binary, cbor_opts) do
+      decode_rule(rule, ann)
     end
   end
 
@@ -157,12 +147,15 @@ defmodule Codec.Dijkstra do
     Cbor.encode(encode_rule(rule, value))
   end
 
+  @rule_opts [era: :dijkstra, allow_indefinite: true, account_balance_key: :credential]
+  @sub_rule_opts [era: :dijkstra_sub, allow_indefinite: true, account_balance_key: :credential]
+
   def decode_rule("account-balance-interval", ann) do
     Transaction.decode_account_balance_interval(ann)
   end
 
   def decode_rule("account-balance-intervals", ann) do
-    Transaction.decode_account_balance_intervals(ann)
+    Transaction.decode_account_balance_intervals(ann, @rule_opts)
   end
 
   def decode_rule("eb-announcement", ann), do: decode_eb_announcement(ann)
@@ -172,7 +165,7 @@ defmodule Codec.Dijkstra do
   def decode_rule("header", %Annotated{raw: raw} = ann) do
     with {:ok, [hb_a, sig_a]} <- Helpers.decode_array(ann),
          {:ok, hb} <- decode_header_body(hb_a),
-         {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448) do
+         {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448, @rule_opts) do
       {:ok, %{header_body: hb, body_signature: sig, raw: raw}}
     else
       {:error, _} = err -> err
@@ -196,62 +189,64 @@ defmodule Codec.Dijkstra do
   def decode_rule("transaction", ann), do: decode_transaction(ann)
 
   def decode_rule("transaction-body", ann),
-    do: Transaction.decode_transaction_body(ann, :dijkstra)
+    do: Transaction.decode_transaction_body(ann, @rule_opts)
 
   def decode_rule("sub-transaction-body", ann) do
-    Transaction.decode_transaction_body(ann, :dijkstra_sub)
+    Transaction.decode_transaction_body(ann, @sub_rule_opts)
   end
 
   def decode_rule("transaction-witness-set", ann) do
-    Transaction.decode_transaction_witness_set(ann, :dijkstra)
+    Transaction.decode_transaction_witness_set(ann, @rule_opts)
   end
 
-  def decode_rule("redeemers", ann), do: Plutus.decode_redeemers(ann, era: :dijkstra)
+  def decode_rule("redeemers", ann), do: Plutus.decode_redeemers(ann, @rule_opts)
 
-  def decode_rule("native-script", ann), do: Plutus.decode_native_script(ann, :dijkstra)
+  def decode_rule("native-script", ann), do: Plutus.decode_native_script(ann, @rule_opts)
 
-  def decode_rule("auxiliary-scripts", ann), do: Plutus.decode_auxiliary_scripts(ann, :conway)
+  def decode_rule("auxiliary-scripts", ann),
+    do: Plutus.decode_auxiliary_scripts(ann, era: :conway, allow_indefinite: true)
 
-  def decode_rule("auxiliary-data", ann), do: Metadata.decode_auxiliary_data(ann, :dijkstra)
+  def decode_rule("auxiliary-data", ann), do: Metadata.decode_auxiliary_data(ann, @rule_opts)
 
   def decode_rule("auxiliary-data-array", ann) do
-    Metadata.decode_auxiliary_data_array(ann, :dijkstra)
+    Metadata.decode_auxiliary_data_array(ann, @rule_opts)
   end
 
   def decode_rule("auxiliary-data-map", ann) do
-    Metadata.decode_auxiliary_data_map(ann, :dijkstra)
+    Metadata.decode_auxiliary_data_map(ann, @rule_opts)
   end
 
-  def decode_rule("script", ann), do: Plutus.decode_script(ann, :dijkstra)
+  def decode_rule("script", ann), do: Plutus.decode_script(ann, @rule_opts)
 
   def decode_rule("babbage-transaction-output", ann) do
-    Transaction.decode_babbage_transaction_output(ann, era: :dijkstra)
+    Transaction.decode_babbage_transaction_output(ann, @rule_opts)
   end
 
   def decode_rule("transaction-output", ann) do
-    Transaction.decode_transaction_output(ann, era: :dijkstra)
+    Transaction.decode_transaction_output(ann, @rule_opts)
   end
 
-  def decode_rule("certificate", ann), do: Certificates.decode_certificate(ann, era: :dijkstra)
+  def decode_rule("certificate", ann), do: Certificates.decode_certificate(ann, @rule_opts)
 
   def decode_rule("protocol-param-update", ann) do
-    Governance.decode_protocol_param_update(ann, :dijkstra)
+    Governance.decode_protocol_param_update(ann, @rule_opts)
   end
 
-  def decode_rule("gov-action", ann), do: Governance.decode_gov_action(ann, :dijkstra)
+  def decode_rule("gov-action", ann), do: Governance.decode_gov_action(ann, @rule_opts)
 
   def decode_rule("proposal-procedure", ann) do
-    Governance.decode_proposal_procedure(ann, :dijkstra)
+    Governance.decode_proposal_procedure(ann, @rule_opts)
   end
 
-  def decode_rule("protocol-version", ann), do: Governance.decode_protocol_version(ann, :dijkstra)
+  def decode_rule("protocol-version", ann),
+    do: Governance.decode_protocol_version(ann, @rule_opts)
 
   def decode_rule("language", ann), do: Helpers.decode_uint_range(ann, 0, 3)
 
   def decode_rule("major-protocol-version", ann), do: Helpers.decode_uint_range(ann, 0, 13)
 
-  def decode_rule(rule, %Annotated{raw: raw}) do
-    Codec.Conway.decode(rule, raw)
+  def decode_rule(rule, ann) do
+    Codec.Conway.decode_rule(rule, ann, @rule_opts)
   end
 
   defp encode_rule("account-balance-interval", {:exact, c}), do: {:uint, c}
@@ -389,8 +384,8 @@ defmodule Codec.Dijkstra do
          {:ok, vrf_res} <- decode_vrf_cert(vrf_res_a),
          {:ok, sz} <- Helpers.decode_uint_range(sz_a, 0, Helpers.max_uint32()),
          {:ok, bh} <- decode_flex_fixed_bytes(bh_a, 32),
-         {:ok, ocert} <- Block.decode_operational_cert(ocert_a),
-         {:ok, pv} <- Governance.decode_protocol_version(pv_a, :dijkstra),
+         {:ok, ocert} <- Block.decode_operational_cert(ocert_a, @rule_opts),
+         {:ok, pv} <- Governance.decode_protocol_version(pv_a, @rule_opts),
          {:ok, has_eb} <- Helpers.decode_bool(has_eb_a),
          {:ok, eb} <- Helpers.decode_nullable(eb_a, &decode_eb_announcement/1) do
       {:ok,
@@ -454,10 +449,10 @@ defmodule Codec.Dijkstra do
 
   defp decode_transaction(ann) do
     with {:ok, [body_a, wits_a, aux_a]} <- Helpers.decode_array(ann),
-         {:ok, body} <- Transaction.decode_transaction_body(body_a, :dijkstra),
-         {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a, :dijkstra),
+         {:ok, body} <- Transaction.decode_transaction_body(body_a, @rule_opts),
+         {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a, @rule_opts),
          {:ok, aux} <-
-           Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, :dijkstra)) do
+           Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, @rule_opts)) do
       {:ok, %{body: body, witness_set: wits, auxiliary_data: aux}}
     else
       _ -> {:error, :invalid_transaction}

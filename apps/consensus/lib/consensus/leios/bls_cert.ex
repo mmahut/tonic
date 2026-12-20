@@ -5,10 +5,12 @@ defmodule Consensus.Leios.BlsCert do
   alias Crypto.Pure.Bls12381.{G1, G2, HashToCurve, Pairing}
 
   @dst "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_"
+  @pop_dst "BLS_POP_BLS12381G1_XMD:SHA-256_SSWU_RO_POP_"
   @g2_gen_hex "93e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8"
   @g2_gen_compressed Base.decode16!(@g2_gen_hex, case: :lower)
 
   def dst, do: @dst
+  def pop_dst, do: @pop_dst
 
   @spec verify(binary(), map(), Committee.t(), keyword()) :: :ok | {:error, term()}
   def verify(rb_hash, cert, committee, opts \\ [])
@@ -49,16 +51,10 @@ defmodule Consensus.Leios.BlsCert do
 
           true ->
             with {:ok, agg_pk} <- aggregate_voter_keys(committee, voter_indices),
-                 {:ok, sig_pt} <- G1.uncompress(agg_sig),
-                 {:ok, g2_gen} <- g2_generator(),
-                 {:ok, hm} <- HashToCurve.hash_to_g1_point(rb_hash, @dst),
-                 {:ok, ml1} <- Pairing.miller_loop(sig_pt, g2_gen),
-                 {:ok, ml2} <- Pairing.miller_loop(hm, agg_pk),
-                 {:ok, true} <- Pairing.final_verify(ml1, ml2) do
+                 :ok <- ensure_non_zero_g2(agg_pk, :invalid_bls_key),
+                 {:ok, sig_pt} <- decode_g1_sig(agg_sig, :invalid_bls_signature),
+                 :ok <- verify_pairing_eq(rb_hash, @dst, agg_pk, sig_pt, :invalid_bls_signature) do
               :ok
-            else
-              {:ok, false} -> {:error, :invalid_bls_signature}
-              {:error, _} = err -> err
             end
         end
     end
@@ -76,22 +72,38 @@ defmodule Consensus.Leios.BlsCert do
         {:error, :missing_voter_key}
 
       pk_pt ->
-        with {:ok, sig_pt} <- G1.uncompress(sig_bytes),
-             {:ok, g2_gen} <- g2_generator(),
-             {:ok, hm} <- HashToCurve.hash_to_g1_point(rb_hash, @dst),
-             {:ok, ml1} <- Pairing.miller_loop(sig_pt, g2_gen),
-             {:ok, ml2} <- Pairing.miller_loop(hm, pk_pt),
-             {:ok, true} <- Pairing.final_verify(ml1, ml2) do
-          :ok
+        if G2.is_zero?(pk_pt) do
+          {:error, :invalid_bls_key}
         else
-          {:ok, false} -> {:error, :invalid_vote_signature}
-          {:error, _} = err -> err
+          with {:ok, sig_pt} <- decode_g1_sig(sig_bytes, :invalid_vote_signature) do
+            verify_pairing_eq(rb_hash, @dst, pk_pt, sig_pt, :invalid_vote_signature)
+          end
         end
     end
   end
 
   def verify_single_vote(_rb_hash, _voter_id, _sig_bytes, _committee),
     do: {:error, :invalid_vote_args}
+
+  @spec verify_pop(binary(), binary()) :: :ok | {:error, term()}
+  def verify_pop(pk_bytes, pop_bytes) when is_binary(pk_bytes) and is_binary(pop_bytes) do
+    with {:ok, pk_pt} <- decode_g2_pubkey(pk_bytes),
+         {:ok, pop_pt} <- decode_g1_sig(pop_bytes, :invalid_bls_pop) do
+      compressed_pk = G2.compress(pk_pt)
+      verify_pairing_eq(compressed_pk, @pop_dst, pk_pt, pop_pt, :invalid_bls_pop)
+    end
+  end
+
+  def verify_pop(_pk_bytes, _pop_bytes), do: {:error, :invalid_bls_pop}
+
+  @spec key_hash(binary()) :: {:ok, <<_::224>>} | {:error, term()}
+  def key_hash(pk_bytes) when is_binary(pk_bytes) do
+    with {:ok, pk_pt} <- decode_g2_pubkey(pk_bytes) do
+      {:ok, pk_pt |> G2.compress() |> Crypto.blake2b_224()}
+    end
+  end
+
+  def key_hash(_), do: {:error, :invalid_bls_key}
 
   @spec derive_vkey(non_neg_integer() | <<_::256>>) :: {:ok, <<_::1536>>} | {:error, term()}
   def derive_vkey(<<sk_bytes::binary-size(32)>>) do
@@ -105,6 +117,21 @@ defmodule Consensus.Leios.BlsCert do
   end
 
   def derive_vkey(_), do: {:error, :invalid_bls_skey}
+
+  @spec sign_pop(non_neg_integer() | <<_::256>>) :: {:ok, <<_::384>>} | {:error, term()}
+  def sign_pop(<<sk_bytes::binary-size(32)>>) do
+    sign_pop(:binary.decode_unsigned(sk_bytes, :big))
+  end
+
+  def sign_pop(scalar) when is_integer(scalar) and scalar > 0 do
+    with {:ok, g2_gen} <- g2_generator(),
+         compressed_pk = g2_gen |> G2.scalar_mul(scalar) |> G2.compress(),
+         {:ok, hm} <- HashToCurve.hash_to_g1_point(compressed_pk, @pop_dst) do
+      {:ok, hm |> G1.scalar_mul(scalar) |> G1.compress()}
+    end
+  end
+
+  def sign_pop(_sk), do: {:error, :invalid_bls_skey}
 
   @spec sign_vote(binary(), non_neg_integer() | <<_::256>>) :: {:ok, <<_::384>>} | {:error, term()}
   def sign_vote(rb_hash, <<sk_bytes::binary-size(32)>>) do
@@ -230,6 +257,59 @@ defmodule Consensus.Leios.BlsCert do
 
       pt ->
         {:ok, pt}
+    end
+  end
+
+  defp decode_g2_pubkey(bytes) when byte_size(bytes) == 96 do
+    with {:ok, pt} <- G2.uncompress(bytes),
+         :ok <- ensure_non_zero_g2(pt, :invalid_bls_key) do
+      {:ok, pt}
+    else
+      _ -> {:error, :invalid_bls_key}
+    end
+  end
+
+  defp decode_g2_pubkey(bytes) when byte_size(bytes) == 192 do
+    with {:ok, pt} <- G2.deserialize(bytes),
+         :ok <- ensure_non_zero_g2(pt, :invalid_bls_key) do
+      {:ok, pt}
+    else
+      _ -> {:error, :invalid_bls_key}
+    end
+  end
+
+  defp decode_g2_pubkey(_), do: {:error, :invalid_bls_key}
+
+  defp ensure_non_zero_g2(pt, err_reason) do
+    if G2.is_zero?(pt), do: {:error, err_reason}, else: :ok
+  end
+
+  defp decode_g1_sig(bytes, err_reason) when byte_size(bytes) == 48 do
+    case G1.uncompress(bytes) do
+      {:ok, pt} -> if G1.is_zero?(pt), do: {:error, err_reason}, else: {:ok, pt}
+      _ -> {:error, err_reason}
+    end
+  end
+
+  defp decode_g1_sig(bytes, err_reason) when byte_size(bytes) == 96 do
+    case G1.deserialize(bytes) do
+      {:ok, pt} -> if G1.is_zero?(pt), do: {:error, err_reason}, else: {:ok, pt}
+      _ -> {:error, err_reason}
+    end
+  end
+
+  defp decode_g1_sig(_bytes, err_reason), do: {:error, err_reason}
+
+  defp verify_pairing_eq(msg, dst, pk_pt, sig_pt, mismatch_err) do
+    with {:ok, g2_gen} <- g2_generator(),
+         {:ok, hm} <- HashToCurve.hash_to_g1_point(msg, dst),
+         {:ok, ml1} <- Pairing.miller_loop(sig_pt, g2_gen),
+         {:ok, ml2} <- Pairing.miller_loop(hm, pk_pt),
+         {:ok, true} <- Pairing.final_verify(ml1, ml2) do
+      :ok
+    else
+      {:ok, false} -> {:error, mismatch_err}
+      {:error, _} = err -> err
     end
   end
 end

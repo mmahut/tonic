@@ -1,4 +1,5 @@
 defmodule Consensus.Leios.Committee do
+  alias Consensus.Leios.BlsCert
   alias Crypto.Pure.Bls12381.G2
 
   defstruct seats: {}, g2_points: {}, size: 0
@@ -14,15 +15,21 @@ defmodule Consensus.Leios.Committee do
   @spec from_seats([seat()]) :: {:ok, t()} | {:error, term()}
   def from_seats(seats) when is_list(seats) do
     parsed =
-      Enum.reduce_while(seats, {:ok, []}, fn seat, {:ok, acc} ->
-        case decode_bls_vkey(Map.get(seat, :bls_vkey)) do
-          {:ok, pt} -> {:cont, {:ok, [pt | acc]}}
+      Enum.reduce_while(seats, {:ok, {[], MapSet.new()}}, fn seat, {:ok, {acc, seen}} ->
+        vkey = Map.get(seat, :bls_vkey)
+        pop = Map.get(seat, :bls_pop)
+
+        with {:ok, pt} <- decode_bls_vkey(vkey),
+             :ok <- maybe_verify_seat_pop(vkey, pop),
+             {:ok, next_seen} <- check_unique_bls_vkey(pt, seen) do
+          {:cont, {:ok, {[pt | acc], next_seen}}}
+        else
           {:error, _} = err -> {:halt, err}
         end
       end)
 
     case parsed do
-      {:ok, rev_pts} ->
+      {:ok, {rev_pts, _seen}} ->
         {:ok,
          %__MODULE__{
            seats: List.to_tuple(seats),
@@ -105,9 +112,36 @@ defmodule Consensus.Leios.Committee do
   end
 
   defp decode_bls_vkey(nil), do: {:ok, nil}
-  defp decode_bls_vkey(bin) when is_binary(bin) and byte_size(bin) == 96, do: G2.uncompress(bin)
-  defp decode_bls_vkey(bin) when is_binary(bin) and byte_size(bin) == 192, do: G2.deserialize(bin)
+
+  defp decode_bls_vkey(bin) when is_binary(bin) and byte_size(bin) == 96 do
+    with {:ok, pt} <- G2.uncompress(bin) do
+      if G2.is_zero?(pt), do: {:error, :invalid_bls_vkey}, else: {:ok, pt}
+    end
+  end
+
+  defp decode_bls_vkey(bin) when is_binary(bin) and byte_size(bin) == 192 do
+    with {:ok, pt} <- G2.deserialize(bin) do
+      if G2.is_zero?(pt), do: {:error, :invalid_bls_vkey}, else: {:ok, pt}
+    end
+  end
+
   defp decode_bls_vkey(_), do: {:error, :invalid_bls_vkey_size}
+
+  defp maybe_verify_seat_pop(_vkey, nil), do: :ok
+  defp maybe_verify_seat_pop(nil, _pop), do: {:error, :invalid_bls_pop}
+  defp maybe_verify_seat_pop(vkey, pop), do: BlsCert.verify_pop(vkey, pop)
+
+  defp check_unique_bls_vkey(nil, seen), do: {:ok, seen}
+
+  defp check_unique_bls_vkey(pt, seen) do
+    compressed = G2.compress(pt)
+
+    if MapSet.member?(seen, compressed) do
+      {:error, :duplicate_bls_vkey}
+    else
+      {:ok, MapSet.put(seen, compressed)}
+    end
+  end
 
   defp add_rational({n1, d1}, {n2, d2}) do
     reduce_rational(n1 * d2 + n2 * d1, d1 * d2)

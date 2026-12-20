@@ -64,17 +64,20 @@ defmodule Codec.Conway.Metadata do
     {:map, Enum.map(pairs, fn {k, v} -> {{:uint, k}, encode_metadatum(v)} end)}
   end
 
-  def decode_auxiliary_data_array(%Annotated{} = ann, era \\ :conway) do
+  def decode_auxiliary_data_array(%Annotated{} = ann, opts_or_era \\ []) do
+    opts = Helpers.normalize_opts(opts_or_era)
+    era = Keyword.get(opts, :era, :conway)
+
     arr_res =
       if era == :conway_strict do
-        Helpers.decode_definite_array(ann)
+        Helpers.decode_definite_array(ann, opts)
       else
         Helpers.decode_array(ann)
       end
 
     with {:ok, [meta_ann, scripts_ann]} <- arr_res,
          {:ok, meta} <- decode_metadata(meta_ann),
-         {:ok, scripts} <- Plutus.decode_auxiliary_scripts(scripts_ann, era) do
+         {:ok, scripts} <- Plutus.decode_auxiliary_scripts(scripts_ann, opts) do
       {:ok, %{metadata: meta, scripts: scripts}}
     else
       _ -> {:error, :invalid_auxiliary_data_array}
@@ -85,29 +88,31 @@ defmodule Codec.Conway.Metadata do
     {:array, [encode_metadata(meta), Plutus.encode_auxiliary_scripts(scripts)]}
   end
 
-  def decode_auxiliary_data_map(ann, era \\ :conway)
+  def decode_auxiliary_data_map(ann, opts_or_era \\ [])
 
-  def decode_auxiliary_data_map(%Annotated{term: {:tag, 259, inner}}, era) do
+  def decode_auxiliary_data_map(%Annotated{term: {:tag, 259, inner}}, opts_or_era) do
+    opts = Helpers.normalize_opts(opts_or_era)
+    era = Keyword.get(opts, :era, :conway)
     allowed_keys = if era == :dijkstra, do: @dijkstra_aux_map_keys, else: @aux_map_keys
 
     with {:ok, fields} <- Helpers.decode_uint_map(inner, allowed_keys),
          {:ok, meta} <- decode_opt(fields, 0, &decode_metadata/1),
-         {:ok, native} <- decode_opt(fields, 1, &Plutus.decode_auxiliary_scripts(&1, era)),
+         {:ok, native} <- decode_opt(fields, 1, &Plutus.decode_auxiliary_scripts(&1, opts)),
          {:ok, pv1} <-
            decode_opt(fields, 2, fn a ->
-             Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
+             Helpers.decode_list(a, &Plutus.decode_plutus_script(&1, opts))
            end),
          {:ok, pv2} <-
            decode_opt(fields, 3, fn a ->
-             Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
+             Helpers.decode_list(a, &Plutus.decode_plutus_script(&1, opts))
            end),
          {:ok, pv3} <-
            decode_opt(fields, 4, fn a ->
-             Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
+             Helpers.decode_list(a, &Plutus.decode_plutus_script(&1, opts))
            end),
          {:ok, pv4} <-
            decode_opt(fields, 5, fn a ->
-             Helpers.decode_list(a, &Plutus.decode_plutus_script/1)
+             Helpers.decode_list(a, &Plutus.decode_plutus_script(&1, opts))
            end) do
       {:ok,
        %{
@@ -137,25 +142,25 @@ defmodule Codec.Conway.Metadata do
     {:tag, 259, {:map, entries}}
   end
 
-  def decode_auxiliary_data(ann, era \\ :conway)
+  def decode_auxiliary_data(ann, opts_or_era \\ [])
 
-  def decode_auxiliary_data(%Annotated{term: {:tag, 259, _}, raw: raw} = ann, era) do
-    with {:ok, val} <- decode_auxiliary_data_map(ann, era) do
+  def decode_auxiliary_data(%Annotated{term: {:tag, 259, _}, raw: raw} = ann, opts_or_era) do
+    with {:ok, val} <- decode_auxiliary_data_map(ann, opts_or_era) do
       {:ok, %{format: :map, value: val, raw: raw}}
     end
   end
 
-  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann, :conway_strict)
-      when k == :array do
-    with {:ok, val} <- decode_auxiliary_data_array(ann, :conway_strict) do
-      {:ok, %{format: :array, value: val, raw: raw}}
-    end
-  end
+  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann, opts_or_era)
+      when k in [:array, :array_indef] do
+    opts = Helpers.normalize_opts(opts_or_era)
+    era = Keyword.get(opts, :era, :conway)
 
-  def decode_auxiliary_data(%Annotated{term: {k, _}, raw: raw} = ann, era)
-      when era != :conway_strict and k in [:array, :array_indef] do
-    with {:ok, val} <- decode_auxiliary_data_array(ann, era) do
-      {:ok, %{format: :array, value: val, raw: raw}}
+    if era == :conway_strict and k != :array do
+      {:error, :invalid_auxiliary_data}
+    else
+      with {:ok, val} <- decode_auxiliary_data_array(ann, opts) do
+        {:ok, %{format: :array, value: val, raw: raw}}
+      end
     end
   end
 

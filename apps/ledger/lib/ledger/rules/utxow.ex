@@ -95,6 +95,53 @@ defmodule Ledger.Rules.Utxow do
     {script_purposes, datums_by_hash, redeemers_map}
   end
 
+  def plutus_legacy_mode?(_tx, _sub_txs, _state, pv_major) when pv_major < 12, do: false
+
+  def plutus_legacy_mode?(tx, sub_txs, %State{} = state, pv_major) do
+    inputs_list = TxDecoder.unwrap_set(tx.body.inputs)
+    lookup_utxo = state.utxo
+
+    with {:ok, all_scripts} <- collect_batch_scripts_by_hash(tx, sub_txs, lookup_utxo, pv_major),
+         {:ok, {script_purposes, _vk, _by}} <-
+           collect_needed_witnesses_safe(tx, lookup_utxo, inputs_list, state, pv_major, tx.is_valid) do
+      Enum.any?(script_purposes, fn {_rk, sh, _info} ->
+        match?({lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3], Map.get(all_scripts, sh))
+      end)
+    else
+      _ -> false
+    end
+  end
+
+  defp collect_batch_scripts_by_hash(tx, sub_txs, lookup_utxo, pv_major) do
+    Enum.reduce_while([tx | sub_txs], {:ok, %{}}, fn t, {:ok, acc} ->
+      t_inputs = TxDecoder.unwrap_set(t.body.inputs)
+      t_ref_inputs = TxDecoder.unwrap_set(t.body.reference_inputs)
+
+      with {:ok, w_sc} <- collect_witness_scripts(t, pv_major),
+           {:ok, r_sc} <- collect_input_reference_scripts(t_inputs, t_ref_inputs, lookup_utxo),
+           created_sc = collect_created_reference_scripts(t) do
+        {:cont, {:ok, acc |> Map.merge(r_sc) |> Map.merge(w_sc) |> Map.merge(created_sc)}}
+      else
+        err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp collect_created_reference_scripts(tx) do
+    outputs =
+      case Map.get(tx.body, :collateral_return_norm) do
+        nil -> Map.get(tx.body, :outputs_norm, [])
+        cr -> Map.get(tx.body, :outputs_norm, []) ++ [cr]
+      end
+
+    Enum.reduce(outputs, %{}, fn out, acc ->
+      case unwrap_script_ref(Map.get(out, :script_ref)) do
+        nil -> acc
+        sc -> Map.put(acc, TxDecoder.script_hash(sc), sc)
+      end
+    end)
+  end
+
   @spec validate_and_apply_sub(map(), State.t(), map(), map()) ::
           {:ok, State.t()} | {:error, String.t()}
   def validate_and_apply_sub(sub_tx, %State{} = state, ctx, utxo_opts) do
@@ -143,6 +190,9 @@ defmodule Ledger.Rules.Utxow do
        ) do
     lookup_state = %{state | utxo: lookup_utxo}
 
+    cert_state = Map.get(utxo_opts, :cert_state, Map.get(utxo_opts, :initial_state, state))
+    sub_txs = Map.get(utxo_opts, :sub_txs, Map.get(tx.body, :sub_transactions_norm, []))
+
     with :ok <- check_aux_data_hash(tx),
          :ok <- check_aux_data_scripts(tx, pv_major),
          :ok <- check_witness_signatures(tx),
@@ -151,16 +201,27 @@ defmodule Ledger.Rules.Utxow do
          {:ok, ref_scripts} <-
            collect_input_reference_scripts(inputs_list, ref_inputs_list, lookup_utxo),
          scripts_by_hash = Map.merge(ref_scripts, witness_scripts),
-         {script_purposes, needed_vkeys, needed_byron} <-
-           collect_needed_witnesses(
+         {:ok, {script_purposes, needed_vkeys, needed_byron}} <-
+           collect_needed_witnesses_safe(
              tx,
              lookup_utxo,
              inputs_list,
-             Map.get(utxo_opts, :initial_state, state)
+             cert_state,
+             pv_major,
+             tx.is_valid and top_is_valid
            ),
          :ok <- check_missing_vkeys(tx, state, needed_vkeys, needed_byron, pv_major),
          :ok <- check_script_sets(script_purposes, witness_scripts, ref_scripts, scripts_by_hash),
          :ok <- check_native_scripts(tx, script_purposes, scripts_by_hash),
+         {:ok, batch_scripts_by_hash} <-
+           maybe_collect_guard_scripts(
+             tx,
+             sub_txs,
+             lookup_utxo,
+             scripts_by_hash,
+             pv_major
+           ),
+         :ok <- check_guard_datums(tx, batch_scripts_by_hash, pv_major),
          {:ok, datums_by_hash, script_purposes} <-
            check_datums(
              tx,
@@ -168,7 +229,9 @@ defmodule Ledger.Rules.Utxow do
              script_purposes,
              scripts_by_hash,
              inputs_list,
-             ref_inputs_list
+             ref_inputs_list,
+             utxo_opts,
+             pv_major
            ),
          {:ok, redeemers_map, used_plutus_langs} <-
            check_redeemers(tx, script_purposes, scripts_by_hash),
@@ -245,6 +308,44 @@ defmodule Ledger.Rules.Utxow do
         {:error, "MissingRequiredGuards"}
       end
     end
+  end
+
+  defp maybe_collect_guard_scripts(_tx, _sub_txs, _lookup_utxo, scripts_by_hash, pv_major)
+       when pv_major < 12 do
+    {:ok, scripts_by_hash}
+  end
+
+  defp maybe_collect_guard_scripts(tx, sub_txs, lookup_utxo, scripts_by_hash, pv_major) do
+    if Map.get(tx.body, :required_top_level_guards, []) == [] do
+      {:ok, scripts_by_hash}
+    else
+      with {:ok, all_sc} <- collect_batch_scripts_by_hash(tx, sub_txs, lookup_utxo, pv_major) do
+        {:ok, Map.merge(all_sc, scripts_by_hash)}
+      end
+    end
+  end
+
+  defp check_guard_datums(_tx, _scripts_by_hash, pv_major) when pv_major < 12, do: :ok
+
+  defp check_guard_datums(tx, scripts_by_hash, _pv_major) do
+    req_guards = Map.get(tx.body, :required_top_level_guards) || []
+
+    malformed? =
+      Enum.any?(req_guards, fn {cred, datum} ->
+        case cred do
+          {0, _kh} ->
+            datum != nil
+
+          {1, sh} ->
+            case Map.get(scripts_by_hash, sh) do
+              nil -> false
+              {:native, _} -> datum != nil
+              _plutus -> datum == nil
+            end
+        end
+      end)
+
+    if malformed?, do: {:error, "MalformedGuardDatums"}, else: :ok
   end
 
   defp check_aux_data_hash(tx) do
@@ -379,154 +480,181 @@ defmodule Ledger.Rules.Utxow do
   defp unwrap_script_ref(script), do: script
 
   defp collect_needed_witnesses(tx, lookup_utxo, inputs_list, initial_state) do
+    case collect_needed_witnesses_safe(
+           tx,
+           lookup_utxo,
+           inputs_list,
+           initial_state,
+           PParams.major_version(initial_state.pparams),
+           true
+         ) do
+      {:ok, result} -> result
+      {:error, _} -> {[], MapSet.new(), MapSet.new()}
+    end
+  end
+
+  defp collect_needed_witnesses_safe(
+         tx,
+         lookup_utxo,
+         inputs_list,
+         initial_state,
+         pv_major,
+         is_phase2_valid
+       ) do
     sorted_inputs = Enum.sort(inputs_list)
 
-    {spend_purposes, spend_vkeys, spend_byron} =
+    spend_res =
       sorted_inputs
       |> Enum.with_index()
-      |> Enum.reduce({[], MapSet.new(), MapSet.new()}, fn {ref, ix}, {sp, vk, by} ->
-        out = Map.fetch!(lookup_utxo, ref)
+      |> Enum.reduce_while({:ok, {[], MapSet.new(), MapSet.new()}}, fn {ref, ix},
+                                                                        {:ok, {sp, vk, by}} ->
+        case Map.fetch(lookup_utxo, ref) do
+          {:ok, out} ->
+            next =
+              case out.address_info.payment_cred do
+                {0, kh} -> {sp, MapSet.put(vk, kh), by}
+                {1, sh} -> {[{{0, ix}, sh, {:spending, ref, nil}} | sp], vk, by}
+                {:byron, root} -> {sp, vk, MapSet.put(by, root)}
+                _ -> {sp, vk, by}
+              end
 
-        case out.address_info.payment_cred do
-          {0, kh} -> {sp, MapSet.put(vk, kh), by}
-          {1, sh} -> {[{{0, ix}, sh, {:spending, ref, nil}} | sp], vk, by}
-          {:byron, root} -> {sp, vk, MapSet.put(by, root)}
-          _ -> {sp, vk, by}
+            {:cont, {:ok, next}}
+
+          :error ->
+            {:halt, {:error, "BadInputsUTxO"}}
         end
       end)
 
-    mint_purposes =
-      (tx.body.mint || [])
-      |> Enum.map(&elem(&1, 0))
-      |> Enum.sort()
-      |> Enum.with_index()
-      |> Enum.map(fn {pid, ix} -> {{1, ix}, pid, {:minting, pid}} end)
+    with {:ok, {spend_purposes, spend_vkeys, spend_byron}} <- spend_res do
+      mint_purposes =
+        (tx.body.mint || [])
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.sort()
+        |> Enum.with_index()
+        |> Enum.map(fn {pid, ix} -> {{1, ix}, pid, {:minting, pid}} end)
 
-    {cert_purposes, cert_vkeys} =
-      tx.body.certs
-      |> TxDecoder.unwrap_set()
-      |> Enum.with_index()
-      |> Enum.reduce({[], MapSet.new()}, fn {cert, ix}, {sp, vk} ->
-        case cert_witness_requirement(cert, initial_state) do
-          :none ->
-            {sp, vk}
+      {cert_purposes, cert_vkeys} =
+        tx.body.certs
+        |> TxDecoder.unwrap_set()
+        |> Enum.with_index()
+        |> Enum.reduce({[], MapSet.new()}, fn {cert, ix}, {sp, vk} ->
+          case cert_witness_requirement(cert, initial_state, pv_major, is_phase2_valid) do
+            :none ->
+              {sp, vk}
 
-          {:vkeys, list} ->
-            {sp, Enum.reduce(list, vk, &MapSet.put(&2, &1))}
+            {:vkeys, list} ->
+              {sp, Enum.reduce(list, vk, &MapSet.put(&2, &1))}
 
-          {:cred, {0, kh}} ->
-            {sp, MapSet.put(vk, kh)}
+            {:cred, {0, kh}} ->
+              {sp, MapSet.put(vk, kh)}
 
-          {:cred, {1, sh}} ->
-            {[{{2, ix}, sh, {:certifying, ix, cert}} | sp], vk}
+            {:cred, {1, sh}} ->
+              {[{{2, ix}, sh, {:certifying, ix, cert}} | sp], vk}
+          end
+        end)
+
+      {wdrl_purposes, wdrl_vkeys} =
+        (tx.body.withdrawals || [])
+        |> Enum.map(fn {raw_acct, coin} ->
+          {net, cred} = TxDecoder.parse_reward_account(raw_acct)
+          {net, cred, coin}
+        end)
+        |> Enum.sort_by(fn {net, {tag, hash}, _} -> {net, if(tag == 1, do: 0, else: 1), hash} end)
+        |> Enum.with_index()
+        |> Enum.reduce({[], MapSet.new()}, fn {{_net, cred, _coin}, ix}, {sp, vk} ->
+          case cred do
+            {0, kh} -> {sp, MapSet.put(vk, kh)}
+            {1, sh} -> {[{{3, ix}, sh, {:rewarding, cred}} | sp], vk}
+          end
+        end)
+
+      {vote_purposes, vote_vkeys} =
+        (tx.body.voting_procedures || [])
+        |> Enum.sort_by(fn {voter, _} -> voter_order_key(voter) end)
+        |> Enum.with_index()
+        |> Enum.reduce({[], MapSet.new()}, fn {{voter, _entries}, ix}, {sp, vk} ->
+          case voter do
+            {0, kh} -> {sp, MapSet.put(vk, kh)}
+            {1, sh} -> {[{{4, ix}, sh, {:voting, voter}} | sp], vk}
+            {2, kh} -> {sp, MapSet.put(vk, kh)}
+            {3, sh} -> {[{{4, ix}, sh, {:voting, voter}} | sp], vk}
+            {4, kh} -> {sp, MapSet.put(vk, kh)}
+          end
+        end)
+
+      prop_purposes =
+        tx.body.proposal_procedures
+        |> TxDecoder.unwrap_set()
+        |> Enum.with_index()
+        |> Enum.flat_map(fn {{_dep, _ret, action, _anc} = prop, ix} ->
+          case proposal_policy_hash(action) do
+            nil -> []
+            sh -> [{{5, ix}, sh, {:proposing, ix, prop}}]
+          end
+        end)
+
+      req_signers =
+        tx.body.required_signers
+        |> TxDecoder.unwrap_set()
+        |> MapSet.new()
+
+      {coll_vkeys, coll_byron} =
+        tx.body.collateral
+        |> TxDecoder.unwrap_set()
+        |> Enum.reduce({MapSet.new(), MapSet.new()}, fn ref, {vk, by} ->
+          case Map.get(lookup_utxo, ref) do
+            %{address_info: %{payment_cred: {0, kh}}} -> {MapSet.put(vk, kh), by}
+            %{address_info: %{payment_cred: {:byron, root}}} -> {vk, MapSet.put(by, root)}
+            _ -> {vk, by}
+          end
+        end)
+
+      ppup_vkeys =
+        case Map.get(tx.body, :update) do
+          {proposals_map, _target_epoch} when is_map(proposals_map) ->
+            Enum.reduce(Map.keys(proposals_map), MapSet.new(), fn gkey, acc ->
+              case Map.get(initial_state.gen_delegs, gkey) do
+                %{delegate: del} -> MapSet.put(acc, del)
+                _ -> acc
+              end
+            end)
+
+          _ ->
+            MapSet.new()
         end
-      end)
 
-    {wdrl_purposes, wdrl_vkeys} =
-      (tx.body.withdrawals || [])
-      |> Enum.map(fn {raw_acct, coin} ->
-        {net, cred} = TxDecoder.parse_reward_account(raw_acct)
-        {net, cred, coin}
-      end)
-      |> Enum.sort_by(fn {net, {tag, hash}, _} -> {net, if(tag == 1, do: 0, else: 1), hash} end)
-      |> Enum.with_index()
-      |> Enum.reduce({[], MapSet.new()}, fn {{_net, cred, _coin}, ix}, {sp, vk} ->
-        case cred do
-          {0, kh} -> {sp, MapSet.put(vk, kh)}
-          {1, sh} -> {[{{3, ix}, sh, {:rewarding, cred}} | sp], vk}
-        end
-      end)
+      guard_purposes =
+        tx.body
+        |> Map.get(:guards)
+        |> TxDecoder.unwrap_set()
+        |> Enum.uniq()
+        |> Enum.with_index()
+        |> Enum.flat_map(fn
+          {{1, sh}, ix} -> [{{6, ix}, sh, {:guarding, ix, sh}}]
+          _ -> []
+        end)
 
-    {vote_purposes, vote_vkeys} =
-      (tx.body.voting_procedures || [])
-      |> Enum.sort_by(fn {voter, _} -> voter_order_key(voter) end)
-      |> Enum.with_index()
-      |> Enum.reduce({[], MapSet.new()}, fn {{voter, _entries}, ix}, {sp, vk} ->
-        case voter do
-          {0, kh} -> {sp, MapSet.put(vk, kh)}
-          {1, sh} -> {[{{4, ix}, sh, {:voting, voter}} | sp], vk}
-          {2, kh} -> {sp, MapSet.put(vk, kh)}
-          {3, sh} -> {[{{4, ix}, sh, {:voting, voter}} | sp], vk}
-          {4, kh} -> {sp, MapSet.put(vk, kh)}
-        end
-      end)
+      all_purposes =
+        Enum.reverse(spend_purposes) ++
+          mint_purposes ++
+          Enum.reverse(cert_purposes) ++
+          Enum.reverse(wdrl_purposes) ++
+          Enum.reverse(vote_purposes) ++
+          prop_purposes ++
+          guard_purposes
 
-    prop_purposes =
-      tx.body.proposal_procedures
-      |> TxDecoder.unwrap_set()
-      |> Enum.with_index()
-      |> Enum.flat_map(fn {{_dep, _ret, action, _anc} = prop, ix} ->
-        case proposal_policy_hash(action) do
-          nil -> []
-          sh -> [{{5, ix}, sh, {:proposing, ix, prop}}]
-        end
-      end)
+      all_vkeys =
+        spend_vkeys
+        |> MapSet.union(cert_vkeys)
+        |> MapSet.union(wdrl_vkeys)
+        |> MapSet.union(vote_vkeys)
+        |> MapSet.union(req_signers)
+        |> MapSet.union(coll_vkeys)
+        |> MapSet.union(ppup_vkeys)
 
-    req_signers =
-      tx.body.required_signers
-      |> TxDecoder.unwrap_set()
-      |> MapSet.new()
-
-    {coll_vkeys, coll_byron} =
-      tx.body.collateral
-      |> TxDecoder.unwrap_set()
-      |> Enum.reduce({MapSet.new(), MapSet.new()}, fn ref, {vk, by} ->
-        case Map.get(lookup_utxo, ref) do
-          %{address_info: %{payment_cred: {0, kh}}} -> {MapSet.put(vk, kh), by}
-          %{address_info: %{payment_cred: {:byron, root}}} -> {vk, MapSet.put(by, root)}
-          _ -> {vk, by}
-        end
-      end)
-
-    ppup_vkeys =
-      case Map.get(tx.body, :update) do
-        {proposals_map, _target_epoch} when is_map(proposals_map) ->
-          Enum.reduce(Map.keys(proposals_map), MapSet.new(), fn gkey, acc ->
-            case Map.get(initial_state.gen_delegs, gkey) do
-              %{delegate: del} -> MapSet.put(acc, del)
-              _ -> acc
-            end
-          end)
-
-        _ ->
-          MapSet.new()
-      end
-
-    guard_purposes =
-      tx.body
-      |> Map.get(:guards)
-      |> TxDecoder.unwrap_set()
-      |> Enum.uniq()
-      |> Enum.sort_by(fn
-        {1, h} -> {0, h}
-        {0, h} -> {1, h}
-      end)
-      |> Enum.with_index()
-      |> Enum.flat_map(fn
-        {{1, sh}, ix} -> [{{6, ix}, sh, {:guarding, ix, sh}}]
-        _ -> []
-      end)
-
-    all_purposes =
-      Enum.reverse(spend_purposes) ++
-        mint_purposes ++
-        Enum.reverse(cert_purposes) ++
-        Enum.reverse(wdrl_purposes) ++
-        Enum.reverse(vote_purposes) ++
-        prop_purposes ++
-        guard_purposes
-
-    all_vkeys =
-      spend_vkeys
-      |> MapSet.union(cert_vkeys)
-      |> MapSet.union(wdrl_vkeys)
-      |> MapSet.union(vote_vkeys)
-      |> MapSet.union(req_signers)
-      |> MapSet.union(coll_vkeys)
-      |> MapSet.union(ppup_vkeys)
-
-    all_byron = MapSet.union(spend_byron, coll_byron)
-    {all_purposes, all_vkeys, all_byron}
+      all_byron = MapSet.union(spend_byron, coll_byron)
+      {:ok, {all_purposes, all_vkeys, all_byron}}
+    end
   end
 
   defp check_missing_vkeys(tx, state, needed_vkeys, needed_byron, pv_major) do
@@ -631,7 +759,9 @@ defmodule Ledger.Rules.Utxow do
          script_purposes,
          scripts_by_hash,
          inputs_list,
-         ref_inputs_list
+         ref_inputs_list,
+         utxo_opts \\ %{},
+         pv_major \\ 10
        ) do
     witness_datums =
       tx.witness_set.plutus_data
@@ -643,31 +773,35 @@ defmodule Ledger.Rules.Utxow do
         {rk, sh, {:spending, ref, _}}, {:ok, acc, req} ->
           case Map.get(scripts_by_hash, sh) do
             {lang, _} when lang in [:plutus_v1, :plutus_v2, :plutus_v3, :plutus_v4] ->
-              out = Map.fetch!(lookup_utxo, ref)
+              case Map.fetch(lookup_utxo, ref) do
+                {:ok, out} ->
+                  case out.datum do
+                    {:hash, h} ->
+                      case Map.get(witness_datums, h) do
+                        nil ->
+                          {:halt, {{:error, "MissingRequiredDatums"}, [], req}}
 
-              case out.datum do
-                {:hash, h} ->
-                  case Map.get(witness_datums, h) do
-                    nil ->
-                      {:halt, {{:error, "MissingRequiredDatums"}, [], req}}
+                        pd ->
+                          plutus_d = PlutusEval.codec_data_to_plutus(pd)
 
-                    pd ->
+                          {:cont,
+                           {:ok, [{rk, sh, {:spending, ref, plutus_d}} | acc], MapSet.put(req, h)}}
+                      end
+
+                    {:inline, pd} ->
                       plutus_d = PlutusEval.codec_data_to_plutus(pd)
+                      {:cont, {:ok, [{rk, sh, {:spending, ref, plutus_d}} | acc], req}}
 
-                      {:cont,
-                       {:ok, [{rk, sh, {:spending, ref, plutus_d}} | acc], MapSet.put(req, h)}}
+                    nil ->
+                      if lang in [:plutus_v3, :plutus_v4] do
+                        {:cont, {:ok, [{rk, sh, {:spending, ref, nil}} | acc], req}}
+                      else
+                        {:halt, {{:error, "UnspendableUTxONoDatumHash"}, [], req}}
+                      end
                   end
 
-                {:inline, pd} ->
-                  plutus_d = PlutusEval.codec_data_to_plutus(pd)
-                  {:cont, {:ok, [{rk, sh, {:spending, ref, plutus_d}} | acc], req}}
-
-                nil ->
-                  if lang in [:plutus_v3, :plutus_v4] do
-                    {:cont, {:ok, [{rk, sh, {:spending, ref, nil}} | acc], req}}
-                  else
-                    {:halt, {{:error, "UnspendableUTxONoDatumHash"}, [], req}}
-                  end
+                :error ->
+                  {:halt, {{:error, "BadInputsUTxO"}, [], req}}
               end
 
             _ ->
@@ -689,7 +823,9 @@ defmodule Ledger.Rules.Utxow do
             lookup_utxo,
             inputs_list,
             ref_inputs_list,
-            required_hashes
+            required_hashes,
+            utxo_opts,
+            pv_major
           )
 
         unmatched =
@@ -710,13 +846,24 @@ defmodule Ledger.Rules.Utxow do
          lookup_utxo,
          _inputs_list,
          ref_inputs_list,
-         required_hashes
+         required_hashes,
+         utxo_opts,
+         pv_major
        ) do
-    outputs =
-      case tx.body.collateral_return_norm do
-        nil -> tx.body.outputs_norm
-        cr -> tx.body.outputs_norm ++ [cr]
+    scoped_txs =
+      if pv_major >= 12 and not Map.get(utxo_opts, :plutus_legacy_mode, false) do
+        [tx | Map.get(utxo_opts, :sub_txs, Map.get(tx.body, :sub_transactions_norm, []))]
+      else
+        [tx]
       end
+
+    outputs =
+      Enum.flat_map(scoped_txs, fn t ->
+        case t.body.collateral_return_norm do
+          nil -> t.body.outputs_norm
+          cr -> t.body.outputs_norm ++ [cr]
+        end
+      end)
 
     out_hashes =
       Enum.reduce(outputs, required_hashes, fn out, acc ->
@@ -726,7 +873,13 @@ defmodule Ledger.Rules.Utxow do
         end
       end)
 
-    Enum.reduce(ref_inputs_list, out_hashes, fn ref, acc ->
+    all_ref_inputs =
+      Enum.uniq(
+        ref_inputs_list ++
+          Enum.flat_map(Enum.drop(scoped_txs, 1), &TxDecoder.unwrap_set(&1.body.reference_inputs))
+      )
+
+    Enum.reduce(all_ref_inputs, out_hashes, fn ref, acc ->
       case Map.get(lookup_utxo, ref) do
         %{datum: {:hash, h}} -> MapSet.put(acc, h)
         _ -> acc
@@ -820,12 +973,18 @@ defmodule Ledger.Rules.Utxow do
 
     donation = tx.body.donation || 0
 
+    stashed = Map.get(state, :stashed_avvm_utxos, %{})
+
+    next_stashed =
+      if map_size(stashed) > 0, do: Map.drop(stashed, inputs), else: stashed
+
     next_state = %{
       state
       | utxo: utxo_after_ins,
         stake_distr: sd_after_ins,
         fees: state.fees + tx.body.fee,
-        donation: state.donation + donation
+        donation: state.donation + donation,
+        stashed_avvm_utxos: next_stashed
     }
 
     if track_ptr?, do: Map.put(next_state, :ptr_stake_distr, psd_after_ins), else: next_state
@@ -906,11 +1065,26 @@ defmodule Ledger.Rules.Utxow do
 
   defp adjust_ptr_stake_distr(psd, _out, _sign), do: psd
 
-  defp cert_witness_requirement(cert, initial_state) do
+  defp cert_witness_requirement(cert, _initial_state, pv_major, false) when pv_major >= 12 do
+    case cert do
+      {:pool_reg_dijkstra, op, _vrf, _leios_key, _pledge, _cost, _margin, _reward_acct, _owners,
+       _relays, _meta} ->
+        {:vkeys, [op]}
+
+      {:pool_reg, op, _vrf, _pledge, _cost, _margin, _reward_acct, _owners, _relays, _meta} ->
+        {:vkeys, [op]}
+
+      other ->
+        cert_witness_requirement(other)
+    end
+  end
+
+  defp cert_witness_requirement(cert, initial_state, _pv_major, _is_phase2_valid) do
     case cert do
       {:pool_reg_dijkstra, op, vrf, _leios_key, pledge, cost, margin, reward_acct, owners, relays,
        meta} ->
         owners_list = TxDecoder.unwrap_set(owners)
+        {_reward_net, reward_cred} = TxDecoder.parse_reward_account(reward_acct)
 
         existing =
           Map.get(initial_state.future_pools, op) || Map.get(initial_state.pools, op)
@@ -922,12 +1096,12 @@ defmodule Ledger.Rules.Utxow do
               pledge: ^pledge,
               cost: ^cost,
               margin: ^margin,
-              reward_account: ^reward_acct,
-              owners: ex_owners,
-              relays: ^relays,
-              metadata: ^meta
+              owners: ex_owners
             } ->
-              MapSet.new(ex_owners) == MapSet.new(owners_list)
+              existing_reward_cred(existing) == reward_cred and
+                MapSet.new(ex_owners) == MapSet.new(owners_list) and
+                Map.get(existing, :relays, []) == relays and
+                Map.get(existing, :metadata) == meta
 
             _ ->
               false
@@ -943,6 +1117,14 @@ defmodule Ledger.Rules.Utxow do
         cert_witness_requirement(other)
     end
   end
+
+  defp existing_reward_cred(%{reward_cred: cred}) when not is_nil(cred), do: cred
+
+  defp existing_reward_cred(%{reward_account: raw_acct}) when is_binary(raw_acct) do
+    elem(TxDecoder.parse_reward_account(raw_acct), 1)
+  end
+
+  defp existing_reward_cred(_), do: nil
 
   defp cert_witness_requirement({:reg_cert, _cred}), do: :none
   defp cert_witness_requirement({:reg_deposit, cred, _dep}), do: {:cred, cred}

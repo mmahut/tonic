@@ -1871,13 +1871,7 @@ defmodule TonicNode.SyncManager do
     Metrics.inc_counter(state.metrics, :tonic_leios_announcements_total, 1)
 
     with %{hash: rb_hash, slot: slot} when is_binary(rb_hash) and is_integer(slot) <- hdr,
-         {eb_hash, eb_size} <- Map.get(hdr, :eb_announcement) do
-      ChainDB.put_leios_announcement(state.chain_db, rb_hash, %{
-        slot: slot,
-        eb_hash: eb_hash,
-        size: eb_size
-      })
-
+         {eb_hash, _eb_size} <- Map.get(hdr, :eb_announcement) do
       track_rb_by_eb(state, eb_hash, rb_hash)
     else
       _ -> state
@@ -1974,7 +1968,6 @@ defmodule TonicNode.SyncManager do
             case Map.get(bbody.header.body, :eb_announcement) do
               {eb_hash, eb_size} when is_binary(eb_hash) ->
                 ann = %{slot: dw.slot, eb_hash: eb_hash, size: eb_size}
-                ChainDB.put_leios_announcement(chain_db, dw.hash, ann)
                 Map.put(local_anns, dw.hash, ann)
 
               _ ->
@@ -2052,7 +2045,8 @@ defmodule TonicNode.SyncManager do
 
         case retry_if_busy(fn -> Peer.fetch_range(peer_pid, pt, pt, 30_000) end) do
           {:ok, [raw_prev]} ->
-            with {:ok, _prev_dw, prev_bbody} <- decode_dijkstra_batch_item(raw_prev),
+            with {:ok, prev_dw, prev_bbody} <- decode_dijkstra_batch_item(raw_prev),
+                 true <- prev_dw.hash == rb_hash,
                  {eb_hash, eb_size} when is_binary(eb_hash) and is_integer(eb_size) <-
                    Map.get(prev_bbody.header.body, :eb_announcement) do
               ann = %{slot: snap_slot, eb_hash: eb_hash, size: eb_size}

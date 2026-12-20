@@ -2,9 +2,11 @@ defmodule Codec.Dijkstra.Block do
   alias Cbor.Annotated
   alias Codec.Conway.{Block, Helpers, Metadata, Transaction}
 
+  @dijkstra_opts [era: :dijkstra, allow_indefinite: true]
+
   def decode_eb_announcement(%Annotated{} = ann) do
     with {:ok, [hash_a, size_a]} <- Helpers.decode_array(ann),
-         {:ok, eb_hash} <- Helpers.decode_fixed_bytes(hash_a, 32),
+         {:ok, eb_hash} <- Helpers.decode_fixed_bytes(hash_a, 32, @dijkstra_opts),
          {:ok, eb_size} <- Helpers.decode_uint(size_a) do
       {:ok, {eb_hash, eb_size}}
     else
@@ -20,8 +22,9 @@ defmodule Codec.Dijkstra.Block do
 
   def decode_leios_cert(%Annotated{raw: raw} = ann) do
     with {:ok, [bitmap_a, sig_a]} <- Helpers.decode_array(ann),
-         {:ok, bitmap} <- Helpers.decode_bytes(bitmap_a),
-         {:ok, agg_sig} <- Helpers.decode_fixed_bytes(sig_a, 48) do
+         {:ok, bitmap} <- Helpers.decode_bytes(bitmap_a, @dijkstra_opts),
+         true <- byte_size(bitmap) <= 8192,
+         {:ok, agg_sig} <- Helpers.decode_fixed_bytes(sig_a, 48, @dijkstra_opts) do
       {:ok, %{bitmap: bitmap, agg_sig: agg_sig, raw: raw}}
     else
       _ -> {:error, :invalid_leios_cert}
@@ -36,9 +39,9 @@ defmodule Codec.Dijkstra.Block do
   end
 
   def decode_header_body(%Annotated{} = ann) do
-    case Helpers.decode_definite_array(ann) do
+    case Helpers.decode_definite_array(ann, @dijkstra_opts) do
       {:ok, [_, _, _, _, _, _, _, _, _, _]} ->
-        Block.decode_header_body(ann)
+        Block.decode_header_body(ann, @dijkstra_opts)
 
       {:ok,
        [
@@ -57,14 +60,18 @@ defmodule Codec.Dijkstra.Block do
        ]} ->
         with {:ok, bn} <- Helpers.decode_uint(bn_a),
              {:ok, slot} <- Helpers.decode_uint(slot_a),
-             {:ok, prev} <- Helpers.decode_nullable(prev_a, &Helpers.decode_fixed_bytes(&1, 32)),
-             {:ok, ivk} <- Helpers.decode_fixed_bytes(ivk_a, 32),
-             {:ok, vvk} <- Helpers.decode_fixed_bytes(vvk_a, 32),
-             {:ok, vrf} <- Block.decode_vrf_cert(vrf_a),
+             {:ok, prev} <-
+               Helpers.decode_nullable(
+                 prev_a,
+                 &Helpers.decode_fixed_bytes(&1, 32, @dijkstra_opts)
+               ),
+             {:ok, ivk} <- Helpers.decode_fixed_bytes(ivk_a, 32, @dijkstra_opts),
+             {:ok, vvk} <- Helpers.decode_fixed_bytes(vvk_a, 32, @dijkstra_opts),
+             {:ok, vrf} <- decode_dijkstra_vrf_cert(vrf_a),
              {:ok, bsize} <- Helpers.decode_uint_range(bsize_a, 0, Helpers.max_uint32()),
-             {:ok, bhash} <- Helpers.decode_fixed_bytes(bhash_a, 32),
-             {:ok, ocert} <- Block.decode_operational_cert(ocert_a),
-             {:ok, pv} <- Codec.Conway.Governance.decode_protocol_version(pv_a),
+             {:ok, bhash} <- Helpers.decode_fixed_bytes(bhash_a, 32, @dijkstra_opts),
+             {:ok, ocert} <- Block.decode_operational_cert(ocert_a, @dijkstra_opts),
+             {:ok, pv} <- Codec.Conway.Governance.decode_protocol_version(pv_a, @dijkstra_opts),
              {:ok, has_leios_cert} <- Helpers.decode_bool(has_cert_a),
              {:ok, eb_announcement} <-
                Helpers.decode_nullable(eb_ann_a, &decode_eb_announcement/1) do
@@ -92,6 +99,16 @@ defmodule Codec.Dijkstra.Block do
     end
   end
 
+  defp decode_dijkstra_vrf_cert(%Annotated{} = ann) do
+    with {:ok, [out_a, proof_a]} <- Helpers.decode_definite_array(ann, @dijkstra_opts),
+         {:ok, out} <- Helpers.decode_fixed_bytes(out_a, 64, @dijkstra_opts),
+         {:ok, proof} <- Helpers.decode_fixed_bytes(proof_a, 80, @dijkstra_opts) do
+      {:ok, {out, proof}}
+    else
+      _ -> {:error, :invalid_vrf_cert}
+    end
+  end
+
   def encode_header_body(hb) do
     {:array,
      [
@@ -111,9 +128,9 @@ defmodule Codec.Dijkstra.Block do
   end
 
   def decode_header(%Annotated{raw: raw} = ann) do
-    with {:ok, [body_a, sig_a]} <- Helpers.decode_definite_array(ann),
+    with {:ok, [body_a, sig_a]} <- Helpers.decode_definite_array(ann, @dijkstra_opts),
          {:ok, body} <- decode_header_body(body_a),
-         {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448) do
+         {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448, @dijkstra_opts) do
       {:ok, %{body: body, body_signature: sig, body_raw: body_a.raw, raw: raw}}
     else
       _ -> {:error, :invalid_dijkstra_header}
@@ -124,10 +141,10 @@ defmodule Codec.Dijkstra.Block do
 
   def decode_tx(%Annotated{raw: raw} = ann) do
     with {:ok, [body_a, wits_a, aux_a, valid_a]} <- Helpers.decode_array(ann),
-         {:ok, body} <- Transaction.decode_transaction_body(body_a, :dijkstra),
-         {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a, :dijkstra),
+         {:ok, body} <- Transaction.decode_transaction_body(body_a, @dijkstra_opts),
+         {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a, @dijkstra_opts),
          {:ok, aux} <-
-           Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, :dijkstra)),
+           Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, @dijkstra_opts)),
          {:ok, is_valid} <- Helpers.decode_bool(valid_a) do
       aux_raw = if aux == nil, do: nil, else: aux_a.raw
 

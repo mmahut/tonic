@@ -250,7 +250,8 @@ defmodule Codec.MultiEra.Block do
            Helpers.decode_list(invalid_a, &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16())),
          tx_count = length(bodies),
          true <- Enum.all?(aux, fn {idx, _} -> idx < tx_count end),
-         true <- Enum.all?(invalid, fn idx -> idx < tx_count end) do
+         true <- Enum.all?(invalid, fn idx -> idx < tx_count end),
+         true <- strictly_ascending?(invalid) do
       {:ok,
        %{
          era: era,
@@ -267,4 +268,9 @@ defmodule Codec.MultiEra.Block do
       _ -> {:error, {:invalid_block, era}}
     end
   end
+
+  defp strictly_ascending?([]), do: true
+  defp strictly_ascending?([_]), do: true
+  defp strictly_ascending?([a, b | rest]) when a < b, do: strictly_ascending?([b | rest])
+  defp strictly_ascending?(_), do: false
 end

@@ -24,7 +24,8 @@ defmodule Ledger.Byron.Rules do
     issuer_genesis_hash = Address.key_hash(hdr.pubkey)
 
     with {:ok, state2} <- apply_txs(block.body.tx_payload.txs, state1),
-         {:ok, state3} <- schedule_delegations(state2, block.body.delegations, hdr.slot),
+         {:ok, state3} <-
+           schedule_delegations(state2, block.body.delegations, hdr.epoch, hdr.slot),
          {:ok, state4} <-
            Update.register_endorsement(hdr.block_version, issuer_genesis_hash, hdr.slot, state3),
          {:ok, state5} <- Update.apply_proposal(block.body.update.proposal, hdr.slot, state4),
@@ -65,8 +66,9 @@ defmodule Ledger.Byron.Rules do
         {:error, :byron_invalid_output_coin}
 
       true ->
-        with {:ok, spent_outputs} <- resolve_inputs(inputs, state.utxo),
-             :ok <- validate_outputs_addresses(outputs),
+        with :ok <- validate_tx_attributes(tx.attrs_raw),
+             :ok <- validate_outputs_addresses(outputs, state.protocol_magic),
+             {:ok, spent_outputs} <- resolve_inputs(inputs, state.utxo),
              :ok <-
                validate_witnesses(
                  state.protocol_magic_raw,
@@ -115,13 +117,71 @@ defmodule Ledger.Byron.Rules do
     end
   end
 
-  defp validate_outputs_addresses(outputs) do
+  defp validate_tx_attributes(attrs_raw) do
+    case unknown_attrs_length(attrs_raw, []) do
+      {:ok, len} when len < 128 -> :ok
+      {:ok, _} -> {:error, :byron_unknown_tx_attributes}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp validate_outputs_addresses(outputs, expected_pm) do
+    expected_nm = if expected_pm == 764_824_073, do: nil, else: expected_pm
+
     Enum.reduce_while(outputs, :ok, fn out, :ok ->
-      case Address.decode(out.address_raw) do
-        {:ok, _} -> {:cont, :ok}
+      with {:ok, addr} <- Address.decode(out.address_raw),
+           {:ok, unknown_len} <- unknown_attrs_length(addr.attrs_raw, [1, 2]),
+           true <- unknown_len < 128 || {:error, :byron_unknown_address_attributes},
+           :ok <- check_addr_network_magic(addr.attrs, expected_nm) do
+        {:cont, :ok}
+      else
         {:error, _} = err -> {:halt, err}
       end
     end)
+  end
+
+  defp unknown_attrs_length(attrs_raw, known_keys) do
+    with {:ok, ann} <- Cbor.decode(attrs_raw),
+         {:ok, pairs} <- Codec.Conway.Helpers.decode_map(ann) do
+      Enum.reduce_while(pairs, {:ok, 0}, fn {k_a, v_a}, {:ok, acc} ->
+        case {k_a.term, v_a.term} do
+          {{:uint, k}, {:bytes, val}} when k <= 255 ->
+            if k in known_keys do
+              {:cont, {:ok, acc}}
+            else
+              {:cont, {:ok, acc + byte_size(val)}}
+            end
+
+          _ ->
+            {:halt, {:error, :byron_invalid_attributes}}
+        end
+      end)
+    else
+      _ -> {:error, :byron_invalid_attributes}
+    end
+  end
+
+  defp check_addr_network_magic(attrs, expected_nm) do
+    got_res =
+      case Map.get(attrs, {:uint, 2}) do
+        nil ->
+          {:ok, nil}
+
+        {:bytes, nm_raw} ->
+          case Cbor.decode(nm_raw) do
+            {:ok, %Cbor.Annotated{term: {:uint, nm}}} when nm <= 0xFFFFFFFF -> {:ok, nm}
+            _ -> {:error, :byron_invalid_address_network_magic}
+          end
+
+        _ ->
+          {:error, :byron_invalid_address_network_magic}
+      end
+
+    case got_res do
+      {:ok, ^expected_nm} -> :ok
+      {:ok, got_nm} -> {:error, {:byron_network_magic_mismatch, expected_nm, got_nm}}
+      {:error, _} = err -> err
+    end
   end
 
   defp validate_witnesses(pm_raw, tx_id, spent_outputs, witnesses) do
@@ -239,42 +299,80 @@ defmodule Ledger.Byron.Rules do
     {due, later} =
       Enum.split_with(state.scheduled_delegations, fn {act_slot, _, _} -> act_slot <= slot end)
 
-    {delegations, del_to_gen} =
-      Enum.reduce(due, {state.delegations, state.delegate_to_genesis}, fn {_act, gen_h, del_h},
-                                                                          {d_acc, rev_acc} ->
-        old_del = Map.get(d_acc, gen_h)
-        rev1 = if old_del, do: Map.delete(rev_acc, old_del), else: rev_acc
-        {Map.put(d_acc, gen_h, del_h), Map.put(rev1, del_h, gen_h)}
-      end)
+    {delegations, del_to_gen, del_slots} =
+      Enum.reduce(
+        due,
+        {state.delegations, state.delegate_to_genesis, state.delegation_slots},
+        fn {act_slot, gen_h, del_h}, {d_acc, rev_acc, slots_acc} ->
+          prev_slot = Map.get(slots_acc, gen_h, 0)
+
+          if not Map.has_key?(rev_acc, del_h) and (prev_slot < act_slot or act_slot == 0) do
+            old_del = Map.get(d_acc, gen_h)
+            rev1 = if old_del, do: Map.delete(rev_acc, old_del), else: rev_acc
+
+            {Map.put(d_acc, gen_h, del_h), Map.put(rev1, del_h, gen_h),
+             Map.put(slots_acc, gen_h, act_slot)}
+          else
+            {d_acc, rev_acc, slots_acc}
+          end
+        end
+      )
 
     %State{
       state
       | delegations: delegations,
         delegate_to_genesis: del_to_gen,
+        delegation_slots: del_slots,
         scheduled_delegations: later
     }
   end
 
-  defp schedule_delegations(%State{} = state, [], _slot), do: {:ok, state}
+  defp schedule_delegations(%State{} = state, [], _epoch, _slot), do: {:ok, state}
 
-  defp schedule_delegations(%State{} = state, certs, slot) do
+  defp schedule_delegations(%State{} = state, certs, current_epoch, slot) do
     act_slot = slot + 2 * state.k
 
-    Enum.reduce_while(certs, {:ok, state.scheduled_delegations}, fn cert, {:ok, acc} ->
-      issuer_hash = Address.key_hash(cert.issuer_pk)
+    Enum.reduce_while(
+      certs,
+      {:ok, {state.scheduled_delegations, state.key_epoch_delegations}},
+      fn cert, {:ok, {acc, ked}} ->
+        issuer_hash = Address.key_hash(cert.issuer_pk)
 
-      with true <- MapSet.member?(state.boot_stakeholders, issuer_hash),
-           :ok <- Pbft.verify_delegation_cert(state.protocol_magic_raw, cert) do
-        delegate_hash = Address.key_hash(cert.delegate_pk)
-        {:cont, {:ok, acc ++ [{act_slot, issuer_hash, delegate_hash}]}}
-      else
-        false -> {:halt, {:error, {:non_boot_delegation_cert, issuer_hash}}}
-        {:error, _} = err -> {:halt, err}
+        cond do
+          not MapSet.member?(state.boot_stakeholders, issuer_hash) ->
+            {:halt, {:error, {:non_boot_delegation_cert, issuer_hash}}}
+
+          cert.epoch < current_epoch or cert.epoch > current_epoch + 1 ->
+            {:halt, {:error, {:wrong_delegation_epoch, current_epoch, cert.epoch}}}
+
+          MapSet.member?(ked, {cert.epoch, issuer_hash}) ->
+            {:halt, {:error, {:multiple_delegations_for_epoch, cert.epoch, issuer_hash}}}
+
+          Enum.any?(acc, fn {s, iss, _} -> s == act_slot and iss == issuer_hash end) ->
+            {:halt, {:error, {:multiple_delegations_for_slot, slot, issuer_hash}}}
+
+          true ->
+            case Pbft.verify_delegation_cert(state.protocol_magic_raw, cert) do
+              :ok ->
+                delegate_hash = Address.key_hash(cert.delegate_pk)
+
+                {:cont,
+                 {:ok,
+                  {acc ++ [{act_slot, issuer_hash, delegate_hash}],
+                   MapSet.put(ked, {cert.epoch, issuer_hash})}}}
+
+              {:error, _} = err ->
+                {:halt, err}
+            end
+        end
       end
-    end)
+    )
     |> case do
-      {:ok, scheduled} -> {:ok, %State{state | scheduled_delegations: scheduled}}
-      {:error, _} = err -> err
+      {:ok, {scheduled, ked}} ->
+        {:ok, %State{state | scheduled_delegations: scheduled, key_epoch_delegations: ked}}
+
+      {:error, _} = err ->
+        err
     end
   end
 end

@@ -2,8 +2,8 @@ defmodule Codec.Conway.Address do
   alias Cbor.Annotated
   alias Codec.Conway.Helpers
 
-  def decode_address(%Annotated{} = ann) do
-    with {:ok, bytes} <- Helpers.decode_bytes(ann) do
+  def decode_address(%Annotated{} = ann, opts \\ []) do
+    with {:ok, bytes} <- Helpers.decode_bytes(ann, opts) do
       decode_payment_address(bytes)
     end
   end
@@ -16,8 +16,8 @@ defmodule Codec.Conway.Address do
   def raw_bytes({:byron, raw, _canonical}) when is_binary(raw), do: raw
   def raw_bytes(bytes) when is_binary(bytes), do: bytes
 
-  def decode_reward_account(%Annotated{} = ann) do
-    with {:ok, bytes} <- Helpers.decode_bytes(ann),
+  def decode_reward_account(%Annotated{} = ann, opts \\ []) do
+    with {:ok, bytes} <- Helpers.decode_bytes(ann, opts),
          :ok <- validate_reward_account(bytes) do
       {:ok, bytes}
     end

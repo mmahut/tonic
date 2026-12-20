@@ -528,7 +528,7 @@ defmodule TonicNode.DijkstraForgeTest do
       build_dijkstra_tx.(in_valid, addr2, 500_000, 9_500_000, slot1 + 5, seed1)
 
     {tx2_id, tx2_eb_hash, tx2_raw} =
-      build_dijkstra_tx.(in_expired, addr1, 500_000, 9_500_000, slot1, seed2)
+      build_dijkstra_tx.(in_expired, addr1, 500_000, 9_500_000, slot1 + 2, seed2)
 
     eb_refs = [{tx1_eb_hash, byte_size(tx1_raw)}, {tx2_eb_hash, byte_size(tx2_raw)}]
     raw_eb = Network.Protocol.LeiosFetch.canonical_eb_encode(eb_refs)
@@ -606,9 +606,9 @@ defmodule TonicNode.DijkstraForgeTest do
 
     lookup = ChainDB.utxo_lookup_fn(db)
     assert :not_found = lookup.(in_valid)
-    assert {:ok, _} = lookup.(tx1_id |> then(&{&1, 0}))
-    assert {:ok, _} = lookup.(in_expired)
-    assert :not_found = lookup.({tx2_id, 0})
+    assert {:ok, _} = lookup.({tx1_id, 0})
+    assert :not_found = lookup.(in_expired)
+    assert {:ok, _} = lookup.({tx2_id, 0})
 
     GenServer.stop(db)
   end
@@ -714,6 +714,11 @@ defmodule TonicNode.DijkstraForgeTest do
       )
 
     slot1 = 20
+    eb_raw = Network.Protocol.LeiosFetch.canonical_eb_encode([])
+    eb_hash = Crypto.blake2b_256(eb_raw)
+
+    :ok =
+      ChainDB.put_leios_eb(db, eb_hash, %{slot: slot1, eb_hash: eb_hash, refs: [], raw_eb: eb_raw})
 
     {:ok, :leader, vrf1} =
       Consensus.check_leader(creds.vrf_skey, slot1, epoch_nonce, {1, 1}, {1, 1})
@@ -732,6 +737,7 @@ defmodule TonicNode.DijkstraForgeTest do
         network_id: 0,
         utxo_lookup: ChainDB.utxo_lookup_fn(db),
         mempool_entries: [],
+        eb_announcement: {eb_hash, byte_size(eb_raw)},
         verify_bbody: true
       })
 

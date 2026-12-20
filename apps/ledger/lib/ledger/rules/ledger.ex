@@ -8,13 +8,21 @@ defmodule Ledger.Rules.Ledger do
     sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
 
     if sub_txs == [] do
+      legacy_mode? = Utxow.plutus_legacy_mode?(tx, [], state, pv_major)
+
       if tx.is_valid do
         apply_valid_tx(tx, state, ctx, pv_major, %{
           initial_state: state,
-          original_accounts: state.accounts
+          cert_state: state,
+          original_accounts: state.accounts,
+          plutus_legacy_mode: legacy_mode?
         })
       else
-        apply_invalid_tx(tx, state, ctx, %{initial_state: state})
+        apply_invalid_tx(tx, state, ctx, %{
+          initial_state: state,
+          cert_state: state,
+          plutus_legacy_mode: legacy_mode?
+        })
       end
     else
       apply_batch_tx(tx, sub_txs, state, ctx, pv_major)
@@ -24,6 +32,7 @@ defmodule Ledger.Rules.Ledger do
   defp apply_batch_tx(tx, sub_txs, state, ctx, pv_major) do
     original_state = state
     original_utxo = state.utxo
+    legacy_mode? = Utxow.plutus_legacy_mode?(tx, sub_txs, original_state, pv_major)
 
     with {:ok, state_after_subs, sub_deps, sub_refs} <-
            apply_sub_txs(
@@ -40,9 +49,12 @@ defmodule Ledger.Rules.Ledger do
 
       utxo_opts = %{
         initial_state: state_after_subs,
+        cert_state: state_after_subs,
+        post_subs_state: state_after_subs,
         original_utxo: original_utxo,
         original_accounts: original_state.accounts,
         sub_txs: sub_txs,
+        plutus_legacy_mode: legacy_mode?,
         batch_cert_deps_refs: {sub_deps + top_deps, sub_refs + top_refs}
       }
 
@@ -101,6 +113,7 @@ defmodule Ledger.Rules.Ledger do
          {:ok, st_utxow} <-
            Utxow.validate_and_apply_sub(sub_tx, st_gov, ctx, %{
              initial_state: original_state,
+             cert_state: st,
              original_utxo: original_utxo,
              top_is_valid: true
            }) do
@@ -115,6 +128,7 @@ defmodule Ledger.Rules.Ledger do
     with {:ok, next_st} <-
            Utxow.validate_and_apply_sub(sub_tx, st, ctx, %{
              initial_state: original_state,
+             cert_state: st,
              original_utxo: original_utxo,
              top_is_valid: false
            }) do
@@ -147,10 +161,20 @@ defmodule Ledger.Rules.Ledger do
     original_accounts = Map.get(utxo_opts, :original_accounts, state.accounts)
     expected_net = ctx[:network_id] || state.network_id
 
+    legacy_mode? = Map.get(utxo_opts, :plutus_legacy_mode, false)
+
     with :ok <- check_treasury_value(tx, state),
          :ok <- check_ref_scripts_size(tx, sub_txs, original_utxo, state.pparams),
          {:ok, state_after_wdrls} <-
-           apply_top_withdrawals(tx, sub_txs, state, original_accounts, expected_net, pv_major),
+           apply_top_withdrawals(
+             tx,
+             sub_txs,
+             state,
+             original_accounts,
+             expected_net,
+             pv_major,
+             legacy_mode?
+           ),
          :ok <- check_withdrawals_drep(tx, state, pv_major),
          state_after_drep_exp =
            state_after_wdrls
@@ -222,15 +246,7 @@ defmodule Ledger.Rules.Ledger do
   end
 
   defp check_ref_scripts_size(tx, sub_txs, utxo, %PParams{} = pp) do
-    inputs =
-      TxDecoder.unwrap_set(tx.body.inputs) ++
-        Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.inputs))
-
-    ref_inputs =
-      TxDecoder.unwrap_set(tx.body.reference_inputs) ++
-        Enum.flat_map(sub_txs, &TxDecoder.unwrap_set(&1.body.reference_inputs))
-
-    total_size = Utxo.compute_ref_scripts_size(inputs, ref_inputs, utxo)
+    total_size = Utxo.compute_batch_ref_scripts_size(tx, sub_txs, utxo)
 
     if total_size > pp.max_ref_scripts_size_per_tx do
       {:error, "ConwayTxRefScriptsSizeTooBig"}
@@ -324,7 +340,8 @@ defmodule Ledger.Rules.Ledger do
          %State{} = state,
          original_accounts,
          expected_net,
-         pv_major
+         pv_major,
+         legacy_mode?
        )
        when pv_major >= 12 do
     with :ok <-
@@ -339,7 +356,7 @@ defmodule Ledger.Rules.Ledger do
              original_accounts,
              expected_net
            ) do
-      apply_dijkstra_withdrawals(tx, sub_txs, state, original_accounts)
+      apply_dijkstra_withdrawals(tx, sub_txs, state, original_accounts, legacy_mode?)
     end
   end
 
@@ -349,19 +366,48 @@ defmodule Ledger.Rules.Ledger do
          %State{} = state,
          _original_accounts,
          _expected_net,
-         _pv_major
+         _pv_major,
+         _legacy_mode?
        ) do
     apply_withdrawals(tx, state)
   end
 
-  defp apply_dijkstra_withdrawals(tx, sub_txs, %State{} = state, original_accounts) do
-    all_wdrl_totals =
-      [tx | sub_txs]
-      |> Enum.flat_map(&(&1.body.withdrawals || []))
-      |> Enum.reduce(%{}, fn {raw_acct, amount}, acc ->
-        {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
-        Map.update(acc, cred, amount, &(&1 + amount))
+  defp apply_dijkstra_withdrawals(tx, sub_txs, %State{} = state, original_accounts, true) do
+    sub_wdrl_totals = sum_withdrawals_by_cred(sub_txs)
+
+    sub_ok? =
+      Enum.all?(sub_wdrl_totals, fn {cred, total_amt} ->
+        case Map.get(original_accounts, cred) do
+          %{rewards: orig_bal} -> total_amt <= orig_bal
+          nil -> true
+        end
       end)
+
+    if not sub_ok? do
+      {:error, "WithdrawalsNotInRewardsCERTS"}
+    else
+      top_wdrls = tx.body.withdrawals || []
+
+      Enum.reduce_while(top_wdrls, {:ok, state}, fn {raw_acct, amount}, {:ok, st} ->
+        {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
+
+        case Map.get(st.accounts, cred) do
+          %{rewards: ^amount} = acct ->
+            accounts = Map.put(st.accounts, cred, %{acct | rewards: 0})
+            {:cont, {:ok, %{st | accounts: accounts}}}
+
+          %{rewards: _other} ->
+            {:halt, {:error, "WithdrawalAmountsInexactInLegacyMode"}}
+
+          nil ->
+            {:halt, {:error, "WithdrawalsNotInRewardsCERTS"}}
+        end
+      end)
+    end
+  end
+
+  defp apply_dijkstra_withdrawals(tx, sub_txs, %State{} = state, original_accounts, false) do
+    all_wdrl_totals = sum_withdrawals_by_cred([tx | sub_txs])
 
     agg_ok? =
       Enum.all?(all_wdrl_totals, fn {cred, total_amt} ->
@@ -389,6 +435,15 @@ defmodule Ledger.Rules.Ledger do
         end
       end)
     end
+  end
+
+  defp sum_withdrawals_by_cred(txs) do
+    txs
+    |> Enum.flat_map(&(&1.body.withdrawals || []))
+    |> Enum.reduce(%{}, fn {raw_acct, amount}, acc ->
+      {_net, cred} = TxDecoder.parse_reward_account(raw_acct)
+      Map.update(acc, cred, amount, &(&1 + amount))
+    end)
   end
 
   defp check_sub_account_balance_intervals(intervals, accounts, expected_net, pv_major)

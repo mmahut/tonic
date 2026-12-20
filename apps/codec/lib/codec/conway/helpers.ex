@@ -42,62 +42,79 @@ defmodule Codec.Conway.Helpers do
   def encode_nullable(nil, _fun), do: {:simple, 22}
   def encode_nullable(val, fun), do: fun.(val)
 
-  def decode_bytes(%Annotated{term: {:bytes, b}}), do: {:ok, b}
+  def normalize_opts(opts) when is_list(opts), do: opts
+  def normalize_opts(era) when is_atom(era), do: [era: era]
+  def normalize_opts(_), do: []
 
-  def decode_bytes(%Annotated{term: {:bytes_indef, chunks}}) do
-    if allow_indefinite?(),
+  def allow_indefinite?(opts) when is_list(opts) do
+    Keyword.get(opts, :allow_indefinite, Keyword.get(opts, :era) in [:dijkstra, :dijkstra_sub])
+  end
+
+  def allow_indefinite?(era) when is_atom(era), do: era in [:dijkstra, :dijkstra_sub]
+  def allow_indefinite?(_), do: false
+
+  def decode_bytes(ann, opts \\ [])
+
+  def decode_bytes(%Annotated{term: {:bytes, b}}, _opts), do: {:ok, b}
+
+  def decode_bytes(%Annotated{term: {:bytes_indef, chunks}}, opts) do
+    if allow_indefinite?(opts),
       do: {:ok, IO.iodata_to_binary(chunks)},
       else: {:error, :expected_definite_bytes}
   end
 
-  def decode_bytes(_), do: {:error, :expected_definite_bytes}
+  def decode_bytes(_, _opts), do: {:error, :expected_definite_bytes}
 
-  def decode_fixed_bytes(%Annotated{} = ann, len) do
-    with {:ok, b} <- decode_bytes(ann) do
+  def decode_fixed_bytes(%Annotated{} = ann, len, opts \\ []) do
+    with {:ok, b} <- decode_bytes(ann, opts) do
       if byte_size(b) == len,
         do: {:ok, b},
         else: {:error, {:invalid_byte_length, len, byte_size(b)}}
     end
   end
 
-  def decode_bounded_bytes_len(%Annotated{} = ann, max_len) do
-    with {:ok, b} <- decode_bytes(ann) do
+  def decode_bounded_bytes_len(%Annotated{} = ann, max_len, opts \\ []) do
+    with {:ok, b} <- decode_bytes(ann, opts) do
       if byte_size(b) <= max_len, do: {:ok, b}, else: {:error, {:bytes_too_long, max_len}}
     end
   end
 
-  def decode_text(%Annotated{term: {:text, t}}), do: {:ok, t}
+  def decode_text(ann, opts \\ [])
 
-  def decode_text(%Annotated{term: {:text_indef, chunks}}) do
-    if allow_indefinite?(),
+  def decode_text(%Annotated{term: {:text, t}}, _opts), do: {:ok, t}
+
+  def decode_text(%Annotated{term: {:text_indef, chunks}}, opts) do
+    if allow_indefinite?(opts),
       do: {:ok, IO.iodata_to_binary(chunks)},
       else: {:error, :expected_definite_text}
   end
 
-  def decode_text(_), do: {:error, :expected_definite_text}
+  def decode_text(_, _opts), do: {:error, :expected_definite_text}
 
-  def decode_bounded_text(%Annotated{} = ann, max_bytes) do
-    with {:ok, t} <- decode_text(ann) do
+  def decode_bounded_text(%Annotated{} = ann, max_bytes, opts \\ []) do
+    with {:ok, t} <- decode_text(ann, opts) do
       if byte_size(t) <= max_bytes, do: {:ok, t}, else: {:error, {:text_too_long, max_bytes}}
     end
   end
 
-  def decode_integer(%Annotated{term: {:uint, n}}), do: {:ok, n}
-  def decode_integer(%Annotated{term: {:nint, n}}), do: {:ok, n}
+  def decode_integer(ann, opts \\ [])
 
-  def decode_integer(%Annotated{term: {:tag, 2, inner}, raw: <<0xC2, _::binary>>}) do
-    with {:ok, bytes} <- decode_bytes(inner) do
+  def decode_integer(%Annotated{term: {:uint, n}}, _opts), do: {:ok, n}
+  def decode_integer(%Annotated{term: {:nint, n}}, _opts), do: {:ok, n}
+
+  def decode_integer(%Annotated{term: {:tag, 2, inner}, raw: <<0xC2, _::binary>>}, opts) do
+    with {:ok, bytes} <- decode_bytes(inner, opts) do
       {:ok, bytes_to_uint(bytes)}
     end
   end
 
-  def decode_integer(%Annotated{term: {:tag, 3, inner}, raw: <<0xC3, _::binary>>}) do
-    with {:ok, bytes} <- decode_bytes(inner) do
+  def decode_integer(%Annotated{term: {:tag, 3, inner}, raw: <<0xC3, _::binary>>}, opts) do
+    with {:ok, bytes} <- decode_bytes(inner, opts) do
       {:ok, -1 - bytes_to_uint(bytes)}
     end
   end
 
-  def decode_integer(_), do: {:error, :expected_integer}
+  def decode_integer(_, _opts), do: {:error, :expected_integer}
 
   defp bytes_to_uint(<<>>), do: 0
   defp bytes_to_uint(bin), do: :binary.decode_unsigned(bin, :big)
@@ -106,15 +123,15 @@ defmodule Codec.Conway.Helpers do
   def decode_array(%Annotated{term: {:array_indef, items}}), do: {:ok, items}
   def decode_array(_), do: {:error, :expected_array}
 
-  def decode_definite_array(%Annotated{term: {:array, items}}), do: {:ok, items}
+  def decode_definite_array(ann, opts \\ [])
 
-  def decode_definite_array(%Annotated{term: {:array_indef, items}}) do
-    if allow_indefinite?(), do: {:ok, items}, else: {:error, :expected_definite_array}
+  def decode_definite_array(%Annotated{term: {:array, items}}, _opts), do: {:ok, items}
+
+  def decode_definite_array(%Annotated{term: {:array_indef, items}}, opts) do
+    if allow_indefinite?(opts), do: {:ok, items}, else: {:error, :expected_definite_array}
   end
 
-  def decode_definite_array(_), do: {:error, :expected_definite_array}
-
-  def allow_indefinite?, do: Process.get(:tonic_codec_allow_indefinite, false)
+  def decode_definite_array(_, _opts), do: {:error, :expected_definite_array}
 
   def decode_map(%Annotated{term: {:map, entries}}), do: {:ok, entries}
   def decode_map(%Annotated{term: {:map_indef, entries}}), do: {:ok, entries}
@@ -248,14 +265,16 @@ defmodule Codec.Conway.Helpers do
 
   @max_rational_magnitude Bitwise.bsl(1, 2048)
 
-  def decode_unit_interval(%Annotated{term: {:tag, 30, inner}}) do
+  def decode_unit_interval(ann, opts \\ [])
+
+  def decode_unit_interval(%Annotated{term: {:tag, 30, inner}}, opts) do
     with {:ok, [n_ann, d_ann]} <- decode_array(inner),
-         {:ok, n} <- decode_integer(n_ann),
-         {:ok, d} <- decode_integer(d_ann),
+         {:ok, n} <- decode_integer(n_ann, opts),
+         {:ok, d} <- decode_integer(d_ann, opts),
          true <- d != 0,
          true <- abs(n) < @max_rational_magnitude and abs(d) < @max_rational_magnitude,
          true <-
-           not allow_indefinite?() or
+           not allow_indefinite?(opts) or
              (n >= 0 and n <= @max_uint64 and d >= 1 and d <= @max_uint64),
          {rn, rd} = reduce_signed_rational(n, d),
          true <- rn >= 0 and rn <= rd and rd <= @max_uint64 do
@@ -265,16 +284,18 @@ defmodule Codec.Conway.Helpers do
     end
   end
 
-  def decode_unit_interval(_), do: {:error, :expected_tag_30}
+  def decode_unit_interval(_, _opts), do: {:error, :expected_tag_30}
 
-  def decode_nonnegative_interval(%Annotated{term: {:tag, 30, inner}}) do
+  def decode_nonnegative_interval(ann, opts \\ [])
+
+  def decode_nonnegative_interval(%Annotated{term: {:tag, 30, inner}}, opts) do
     with {:ok, [n_ann, d_ann]} <- decode_array(inner),
-         {:ok, n} <- decode_integer(n_ann),
-         {:ok, d} <- decode_integer(d_ann),
+         {:ok, n} <- decode_integer(n_ann, opts),
+         {:ok, d} <- decode_integer(d_ann, opts),
          true <- d != 0,
          true <- abs(n) < @max_rational_magnitude and abs(d) < @max_rational_magnitude,
          true <-
-           not allow_indefinite?() or
+           not allow_indefinite?(opts) or
              (n >= 0 and n <= @max_uint64 and d >= 1 and d <= @max_uint64),
          {rn, rd} = reduce_signed_rational(n, d),
          true <- rn >= 0 and rn <= @max_uint64 and rd >= 1 and rd <= @max_uint64 do
@@ -284,7 +305,7 @@ defmodule Codec.Conway.Helpers do
     end
   end
 
-  def decode_nonnegative_interval(_), do: {:error, :expected_tag_30}
+  def decode_nonnegative_interval(_, _opts), do: {:error, :expected_tag_30}
 
   def encode_rational({n, d}) do
     {:tag, 30, {:array, [{:uint, n}, {:uint, d}]}}

@@ -9,14 +9,14 @@ defmodule Codec.Byron.Address do
 
   def decode(raw_addr) when is_binary(raw_addr) do
     with {:ok, ann} <- Cbor.decode(raw_addr),
-         {:ok, [tag_a, crc_a]} <- Helpers.decode_array(ann),
+         {:ok, [tag_a, crc_a]} <- Helpers.decode_definite_array(ann),
          %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, payload}}}} <- tag_a,
          {:ok, crc} <- Helpers.decode_uint(crc_a),
          true <- :erlang.crc32(payload) == crc,
          {:ok, inner} <- Cbor.decode(payload),
-         {:ok, [root_a, attrs_a, type_a]} <- Helpers.decode_array(inner),
+         {:ok, [root_a, attrs_a, type_a]} <- Helpers.decode_definite_array(inner),
          {:ok, root} <- Helpers.decode_fixed_bytes(root_a, 28),
-         {:ok, attrs_pairs} <- Helpers.decode_map(attrs_a),
+         {:ok, attrs_pairs} <- decode_definite_map(attrs_a),
          {:ok, addr_type} <- Helpers.decode_uint(type_a) do
       attrs = Map.new(attrs_pairs, fn {k_a, v_a} -> {k_a.term, v_a.term} end)
 
@@ -32,6 +32,9 @@ defmodule Codec.Byron.Address do
       _ -> {:error, :invalid_byron_address}
     end
   end
+
+  defp decode_definite_map(%Annotated{term: {:map, entries}}), do: {:ok, entries}
+  defp decode_definite_map(_), do: {:error, :expected_definite_map}
 
   def encode_address(<<root::binary-size(28)>>, attrs_cbor, addr_type)
       when is_integer(addr_type) and addr_type >= 0 do

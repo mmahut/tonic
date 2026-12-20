@@ -38,7 +38,9 @@ defmodule Consensus.Byron.State do
     :recent_signers_len,
     :signer_counts,
     :max_header_size,
-    :max_block_size
+    :max_block_size,
+    key_epoch_delegations: MapSet.new(),
+    delegation_slots: %{}
   ]
 
   def from_genesis(genesis, opts \\ []) when is_map(genesis) and is_list(opts) do
@@ -56,7 +58,7 @@ defmodule Consensus.Byron.State do
       protocol_magic_raw: Cbor.encode({:uint, genesis.protocol_magic}),
       k: genesis.k,
       epoch_slots: genesis.epoch_slots,
-      pbft_threshold: Keyword.get(opts, :pbft_signature_threshold, {1, 5}),
+      pbft_threshold: Keyword.get(opts, :pbft_signature_threshold, {11, 50}),
       last_slot: :origin,
       last_hash: genesis.genesis_hash,
       chain_difficulty: 0,
@@ -64,6 +66,8 @@ defmodule Consensus.Byron.State do
       delegations: delegations,
       delegate_to_genesis: delegate_to_genesis,
       scheduled_delegations: [],
+      key_epoch_delegations: MapSet.new(),
+      delegation_slots: %{},
       recent_signers: :queue.new(),
       recent_signers_len: 0,
       signer_counts: %{},

@@ -1,4 +1,5 @@
 defmodule Ledger.Rules.Certs do
+  alias Consensus.Leios.BlsCert
   alias Ledger.{State, TxDecoder}
 
   @spec apply_certs(State.t(), [tuple()], map()) ::
@@ -424,19 +425,9 @@ defmodule Ledger.Rules.Certs do
     if elem(st.pparams.protocol_version, 0) < 12 do
       {:error, "InvalidCertificate"}
     else
-      next_bls =
-        case leios_key do
-          nil ->
-            Map.delete(st.pool_bls_keys, pool_id)
-
-          {pk, _pop} when is_binary(pk) ->
-            Map.put(st.pool_bls_keys, pool_id, %{vkey: pk, registered_epoch: st.epoch})
-
-          key when is_binary(key) ->
-            Map.put(st.pool_bls_keys, pool_id, %{vkey: key, registered_epoch: st.epoch})
-        end
-
-      with {:ok, next_st, refund} <-
+      with {:ok, next_bls} <-
+             validate_and_update_pool_bls(st.pool_bls_keys || %{}, pool_id, leios_key, st.epoch),
+           {:ok, next_st, refund} <-
              apply_cert(
                %{st | pool_bls_keys: next_bls},
                {:pool_reg, pool_id, vrf, pledge, cost, margin, reward_acct, owners, relays, meta}
@@ -625,6 +616,62 @@ defmodule Ledger.Rules.Certs do
       next_cs = Map.put(st.committee_state, cold, {:resigned, anchor})
       {:ok, %{st | committee_state: next_cs}, nil}
     end
+  end
+
+  defp validate_and_update_pool_bls(pool_bls_keys, pool_id, nil, _epoch) do
+    {:ok, Map.delete(pool_bls_keys, pool_id)}
+  end
+
+  defp validate_and_update_pool_bls(pool_bls_keys, pool_id, {pk, pop}, epoch)
+       when is_binary(pk) and is_binary(pop) do
+    with :ok <- verify_pool_bls_pop(pk, pop),
+         {:ok, key_hash} <- compute_pool_bls_key_hash(pk),
+         :ok <- ensure_bls_key_unique(pool_bls_keys, pool_id, key_hash) do
+      {:ok, Map.put(pool_bls_keys, pool_id, %{vkey: pk, registered_epoch: epoch})}
+    end
+  end
+
+  defp validate_and_update_pool_bls(_pool_bls_keys, _pool_id, _other, _epoch) do
+    {:error, "BlsKeyInvalidProofOfPossession"}
+  end
+
+  defp verify_pool_bls_pop(pk, pop) do
+    case BlsCert.verify_pop(pk, pop) do
+      :ok -> :ok
+      {:error, _} -> {:error, "BlsKeyInvalidProofOfPossession"}
+    end
+  end
+
+  defp compute_pool_bls_key_hash(pk) do
+    case BlsCert.key_hash(pk) do
+      {:ok, _kh} = ok -> ok
+      {:error, _} -> {:error, "BlsKeyInvalidProofOfPossession"}
+    end
+  end
+
+  defp ensure_bls_key_unique(pool_bls_keys, pool_id, target_kh) do
+    clash? =
+      Enum.any?(pool_bls_keys, fn
+        {^pool_id, _entry} ->
+          false
+
+        {_other_pool, %{vkey: other_pk}} when is_binary(other_pk) ->
+          case BlsCert.key_hash(other_pk) do
+            {:ok, ^target_kh} -> true
+            _ -> false
+          end
+
+        {_other_pool, other_pk} when is_binary(other_pk) ->
+          case BlsCert.key_hash(other_pk) do
+            {:ok, ^target_kh} -> true
+            _ -> false
+          end
+
+        _ ->
+          false
+      end)
+
+    if clash?, do: {:error, "BlsKeyAlreadyRegistered"}, else: :ok
   end
 
   defp check_committee_member_eligible(st, cold) do

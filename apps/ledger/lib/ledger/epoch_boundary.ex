@@ -364,12 +364,14 @@ defmodule Ledger.EpochBoundary do
         |> maybe_upgrade_alonzo(old_maj, new_maj, state.alonzo_genesis)
         |> maybe_upgrade_babbage(old_maj, new_maj)
         |> maybe_upgrade_conway(old_maj, new_maj, state.conway_genesis)
+        |> maybe_upgrade_dijkstra(old_maj, new_maj)
 
       upgraded_prev_pp =
         prev_pp
         |> maybe_upgrade_alonzo(old_maj, new_maj, state.alonzo_genesis)
         |> maybe_upgrade_babbage(old_maj, new_maj)
         |> maybe_upgrade_conway(old_maj, new_maj, state.conway_genesis)
+        |> maybe_upgrade_dijkstra(old_maj, new_maj)
 
       base_state = %{
         state
@@ -378,6 +380,13 @@ defmodule Ledger.EpochBoundary do
           era: State.era_for_pv_major(new_maj)
       }
 
+      base_state =
+        if old_maj < 3 and new_maj >= 3 do
+          return_redeem_addrs_to_reserves(base_state)
+        else
+          base_state
+        end
+
       if old_maj < 9 and new_maj >= 9 do
         base_state
         |> drop_pointers()
@@ -385,6 +394,32 @@ defmodule Ledger.EpochBoundary do
       else
         apply_hardfork(base_state)
       end
+    end
+  end
+
+  @spec return_redeem_addrs_to_reserves(State.t()) :: State.t()
+  def return_redeem_addrs_to_reserves(%State{} = state) do
+    stashed = Map.get(state, :stashed_avvm_utxos, %{})
+
+    to_return =
+      if map_size(stashed) > 0 do
+        stashed
+      else
+        State.collect_byron_redeem_utxos(state.utxo)
+      end
+
+    if map_size(to_return) == 0 do
+      %{state | stashed_avvm_utxos: %{}}
+    else
+      return_coin = Enum.reduce(to_return, 0, fn {_k, c}, acc -> acc + c end)
+      next_utxo = Map.drop(state.utxo, Map.keys(to_return))
+
+      %{
+        state
+        | utxo: next_utxo,
+          reserves: state.reserves + return_coin,
+          stashed_avvm_utxos: %{}
+      }
     end
   end
 
@@ -408,6 +443,13 @@ defmodule Ledger.EpochBoundary do
   end
 
   defp maybe_upgrade_conway(pp, _old_maj, _new_maj, _conway_genesis), do: pp
+
+  defp maybe_upgrade_dijkstra(pp, old_maj, new_maj)
+       when old_maj < 12 and new_maj >= 12 do
+    PParams.upgrade_to_dijkstra(pp)
+  end
+
+  defp maybe_upgrade_dijkstra(pp, _old_maj, _new_maj), do: pp
 
   defp init_conway_governance_from_genesis(%State{} = state, nil), do: state
 
@@ -504,15 +546,27 @@ defmodule Ledger.EpochBoundary do
     pool_ids =
       if check_pool_membership?, do: Map.keys(set_pools), else: Map.keys(pool_stakes)
 
+    target_epoch = state.epoch + 1
+    max_key_age = leios_max_key_age_epochs(state)
+
     eligible =
       Enum.map(pool_ids, fn pool_id ->
         stake = Map.get(pool_stakes, pool_id, 0)
 
         vkey =
           case Map.get(bls_keys, pool_id) do
-            %{vkey: vkey} when is_binary(vkey) -> vkey
-            vkey when is_binary(vkey) -> vkey
-            _ -> nil
+            %{vkey: vkey, registered_epoch: reg_epoch}
+            when is_binary(vkey) and is_integer(reg_epoch) ->
+              if target_epoch < reg_epoch + max_key_age, do: vkey, else: nil
+
+            %{vkey: vkey} when is_binary(vkey) ->
+              vkey
+
+            vkey when is_binary(vkey) ->
+              vkey
+
+            _ ->
+              nil
           end
 
         {pool_id, stake, vkey}
@@ -550,6 +604,14 @@ defmodule Ledger.EpochBoundary do
   end
 
   defp maybe_rotate_leios_seats(%State{} = state), do: state
+
+  defp leios_max_key_age_epochs(%State{} = state) do
+    slots_per_epoch = max(state.slots_per_epoch || 1, 1)
+    max_kes = Map.get(state, :max_kes_evolutions) || 62
+    spkp = Map.get(state, :slots_per_kes_period) || 129_600
+    kes_slots = max_kes * spkp
+    div(kes_slots + slots_per_epoch - 1, slots_per_epoch) + 2
+  end
 
   @spec apply_reward_update_filtered(State.t()) :: State.t()
   def apply_reward_update_filtered(%State{reward_update: nil} = state), do: state

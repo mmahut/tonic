@@ -39,7 +39,7 @@ defmodule Ledger.LeiosEbTest do
     tx
   end
 
-  test "apply_eb skips invalid txs, already-seen txs, and failing txs while applying valid txs" do
+  test "apply_eb rejects invalid/failing txs and enforces limits while skipping seen valid txs" do
     tx_in1 = {:crypto.strong_rand_bytes(32), 0}
     tx_in2 = {:crypto.strong_rand_bytes(32), 0}
     tx_in_bad = {:crypto.strong_rand_bytes(32), 9}
@@ -74,8 +74,18 @@ defmodule Ledger.LeiosEbTest do
 
     ctx = %{slot: 1_084_400, epoch: 50, network_id: 0, era_history: nil}
 
-    assert {:ok, next_st, applied_ids} =
-             LeiosEb.apply_eb([tx_invalid_tag, tx_seen, tx_missing_input, tx_valid], st, ctx)
+    assert {:error, {:invalid_eb_tx_flag, _}} = LeiosEb.apply_eb([tx_invalid_tag], st, ctx)
+
+    assert {:error, {:eb_tx_failed, _, "BadInputsUTxO"}} =
+             LeiosEb.apply_eb([tx_missing_input], st, ctx)
+
+    st_tiny_limit =
+      put_in(st.pparams.leios, %{max_eb_txs_size: 10})
+
+    assert {:error, {:eb_txs_size_too_big, _, 10}} =
+             LeiosEb.apply_eb([tx_valid], st_tiny_limit, ctx)
+
+    assert {:ok, next_st, applied_ids} = LeiosEb.apply_eb([tx_seen, tx_valid], st, ctx)
 
     assert applied_ids == [tx_valid.tx_id]
     assert MapSet.member?(next_st.leios_seen_txs, tx_valid.tx_id)
@@ -90,8 +100,9 @@ defmodule Ledger.LeiosEbTest do
     pool_id = Crypto.blake2b_224(pool_pk)
     owner_kh = Crypto.blake2b_224(owner_pk)
     vrf = :crypto.strong_rand_bytes(32)
-    bls_key = :crypto.strong_rand_bytes(192)
-    bls_pop = :crypto.strong_rand_bytes(48)
+    sk_bls = 42_424_242
+    {:ok, bls_key} = Consensus.Leios.BlsCert.derive_vkey(sk_bls)
+    {:ok, bls_pop} = Consensus.Leios.BlsCert.sign_pop(sk_bls)
     leios_key = {bls_key, bls_pop}
     reward_acct = <<0xE0>> <> owner_kh
     tx_in = {:crypto.strong_rand_bytes(32), 0}

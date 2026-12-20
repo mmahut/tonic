@@ -45,7 +45,9 @@ defmodule Ledger.Byron.State do
     :endorsements,
     :candidates,
     :shelley_transition_epoch,
-    :last_header_hash
+    :last_header_hash,
+    key_epoch_delegations: MapSet.new(),
+    delegation_slots: %{}
   ]
 
   def from_genesis(genesis) when is_map(genesis) do
@@ -68,6 +70,8 @@ defmodule Ledger.Byron.State do
       delegations: delegations,
       delegate_to_genesis: delegate_to_genesis,
       scheduled_delegations: [],
+      key_epoch_delegations: MapSet.new(),
+      delegation_slots: %{},
       utxo: genesis.utxo,
       bvd: genesis.bvd,
       adopted_protocol_version: {0, 0, 0},

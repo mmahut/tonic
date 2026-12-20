@@ -307,9 +307,9 @@ defmodule TonicNode.ChainDB do
                    ),
                  {:ok, vol} <- maybe_startup_volatile_gc(vol, imm, boot.tip),
                  {:ok, leios_store} <-
-                   ensure_leios_store(initial_leios_store, leios_dir, config, boot.ledger_state) do
-              {leios_comm, leios_seats} =
-                build_leios_committee(boot.ledger_state.leios_set_seats, nil, nil)
+                   ensure_leios_store(initial_leios_store, leios_dir, config, boot.ledger_state),
+                 {:ok, {leios_comm, leios_seats}} <-
+                   build_leios_committee(boot.ledger_state.leios_set_seats, nil, nil) do
 
               chain =
                 rebuild_chain_selection(
@@ -1919,6 +1919,8 @@ defmodule TonicNode.ChainDB do
               config.dijkstra_genesis
             )
 
+          avvm_deletes = compute_avvm_deletes(cur_ls, st1)
+
           next_eh =
             if next_clock == cur_clock,
               do: cur_eh,
@@ -1973,7 +1975,7 @@ defmodule TonicNode.ChainDB do
                      store,
                      next_tip,
                      %{
-                       utxo_deletes: dels,
+                       utxo_deletes: avvm_deletes ++ dels,
                        utxo_inserts: ins,
                        extra_puts: step_puts,
                        epoch: clean_ls.epoch
@@ -2593,7 +2595,16 @@ defmodule TonicNode.ChainDB do
            ),
          {:ok, next_pbft} <-
            (if validate_hdr? do
-              ByronPbft.validate_block(byron_blk, state.byron_pbft)
+              max_hdr =
+                Map.get(state.byron_state.bvd, :max_header_size, state.byron_pbft.max_header_size)
+
+              max_blk =
+                Map.get(state.byron_state.bvd, :max_block_size, state.byron_pbft.max_block_size)
+
+              ByronPbft.validate_block(byron_blk, state.byron_pbft,
+                max_header_size: max_hdr,
+                max_block_size: max_blk
+              )
             else
               {:ok, state.byron_pbft}
             end),
@@ -3357,17 +3368,20 @@ defmodule TonicNode.ChainDB do
              state.clock,
              state.config.dijkstra_genesis
            ),
+         avvm_deletes = compute_avvm_deletes(state.ledger_state, st1),
          era_history1 =
            if(clock1 == state.clock,
              do: state.era_history,
              else: TonicNode.Config.build_era_history(clock1)
            ),
          chain1 = %{state.chain | clock: clock1},
+         resolved_ann =
+           resolve_eb_announcement(st1, state.leios_store, decoded_wrap.prev_hash, state.chain.tip),
          :ok <-
            check_leios_cert_timing(
              validate_hdr?,
              bbody_decoded,
-             state.chain.tip,
+             resolved_ann,
              slot,
              clock1,
              st1.pparams.leios,
@@ -3384,7 +3398,7 @@ defmodule TonicNode.ChainDB do
              opts
            ),
          st2 = maybe_compute_rupd(st1, clock1, slot, state.config.rupd_offset),
-         {comm, comm_seats} =
+         {:ok, {comm, comm_seats}} <-
            build_leios_committee(
              st2.leios_set_seats,
              state.leios_committee,
@@ -3394,8 +3408,7 @@ defmodule TonicNode.ChainDB do
            verify_leios_cert(
              validate_hdr?,
              bbody_decoded,
-             decoded_wrap.prev_hash,
-             state.chain.tip,
+             resolved_ann,
              slot,
              clock1,
              st2.pparams.leios,
@@ -3449,7 +3462,7 @@ defmodule TonicNode.ChainDB do
                state.store,
                new_tip,
                %{
-                 utxo_deletes: utxo_deletes,
+                 utxo_deletes: avvm_deletes ++ utxo_deletes,
                  utxo_inserts: utxo_inserts,
                  extra_puts: extra_puts,
                  epoch: clean_ls_epoch(clean_ledger)
@@ -3481,7 +3494,9 @@ defmodule TonicNode.ChainDB do
               else
                 {:ok, state.vol, state.imm, state.imm_tip_entry, state.imm_blocks_since_persist,
                  state.imm_persisted_epoch, imm_overlay_after_tip}
-              end) do
+              end),
+           {:ok, {next_comm, next_comm_seats}} <-
+             build_leios_committee(clean_ledger.leios_set_seats, comm, comm_seats) do
         pruned_vol_ledgers = Map.take(all_vol_ledgers, MapSet.to_list(chain2.history_hashes))
         pruned_pds = prune_pool_distrs(pool_distrs1, clean_ledger.epoch)
 
@@ -3492,9 +3507,6 @@ defmodule TonicNode.ChainDB do
           bbody_decoded,
           eb_applied_ids
         )
-
-        {next_comm, next_comm_seats} =
-          build_leios_committee(clean_ledger.leios_set_seats, comm, comm_seats)
 
         next_state = %{
           state
@@ -3562,8 +3574,14 @@ defmodule TonicNode.ChainDB do
          undo, [], false}
 
       _ ->
+        ann_hash =
+          case resolve_eb_announcement(st2, state.leios_store, decoded_wrap.prev_hash, state.tip) do
+            %{block_header_hash: h} when is_binary(h) -> h
+            _ -> decoded_wrap.prev_hash
+          end
+
         with {:ok, eb_txs, eb_present?, eb_slot} <-
-               load_certified_eb_txs(state.leios_store, decoded_wrap.prev_hash, bbody_decoded) do
+               load_certified_eb_txs(state.leios_store, ann_hash, bbody_decoded) do
           all_txs = eb_txs ++ bbody_decoded.txs
           fetched_utxos = fetch_needed_utxos(state.store, all_txs)
 
@@ -3635,8 +3653,14 @@ defmodule TonicNode.ChainDB do
          fetch_fn,
          seen_fn \\ fn _ -> false end
        ) do
+    ann_hash =
+      case resolve_eb_announcement(st2, leios_store, dw.prev_hash, :origin) do
+        %{block_header_hash: h} when is_binary(h) -> h
+        _ -> dw.prev_hash
+      end
+
     with {:ok, eb_txs, _eb_present?, eb_slot} <-
-           load_certified_eb_txs(leios_store, dw.prev_hash, bbody),
+           load_certified_eb_txs(leios_store, ann_hash, bbody),
          fetched = fetch_fn.(eb_txs ++ bbody.txs),
          {:ok, st_after_eb, eb_ids} <-
            apply_loaded_eb_txs(
@@ -3663,42 +3687,78 @@ defmodule TonicNode.ChainDB do
 
   defp eb_block_ctx(ctx, _eb_slot), do: ctx
 
-  defp build_leios_committee(nil, cached_comm, cached_seats), do: {cached_comm, cached_seats}
-  defp build_leios_committee([], cached_comm, cached_seats), do: {cached_comm, cached_seats}
+  defp build_leios_committee(nil, cached_comm, cached_seats), do: {:ok, {cached_comm, cached_seats}}
+  defp build_leios_committee([], cached_comm, cached_seats), do: {:ok, {cached_comm, cached_seats}}
 
   defp build_leios_committee(seats, cached_comm, cached_seats)
        when is_list(seats) and seats == cached_seats and cached_comm != nil do
-    {cached_comm, cached_seats}
+    {:ok, {cached_comm, cached_seats}}
   end
 
-  defp build_leios_committee(seats, cached_comm, cached_seats) when is_list(seats) do
+  defp build_leios_committee(seats, _cached_comm, _cached_seats) when is_list(seats) do
     case Committee.from_seats(seats) do
-      {:ok, comm} -> {comm, seats}
-      {:error, _} -> {cached_comm, cached_seats}
+      {:ok, comm} -> {:ok, {comm, seats}}
+      {:error, _} = err -> err
     end
   end
 
-  defp build_leios_committee(_, cached_comm, cached_seats), do: {cached_comm, cached_seats}
+  defp build_leios_committee(other, _cached_comm, _cached_seats),
+    do: {:error, {:invalid_leios_seats, other}}
 
-  defp check_leios_cert_timing(false, _bbody, _tip, _slot, _clock, _pp_leios, _config), do: :ok
+  defp resolve_eb_announcement(ledger_state, leios_store, prev_hash, tip) do
+    case Map.get(ledger_state, :last_eb_announcement) do
+      %{block_header_hash: ann_hash, slot: ann_slot} = ann
+      when is_binary(ann_hash) and is_integer(ann_slot) ->
+        ann
 
-  defp check_leios_cert_timing(true, %{leios_cert: nil}, _tip, _slot, _clock, _pp_leios, _config),
-    do: :ok
+      _ ->
+        ann_res =
+          if leios_store != nil and is_binary(prev_hash) do
+            LeiosStore.get_announcement(leios_store, prev_hash)
+          else
+            :not_found
+          end
 
-  defp check_leios_cert_timing(true, %{leios_cert: cert}, tip, slot, clock, pp_leios, config)
-       when cert != nil do
-    announcing_slot = if tip == :origin, do: :origin, else: tip.slot
-    leios_params = CertTiming.merge_params(config.leios_params, pp_leios)
-    CertTiming.check_certifiable(clock, leios_params, announcing_slot, slot)
+        case ann_res do
+          {:ok, %{eb_hash: eb_hash, slot: ann_slot} = store_ann} when is_integer(ann_slot) ->
+            %{
+              eb_hash: eb_hash,
+              eb_size: Map.get(store_ann, :size, 0),
+              slot: ann_slot,
+              block_header_hash: prev_hash,
+              eb_is_applied: true
+            }
+
+          _ ->
+            %{
+              slot: if(tip == :origin, do: :origin, else: tip.slot),
+              block_header_hash: prev_hash
+            }
+        end
+    end
   end
 
-  defp check_leios_cert_timing(true, _bbody, _tip, _slot, _clock, _pp_leios, _config), do: :ok
+  defp check_leios_cert_timing(false, _bbody, _ann, _slot, _clock, _pp_leios, _config), do: :ok
+
+  defp check_leios_cert_timing(true, %{leios_cert: nil}, _ann, _slot, _clock, _pp_leios, _config),
+    do: :ok
+
+  defp check_leios_cert_timing(true, %{leios_cert: cert}, ann, slot, clock, pp_leios, config)
+       when cert != nil do
+    if is_binary(Map.get(ann, :eb_hash)) do
+      leios_params = CertTiming.merge_params(config.leios_params, pp_leios)
+      CertTiming.check_certifiable(clock, leios_params, ann.slot, slot)
+    else
+      {:error, :leios_cert_without_eb_announcement}
+    end
+  end
+
+  defp check_leios_cert_timing(true, _bbody, _ann, _slot, _clock, _pp_leios, _config), do: :ok
 
   defp verify_leios_cert(
          false,
          _bbody,
-         _prev_hash,
-         _tip,
+         _ann,
          _slot,
          _clock,
          _pp_leios,
@@ -3710,8 +3770,7 @@ defmodule TonicNode.ChainDB do
   defp verify_leios_cert(
          true,
          %{leios_cert: nil},
-         _prev_hash,
-         _tip,
+         _ann,
          _slot,
          _clock,
          _pp_leios,
@@ -3723,8 +3782,7 @@ defmodule TonicNode.ChainDB do
   defp verify_leios_cert(
          true,
          %{leios_cert: cert},
-         prev_hash,
-         tip,
+         ann,
          slot,
          clock,
          pp_leios,
@@ -3732,13 +3790,19 @@ defmodule TonicNode.ChainDB do
          config
        )
        when cert != nil do
-    announcing_slot = if tip == :origin, do: :origin, else: tip.slot
-    leios_params = CertTiming.merge_params(config.leios_params, pp_leios)
+    if not is_binary(Map.get(ann, :eb_hash)) do
+      {:error, :leios_cert_without_eb_announcement}
+    else
+      leios_params = CertTiming.merge_params(config.leios_params, pp_leios)
 
-    with :ok <- CertTiming.check_certifiable(clock, leios_params, announcing_slot, slot) do
-      case comm do
-        %Committee{} -> BlsCert.verify(prev_hash, cert, comm, tau: leios_tau(leios_params))
-        _ -> :ok
+      with :ok <- CertTiming.check_certifiable(clock, leios_params, ann.slot, slot) do
+        case comm do
+          %Committee{} ->
+            BlsCert.verify(ann.block_header_hash, cert, comm, tau: leios_tau(leios_params))
+
+          _ ->
+            {:error, :missing_leios_committee}
+        end
       end
     end
   end
@@ -3746,8 +3810,7 @@ defmodule TonicNode.ChainDB do
   defp verify_leios_cert(
          true,
          _bbody,
-         _prev_hash,
-         _tip,
+         _ann,
          _slot,
          _clock,
          _pp_leios,
@@ -3765,15 +3828,17 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp load_certified_eb_txs(nil, _prev_hash, _bbody), do: {:ok, [], false, nil}
-
   defp load_certified_eb_txs(_leios_store, _prev_hash, %{leios_cert: nil}),
     do: {:ok, [], false, nil}
 
-  defp load_certified_eb_txs(leios_store, prev_hash, %{leios_cert: _cert}) do
+  defp load_certified_eb_txs(nil, _prev_hash, %{leios_cert: cert}) when not is_nil(cert) do
+    {:error, :certified_eb_missing}
+  end
+
+  defp load_certified_eb_txs(leios_store, prev_hash, %{leios_cert: cert}) when not is_nil(cert) do
     case LeiosStore.get_announcement(leios_store, prev_hash) do
       :not_found ->
-        {:ok, [], false, nil}
+        {:error, :leios_cert_without_eb_announcement}
 
       {:ok, %{eb_hash: eb_hash} = ann} ->
         with {:ok, %{refs: refs} = eb_meta} <- fetch_eb_from_store(leios_store, eb_hash),
@@ -4816,6 +4881,18 @@ defmodule TonicNode.ChainDB do
       {next_st, updated_pds, next_clock}
     end)
   end
+
+  defp compute_avvm_deletes(
+         %State{stashed_avvm_utxos: old_stashed},
+         %State{stashed_avvm_utxos: new_stashed}
+       )
+       when map_size(old_stashed) > 0 and map_size(new_stashed) == 0 do
+    old_stashed
+    |> Map.keys()
+    |> Enum.map(&StoreAccess.encode_tx_in_key/1)
+  end
+
+  defp compute_avvm_deletes(_old, _new), do: []
 
   defp maybe_prepend_era_bounds(puts, clock1, clock0) when clock1 == clock0, do: puts
 

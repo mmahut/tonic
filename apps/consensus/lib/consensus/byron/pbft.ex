@@ -60,21 +60,22 @@ defmodule Consensus.Byron.Pbft do
     end
   end
 
-  def validate_block(%{is_ebb: false} = block, %State{} = state, _opts) do
+  def validate_block(%{is_ebb: false} = block, %State{} = state, opts) do
     hdr = block.header
 
     with :ok <- check_protocol_magic(hdr.protocol_magic, state.protocol_magic),
          :ok <- check_prev_hash(hdr.prev_hash, state.last_hash),
          :ok <- check_main_slot(hdr.slot, state),
          :ok <- check_block_no(hdr.block_no, false, state),
-         :ok <- check_sizes(block, state),
+         :ok <- check_sizes(block, state, opts),
          :ok <- check_body_proofs(block),
          state1 = activate_scheduled_delegations(state, hdr.slot),
          {:ok, %{issuer_hash: issuer_hash, delegate_hash: delegate_hash}} <-
            verify_block_signature(state1.protocol_magic_raw, hdr),
          :ok <- check_active_delegation(state1, issuer_hash, delegate_hash),
          {:ok, state2} <- check_and_record_pbft_window(state1, issuer_hash),
-         {:ok, state3} <- schedule_delegations(state2, block.body.delegations, hdr.slot) do
+         {:ok, state3} <-
+           schedule_delegations(state2, block.body.delegations, hdr.epoch, hdr.slot) do
       {:ok,
        %State{
          state3
@@ -142,16 +143,18 @@ defmodule Consensus.Byron.Pbft do
     end
   end
 
-  defp check_sizes(block, state) do
+  defp check_sizes(block, state, opts) do
     hdr_size = byte_size(block.header.raw)
     blk_size = byte_size(block.raw_block)
+    max_header_size = Keyword.get(opts, :max_header_size, state.max_header_size)
+    max_block_size = Keyword.get(opts, :max_block_size, state.max_block_size)
 
     cond do
-      hdr_size > state.max_header_size ->
-        {:error, {:byron_header_too_large, hdr_size, state.max_header_size}}
+      hdr_size > max_header_size ->
+        {:error, {:byron_header_too_large, hdr_size, max_header_size}}
 
-      blk_size > state.max_block_size ->
-        {:error, {:byron_block_too_large, blk_size, state.max_block_size}}
+      blk_size > max_block_size ->
+        {:error, {:byron_block_too_large, blk_size, max_block_size}}
 
       true ->
         :ok
@@ -193,18 +196,30 @@ defmodule Consensus.Byron.Pbft do
     {due, later} =
       Enum.split_with(state.scheduled_delegations, fn {act_slot, _, _} -> act_slot <= slot end)
 
-    {delegations, del_to_gen} =
-      Enum.reduce(due, {state.delegations, state.delegate_to_genesis}, fn {_act, gen_h, del_h},
-                                                                          {d_acc, rev_acc} ->
-        old_del = Map.get(d_acc, gen_h)
-        rev1 = if old_del, do: Map.delete(rev_acc, old_del), else: rev_acc
-        {Map.put(d_acc, gen_h, del_h), Map.put(rev1, del_h, gen_h)}
-      end)
+    {delegations, del_to_gen, del_slots} =
+      Enum.reduce(
+        due,
+        {state.delegations, state.delegate_to_genesis, state.delegation_slots},
+        fn {act_slot, gen_h, del_h}, {d_acc, rev_acc, slots_acc} ->
+          prev_slot = Map.get(slots_acc, gen_h, 0)
+
+          if not Map.has_key?(rev_acc, del_h) and (prev_slot < act_slot or act_slot == 0) do
+            old_del = Map.get(d_acc, gen_h)
+            rev1 = if old_del, do: Map.delete(rev_acc, old_del), else: rev_acc
+
+            {Map.put(d_acc, gen_h, del_h), Map.put(rev1, del_h, gen_h),
+             Map.put(slots_acc, gen_h, act_slot)}
+          else
+            {d_acc, rev_acc, slots_acc}
+          end
+        end
+      )
 
     %State{
       state
       | delegations: delegations,
         delegate_to_genesis: del_to_gen,
+        delegation_slots: del_slots,
         scheduled_delegations: later
     }
   end
@@ -248,26 +263,52 @@ defmodule Consensus.Byron.Pbft do
     end
   end
 
-  defp schedule_delegations(%State{} = state, [], _slot), do: {:ok, state}
+  defp schedule_delegations(%State{} = state, [], _epoch, _slot), do: {:ok, state}
 
-  defp schedule_delegations(%State{} = state, certs, slot) do
+  defp schedule_delegations(%State{} = state, certs, current_epoch, slot) do
     act_slot = slot + 2 * state.k
 
-    Enum.reduce_while(certs, {:ok, state.scheduled_delegations}, fn cert, {:ok, acc} ->
-      issuer_hash = Address.key_hash(cert.issuer_pk)
+    Enum.reduce_while(
+      certs,
+      {:ok, {state.scheduled_delegations, state.key_epoch_delegations}},
+      fn cert, {:ok, {acc, ked}} ->
+        issuer_hash = Address.key_hash(cert.issuer_pk)
 
-      with true <- MapSet.member?(state.boot_stakeholders, issuer_hash),
-           :ok <- verify_delegation_cert(state.protocol_magic_raw, cert) do
-        delegate_hash = Address.key_hash(cert.delegate_pk)
-        {:cont, {:ok, acc ++ [{act_slot, issuer_hash, delegate_hash}]}}
-      else
-        false -> {:halt, {:error, {:non_boot_delegation_cert, issuer_hash}}}
-        {:error, _} = err -> {:halt, err}
+        cond do
+          not MapSet.member?(state.boot_stakeholders, issuer_hash) ->
+            {:halt, {:error, {:non_boot_delegation_cert, issuer_hash}}}
+
+          cert.epoch < current_epoch or cert.epoch > current_epoch + 1 ->
+            {:halt, {:error, {:wrong_delegation_epoch, current_epoch, cert.epoch}}}
+
+          MapSet.member?(ked, {cert.epoch, issuer_hash}) ->
+            {:halt, {:error, {:multiple_delegations_for_epoch, cert.epoch, issuer_hash}}}
+
+          Enum.any?(acc, fn {s, iss, _} -> s == act_slot and iss == issuer_hash end) ->
+            {:halt, {:error, {:multiple_delegations_for_slot, slot, issuer_hash}}}
+
+          true ->
+            case verify_delegation_cert(state.protocol_magic_raw, cert) do
+              :ok ->
+                delegate_hash = Address.key_hash(cert.delegate_pk)
+
+                {:cont,
+                 {:ok,
+                  {acc ++ [{act_slot, issuer_hash, delegate_hash}],
+                   MapSet.put(ked, {cert.epoch, issuer_hash})}}}
+
+              {:error, _} = err ->
+                {:halt, err}
+            end
+        end
       end
-    end)
+    )
     |> case do
-      {:ok, scheduled} -> {:ok, %State{state | scheduled_delegations: scheduled}}
-      {:error, _} = err -> err
+      {:ok, {scheduled, ked}} ->
+        {:ok, %State{state | scheduled_delegations: scheduled, key_epoch_delegations: ked}}
+
+      {:error, _} = err ->
+        err
     end
   end
 end

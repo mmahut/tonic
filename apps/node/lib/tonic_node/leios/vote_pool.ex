@@ -4,6 +4,16 @@ defmodule TonicNode.Leios.VotePool do
   alias Consensus.Leios.{BlsCert, Committee}
   alias TonicNode.{ChainDB, Log, Metrics}
 
+  defmodule SecretKey do
+    defstruct [:skey, :vkey, :vkey_compressed]
+
+    defimpl Inspect do
+      def inspect(key, opts) do
+        Inspect.Any.inspect(%{key | skey: "REDACTED"}, opts)
+      end
+    end
+  end
+
   @max_tracked_rbs 64
 
   def start_link(opts) do
@@ -49,7 +59,7 @@ defmodule TonicNode.Leios.VotePool do
   def init(opts) do
     chain_db = Keyword.fetch!(opts, :chain_db)
     metrics = Keyword.get(opts, :metrics)
-    bls_keys = Keyword.get(opts, :bls_keys, [])
+    bls_keys = opts |> Keyword.get(:bls_keys, []) |> wrap_bls_keys()
     tau = resolve_tau(Keyword.get(opts, :leios_params), Keyword.get(opts, :tau))
 
     {:ok,
@@ -68,8 +78,21 @@ defmodule TonicNode.Leios.VotePool do
   end
 
   @impl true
+  def format_status(status) when is_map(status) do
+    Map.update(status, :state, nil, fn
+      state when is_map(state) ->
+        Map.update(state, :bls_keys, [], fn keys ->
+          Enum.map(keys, &Map.put(&1, :skey, "REDACTED"))
+        end)
+
+      other ->
+        other
+    end)
+  end
+
+  @impl true
   def handle_call({:set_bls_keys, bls_keys}, _from, state) do
-    {:reply, :ok, %{state | bls_keys: bls_keys}}
+    {:reply, :ok, %{state | bls_keys: wrap_bls_keys(bls_keys)}}
   end
 
   def handle_call({:subscribe, pid}, _from, state) do
@@ -300,6 +323,19 @@ defmodule TonicNode.Leios.VotePool do
   defp notify_subscribers(subscribers, event) do
     Enum.each(subscribers, fn {_ref, pid} ->
       send(pid, {:leios_event, event})
+    end)
+  end
+
+  defp wrap_bls_keys(keys) when is_list(keys) do
+    Enum.map(keys, fn
+      %SecretKey{} = k ->
+        k
+
+      %{skey: sk, vkey: vk, vkey_compressed: vkc} ->
+        %SecretKey{skey: sk, vkey: vk, vkey_compressed: vkc}
+
+      other ->
+        other
     end)
   end
 

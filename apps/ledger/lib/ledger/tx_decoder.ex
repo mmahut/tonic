@@ -7,11 +7,18 @@ defmodule Ledger.TxDecoder do
   @spec decode_tx(binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def decode_tx(raw, opts \\ []) when is_binary(raw) do
     era = Keyword.get(opts, :era, :conway)
+    body_opts = if era == :dijkstra, do: [era: :dijkstra, allow_indefinite: true], else: []
 
     case Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: Cbor.tx_max_nodes()) do
       {:ok, %Annotated{term: {arr_kind, [body_a, wits_a, third_a, fourth_a]}} = ann}
       when arr_kind in [:array, :array_indef] ->
         cond do
+          era == :dijkstra and third_a.term == {:simple, 20} ->
+            {:error, :invalid_transaction}
+
+          era == :dijkstra and third_a.term == {:simple, 21} ->
+            decode_three_elem_tx(body_a, wits_a, fourth_a, body_opts, raw)
+
           third_a.term in [{:simple, 20}, {:simple, 21}] ->
             with {:ok, tx} <- Transaction.decode_transaction(ann) do
               aux_raw = if tx.auxiliary_data == nil, do: nil, else: fourth_a.raw
@@ -50,32 +57,38 @@ defmodule Ledger.TxDecoder do
 
       {:ok, %Annotated{term: {arr_kind, [body_a, wits_a, aux_a]}}}
       when arr_kind in [:array, :array_indef] ->
-        with {:ok, body} <- Transaction.decode_transaction_body(body_a),
-             {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a),
-             {:ok, aux} <-
-               Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, :conway_strict)) do
-          aux_raw = if aux == nil, do: nil, else: aux_a.raw
-
-          {:ok,
-           build_tx_from_parts(
-             body,
-             body_a,
-             wits,
-             wits_a,
-             true,
-             aux,
-             aux_raw,
-             raw
-           )}
-        else
-          _ -> {:error, :invalid_transaction}
-        end
+        decode_three_elem_tx(body_a, wits_a, aux_a, body_opts, raw)
 
       {:ok, _} ->
         {:error, :invalid_transaction}
 
       {:error, reason} ->
         {:error, reason}
+    end
+  end
+
+  defp decode_three_elem_tx(body_a, wits_a, aux_a, opts, raw) do
+    aux_mode = if Keyword.get(opts, :era) == :dijkstra, do: :dijkstra, else: :conway_strict
+
+    with {:ok, body} <- Transaction.decode_transaction_body(body_a, opts),
+         {:ok, wits} <- Transaction.decode_transaction_witness_set(wits_a, opts),
+         {:ok, aux} <-
+           Helpers.decode_nullable(aux_a, &Metadata.decode_auxiliary_data(&1, aux_mode)) do
+      aux_raw = if aux == nil, do: nil, else: aux_a.raw
+
+      {:ok,
+       build_tx_from_parts(
+         body,
+         body_a,
+         wits,
+         wits_a,
+         true,
+         aux,
+         aux_raw,
+         raw
+       )}
+    else
+      _ -> {:error, :invalid_transaction}
     end
   end
 

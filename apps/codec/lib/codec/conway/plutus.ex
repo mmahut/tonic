@@ -128,8 +128,10 @@ defmodule Codec.Conway.Plutus do
 
   defp decode_plutus_data_inner(_), do: {:error, :invalid_plutus_data}
 
-  def decode_data(%Annotated{term: {:tag, 24, inner}}) do
-    with {:ok, bytes} <- Helpers.decode_bytes(inner),
+  def decode_data(ann, opts \\ [])
+
+  def decode_data(%Annotated{term: {:tag, 24, inner}}, opts) do
+    with {:ok, bytes} <- Helpers.decode_bytes(inner, opts),
          {:ok, inner_ann} <- Cbor.decode(bytes, max_depth: Cbor.block_max_depth()),
          {:ok, pd} <- decode_plutus_data(inner_ann) do
       {:ok, pd}
@@ -138,38 +140,43 @@ defmodule Codec.Conway.Plutus do
     end
   end
 
-  def decode_data(_), do: {:error, :expected_tag_24_data}
+  def decode_data(_, _opts), do: {:error, :expected_tag_24_data}
 
   def encode_data(%{raw: raw}), do: {:tag, 24, {:bytes, raw}}
 
-  def decode_native_script(%Annotated{raw: raw} = ann, era \\ :conway) do
-    with {:ok, parsed} <- decode_native_script_inner(ann, era) do
+  def decode_native_script(%Annotated{raw: raw} = ann, opts_or_era \\ []) do
+    opts = Helpers.normalize_opts(opts_or_era)
+
+    with {:ok, parsed} <- decode_native_script_inner(ann, opts) do
       {:ok, %{script: parsed, raw: raw}}
     end
   end
 
   def encode_native_script(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 
-  defp decode_native_script_inner(%Annotated{} = ann, era) do
+  defp decode_native_script_inner(%Annotated{} = ann, opts) do
+    era = Keyword.get(opts, :era, :conway)
+
     with {:ok, [tag_ann | rest]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint(tag_ann) do
       case {tag, rest} do
         {0, [kh_ann]} ->
-          with {:ok, kh} <- Helpers.decode_fixed_bytes(kh_ann, 28), do: {:ok, {:pubkey, kh}}
+          with {:ok, kh} <- Helpers.decode_fixed_bytes(kh_ann, 28, opts),
+               do: {:ok, {:pubkey, kh}}
 
         {1, [list_ann]} ->
-          with {:ok, scripts} <- Helpers.decode_list(list_ann, &decode_native_script(&1, era)) do
+          with {:ok, scripts} <- Helpers.decode_list(list_ann, &decode_native_script(&1, opts)) do
             {:ok, {:all, scripts}}
           end
 
         {2, [list_ann]} ->
-          with {:ok, scripts} <- Helpers.decode_list(list_ann, &decode_native_script(&1, era)) do
+          with {:ok, scripts} <- Helpers.decode_list(list_ann, &decode_native_script(&1, opts)) do
             {:ok, {:any, scripts}}
           end
 
         {3, [n_ann, list_ann]} ->
           with {:ok, n} <- Helpers.decode_int64(n_ann),
-               {:ok, scripts} <- Helpers.decode_list(list_ann, &decode_native_script(&1, era)) do
+               {:ok, scripts} <- Helpers.decode_list(list_ann, &decode_native_script(&1, opts)) do
             {:ok, {:n_of_k, n, scripts}}
           end
 
@@ -183,8 +190,8 @@ defmodule Codec.Conway.Plutus do
             {:ok, {:invalid_hereafter, slot}}
           end
 
-        {6, [cred_ann]} when era == :dijkstra ->
-          with {:ok, cred} <- Certificates.decode_credential(cred_ann) do
+        {6, [cred_ann]} when era in [:dijkstra, :dijkstra_sub] ->
+          with {:ok, cred} <- Certificates.decode_credential(cred_ann, opts) do
             {:ok, {:require_guard, cred}}
           end
 
@@ -196,27 +203,30 @@ defmodule Codec.Conway.Plutus do
     end
   end
 
-  def decode_plutus_script(%Annotated{} = ann), do: Helpers.decode_bytes(ann)
+  def decode_plutus_script(%Annotated{} = ann, opts \\ []), do: Helpers.decode_bytes(ann, opts)
   def encode_plutus_script(bytes) when is_binary(bytes), do: {:bytes, bytes}
 
-  def decode_script(%Annotated{} = ann, era \\ :conway) do
+  def decode_script(%Annotated{} = ann, opts_or_era \\ []) do
+    opts = Helpers.normalize_opts(opts_or_era)
+    era = Keyword.get(opts, :era, :conway)
+
     with {:ok, [tag_ann, body_ann]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint(tag_ann) do
       case tag do
         0 ->
-          with {:ok, s} <- decode_native_script(body_ann, era), do: {:ok, {:native, s}}
+          with {:ok, s} <- decode_native_script(body_ann, opts), do: {:ok, {:native, s}}
 
         1 ->
-          with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v1, b}}
+          with {:ok, b} <- decode_plutus_script(body_ann, opts), do: {:ok, {:plutus_v1, b}}
 
         2 ->
-          with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v2, b}}
+          with {:ok, b} <- decode_plutus_script(body_ann, opts), do: {:ok, {:plutus_v2, b}}
 
         3 ->
-          with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v3, b}}
+          with {:ok, b} <- decode_plutus_script(body_ann, opts), do: {:ok, {:plutus_v3, b}}
 
-        4 when era == :dijkstra ->
-          with {:ok, b} <- decode_plutus_script(body_ann), do: {:ok, {:plutus_v4, b}}
+        4 when era in [:dijkstra, :dijkstra_sub] ->
+          with {:ok, b} <- decode_plutus_script(body_ann, opts), do: {:ok, {:plutus_v4, b}}
 
         _ ->
           {:error, :unknown_script_tag}
@@ -232,16 +242,16 @@ defmodule Codec.Conway.Plutus do
   def encode_script({:plutus_v3, b}), do: {:array, [{:uint, 3}, {:bytes, b}]}
   def encode_script({:plutus_v4, b}), do: {:array, [{:uint, 4}, {:bytes, b}]}
 
-  def decode_auxiliary_scripts(%Annotated{} = ann, era \\ :conway) do
-    Helpers.decode_list(ann, &decode_native_script(&1, era))
+  def decode_auxiliary_scripts(%Annotated{} = ann, opts_or_era \\ []) do
+    Helpers.decode_list(ann, &decode_native_script(&1, opts_or_era))
   end
 
   def encode_auxiliary_scripts(scripts) do
     {:array, Enum.map(scripts, &encode_native_script/1)}
   end
 
-  def decode_ex_units(%Annotated{} = ann) do
-    with {:ok, [mem_ann, steps_ann]} <- Helpers.decode_definite_array(ann),
+  def decode_ex_units(%Annotated{} = ann, opts \\ []) do
+    with {:ok, [mem_ann, steps_ann]} <- Helpers.decode_definite_array(ann, opts),
          {:ok, mem} <- Helpers.decode_uint_range(mem_ann, 0, Helpers.max_int64()),
          {:ok, steps} <- Helpers.decode_uint_range(steps_ann, 0, Helpers.max_int64()) do
       {:ok, {mem, steps}}
@@ -254,14 +264,16 @@ defmodule Codec.Conway.Plutus do
     {:array, [{:uint, mem}, {:uint, steps}]}
   end
 
-  def decode_redeemer(%Annotated{} = ann, era \\ :conway) do
-    max_tag = if era == :dijkstra, do: 6, else: 5
+  def decode_redeemer(%Annotated{} = ann, opts_or_era \\ []) do
+    opts = Helpers.normalize_opts(opts_or_era)
+    era = Keyword.get(opts, :era, :conway)
+    max_tag = if era in [:dijkstra, :dijkstra_sub], do: 6, else: 5
 
     with {:ok, [tag_ann, idx_ann, data_ann, eu_ann]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint_range(tag_ann, 0, max_tag),
          {:ok, idx} <- Helpers.decode_uint_range(idx_ann, 0, Helpers.max_uint32()),
          {:ok, data} <- decode_plutus_data(data_ann),
-         {:ok, eu} <- decode_ex_units(eu_ann) do
+         {:ok, eu} <- decode_ex_units(eu_ann, opts) do
       {:ok, %{tag: tag, index: idx, data: data, ex_units: eu}}
     else
       _ -> {:error, :invalid_redeemer}
@@ -276,7 +288,7 @@ defmodule Codec.Conway.Plutus do
 
   def decode_redeemers(%Annotated{term: {k, _}, raw: raw} = ann, opts_or_era)
       when k in [:array, :array_indef] do
-    opts = if is_list(opts_or_era), do: opts_or_era, else: [era: opts_or_era]
+    opts = Helpers.normalize_opts(opts_or_era)
     nonempty = Keyword.get(opts, :nonempty, true)
     era = Keyword.get(opts, :era, :conway)
 
@@ -285,8 +297,8 @@ defmodule Codec.Conway.Plutus do
     else
       res =
         if nonempty,
-          do: Helpers.decode_nonempty_list(ann, &decode_redeemer(&1, era)),
-          else: Helpers.decode_list(ann, &decode_redeemer(&1, era))
+          do: Helpers.decode_nonempty_list(ann, &decode_redeemer(&1, opts)),
+          else: Helpers.decode_list(ann, &decode_redeemer(&1, opts))
 
       with {:ok, list} <- res do
         {:ok, %{format: :array, entries: deduplicate_redeemers_last_wins(list), raw: raw}}
@@ -299,20 +311,33 @@ defmodule Codec.Conway.Plutus do
         opts_or_era
       )
       when k in [:map, :map_indef] and first != 0xBB do
-    opts = if is_list(opts_or_era), do: opts_or_era, else: [era: opts_or_era]
+    opts = Helpers.normalize_opts(opts_or_era)
     nonempty = Keyword.get(opts, :nonempty, true)
     era = Keyword.get(opts, :era, :conway)
 
-    with {:ok, entries} <- Helpers.decode_map(ann),
-         :ok <- Helpers.check_nonempty(entries, nonempty),
-         {:ok, pairs} <-
-           Helpers.map_ok(entries, fn {ka, va} ->
-             with {:ok, k_val} <- decode_redeemer_key(ka, era),
-                  {:ok, v_val} <- decode_redeemer_val(va) do
-               {:ok, {k_val, v_val}}
-             end
-           end) do
-      {:ok, %{format: :map, entries: deduplicate_map_redeemers_last_wins(pairs), raw: raw}}
+    if era in [:dijkstra, :dijkstra_sub] do
+      with {:ok, pairs} <-
+             Helpers.decode_map_unique(
+               ann,
+               &decode_redeemer_key(&1, era),
+               &decode_redeemer_val(&1, opts),
+               nonempty: nonempty,
+               unique: true
+             ) do
+        {:ok, %{format: :map, entries: pairs, raw: raw}}
+      end
+    else
+      with {:ok, entries} <- Helpers.decode_map(ann),
+           :ok <- Helpers.check_nonempty(entries, nonempty),
+           {:ok, pairs} <-
+             Helpers.map_ok(entries, fn {ka, va} ->
+               with {:ok, k_val} <- decode_redeemer_key(ka, era),
+                    {:ok, v_val} <- decode_redeemer_val(va, opts) do
+                 {:ok, {k_val, v_val}}
+               end
+             end) do
+        {:ok, %{format: :map, entries: deduplicate_map_redeemers_last_wins(pairs), raw: raw}}
+      end
     end
   end
 
@@ -321,7 +346,7 @@ defmodule Codec.Conway.Plutus do
   def encode_redeemers(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 
   defp decode_redeemer_key(%Annotated{} = ann, era) do
-    max_tag = if era == :dijkstra, do: 6, else: 5
+    max_tag = if era in [:dijkstra, :dijkstra_sub], do: 6, else: 5
 
     with {:ok, [tag_ann, idx_ann]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint_range(tag_ann, 0, max_tag),
@@ -332,10 +357,10 @@ defmodule Codec.Conway.Plutus do
     end
   end
 
-  defp decode_redeemer_val(%Annotated{} = ann) do
-    with {:ok, [data_ann, eu_ann]} <- Helpers.decode_definite_array(ann),
+  defp decode_redeemer_val(%Annotated{} = ann, opts) do
+    with {:ok, [data_ann, eu_ann]} <- Helpers.decode_definite_array(ann, opts),
          {:ok, data} <- decode_plutus_data(data_ann),
-         {:ok, eu} <- decode_ex_units(eu_ann) do
+         {:ok, eu} <- decode_ex_units(eu_ann, opts) do
       {:ok, {data, eu}}
     else
       _ -> {:error, :invalid_redeemer_val}
