@@ -867,4 +867,22 @@ defmodule TonicNode.Phase4SecurityTest do
       end
     end
   end
+
+  test "Consensus.decode_block_header accepts wrapped blocks exceeding 256 CBOR nodes" do
+    {_, _, addr} = TonicNode.TestChainHelper.key_addr(:binary.copy(<<0x33>>, 32))
+    outputs = Enum.map(1..120, fn _ -> {addr, 1_500_000} end)
+
+    txs =
+      Enum.map(1..4, fn idx ->
+        in_ref = {:binary.copy(<<idx>>, 32), 0}
+        seed = :binary.copy(<<0x40 + idx>>, 32)
+        TonicNode.TestChainHelper.build_signed_tx([in_ref], outputs, 200_000, [seed])
+      end)
+
+    built = TonicNode.TestChainHelper.build_conway_block(10, 1_000, nil, txs)
+
+    {:ok, hdr, _body_parts} = Consensus.decode_block_header(built.raw_wrapped)
+    assert hdr.body.block_number == 10
+    assert hdr.body.slot == 1_000
+  end
 end

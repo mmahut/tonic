@@ -48,7 +48,8 @@ defmodule Consensus.Praos.HeaderValidator do
 
   @spec decode_block_header(binary()) :: {:ok, map(), [Annotated.t()]} | {:error, term()}
   def decode_block_header(raw) when is_binary(raw) do
-    with {:ok, ann} <- Cbor.decode(raw, max_depth: 32, max_nodes: 256) do
+    with {:ok, ann} <-
+           Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: Cbor.block_max_nodes()) do
       case unwrap_era_block(ann) do
         {:ok, era, [hdr_a | body_parts]} when era in [2, 3, 4, 5] ->
           with {:ok, header} <- MultiEraBlock.decode_tpraos_header(hdr_a) do
@@ -260,7 +261,8 @@ defmodule Consensus.Praos.HeaderValidator do
          term: {:array, [%Annotated{term: {:uint, era}}, inner_a]}
        }) do
     case inner_a do
-      %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}} when era in [1, 2, 3, 4] ->
+      %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, hdr_bytes}}}}
+      when era in [1, 2, 3, 4] ->
         with {:ok, hdr_ann} <- Cbor.decode(hdr_bytes) do
           MultiEraBlock.decode_tpraos_header(hdr_ann)
         end
@@ -386,14 +388,14 @@ defmodule Consensus.Praos.HeaderValidator do
 
   @doc false
   def check_envelope(
-         header,
-         %{
-           max_header_size: max_header_size,
-           max_body_size: max_body_size,
-           protocol_version_major: ledger_pv_major
-         },
-         max_major_pv
-       ) do
+        header,
+        %{
+          max_header_size: max_header_size,
+          max_body_size: max_body_size,
+          protocol_version_major: ledger_pv_major
+        },
+        max_major_pv
+      ) do
     hdr_size = byte_size(header.raw)
     body_size = header.body.block_body_size
 
@@ -477,7 +479,9 @@ defmodule Consensus.Praos.HeaderValidator do
   end
 
   @doc false
-  def check_canonical_header_body(%{non_canonical_body?: true}), do: {:error, :invalid_kes_signature}
+  def check_canonical_header_body(%{non_canonical_body?: true}),
+    do: {:error, :invalid_kes_signature}
+
   def check_canonical_header_body(_header), do: :ok
 
   @doc false
