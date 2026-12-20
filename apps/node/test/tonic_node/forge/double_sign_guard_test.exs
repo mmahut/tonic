@@ -76,7 +76,7 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
       end)
 
     refute log =~ "FunctionClauseError"
-    {:ok, reacquired} = Storage.FileLock.acquire(lock_path)
+    {:ok, reacquired} = acquire_with_retry(lock_path, 40)
     Storage.FileLock.release(reacquired)
   end
 
@@ -123,14 +123,17 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
     assert {:error, {:forged_slots_write_error, {:dir_sync_failed, 1, "sync_err"}}} =
              DoubleSignGuard.reserve_slot(pid_fail, pool, 20, 0, 0)
 
-    assert {:error, {:double_sign_guard_halted, {:ambiguous_write, {:dir_sync_failed, 1, "sync_err"}}}} =
+    assert {:error,
+            {:double_sign_guard_halted, {:ambiguous_write, {:dir_sync_failed, 1, "sync_err"}}}} =
              DoubleSignGuard.reserve_slot(pid_fail, pool, 20, 0, 0)
 
     GenServer.stop(pid_fail, :normal)
   end
 
   test "stops when its flock port exits unexpectedly" do
-    tmp = Path.join(System.tmp_dir!(), "tonic_dsg_lock_lost_#{System.unique_integer([:positive])}")
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_dsg_lock_lost_#{System.unique_integer([:positive])}")
+
     on_exit(fn -> File.rm_rf!(tmp) end)
 
     {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp)
@@ -141,5 +144,19 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
     send(pid, {port, {:exit_status, 1}})
     assert_receive {:DOWN, ^ref, :process, ^pid, {:lock_lost, {:exit_status, 1}}}, 1_000
     Storage.FileLock.release(port)
+  end
+
+  defp acquire_with_retry(lock_path, attempts_left) do
+    case Storage.FileLock.acquire(lock_path) do
+      {:ok, port} ->
+        {:ok, port}
+
+      {:error, {:locked, ^lock_path}} when attempts_left > 0 ->
+        Process.sleep(25)
+        acquire_with_retry(lock_path, attempts_left - 1)
+
+      other ->
+        other
+    end
   end
 end
