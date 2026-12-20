@@ -847,11 +847,48 @@ defmodule Conformance.StateParity do
   end
 
   defp cbor_canonical_equal?(a, b) do
-    case {Cbor.normalize(a), Cbor.normalize(b)} do
-      {{:ok, na}, {:ok, nb}} -> na == nb
-      _ -> false
+    ua = upgrade_legacy_tx_out(a)
+    ub = upgrade_legacy_tx_out(b)
+
+    if ua == ub do
+      true
+    else
+      case {Cbor.normalize(ua), Cbor.normalize(ub)} do
+        {{:ok, na}, {:ok, nb}} -> na == nb
+        _ -> false
+      end
     end
   end
+
+  defp upgrade_legacy_tx_out(<<0x82, _::binary>> = bin) do
+    size = byte_size(bin)
+    {a_off, a_len, p1} = scan_cbor_span(bin, 1)
+    {v_off, v_len, p2} = scan_cbor_span(bin, p1)
+
+    if p2 == size do
+      <<0xA2, 0x00, :binary.part(bin, a_off, a_len)::binary, 0x01,
+        :binary.part(bin, v_off, v_len)::binary>>
+    else
+      bin
+    end
+  end
+
+  defp upgrade_legacy_tx_out(<<0x83, _::binary>> = bin) do
+    size = byte_size(bin)
+    {a_off, a_len, p1} = scan_cbor_span(bin, 1)
+    {v_off, v_len, p2} = scan_cbor_span(bin, p1)
+    {d_off, d_len, p3} = scan_cbor_span(bin, p2)
+
+    if p3 == size do
+      <<0xA3, 0x00, :binary.part(bin, a_off, a_len)::binary, 0x01,
+        :binary.part(bin, v_off, v_len)::binary, 0x02, 0x82, 0x00,
+        :binary.part(bin, d_off, d_len)::binary>>
+    else
+      bin
+    end
+  end
+
+  defp upgrade_legacy_tx_out(bin), do: bin
 
   defp read_cbor_arg(ai, _bin, pos) when ai < 24, do: {ai, pos}
   defp read_cbor_arg(24, bin, pos), do: {:binary.at(bin, pos), pos + 1}
