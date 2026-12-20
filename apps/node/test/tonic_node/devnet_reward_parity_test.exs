@@ -5,8 +5,8 @@ defmodule TonicNode.DevnetRewardParityTest do
   @moduletag :cardano_node
 
   @testnet_magic 42
-  @epoch_length 40
-  @security_param 2
+  @epoch_length 60
+  @security_param 3
   @slots_per_kes_period 129_600
 
   test "F11/F12/F13/Tag29: devnet matches cardano-node 11.2.4 UTxO, rewards, snapshots, treasury, DRep expiry through epoch 5 and adopts full withdrawal block" do
@@ -80,7 +80,7 @@ defmodule TonicNode.DevnetRewardParityTest do
       |> Map.put("activeSlotsCoeff", 0.5)
       |> Map.put("epochLength", @epoch_length)
       |> Map.put("securityParam", @security_param)
-      |> Map.put("slotLength", 0.2)
+      |> Map.put("slotLength", 0.25)
       |> Map.put("slotsPerKESPeriod", @slots_per_kes_period)
       |> update_in(
         ["protocolParams"],
@@ -145,7 +145,7 @@ defmodule TonicNode.DevnetRewardParityTest do
 
     wait_until!(
       240,
-      300,
+      1_000,
       fn ->
         "both nodes reach epoch 5 inside stable slot window (cnode=#{inspect(query_tip(cli_bin, cnode_sock))}, tonic=#{inspect(query_tip(cli_bin, tonic_sock))})"
       end,
@@ -153,7 +153,7 @@ defmodule TonicNode.DevnetRewardParityTest do
         case {query_tip(cli_bin, cnode_sock), query_tip(cli_bin, tonic_sock)} do
           {%{"epoch" => ce, "slot" => cs}, %{"epoch" => te}}
           when is_integer(ce) and ce >= 5 and ce == te ->
-            rem(cs, @epoch_length) in 2..16
+            rem(cs, @epoch_length) in 2..22
 
           _ ->
             false
@@ -407,11 +407,11 @@ defmodule TonicNode.DevnetRewardParityTest do
       }
     else
       if attempts > 1 do
-        wait_until!(20, 300, "stable epoch window for parity retry", fn ->
+        wait_until!(30, 500, "stable epoch window for parity retry", fn ->
           case {query_tip(cli_bin, cnode_sock), query_tip(cli_bin, tonic_sock)} do
             {%{"epoch" => ce, "slot" => cs}, %{"epoch" => te}}
             when is_integer(ce) and ce >= 5 and ce == te ->
-              rem(cs, @epoch_length) in 2..16
+              rem(cs, @epoch_length) in 2..22
 
             _ ->
               false
