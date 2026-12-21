@@ -109,8 +109,8 @@ defmodule Consensus.Genesis do
 
     prev_chain = Map.get(g.peer_chains, peer_id, empty_chain())
     next_chain = append_bounded_header(prev_chain, tip_entry, max_len)
-    trimmed? = prev_chain.min_slot != nil and next_chain.min_slot != prev_chain.min_slot
     changed? = next_chain != prev_chain
+    trimmed? = changed? and prev_chain.count == max_len
 
     bucket = %{tokens: div(credited_milli, 1_000), tokens_milli: credited_milli, last_ms: now_ms}
 
@@ -273,9 +273,9 @@ defmodule Consensus.Genesis do
           Enum.filter(chains, fn {peer, %{min_slot: min_slot} = chain} ->
             case chain_tip(chain) do
               %{slot: tip_slot} ->
-                tip_slot >= window_end and
-                  ((is_integer(min_slot) and min_slot <= fork_slot) or
-                     MapSet.member?(boundary_peers, peer))
+                tip_slot >= window_end and is_integer(min_slot) and
+                  (min_slot <= fork_slot or MapSet.member?(boundary_peers, peer) or
+                     (MapSet.size(boundary_peers) > 0 and min_slot <= fork_slot + 1))
 
               nil ->
                 false
@@ -594,7 +594,8 @@ defmodule Consensus.Genesis do
 
       nil
       when not trimmed? and prev_tip != nil and chain.newest.slot <= other_chain.newest.slot and
-             is_binary(tip_entry.prev_hash) ->
+             tip_entry.slot >= prev_tip.slot and is_binary(tip_entry.prev_hash) and
+             tip_entry.prev_hash == prev_tip.hash ->
         if MapSet.member?(other_chain.hashes, tip_entry.prev_hash) do
           {prev_tip.slot, MapSet.new()}
         else
@@ -690,7 +691,15 @@ defmodule Consensus.Genesis do
             {max(min(slot_e, later.oldest.slot) - 1, 0), MapSet.new([p_e, p_l])}
 
           _ ->
-            {max(min(c_a.min_slot, c_b.min_slot) - 1, 0), MapSet.new([p_a, p_b])}
+            boundary_slot = max(min(c_a.min_slot, c_b.min_slot) - 1, 0)
+
+            eligible =
+              [{p_a, c_a}, {p_b, c_b}]
+              |> Enum.filter(fn {_p, c} -> c.min_slot <= boundary_slot + 1 end)
+              |> Enum.map(&elem(&1, 0))
+              |> MapSet.new()
+
+            {boundary_slot, eligible}
         end
     end
   end

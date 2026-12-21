@@ -1015,4 +1015,265 @@ defmodule TonicNode.DijkstraForgeTest do
     GenServer.stop(vp)
     GenServer.stop(db)
   end
+
+  test "BlockBuilder updates prevalidated last_eb_announcement and accounts for sub_transactions_norm" do
+    build_forged_eb_and_subtx()
+  end
+
+  defp build_forged_eb_and_subtx do
+    alias Codec.Conway.Block, as: ConwayBlock
+
+    mat = make_creds_material()
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: mat.kes_sk,
+          vrf_skey: mat.vrf_sk,
+          operational_cert: mat.ocert,
+          cold_vkey: mat.cold_vk
+        },
+        max_kes_evolutions: 64
+      )
+
+    clock =
+      SlotClock.devnet(
+        epoch_size: 40,
+        slot_length_ms: 1_000,
+        active_slot_coeff: {1, 2},
+        slots_per_kes_period: 10,
+        system_start_ms: System.system_time(:millisecond) - 120_000
+      )
+
+    clock = %{clock | max_major_pv: 12}
+    era_history = Config.build_era_history(clock)
+    epoch_nonce = {:nonce, Crypto.blake2b_256("dijkstra-subtx-test")}
+
+    raw_praos_state = %PraosState{
+      last_slot: :origin,
+      ocert_counters: %{},
+      evolving_nonce: epoch_nonce,
+      candidate_nonce: epoch_nonce,
+      epoch_nonce: epoch_nonce,
+      previous_epoch_nonce: :neutral,
+      lab_nonce: :neutral,
+      last_epoch_block_nonce: :neutral
+    }
+
+    pool_distr = %{
+      creds.pool_id => %{
+        stake: 100_000_000_000,
+        total_stake: 100_000_000_000,
+        vrf_hash: creds.vrf_vkey_hash
+      }
+    }
+
+    pool_distrs = %{0 => pool_distr, 1 => pool_distr}
+
+    seed1 = :binary.copy(<<31>>, 32)
+    seed2 = :binary.copy(<<32>>, 32)
+    {_pk1, _pkh1, addr1} = TestChainHelper.key_addr(seed1, 0)
+    {pk2, _pkh2, addr2} = TestChainHelper.key_addr(seed2, 0)
+    {pk1, _, _} = TestChainHelper.key_addr(seed1, 0)
+
+    top_in = {:binary.copy(<<61>>, 32), 0}
+    sub_in = {:binary.copy(<<62>>, 32), 0}
+    sub_ref_in = {:binary.copy(<<63>>, 32), 0}
+
+    native_script_raw = Cbor.encode({:array, [{:uint, 0}, {:bytes, :binary.copy(<<77>>, 28)}]})
+    script_ref_raw = Cbor.encode({:array, [{:uint, 0}, {:raw, native_script_raw}]})
+
+    ref_out = %{
+      TestChainHelper.make_utxo_out(addr2, 2_000_000)
+      | script_ref: {{:native, %{raw: native_script_raw}}, script_ref_raw}
+    }
+
+    initial_utxos = %{
+      top_in => TestChainHelper.make_utxo_out(addr1, 10_000_000),
+      sub_in => TestChainHelper.make_utxo_out(addr2, 5_000_000),
+      sub_ref_in => ref_out
+    }
+
+    utxo_lookup = fn ref ->
+      case Map.fetch(initial_utxos, ref) do
+        {:ok, v} -> {:ok, v}
+        :error -> :not_found
+      end
+    end
+
+    sub_out_term = {:map, [{{:uint, 0}, {:bytes, addr1}}, {{:uint, 1}, {:uint, 5_000_000}}]}
+
+    sub_body_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0},
+            {:tag, 258, {:array, [{:array, [{:bytes, elem(sub_in, 0)}, {:uint, 0}]}]}}},
+           {{:uint, 1}, {:array, [sub_out_term]}},
+           {{:uint, 18},
+            {:tag, 258, {:array, [{:array, [{:bytes, elem(sub_ref_in, 0)}, {:uint, 0}]}]}}}
+         ]}
+      )
+
+    sub_id = Crypto.blake2b_256(sub_body_raw)
+    {:ok, sub_sig} = Crypto.ed25519_sign(seed2, sub_id)
+
+    sub_wits_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0},
+            {:tag, 258, {:array, [{:array, [{:bytes, pk2}, {:bytes, sub_sig}]}]}}}
+         ]}
+      )
+
+    sub_raw_term = {:array, [{:raw, sub_body_raw}, {:raw, sub_wits_raw}, {:simple, 22}]}
+
+    top_out_term = {:map, [{{:uint, 0}, {:bytes, addr2}}, {{:uint, 1}, {:uint, 9_500_000}}]}
+
+    top_body_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0},
+            {:tag, 258, {:array, [{:array, [{:bytes, elem(top_in, 0)}, {:uint, 0}]}]}}},
+           {{:uint, 1}, {:array, [top_out_term]}},
+           {{:uint, 2}, {:uint, 500_000}},
+           {{:uint, 23}, {:tag, 258, {:array, [sub_raw_term]}}}
+         ]}
+      )
+
+    top_id = Crypto.blake2b_256(top_body_raw)
+    {:ok, top_sig} = Crypto.ed25519_sign(seed1, top_id)
+
+    top_wits_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0},
+            {:tag, 258, {:array, [{:array, [{:bytes, pk1}, {:bytes, top_sig}]}]}}}
+         ]}
+      )
+
+    dijkstra_tx_raw =
+      Cbor.encode(
+        {:array, [{:raw, top_body_raw}, {:raw, top_wits_raw}, {:simple, 22}, {:simple, 21}]}
+      )
+
+    {:ok, decoded_tx} = TxDecoder.decode_tx(dijkstra_tx_raw, era: :dijkstra)
+
+    ledger_state =
+      State.new(
+        era: :dijkstra,
+        epoch: 0,
+        network_id: 0,
+        pools: %{creds.pool_id => %{id: creds.pool_id, vrf: creds.vrf_vkey_hash}},
+        vrf_key_hashes: %{creds.vrf_vkey_hash => 1},
+        pparams: %PParams{protocol_version: {12, 0}, max_ref_scripts_size_per_block: 204_800},
+        prev_pparams: %PParams{
+          protocol_version: {12, 0},
+          max_ref_scripts_size_per_block: 204_800
+        },
+        reserves: 1_000_000_000_000,
+        active_slot_coeff: clock.active_slot_coeff,
+        slots_per_epoch: 40
+      )
+
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_dijkstra_subtx_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} = Config.load(network: :devnet, network_magic: 42, data_dir: tmp, peers: [])
+    cfg = %{cfg | clock: clock, era_history: era_history}
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_tip: :origin,
+        initial_ledger_state: ledger_state,
+        initial_praos_state: raw_praos_state,
+        initial_pool_distrs: pool_distrs,
+        initial_utxos: initial_utxos
+      )
+
+    {slot1, vrf1} = find_winning_slot(creds, epoch_nonce, {1, 1}, clock.active_slot_coeff, 1)
+    eb_hash = Crypto.blake2b_256("dummy-eb")
+
+    {:ok, built1, creds2} =
+      BlockBuilder.build_block(%{
+        credentials: creds,
+        slot: slot1,
+        tip: :origin,
+        vrf_result: vrf1,
+        raw_praos_state: raw_praos_state,
+        ledger_state: ledger_state,
+        pool_distrs: pool_distrs,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: utxo_lookup,
+        eb_announcement: {eb_hash, 42},
+        mempool_entries: [%{raw_tx: dijkstra_tx_raw, decoded_tx: decoded_tx}],
+        verify_bbody: true
+      })
+
+    assert built1.tx_count == 1
+    assert Map.has_key?(built1.prevalidated.initial_fetched, sub_in)
+    assert Map.has_key?(built1.prevalidated.initial_fetched, sub_ref_in)
+    refute Map.has_key?(built1.prevalidated.final_utxo, sub_in)
+
+    assert built1.prevalidated.next_ledger.last_eb_announcement == %{
+             eb_hash: eb_hash,
+             eb_size: 42,
+             slot: slot1,
+             block_header_hash: built1.header_hash,
+             eb_is_applied: false
+           }
+
+    assert {:ok, :adopted, tip1} =
+             ChainDB.add_block(db, built1.raw_wrapped, prevalidated: built1.prevalidated)
+
+    assert ChainDB.ledger_state(db).last_eb_announcement ==
+             built1.prevalidated.next_ledger.last_eb_announcement
+
+    {:ok, hdr1, _} = Consensus.decode_block_header(built1.raw_wrapped)
+
+    {:ok, ps1, _} =
+      Consensus.validate_header(hdr1, raw_praos_state, pool_distrs,
+        clock: clock,
+        expected_prev: :origin,
+        ledger_view: Consensus.Praos.HeaderValidator.default_ledger_view(clock),
+        max_major_pv: clock.max_major_pv
+      )
+
+    {slot2, vrf2} =
+      find_winning_slot(creds2, epoch_nonce, {1, 1}, clock.active_slot_coeff, slot1 + 1)
+
+    {:ok, built2, _creds3} =
+      BlockBuilder.build_block(%{
+        credentials: creds2,
+        slot: slot2,
+        tip: tip1,
+        vrf_result: vrf2,
+        raw_praos_state: ps1,
+        ledger_state: ChainDB.ledger_state(db),
+        pool_distrs: pool_distrs,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: utxo_lookup,
+        eb_announcement: nil,
+        mempool_entries: [],
+        verify_bbody: true
+      })
+
+    assert built2.prevalidated.next_ledger.last_eb_announcement == nil
+    assert {:ok, :adopted, _tip2} =
+             ChainDB.add_block(db, built2.raw_wrapped, prevalidated: built2.prevalidated)
+    assert ChainDB.ledger_state(db).last_eb_announcement == nil
+
+    _ = ConwayBlock
+    GenServer.stop(db)
+  end
 end

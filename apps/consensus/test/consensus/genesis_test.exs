@@ -448,4 +448,127 @@ defmodule Consensus.GenesisTest do
     assert elapsed_ms < 2_000
     assert map_size(final_g.peer_chains) == 32
   end
+
+  test "GDD does not evict late-joining honest peer when sparse attacker shares an older boundary" do
+    clock = SlotClock.preprod()
+    g0 = Genesis.new(clock, sgen_window_slots: 100)
+
+    honest_headers =
+      for slot <- 100..200//10 do
+        idx = div(slot - 100, 10)
+        prev = if idx == 0, do: <<99::256>>, else: <<1000 + idx - 1::256>>
+        %{slot: slot, block_no: idx + 1, hash: <<1000 + idx::256>>, prev_hash: prev}
+      end
+
+    g1 =
+      Enum.reduce(honest_headers, g0, fn hdr, acc ->
+        Genesis.record_peer_header(acc, :honest_a, hdr, 1_000 + hdr.slot)
+      end)
+
+    adv_headers = [
+      %{slot: 100, block_no: 1, hash: <<1000::256>>, prev_hash: <<99::256>>},
+      %{slot: 120, block_no: 2, hash: <<2001::256>>, prev_hash: <<1000::256>>},
+      %{slot: 160, block_no: 3, hash: <<2002::256>>, prev_hash: <<2001::256>>},
+      %{slot: 200, block_no: 4, hash: <<2003::256>>, prev_hash: <<2002::256>>}
+    ]
+
+    g2 =
+      Enum.reduce(adv_headers, g1, fn hdr, acc ->
+        Genesis.record_peer_header(acc, :adv_b, hdr, 2_000 + hdr.slot)
+      end)
+
+    late_honest =
+      Enum.filter(honest_headers, fn hdr -> hdr.slot >= 190 end)
+
+    g3 =
+      Enum.reduce(late_honest, g2, fn hdr, acc ->
+        Genesis.record_peer_header(acc, :honest_c, hdr, 3_000 + hdr.slot)
+      end)
+
+    {_g4, res} = Genesis.evaluate_gdd_cached(g3)
+    assert res == {:disconnect, [:adv_b]}
+  end
+
+  test "incremental pair_forks handles disjoint reconnect, non-monotonic slot, and duplicate min_slot trim" do
+    clock = SlotClock.preprod()
+    g0 = Genesis.new(clock, sgen_window_slots: 10)
+
+    g1 =
+      g0
+      |> Genesis.record_peer_header(:p1, %{slot: 10, block_no: 1, hash: <<10::256>>}, 1_000)
+      |> Genesis.record_peer_header(
+        :p2,
+        %{slot: 20, block_no: 2, hash: <<20::256>>, prev_hash: <<10::256>>},
+        1_010
+      )
+      |> Genesis.record_peer_header(
+        :p2,
+        %{slot: 30, block_no: 3, hash: <<30::256>>, prev_hash: <<20::256>>},
+        1_020
+      )
+      |> Genesis.record_peer_header(
+        :p1,
+        %{slot: 25, block_no: 3, hash: <<125::256>>, prev_hash: <<20::256>>},
+        1_030
+      )
+
+    assert Genesis.loe_anchor_slot(g1) == 9
+
+    g2 =
+      g1
+      |> Genesis.record_peer_header(
+        :p1,
+        %{slot: 50, block_no: 4, hash: <<150::256>>, prev_hash: <<125::256>>},
+        1_040
+      )
+      |> Genesis.record_peer_header(
+        :p1,
+        %{slot: 40, block_no: 4, hash: <<140::256>>, prev_hash: <<20::256>>},
+        1_050
+      )
+
+    assert Genesis.loe_anchor_slot(g2) == 9
+
+    g3 =
+      Genesis.new(clock, sgen_window_slots: 5)
+      |> Genesis.record_peer_header(:a, %{slot: 10, block_no: 1, hash: <<1::256>>}, 1_000)
+      |> Genesis.record_peer_header(
+        :a,
+        %{slot: 10, block_no: 2, hash: <<2::256>>, prev_hash: <<1::256>>},
+        1_001
+      )
+
+    g3 =
+      Enum.reduce(3..16_384, g3, fn i, acc ->
+        Genesis.record_peer_header(
+          acc,
+          :a,
+          %{slot: 10 + i, block_no: i, hash: <<i::256>>, prev_hash: <<i - 1::256>>},
+          1_000 + i
+        )
+      end)
+
+    g4 =
+      g3
+      |> Genesis.record_peer_header(:b, %{slot: 10, block_no: 1, hash: <<1::256>>}, 4_000)
+      |> Genesis.record_peer_header(
+        :b,
+        %{slot: 15, block_no: 2, hash: <<99_999::256>>, prev_hash: <<1::256>>},
+        4_001
+      )
+
+    assert Genesis.diverged?(g4)
+    assert Genesis.loe_anchor_slot(g4) == 10
+
+    g5 =
+      Genesis.record_peer_header(
+        g4,
+        :a,
+        %{slot: 10 + 16_385, block_no: 16_385, hash: <<16_385::256>>, prev_hash: <<16_384::256>>},
+        1_000 + 16_385
+      )
+
+    assert Genesis.diverged?(g5)
+    assert Genesis.loe_anchor_slot(g5) == 9
+  end
 end

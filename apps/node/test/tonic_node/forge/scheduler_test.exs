@@ -1356,6 +1356,138 @@ defmodule TonicNode.Forge.SchedulerTest do
     GenServer.stop(db)
   end
 
+  test "precompute_next_slot and pre_reserve skip when halted or syncing behind tip, and reload_credentials clears cached state" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_sched_pre_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    start_iso =
+      DateTime.utc_now()
+      |> DateTime.add(-120, :second)
+      |> DateTime.truncate(:second)
+      |> DateTime.to_iso8601()
+
+    fix = write_devnet_fixture(Path.join(tmp, "pre_gen"), start_iso)
+    {:ok, gen} = DevnetGenesis.load(Path.join(tmp, "pre_gen"))
+
+    data_dir = Path.join(tmp, "db_precompute_guard")
+    File.mkdir_p!(data_dir)
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: data_dir)
+    cfg = %{cfg | clock: gen.clock, era_history: Config.build_era_history(gen.clock)}
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: gen.ledger_state,
+        initial_pool_distrs: gen.pool_distrs,
+        initial_utxos: gen.utxos
+      )
+
+    {:ok, guard} =
+      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard_pre"))
+
+    {:ok, creds} =
+      Credentials.load(
+        kes_path: fix.kes_path,
+        vrf_path: fix.vrf_path,
+        ocert_path: fix.ocert_path,
+        max_kes_evolutions: gen.clock.max_kes_evolutions
+      )
+
+    {:ok, light0} = ChainDB.leadership_check_context(db, 0, creds.pool_id)
+
+    leader_slot =
+      Enum.find(0..15, fn s ->
+        match?(
+          {:ok, :leader, _},
+          Consensus.check_leader(
+            creds.vrf_skey,
+            s,
+            light0.epoch_nonce,
+            {light0.pool_entry.stake, light0.pool_entry.total_stake},
+            gen.clock.active_slot_coeff
+          )
+        )
+      end)
+
+    assert leader_slot != nil
+
+    {:ok, sched} =
+      Scheduler.start_link(
+        clock: gen.clock,
+        network: :devnet,
+        network_id: 0,
+        credentials: creds,
+        guard: guard,
+        chain_db: db,
+        data_dir: data_dir,
+        auto_tick: false,
+        max_public_forge_lag_slots: 50
+      )
+
+    timer = Process.send_after(sched, :noop_timer, 60_000)
+
+    :sys.replace_state(sched, fn st ->
+      %{
+        st
+        | network: :preview,
+          auto_tick: true,
+          precomputed: %{slot: leader_slot, epoch_nonce: light0.epoch_nonce, vrf_result: %{}},
+          pre_timer_ref: timer
+      }
+    end)
+
+    send(sched, {:pre_reserve, leader_slot})
+
+    wait_until(1_000, fn ->
+      st = :sys.get_state(sched)
+      st.pre_timer_ref == nil and st.pre_reserved == nil
+    end)
+
+    :sys.replace_state(sched, fn st ->
+      %{
+        st
+        | precomputed: %{slot: leader_slot, epoch_nonce: light0.epoch_nonce, vrf_result: %{}},
+          pre_reserved: %{
+            slot: leader_slot,
+            ocert_seq_no: creds.ocert_seq_no,
+            epoch_nonce: light0.epoch_nonce
+          },
+          pre_timer_ref: Process.send_after(sched, :noop_timer2, 60_000)
+      }
+    end)
+
+    assert :ok = Scheduler.reload_credentials(sched)
+    st_after_reload = :sys.get_state(sched)
+    assert st_after_reload.precomputed == nil
+    assert st_after_reload.pre_reserved == nil
+    assert st_after_reload.pre_timer_ref == nil
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+
+    :sys.replace_state(sched, fn st ->
+      %{
+        st
+        | forging_halted_reason: :double_sign_refused,
+          precomputed: %{slot: 15, epoch_nonce: light0.epoch_nonce, vrf_result: %{}},
+          pre_reserved: %{slot: 15, ocert_seq_no: creds.ocert_seq_no, epoch_nonce: light0.epoch_nonce}
+      }
+    end)
+
+    send(sched, {:pre_reserve, 15})
+    send(sched, :slot_tick)
+
+    wait_until(1_000, fn ->
+      st = :sys.get_state(sched)
+      st.pre_reserved == nil and st.precomputed == nil
+    end)
+
+    GenServer.stop(sched)
+    GenServer.stop(guard)
+    GenServer.stop(db)
+  end
+
   defp wait_until(timeout_ms, fun) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(deadline, fun)

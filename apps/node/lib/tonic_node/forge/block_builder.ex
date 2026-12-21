@@ -151,11 +151,38 @@ defmodule TonicNode.Forge.BlockBuilder do
           if dijkstra? and leios_cert != nil do
             nil
           else
+            next_ledger =
+              if dijkstra? do
+                next_eb_ann =
+                  case eb_announcement do
+                    {eb_hash, eb_size} when is_binary(eb_hash) and is_integer(eb_size) ->
+                      %{
+                        eb_hash: eb_hash,
+                        eb_size: eb_size,
+                        slot: slot,
+                        block_header_hash: built_wire.header_hash,
+                        eb_is_applied: false
+                      }
+
+                    _ ->
+                      nil
+                  end
+
+                %{
+                  selection.working_state
+                  | blocks_cur: blocks_cur,
+                    utxo: %{},
+                    last_eb_announcement: next_eb_ann
+                }
+              else
+                %{selection.working_state | blocks_cur: blocks_cur, utxo: %{}}
+              end
+
             %{
               header_hash: built_wire.header_hash,
               base_tip: tip,
               base_epoch: ledger_state.epoch,
-              next_ledger: %{selection.working_state | blocks_cur: blocks_cur, utxo: %{}},
+              next_ledger: next_ledger,
               initial_fetched: selection.initial_fetched,
               final_utxo: selection.working_state.utxo
             }
@@ -439,11 +466,7 @@ defmodule TonicNode.Forge.BlockBuilder do
   end
 
   defp resolve_tx_utxos(tx, acc) do
-    needed =
-      (TxDecoder.unwrap_set(tx.body.inputs) ++
-         TxDecoder.unwrap_set(tx.body.reference_inputs) ++
-         TxDecoder.unwrap_set(tx.body.collateral))
-      |> Enum.uniq()
+    needed = tx |> TxDecoder.all_referenced_tx_ins() |> Enum.uniq()
 
     Enum.reduce(needed, {%{}, acc.working_state.utxo}, fn tx_in, {fetched, utxo} ->
       cond do
@@ -467,20 +490,28 @@ defmodule TonicNode.Forge.BlockBuilder do
 
   defp tx_spent_inputs(tx) do
     if tx.is_valid do
-      TxDecoder.unwrap_set(tx.body.inputs)
+      TxDecoder.unwrap_set(tx.body.inputs) ++
+        Enum.flat_map(
+          Map.get(tx.body, :sub_transactions_norm, []),
+          &TxDecoder.unwrap_set(&1.body.inputs)
+        )
     else
       TxDecoder.unwrap_set(tx.body.collateral)
     end
   end
 
   defp tx_ex_units(tx) do
-    tx.witness_set.redeemers |> TxDecoder.normalize_redeemers() |> Utxo.total_ex_units()
+    sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
+
+    Enum.reduce([tx | sub_txs], %{mem: 0, steps: 0}, fn t, acc ->
+      eu = t.witness_set.redeemers |> TxDecoder.normalize_redeemers() |> Utxo.total_ex_units()
+      %{mem: acc.mem + eu.mem, steps: acc.steps + eu.steps}
+    end)
   end
 
   defp tx_ref_scripts_size(tx, utxo) do
-    inputs = TxDecoder.unwrap_set(tx.body.inputs)
-    ref_inputs = TxDecoder.unwrap_set(tx.body.reference_inputs)
-    Utxo.compute_ref_scripts_size(inputs, ref_inputs, utxo)
+    sub_txs = Map.get(tx.body, :sub_transactions_norm, [])
+    Utxo.compute_batch_ref_scripts_size(tx, sub_txs, utxo)
   end
 
   defp fits_ex_units?(tx, acc) do

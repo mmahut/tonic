@@ -2454,6 +2454,9 @@ defmodule TonicNode.ChainDB do
       {:error, {:invalid_block, bad_hash, reason}} ->
         {:reply, {:error, reason}, record_invalid_block(state, bad_hash)}
 
+      {:error_with_state, reason, next_state} ->
+        {:reply, {:error, reason}, next_state}
+
       {:error, reason} ->
         {:reply, {:error, reason}, state}
     end
@@ -3111,6 +3114,9 @@ defmodule TonicNode.ChainDB do
   defp permanent_invalid_reason?({:rollback_exceeds_k, _, _}), do: false
   defp permanent_invalid_reason?(:rollback_exceeds_k), do: false
   defp permanent_invalid_reason?(:missing_intersection_praos_state), do: false
+  defp permanent_invalid_reason?({:missing_pool_distr_for_epoch, _}), do: false
+  defp permanent_invalid_reason?({:missing_leios_eb, _}), do: false
+  defp permanent_invalid_reason?({:missing_leios_eb_tx, _, _}), do: false
   defp permanent_invalid_reason?(_reason), do: true
 
   defp maybe_record_invalid_block(state, hash, reason) do
@@ -3182,6 +3188,9 @@ defmodule TonicNode.ChainDB do
 
       {{:ok, tag, _old_state}, final_state} ->
         {:ok, tag, final_state}
+
+      {{:error, {:slot_from_near_future, _} = err}, final_state} ->
+        {:error_with_state, err, final_state}
 
       {best_err, _final_state} ->
         best_err
@@ -4042,7 +4051,7 @@ defmodule TonicNode.ChainDB do
       |> Enum.map(&SlotClock.slot_to_epoch(state.clock, &1.body.slot))
       |> Enum.max(fn -> base_ls.epoch end)
 
-    {fork_ls, fork_pd, fork_clock} =
+    {_fork_ls, fork_pd, fork_clock} =
       advance_epochs_distrs_and_clock(
         base_ls,
         base_pd,
@@ -4051,14 +4060,44 @@ defmodule TonicNode.ChainDB do
         state.config.dijkstra_genesis
       )
 
+    dijkstra_gen = state.config.dijkstra_genesis
+
+    per_header_opts_fn = fn header, cur_opts ->
+      {cur_ls, cur_pds, cur_clock} = Keyword.fetch!(cur_opts, :__fork_epoch_state)
+      hdr_epoch = SlotClock.slot_to_epoch(cur_clock, header.body.slot)
+
+      {next_ls, next_pds, next_clock} =
+        advance_epochs_distrs_and_clock(
+          cur_ls,
+          cur_pds,
+          max(hdr_epoch, cur_ls.epoch),
+          cur_clock,
+          dijkstra_gen
+        )
+
+      next_opts =
+        cur_opts
+        |> Keyword.put(:clock, next_clock)
+        |> Keyword.put(:ledger_view, ledger_view_from_pp(next_ls.pparams))
+        |> Keyword.put(:max_major_pv, next_clock.max_major_pv)
+        |> Keyword.put(:gen_delegs, next_ls.gen_delegs)
+        |> Keyword.put(:d, next_ls.pparams.d)
+        |> Keyword.put(:extra_entropy, next_ls.pparams.extra_entropy)
+        |> Keyword.put(:__fork_epoch_state, {next_ls, next_pds, next_clock})
+
+      {next_opts, next_pds}
+    end
+
     val_opts = [
-      clock: fork_clock,
+      clock: state.clock,
       now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
-      ledger_view: ledger_view_from_pp(fork_ls.pparams),
-      max_major_pv: fork_clock.max_major_pv,
-      gen_delegs: fork_ls.gen_delegs,
-      d: fork_ls.pparams.d,
-      extra_entropy: fork_ls.pparams.extra_entropy
+      ledger_view: ledger_view_from_pp(base_ls.pparams),
+      max_major_pv: state.clock.max_major_pv,
+      gen_delegs: base_ls.gen_delegs,
+      d: base_ls.pparams.d,
+      extra_entropy: base_ls.pparams.extra_entropy,
+      __fork_epoch_state: {base_ls, base_pd, state.clock},
+      per_header_opts_fn: per_header_opts_fn
     ]
 
     case ChainSelection.switch_fork(
@@ -4252,14 +4291,198 @@ defmodule TonicNode.ChainDB do
         {ls, pd}
 
       _ ->
-        case state.imm_tip_entry do
+        case imm_tip_entry_for_hash(state.imm_tip_entry, intersection_hash) do
           %{ledger_state: imm_ls, snapshots: imm_snaps, pool_distrs: imm_pds} ->
             {%{imm_ls | utxo: %{}, snapshots: imm_snaps}, imm_pds}
 
-          _ ->
-            {state.ledger_state, state.pool_distrs}
+          nil ->
+            case reconstruct_fork_base_ledger(state, intersection_hash) do
+              {:ok, ls, pd} ->
+                {ls, pd}
+
+              :error ->
+                fallback_fork_base_ledger(state)
+            end
         end
     end
+  end
+
+  defp imm_tip_entry_for_hash(
+         %{tip: imm_tip} = entry,
+         intersection_hash
+       ) do
+    imm_hash = if imm_tip == :origin, do: :origin, else: imm_tip.hash
+    if imm_hash == intersection_hash, do: entry, else: nil
+  end
+
+  defp imm_tip_entry_for_hash(_entry, _hash), do: nil
+
+  defp fallback_fork_base_ledger(state) do
+    case state.imm_tip_entry do
+      %{ledger_state: imm_ls, snapshots: imm_snaps, pool_distrs: imm_pds} ->
+        {%{imm_ls | utxo: %{}, snapshots: imm_snaps}, imm_pds}
+
+      _ ->
+        {state.ledger_state, state.pool_distrs}
+    end
+  end
+
+  defp reconstruct_fork_base_ledger(state, intersection_hash) do
+    with {:ok, target_tip} <- resolve_tip_for_hash(state, intersection_hash),
+         {:ok, base_tip, prefix_pairs, base_ls, _base_ps, base_pds} <-
+           plan_checkpoint_or_imm_base(state, target_tip, []) do
+      if prefix_pairs == [] do
+        {:ok, base_ls, base_pds}
+      else
+        case {LedgerStore.read_undo_overlay(state.store, base_tip),
+              StoreAccess.acquire_snapshot(state.store)} do
+          {{:ok, ov}, {:ok, snap}} ->
+            try do
+              base_lookup = build_snapshot_undo_overlay_lookup(state.store, snap, ov)
+
+              replay_prefix_in_memory(
+                prefix_pairs,
+                base_tip,
+                base_ls,
+                base_pds,
+                state.clock,
+                state.era_history,
+                state.config,
+                state.leios_store,
+                base_lookup
+              )
+            after
+              StoreAccess.release_snapshot(state.store, snap)
+            end
+
+          {_, {:ok, snap}} ->
+            StoreAccess.release_snapshot(state.store, snap)
+            :error
+
+          _ ->
+            :error
+        end
+      end
+    else
+      _ -> :error
+    end
+  end
+
+  defp build_snapshot_undo_overlay_lookup(store, snap, %{deleted: deleted, restored: restored}) do
+    fn tx_in ->
+      raw_k = StoreAccess.encode_tx_in_key(tx_in)
+
+      cond do
+        Map.has_key?(restored, raw_k) ->
+          case MemPackTxOut.decode(Map.fetch!(restored, raw_k)) do
+            {:ok, out} -> {:ok, out}
+            _ -> :not_found
+          end
+
+        MapSet.member?(deleted, raw_k) ->
+          :not_found
+
+        true ->
+          StoreAccess.snapshot_get_utxo(store, snap, tx_in)
+      end
+    end
+  end
+
+  defp replay_prefix_in_memory(
+         prefix_pairs,
+         base_tip,
+         base_ls,
+         base_pds,
+         clock,
+         era_history,
+         config,
+         leios_store,
+         base_lookup
+       ) do
+    init_acc = {base_tip, %{base_ls | utxo: %{}}, base_pds, clock, era_history, %{}, MapSet.new()}
+
+    case Enum.reduce_while(prefix_pairs, {:ok, init_acc}, fn {raw_wrapped, _hdr},
+                                                             {:ok,
+                                                              {cur_tip, cur_ls, cur_pds,
+                                                               cur_clock, cur_eh, fwd_utxos,
+                                                               fwd_spent}} ->
+           fetch_fn = fn txs ->
+             fetch_needed_utxos_in_memory(txs, fwd_utxos, fwd_spent, base_lookup)
+           end
+
+           with {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
+                {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
+                slot_epoch = SlotClock.slot_to_epoch(cur_clock, dw.slot),
+                {st1, pds1, next_clock} =
+                  advance_epochs_distrs_and_clock(
+                    cur_ls,
+                    cur_pds,
+                    slot_epoch,
+                    cur_clock,
+                    config.dijkstra_genesis
+                  ),
+                next_eh =
+                  if(next_clock == cur_clock,
+                    do: cur_eh,
+                    else: TonicNode.Config.build_era_history(next_clock)
+                  ),
+                st2 = maybe_compute_rupd(st1, next_clock, dw.slot, config.rupd_offset),
+                ctx =
+                  build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh),
+                {:ok, next_ls, fetched, _eb_ids} <-
+                  apply_replay_block(bbody, dw, st2, ctx, leios_store, fetch_fn) do
+             spent_keys =
+               fetched
+               |> Map.keys()
+               |> Enum.reject(&Map.has_key?(next_ls.utxo, &1))
+
+             created_entries =
+               Enum.reject(next_ls.utxo, fn {k, _v} -> Map.has_key?(fetched, k) end)
+
+             next_fwd_utxos =
+               fwd_utxos
+               |> Map.drop(spent_keys)
+               |> Map.merge(Map.new(created_entries))
+
+             next_fwd_spent = Enum.reduce(spent_keys, fwd_spent, &MapSet.put(&2, &1))
+             next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
+             clean_next_ls = %{next_ls | utxo: %{}}
+
+             {:cont,
+              {:ok,
+               {next_tip, clean_next_ls, pds1, next_clock, next_eh, next_fwd_utxos,
+                next_fwd_spent}}}
+           else
+             _ -> {:halt, :error}
+           end
+         end) do
+      {:ok, {_tip, final_ls, final_pds, _clock, _eh, _fu, _fs}} ->
+        {:ok, final_ls, final_pds}
+
+      :error ->
+        :error
+    end
+  end
+
+  defp fetch_needed_utxos_in_memory(txs, fwd_utxos, fwd_spent, base_lookup) do
+    txs
+    |> Enum.flat_map(&TxDecoder.all_referenced_tx_ins/1)
+    |> Enum.uniq()
+    |> Enum.reduce(%{}, fn tx_in, acc ->
+      cond do
+        Map.has_key?(fwd_utxos, tx_in) ->
+          Map.put(acc, tx_in, Map.fetch!(fwd_utxos, tx_in))
+
+        MapSet.member?(fwd_spent, tx_in) ->
+          acc
+
+        true ->
+          case base_lookup.(tx_in) do
+            {:ok, out} -> Map.put(acc, tx_in, out)
+            _ -> acc
+          end
+      end
+    end)
   end
 
   defp record_first_rejected_branch_block(state, branch_blocks, offset, reason) do

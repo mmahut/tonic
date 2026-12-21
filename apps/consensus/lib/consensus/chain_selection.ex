@@ -231,25 +231,35 @@ defmodule Consensus.ChainSelection do
   defp check_base_praos_present(_), do: :ok
 
   defp validate_fork_prefix(base_entry, headers, pool_distr_source, opts) do
-    Enum.reduce_while(headers, {:ok, [], base_entry}, fn header, {:ok, acc, prev_entry} ->
-      val_opts = Keyword.put(opts, :expected_prev, expected_prev(prev_entry.tip))
+    step_fn = Keyword.get(opts, :per_header_opts_fn)
+
+    Enum.reduce_while(headers, {:ok, [], base_entry, opts}, fn header,
+                                                                {:ok, acc, prev_entry, cur_opts} ->
+      {next_base_opts, header_pds} =
+        if is_function(step_fn, 2) do
+          step_fn.(header, cur_opts)
+        else
+          {cur_opts, pool_distr_source}
+        end
+
+      val_opts = Keyword.put(next_base_opts, :expected_prev, expected_prev(prev_entry.tip))
 
       case validate_header_for_era(
              header,
              prev_entry.praos_state,
-             pool_distr_source,
+             header_pds,
              val_opts
            ) do
         {:ok, next_state, hash} ->
           entry = %{tip: tip_from_header(header, hash), praos_state: next_state}
-          {:cont, {:ok, [entry | acc], entry}}
+          {:cont, {:ok, [entry | acc], entry, next_base_opts}}
 
         {:error, reason} ->
           {:halt, {:prefix, acc, reason}}
       end
     end)
     |> case do
-      {:ok, rev_entries, _last} -> {:ok, rev_entries}
+      {:ok, rev_entries, _last, _final_opts} -> {:ok, rev_entries}
       {:prefix, rev_entries, reason} -> {:prefix, rev_entries, reason}
     end
   end

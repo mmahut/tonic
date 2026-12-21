@@ -184,7 +184,12 @@ defmodule TonicNode.Forge.Scheduler do
               end
             end
 
-            {:reply, :ok, %{state | creds: reloaded}}
+            if state.pre_timer_ref != nil do
+              Process.cancel_timer(state.pre_timer_ref)
+            end
+
+            {:reply, :ok,
+             %{state | creds: reloaded, precomputed: nil, pre_reserved: nil, pre_timer_ref: nil}}
         end
 
       {:error, _} = err ->
@@ -229,27 +234,34 @@ defmodule TonicNode.Forge.Scheduler do
     next_state =
       case next_state.precomputed do
         %{slot: ^target_slot, epoch_nonce: epoch_nonce} ->
-          next_bno = current_next_block_no(next_state.chain_db)
+          tip = current_tip(next_state.chain_db)
 
-          case DoubleSignGuard.reserve_slot(
-                 next_state.guard,
-                 next_state.creds.pool_id,
-                 target_slot,
-                 next_bno,
-                 next_state.creds.ocert_seq_no
-               ) do
-            :ok ->
-              %{
-                next_state
-                | pre_reserved: %{
-                    slot: target_slot,
-                    ocert_seq_no: next_state.creds.ocert_seq_no,
-                    epoch_nonce: epoch_nonce
-                  }
-              }
+          if next_state.forging_halted_reason != nil or
+               syncing_behind_tip?(next_state, target_slot, tip) do
+            %{next_state | pre_reserved: nil}
+          else
+            next_bno = current_next_block_no(next_state.chain_db)
 
-            {:error, reason} ->
-              maybe_halt_on_guard_error(next_state, target_slot, next_bno, reason)
+            case DoubleSignGuard.reserve_slot(
+                   next_state.guard,
+                   next_state.creds.pool_id,
+                   target_slot,
+                   next_bno,
+                   next_state.creds.ocert_seq_no
+                 ) do
+              :ok ->
+                %{
+                  next_state
+                  | pre_reserved: %{
+                      slot: target_slot,
+                      ocert_seq_no: next_state.creds.ocert_seq_no,
+                      epoch_nonce: epoch_nonce
+                    }
+                }
+
+              {:error, reason} ->
+                maybe_halt_on_guard_error(next_state, target_slot, next_bno, reason)
+            end
           end
 
         _ ->
@@ -900,6 +912,15 @@ defmodule TonicNode.Forge.Scheduler do
 
   defp precompute_next_slot(%{auto_tick: false} = state, _next_slot), do: state
 
+  defp precompute_next_slot(%{forging_halted_reason: reason} = state, _next_slot)
+       when reason != nil do
+    if state.pre_timer_ref != nil do
+      Process.cancel_timer(state.pre_timer_ref)
+    end
+
+    %{state | precomputed: nil, pre_reserved: nil, pre_timer_ref: nil}
+  end
+
   defp precompute_next_slot(state, next_slot) do
     if state.pre_timer_ref != nil do
       Process.cancel_timer(state.pre_timer_ref)
@@ -910,6 +931,7 @@ defmodule TonicNode.Forge.Scheduler do
 
     next_pre =
       with {:ok, light_ctx} <- light_res,
+           false <- syncing_behind_tip?(state, next_slot, light_ctx.tip),
            {:ok, pool} <- fetch_pool_entry(light_ctx.pool_entry, creds.vrf_vkey_hash),
            {:ok, :leader, vrf_result} <-
              Consensus.check_leader(
@@ -942,6 +964,16 @@ defmodule TonicNode.Forge.Scheduler do
       end
 
     %{state | precomputed: next_pre, pre_reserved: nil, pre_timer_ref: pre_timer_ref}
+  end
+
+  defp current_tip(chain_db) do
+    case ChainDB.tip(chain_db) do
+      {:ok, %{point: :origin}} -> :origin
+      {:ok, %{point: {slot, _hash}}} -> %{slot: slot}
+      _ -> :origin
+    end
+  catch
+    :exit, _ -> :origin
   end
 
   defp current_next_block_no(chain_db) do

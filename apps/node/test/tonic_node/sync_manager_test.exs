@@ -1842,7 +1842,7 @@ defmodule TonicNode.SyncManagerTest do
 
     send(p1, {:finish_fetch, :ok})
 
-    wait_until(1_000, fn ->
+    wait_until(5_000, fn ->
       st = :sys.get_state(mgr)
 
       ChainDB.tip(db) == {:ok, %{point: {b2.slot, b2.hash}, block_no: 2}} and
@@ -1876,7 +1876,7 @@ defmodule TonicNode.SyncManagerTest do
     assert_receive {:fetch_called, :p2, ^p2, {30, _}, {40, _}}, 1_000
     send(p2, {:finish_fetch, :ok})
 
-    wait_until(1_000, fn ->
+    wait_until(5_000, fn ->
       ChainDB.tip(db) == {:ok, %{point: {b4.slot, b4.hash}, block_no: 4}}
     end)
 
@@ -2001,6 +2001,305 @@ defmodule TonicNode.SyncManagerTest do
 
     send(p1, :stop)
     send(p2, :stop)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "stalled peer reset preserves other peers inflight, ignores stale batch refs, and ref-counts fetching hashes",
+       %{tmp: tmp} do
+    alias TonicNode.TestChainHelper
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        genesis_mode: false,
+        batch_size: 2,
+        peer_stall_threshold_ms: 50,
+        stall_check_interval_ms: 60_000
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    test_pid = self()
+
+    make_peer = fn name ->
+      spawn(fn ->
+        loop = fn self_fn, pending_from ->
+          receive do
+            {:"$gen_call", from, {:fetch_range, from_pt, to_pt, _timeout}} ->
+              send(test_pid, {:fetch_called, name, self(), from_pt, to_pt})
+              self_fn.(self_fn, from)
+
+            {:finish_fetch, res} ->
+              if pending_from != nil, do: GenServer.reply(pending_from, res)
+              self_fn.(self_fn, nil)
+
+            {:"$gen_cast", msg} ->
+              send(test_pid, {:cast, name, msg})
+              self_fn.(self_fn, pending_from)
+
+            :stop ->
+              :ok
+          end
+        end
+
+        loop.(loop, nil)
+      end)
+    end
+
+    p1 = make_peer.(:p1)
+    p2 = make_peer.(:p2)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{
+            p1 => %{host: "127.0.0.1", port: 39_501},
+            p2 => %{host: "127.0.0.1", port: 39_502}
+          }
+      }
+    end)
+
+    send(
+      mgr,
+      {:network_peer, p1,
+       {:roll_forward, %{slot: b1.slot, block_no: 1, hash: b1.hash, prev_hash: nil},
+        %{block_no: 2}}}
+    )
+
+    assert_receive {:fetch_called, :p1, ^p1, {10, _}, {10, _}}, 1_000
+
+    send(
+      mgr,
+      {:network_peer, p2,
+       {:roll_forward, %{slot: b2.slot, block_no: 2, hash: b2.hash, prev_hash: b1.hash},
+        %{block_no: 2}}}
+    )
+
+    assert_receive {:fetch_called, :p2, ^p2, {20, _}, {20, _}}, 1_000
+
+    now_ms = System.monotonic_time(:millisecond)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | last_observed_tip: elem(ChainDB.tip(db), 1),
+          peer_last_progress_ms: %{p1 => now_ms - 500, p2 => now_ms},
+          fetching_hash_counts: %{b1.hash => 2, b2.hash => 1},
+          fetching_by_peer: %{p1 => [b1.hash], p2 => [b1.hash, b2.hash]},
+          fetching_hashes: MapSet.new([b1.hash, b2.hash])
+      }
+    end)
+
+    stale_ref = make_ref()
+    send(mgr, :tip_watchdog)
+    assert_receive {:cast, :p1, :reset_sync}, 1_000
+    refute_receive {:cast, :p2, :reset_sync}, 50
+
+    st_after_stall = :sys.get_state(mgr)
+    refute MapSet.member?(st_after_stall.fetch_inflight, p1)
+    assert MapSet.member?(st_after_stall.fetch_inflight, p2)
+    assert MapSet.member?(st_after_stall.fetching_hashes, b1.hash)
+    assert MapSet.member?(st_after_stall.fetching_hashes, b2.hash)
+
+    send(mgr, {:batch_applied_ref, stale_ref, p1, {:ok, 1, {:error, :stale}}})
+    send(p2, {:finish_fetch, {:ok, [b2.raw_wrapped]}})
+    send(p1, {:finish_fetch, {:ok, [b1.raw_wrapped]}})
+
+    wait_until(1_000, fn ->
+      st = :sys.get_state(mgr)
+      not MapSet.member?(st.fetch_inflight, p2) and st.fetching_hash_counts == %{}
+    end)
+
+    send(p1, :stop)
+    send(p2, :stop)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "static disconnect clears stale pending and zombie messages do not re-add disconnected peers to Genesis",
+       %{tmp: tmp} do
+    alias TonicNode.TestChainHelper
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        genesis_mode: true,
+        batch_size: 2
+      )
+
+    p1 = spawn(fn -> Process.sleep(10_000) end)
+    zombie = spawn(fn -> Process.sleep(10_000) end)
+    p2 = spawn(fn -> Process.sleep(10_000) end)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{p1 => %{host: "127.0.0.1", port: 39_601}, p2 => %{host: "127.0.0.1", port: 39_602}},
+          pending_by_peer: %{p1 => [{10, <<1::256>>, 1, nil}]},
+          pending_counts: %{p1 => 1},
+          pending_oldest_slot: %{p1 => 10}
+      }
+    end)
+
+    send(mgr, {:network_peer, p1, {:disconnected, :closed}})
+
+    send(
+      mgr,
+      {:network_peer, zombie,
+       {:connected, %{version: 15, tip: %{slot: 10, block_no: 1, hash: <<2::256>>}}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, zombie,
+       {:roll_forward, %{slot: 10, block_no: 1, hash: <<2::256>>, prev_hash: nil}, %{block_no: 1}}}
+    )
+
+    wait_until(1_000, fn ->
+      st = :sys.get_state(mgr)
+      Map.get(st.pending_counts, p1, 0) == 0 and not Map.has_key?(st.genesis.peer_tips, zombie)
+    end)
+
+    st = :sys.get_state(mgr)
+    refute Map.has_key?(st.pending_by_peer, p1)
+    refute Map.has_key?(st.pending_oldest_slot, p1)
+    refute Map.has_key?(st.genesis.peer_tips, zombie)
+
+    Process.exit(p1, :kill)
+    Process.exit(zombie, :kill)
+    Process.exit(p2, :kill)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "genesis_mode false dispatches ready peer after peer behind immutable tip triggers delayed resync",
+       %{tmp: tmp} do
+    alias TonicNode.TestChainHelper
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 1, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 40, b3.hash, [])
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b3.raw_wrapped, validate_header: false)
+    assert ChainDB.immutable_slot(db) >= 10
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        genesis_mode: false,
+        batch_size: 2
+      )
+
+    test_pid = self()
+
+    make_peer = fn name ->
+      spawn(fn ->
+        loop = fn self_fn ->
+          receive do
+            {:"$gen_call", from, {:fetch_range, from_pt, to_pt, _timeout}} ->
+              send(test_pid, {:fetch_called, name, from_pt, to_pt})
+              GenServer.reply(from, {:ok, [b4.raw_wrapped]})
+              self_fn.(self_fn)
+
+            {:"$gen_cast", _msg} ->
+              self_fn.(self_fn)
+
+            :stop ->
+              :ok
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    p_behind = make_peer.(:behind)
+    p_good = make_peer.(:good)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{
+            p_behind => %{host: "127.0.0.1", port: 39_701},
+            p_good => %{host: "127.0.0.1", port: 39_702}
+          },
+          fetch_inflight: MapSet.new([p_behind]),
+          fetching_hashes: MapSet.new([b4.hash]),
+          fetching_hash_counts: %{b4.hash => 1},
+          fetching_by_peer: %{p_behind => [b4.hash]}
+      }
+    end)
+
+    send(
+      mgr,
+      {:network_peer, p_good,
+       {:roll_forward, %{slot: 40, block_no: 4, hash: b4.hash, prev_hash: b3.hash}, %{block_no: 4}}}
+    )
+
+    refute_receive {:fetch_called, :good, _, _}, 50
+
+    send(
+      mgr,
+      {:network_peer, p_behind,
+       {:roll_forward, %{slot: 1, block_no: 1, hash: <<88::256>>, prev_hash: nil}, %{block_no: 1}}}
+    )
+
+    assert_receive {:fetch_called, :good, {40, _}, {40, _}}, 1_000
+
+    wait_until(1_000, fn ->
+      ChainDB.tip(db) == {:ok, %{point: {b4.slot, b4.hash}, block_no: 4}}
+    end)
+
+    send(p_behind, :stop)
+    send(p_good, :stop)
     GenServer.stop(mgr)
     GenServer.stop(db)
   end

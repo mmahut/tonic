@@ -148,7 +148,9 @@ defmodule TonicNode.SyncManager do
       pending_oldest_slot: %{},
       fetch_inflight: MapSet.new(),
       fetching_hashes: MapSet.new(),
+      fetching_hash_counts: %{},
       fetching_by_peer: %{},
+      fetching_refs: %{},
       timer_refs: %{},
       peer_backoff_ms: %{},
       peer_paused: MapSet.new(),
@@ -259,6 +261,9 @@ defmodule TonicNode.SyncManager do
   @impl true
   def handle_info({:network_peer, peer_pid, {:roll_forward, header, server_tip}}, state) do
     cond do
+      not Map.has_key?(state.peers, peer_pid) ->
+        {:noreply, state}
+
       MapSet.member?(state.peer_paused, peer_pid) ->
         {:noreply, state}
 
@@ -369,69 +374,77 @@ defmodule TonicNode.SyncManager do
   end
 
   def handle_info({:network_peer, peer_pid, {:connected, info}}, state) do
-    Log.info("sync_manager", "peer_connected", %{
-      version: info.version,
-      tip_block_no: info.tip.block_no
-    })
+    if not Map.has_key?(state.peers, peer_pid) do
+      {:noreply, state}
+    else
+      Log.info("sync_manager", "peer_connected", %{
+        version: info.version,
+        tip_block_no: info.tip.block_no
+      })
 
-    now_ms = System.monotonic_time(:millisecond)
+      now_ms = System.monotonic_time(:millisecond)
 
-    next_genesis =
-      if state.genesis != nil do
-        Genesis.touch_peer(state.genesis, peer_pid, now_ms)
-      else
-        nil
+      next_genesis =
+        if state.genesis != nil do
+          Genesis.touch_peer(state.genesis, peer_pid, now_ms)
+        else
+          nil
+        end
+
+      state = %{
+        state
+        | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms),
+          sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
+          genesis: next_genesis
+      }
+
+      next =
+        case Map.get(state.peers, peer_pid) do
+          %{host: host, port: port} ->
+            case resolve_peer_addr(host, port) do
+              {:ok, addr} ->
+                %{
+                  state
+                  | connected_peer_addrs: Map.put(state.connected_peer_addrs, peer_pid, addr)
+                }
+
+              :error ->
+                state
+            end
+
+          _ ->
+            state
+        end
+
+      if peer_sharing_enabled?(next) and Map.get(info, :peer_sharing_enabled, false) do
+        request_peer_sharing_sample(self(), peer_pid)
       end
 
-    state = %{
-      state
-      | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms),
-        sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
-        genesis: next_genesis
-    }
-
-    next =
-      case Map.get(state.peers, peer_pid) do
-        %{host: host, port: port} ->
-          case resolve_peer_addr(host, port) do
-            {:ok, addr} ->
-              %{state | connected_peer_addrs: Map.put(state.connected_peer_addrs, peer_pid, addr)}
-
-            :error ->
-              state
-          end
-
-        _ ->
-          state
-      end
-
-    if peer_sharing_enabled?(next) and Map.get(info, :peer_sharing_enabled, false) do
-      request_peer_sharing_sample(self(), peer_pid)
-    end
-
-    next =
-      if Map.get(info, :peer_sharing_enabled, false) do
-        %{next | peer_sharing_capable: MapSet.put(next.peer_sharing_capable, peer_pid)}
-      else
-        next
-      end
-
-    next =
-      case Map.get(next.dynamic_peers, peer_pid) do
-        %{ip: ip, port: port} ->
-          addr_key = {ip, port}
-
-          %{
-            next
-            | dynamic_peer_failures: Map.delete(next.dynamic_peer_failures, addr_key),
-              dynamic_peer_cooldown_until: Map.delete(next.dynamic_peer_cooldown_until, addr_key)
-          }
-
-        _ ->
+      next =
+        if Map.get(info, :peer_sharing_enabled, false) do
+          %{next | peer_sharing_capable: MapSet.put(next.peer_sharing_capable, peer_pid)}
+        else
           next
-      end
+        end
 
-    {:noreply, next}
+      next =
+        case Map.get(next.dynamic_peers, peer_pid) do
+          %{ip: ip, port: port} ->
+            addr_key = {ip, port}
+
+            %{
+              next
+              | dynamic_peer_failures: Map.delete(next.dynamic_peer_failures, addr_key),
+                dynamic_peer_cooldown_until:
+                  Map.delete(next.dynamic_peer_cooldown_until, addr_key)
+            }
+
+          _ ->
+            next
+        end
+
+      {:noreply, next}
+    end
   end
 
   def handle_info({:peer_sharing_discovered, _peer_pid, peers}, state) when is_list(peers) do
@@ -467,11 +480,18 @@ defmodule TonicNode.SyncManager do
     next_genesis =
       if state.genesis != nil, do: Genesis.remove_peer(state.genesis, peer_pid), else: nil
 
-    case Map.get(state.dynamic_peers, peer_pid) do
+    case Map.get(state.dynamic_peers, pid_for_dyn = peer_pid) do
       nil ->
+        if ref = Map.get(state.timer_refs, pid_for_dyn), do: Process.cancel_timer(ref)
+
         next = %{
           state
-          | sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
+          | pending_by_peer: Map.delete(state.pending_by_peer, pid_for_dyn),
+            pending_counts: Map.delete(state.pending_counts, pid_for_dyn),
+            pending_oldest_slot: Map.delete(state.pending_oldest_slot, pid_for_dyn),
+            timer_refs: Map.delete(state.timer_refs, pid_for_dyn),
+            sync_throttled: MapSet.delete(state.sync_throttled, pid_for_dyn),
+            non_extending_batches: Map.delete(state.non_extending_batches, pid_for_dyn),
             genesis: next_genesis
         }
 
@@ -545,9 +565,26 @@ defmodule TonicNode.SyncManager do
     {:noreply, flush_pending_peer(%{state | timer_refs: timers}, peer_pid)}
   end
 
+  def handle_info({:batch_fetched_ref, batch_ref, peer_pid, _from_pt, _to_pt, result}, state) do
+    if Map.get(state.fetching_refs, peer_pid) == batch_ref do
+      next = handle_batch_result(result, peer_pid, state)
+      {:noreply, dispatch_all_ready_peers(next)}
+    else
+      {:noreply, state}
+    end
+  end
+
   def handle_info({:batch_fetched, peer_pid, _from_pt, _to_pt, result}, state) do
     next = handle_batch_result(result, peer_pid, state)
     {:noreply, dispatch_all_ready_peers(next)}
+  end
+
+  def handle_info({:batch_applied_ref, batch_ref, peer_pid, res}, state) do
+    if Map.get(state.fetching_refs, peer_pid) == batch_ref do
+      handle_info({:batch_applied, peer_pid, res}, state)
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info({:batch_applied, peer_pid, res}, state) do
@@ -570,10 +607,16 @@ defmodule TonicNode.SyncManager do
       chain_db = state.chain_db
       validate_opts = state.validate_opts
       metrics = state.metrics
+      batch_ref = Map.get(state.fetching_refs, peer_pid)
 
       spawn(fn ->
         res = apply_fetched_blocks(blocks, chain_db, validate_opts, metrics)
-        send(mgr, {:batch_applied, peer_pid, res})
+
+        if batch_ref != nil do
+          send(mgr, {:batch_applied_ref, batch_ref, peer_pid, res})
+        else
+          send(mgr, {:batch_applied, peer_pid, res})
+        end
       end)
 
       {:noreply, state}
@@ -648,14 +691,16 @@ defmodule TonicNode.SyncManager do
 
             reset_progress = Map.new(Map.keys(state.peers), fn pid -> {pid, now_ms} end)
 
-            %{
-              state
-              | pending_by_peer: %{},
-                pending_counts: %{},
-                pending_oldest_slot: %{},
-                fetching_hashes: MapSet.new(),
-                fetching_by_peer: %{},
-                sync_throttled: MapSet.new(),
+              %{
+                state
+                | pending_by_peer: %{},
+                  pending_counts: %{},
+                  pending_oldest_slot: %{},
+                  fetching_hashes: MapSet.new(),
+                  fetching_hash_counts: %{},
+                  fetching_by_peer: %{},
+                  fetching_refs: %{},
+                  sync_throttled: MapSet.new(),
                 genesis:
                   if(state.genesis != nil, do: Genesis.reset_peers(state.genesis), else: nil),
                 last_tip_advance_ms: now_ms,
@@ -764,7 +809,7 @@ defmodule TonicNode.SyncManager do
 
         if dyn_info != nil do
           next = handle_dynamic_peer_down(dyn_info, next)
-          {:noreply, if(had_fetch?, do: dispatch_all_ready_peers(next), else: next)}
+          {:noreply, if(had_fetch? or next.genesis != nil, do: dispatch_all_ready_peers(next), else: next)}
         else
           wait_ms =
             max(
@@ -773,7 +818,7 @@ defmodule TonicNode.SyncManager do
             )
 
           Process.send_after(self(), {:restart_peer, peer_info}, wait_ms)
-          {:noreply, if(had_fetch?, do: dispatch_all_ready_peers(next), else: next)}
+          {:noreply, if(had_fetch? or next.genesis != nil, do: dispatch_all_ready_peers(next), else: next)}
         end
     end
   end
@@ -860,7 +905,7 @@ defmodule TonicNode.SyncManager do
       }
       |> release_fetching_peer(peer_pid)
 
-    if next.genesis != nil, do: dispatch_all_ready_peers(next), else: next
+    dispatch_all_ready_peers(next)
   end
 
   defp schedule_watchdog(interval_ms) when is_integer(interval_ms) and interval_ms > 0 do
@@ -1170,6 +1215,7 @@ defmodule TonicNode.SyncManager do
     chain_db = state.chain_db
     validate_opts = state.validate_opts
     metrics = state.metrics
+    batch_ref = make_ref()
 
     spawn(fn ->
       res =
@@ -1184,14 +1230,19 @@ defmodule TonicNode.SyncManager do
       case res do
         {:ok, blocks} when is_list(blocks) ->
           applied = apply_fetched_blocks(blocks, chain_db, validate_opts, metrics)
-          send(mgr, {:batch_applied, peer_pid, applied})
+          send(mgr, {:batch_applied_ref, batch_ref, peer_pid, applied})
 
         {:error, {:partial_batch, blocks, reason}} when is_list(blocks) and blocks != [] ->
           applied = apply_fetched_blocks(blocks, chain_db, validate_opts, metrics)
-          send(mgr, {:batch_fetched, peer_pid, from_pt, to_pt, {:partial_error, applied, reason}})
+
+          send(
+            mgr,
+            {:batch_fetched_ref, batch_ref, peer_pid, from_pt, to_pt,
+             {:partial_error, applied, reason}}
+          )
 
         other ->
-          send(mgr, {:batch_fetched, peer_pid, from_pt, to_pt, other})
+          send(mgr, {:batch_fetched_ref, batch_ref, peer_pid, from_pt, to_pt, other})
       end
     end)
 
@@ -1212,7 +1263,7 @@ defmodule TonicNode.SyncManager do
         fetch_inflight: MapSet.put(state.fetch_inflight, peer_pid),
         timer_refs: Map.delete(state.timer_refs, peer_pid)
     }
-    |> record_fetching_peer(peer_pid, batch)
+    |> record_fetching_peer(peer_pid, batch, batch_ref)
     |> maybe_unthrottle_peer(peer_pid)
   end
 
@@ -1265,27 +1316,47 @@ defmodule TonicNode.SyncManager do
     end
   end
 
-  defp record_fetching_peer(state, peer_pid, batch) do
-    hashes = Enum.map(batch, fn {{_, h}, _, _} -> h end)
-    next_hashes = Enum.reduce(hashes, state.fetching_hashes, &MapSet.put(&2, &1))
+  defp record_fetching_peer(state, peer_pid, batch, batch_ref) do
+    state = release_fetching_peer(state, peer_pid)
+    hashes = batch |> Enum.map(fn {{_, h}, _, _} -> h end) |> Enum.uniq()
+
+    {next_counts, next_hashes} =
+      Enum.reduce(hashes, {state.fetching_hash_counts, state.fetching_hashes}, fn h, {c_acc, s_acc} ->
+        next_c = Map.get(c_acc, h, 0) + 1
+        {Map.put(c_acc, h, next_c), MapSet.put(s_acc, h)}
+      end)
 
     %{
       state
       | fetching_by_peer: Map.put(state.fetching_by_peer, peer_pid, hashes),
-        fetching_hashes: next_hashes
+        fetching_hash_counts: next_counts,
+        fetching_hashes: next_hashes,
+        fetching_refs: Map.put(state.fetching_refs, peer_pid, batch_ref)
     }
   end
 
   defp release_fetching_peer(state, peer_pid) do
+    state = %{state | fetching_refs: Map.delete(state.fetching_refs, peer_pid)}
+
     case Map.pop(state.fetching_by_peer, peer_pid) do
       {nil, _} ->
         state
 
       {hashes, rest_by_peer} ->
+        {next_counts, next_hashes} =
+          Enum.reduce(hashes, {state.fetching_hash_counts, state.fetching_hashes}, fn h,
+                                                                                      {c_acc, s_acc} ->
+            case Map.get(c_acc, h, 1) do
+              c when c <= 1 -> {Map.delete(c_acc, h), MapSet.delete(s_acc, h)}
+              c -> {Map.put(c_acc, h, c - 1), s_acc}
+            end
+          end)
+
         %{
           state
           | fetching_by_peer: rest_by_peer,
-            fetching_hashes: Enum.reduce(hashes, state.fetching_hashes, &MapSet.delete(&2, &1))
+            fetching_hash_counts: next_counts,
+            fetching_hashes: next_hashes
         }
     end
   end
@@ -1517,10 +1588,11 @@ defmodule TonicNode.SyncManager do
       if busy? and not paused? and stalled_ms >= acc.peer_stall_threshold_ms do
         Log.warning("sync_manager", "peer_stalled_resetting", %{stalled_ms: stalled_ms})
 
-        acc
-        |> resync_peer(pid)
-        |> Map.put(:fetch_inflight, MapSet.delete(acc.fetch_inflight, pid))
-        |> Map.put(:peer_last_progress_ms, Map.put(acc.peer_last_progress_ms, pid, now_ms))
+        next = resync_peer(acc, pid)
+
+        next
+        |> Map.put(:fetch_inflight, MapSet.delete(next.fetch_inflight, pid))
+        |> Map.put(:peer_last_progress_ms, Map.put(next.peer_last_progress_ms, pid, now_ms))
       else
         acc
       end
@@ -1566,6 +1638,7 @@ defmodule TonicNode.SyncManager do
           genesis: next_genesis
       }
       |> release_fetching_peer(peer_pid)
+      |> dispatch_all_ready_peers()
     else
       schedule_delayed_resync(state, peer_pid)
     end
@@ -1638,7 +1711,7 @@ defmodule TonicNode.SyncManager do
       }
       |> release_fetching_peer(peer_pid)
 
-    if updated.genesis != nil, do: dispatch_all_ready_peers(updated), else: updated
+    dispatch_all_ready_peers(updated)
   end
 
   defp maybe_throttle_peer(state, peer_pid) do
