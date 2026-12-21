@@ -709,9 +709,13 @@ defmodule Plutus.ScriptContext do
   defp encode_voter({:stake_pool, key_hash}), do: {:constr, 2, [{:b, key_hash}]}
 
   defp encode_votes_v3(votes) do
-    Enum.map(votes, fn {voter, action_votes} ->
+    votes
+    |> Enum.sort_by(fn {voter, _} -> voter_sort_key_sc(voter) end)
+    |> Enum.map(fn {voter, action_votes} ->
       inner =
-        Enum.map(action_votes, fn {{tx_id, ix}, vote} ->
+        action_votes
+        |> Enum.sort_by(fn {{tx_id, ix}, _vote} -> {tx_id, ix} end)
+        |> Enum.map(fn {{tx_id, ix}, vote} ->
           {{:constr, 0, [{:b, tx_id}, {:i, ix}]}, encode_vote(vote)}
         end)
 
@@ -1274,8 +1278,12 @@ defmodule Plutus.ScriptContext do
   defp encode_gov_action_v4({:treasury_withdrawals, withdrawals, guardrail}) do
     wdrl =
       withdrawals
-      |> Enum.sort_by(fn {cred, _} -> ledger_credential_sort_key(cred) end)
-      |> Enum.map(fn {cred, amount} ->
+      |> Enum.map(fn
+        {net, cred, amount} -> {{net, ledger_credential_sort_key(cred)}, cred, amount}
+        {cred, amount} -> {ledger_credential_sort_key(cred), cred, amount}
+      end)
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(fn {_key, cred, amount} ->
         {encode_credential(cred), {:i, amount}}
       end)
 

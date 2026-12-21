@@ -398,20 +398,28 @@ defmodule Plutus.Cek do
          costs,
          logs
        ) do
-    args =
-      case rev_args do
-        [] -> [arg]
-        [a] -> [a, arg]
-        [b, a] -> [a, b, arg]
-        _ -> Enum.reverse([arg | rev_args])
+    steps = @slippage - u
+    rem_cpu = cpu - steps * sc
+    rem_mem = mem - steps * sm
+
+    if rem_cpu < 0 or rem_mem < 0 do
+      {:error, :out_of_budget}
+    else
+      args =
+        case rev_args do
+          [] -> [arg]
+          [a] -> [a, arg]
+          [b, a] -> [a, b, arg]
+          _ -> Enum.reverse([arg | rev_args])
+        end
+
+      case Builtins.apply_builtin(name, args, rem_cpu, rem_mem, costs, logs) do
+        {:ok, result, next_cpu, next_mem, next_logs} ->
+          ureturn(result, stack, next_cpu, next_mem, @slippage, sc, sm, costs, next_logs)
+
+        {:error, _} = err ->
+          err
       end
-
-    case Builtins.apply_builtin(name, args, cpu, mem, costs, logs) do
-      {:ok, result, next_cpu, next_mem, next_logs} ->
-        ureturn(result, stack, next_cpu, next_mem, u, sc, sm, costs, next_logs)
-
-      {:error, _} = err ->
-        err
     end
   end
 
@@ -819,20 +827,27 @@ defmodule Plutus.Cek do
     next_rev = [arg | rev_args]
 
     if arity == 1 do
-      args =
-        case next_rev do
-          [a] -> [a]
-          [b, a] -> [a, b]
-          [c, b, a] -> [a, b, c]
-          _ -> Enum.reverse(next_rev)
+      rem_cpu = cpu - u_cpu
+      rem_mem = mem - u_mem
+
+      if u_cnt > 0 and (rem_cpu < 0 or rem_mem < 0) do
+        {:error, :out_of_budget}
+      else
+        args =
+          case next_rev do
+            [a] -> [a]
+            [b, a] -> [a, b]
+            [c, b, a] -> [a, b, c]
+            _ -> Enum.reverse(next_rev)
+          end
+
+        case Builtins.apply_builtin(name, args, rem_cpu, rem_mem, costs, logs) do
+          {:ok, result, next_cpu, next_mem, next_logs} ->
+            return_val(result, stack, next_cpu, next_mem, 0, 0, 0, costs, next_logs)
+
+          {:error, _} = err ->
+            err
         end
-
-      case Builtins.apply_builtin(name, args, cpu, mem, costs, logs) do
-        {:ok, result, next_cpu, next_mem, next_logs} ->
-          return_val(result, stack, next_cpu, next_mem, u_cnt, u_cpu, u_mem, costs, next_logs)
-
-        {:error, _} = err ->
-          err
       end
     else
       next = {:v_builtin, name, applied, 0, arity - 1, next_rev}

@@ -5,7 +5,12 @@ defmodule Ledger.Rules.Ppup do
           {:ok, State.t()} | {:error, String.t()}
   def apply_update(%State{} = state, nil, _slot, _ctx), do: {:ok, state}
 
-  def apply_update(%State{pparams: %PParams{} = pp} = state, {proposals_map, target_epoch}, slot, ctx)
+  def apply_update(
+        %State{pparams: %PParams{} = pp} = state,
+        {proposals_map, target_epoch},
+        slot,
+        ctx
+      )
       when is_map(proposals_map) and is_integer(target_epoch) do
     pv_major = PParams.major_version(pp)
 
@@ -53,11 +58,18 @@ defmodule Ledger.Rules.Ppup do
           end
       end
 
+    next_proposals =
+      if check_proposed_pvs(future, next_pp.protocol_version) == :ok do
+        future
+      else
+        %{}
+      end
+
     %{
       state
       | pparams: next_pp,
         prev_pparams: old_pp,
-        ppup: %{proposals: future, future_proposals: %{}}
+        ppup: %{proposals: next_proposals, future_proposals: %{}}
     }
   end
 
@@ -73,7 +85,9 @@ defmodule Ledger.Rules.Ppup do
   defp check_target_epoch(target_epoch, state, slot, ctx) do
     next_ep_first = Map.get(ctx, :next_epoch_first_slot)
     stability_window = Map.get(ctx, :stability_window, 0)
-    too_late = if is_integer(next_ep_first), do: max(0, next_ep_first - 2 * stability_window), else: nil
+
+    too_late =
+      if is_integer(next_ep_first), do: max(0, next_ep_first - 2 * stability_window), else: nil
 
     cond do
       target_epoch == state.epoch and (is_nil(too_late) or slot < too_late) ->
@@ -102,6 +116,6 @@ defmodule Ledger.Rules.Ppup do
   end
 
   defp pv_can_follow?({cm, cn}, {nm, nn}) do
-    {nm, nn} == {cm + 1, 0} or {nm, nn} == {cm, cn + 1} or {nm, nn} == {cm, cn}
+    {nm, nn} == {cm + 1, 0} or {nm, nn} == {cm, cn + 1}
   end
 end

@@ -31,6 +31,8 @@ defmodule Plutus.Data do
   def node_count({:list, items}), do: node_count_list(items, 1)
   def node_count({:map, pairs}), do: node_count_map(pairs, 1)
 
+  def integer_size({:big, _, _} = b), do: Plutus.BigInt.integer_size(b)
+
   def integer_size(n)
       when is_integer(n) and n > -18_446_744_073_709_551_616 and n < 18_446_744_073_709_551_616 do
     1

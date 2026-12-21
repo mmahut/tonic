@@ -94,7 +94,6 @@ defmodule Ledger.EpochBoundary do
 
     high_d? = d_num * 10 >= d_den * 8
     prev_pv_major = PParams.major_version(pp)
-    forgo_prefilter? = prev_pv_major >= 7
 
     eta =
       if high_d? do
@@ -148,7 +147,15 @@ defmodule Ledger.EpochBoundary do
             pledge = Map.get(pool_params, :pledge, 0)
 
             if owner_stake < pledge do
-              acc
+              reward_cred = pool_reward_cred(pool_params)
+
+              if prev_pv_major < 3 and Map.has_key?(state.accounts, reward_cred) do
+                Map.update(acc, reward_cred, [{:leader, pool_id, 0}], fn xs ->
+                  [{:leader, pool_id, 0} | xs]
+                end)
+              else
+                acc
+              end
             else
               max_p = max_pool_reward(r, pool_stake, pledge, total_stake, pp.a0, pp.n_opt)
 
@@ -172,7 +179,7 @@ defmodule Ledger.EpochBoundary do
                 owner_stake,
                 delegators,
                 owners_set,
-                forgo_prefilter?,
+                prev_pv_major,
                 state.accounts,
                 Map.get(pp, :min_pool_margin) || {0, 1}
               )
@@ -249,7 +256,7 @@ defmodule Ledger.EpochBoundary do
   end
 
   defp apply_pre_conway_new_epoch(%State{} = state, new_epoch, opts) do
-    st0_raw = state |> apply_inst_rewards() |> apply_reward_update_filtered()
+    st0_raw = state |> apply_reward_update_filtered() |> apply_inst_rewards()
 
     st0 =
       if PParams.major_version(Ppup.adopt_epoch_ppup(st0_raw).pparams) >= 9 do
@@ -262,7 +269,7 @@ defmodule Ledger.EpochBoundary do
     st2 = pool_reap(st1, new_epoch)
     st3 = Ppup.adopt_epoch_ppup(st2)
     st4 = apply_donation_to_treasury(st3)
-    st5 = adopt_future_gen_delegs(st4, new_epoch)
+    st5 = adopt_future_gen_delegs(st4, new_epoch * st4.slots_per_epoch)
     st6 = apply_hfc_transition(st5)
 
     st7 = %{
@@ -274,8 +281,9 @@ defmodule Ledger.EpochBoundary do
     }
 
     if PParams.major_version(st7.pparams) >= 9 do
-      pulser = compute_drep_pulser(st7, new_epoch, opts)
-      %{st7 | drep_pulser_ratify: pulser}
+      st8 = %{st7 | drep_dormant_epochs: st7.drep_dormant_epochs + 1}
+      pulser = compute_drep_pulser(st8, new_epoch, opts)
+      %{st8 | drep_pulser_ratify: pulser}
     else
       st7
     end
@@ -308,14 +316,21 @@ defmodule Ledger.EpochBoundary do
     else
       {accts1, res_paid} = credit_inst_pot(state.accounts, ir.reserves)
       {accts2, treas_paid} = credit_inst_pot(accts1, ir.treasury)
+      tot_r = res_paid + ir.delta_reserves
+      tot_t = treas_paid + ir.delta_treasury
+      cleared_ir = %{reserves: %{}, treasury: %{}, delta_reserves: 0, delta_treasury: 0}
 
-      %{
-        state
-        | accounts: accts2,
-          reserves: state.reserves - res_paid - ir.delta_reserves,
-          treasury: state.treasury - treas_paid - ir.delta_treasury,
-          inst_rewards: %{reserves: %{}, treasury: %{}, delta_reserves: 0, delta_treasury: 0}
-      }
+      if tot_r <= state.reserves and tot_t <= state.treasury do
+        %{
+          state
+          | accounts: accts2,
+            reserves: state.reserves - tot_r,
+            treasury: state.treasury - tot_t,
+            inst_rewards: cleared_ir
+        }
+      else
+        %{state | inst_rewards: cleared_ir}
+      end
     end
   end
 
@@ -329,19 +344,12 @@ defmodule Ledger.EpochBoundary do
   end
 
   @spec adopt_future_gen_delegs(State.t(), non_neg_integer()) :: State.t()
-  def adopt_future_gen_delegs(%State{future_gen_delegs: fg} = state, epoch_or_slot) do
+  def adopt_future_gen_delegs(%State{future_gen_delegs: fg} = state, cutoff_slot) do
     if map_size(fg) == 0 do
       state
     else
-      cutoff =
-        if epoch_or_slot < state.slots_per_epoch do
-          epoch_or_slot * state.slots_per_epoch
-        else
-          epoch_or_slot
-        end
-
       {due, pending} =
-        Enum.split_with(fg, fn {{slot, _gh}, _pair} -> slot <= cutoff end)
+        Enum.split_with(fg, fn {{slot, _gh}, _pair} -> slot <= cutoff_slot end)
 
       next_gd =
         Enum.reduce(due, state.gen_delegs, fn {{_slot, gh}, pair}, acc ->
@@ -485,7 +493,7 @@ defmodule Ledger.EpochBoundary do
 
     %{
       state
-      | committee_present: map_size(members) > 0,
+      | committee_present: true,
         committee_members: members,
         committee_quorum: quorum,
         constitution: %{anchor: anchor, guardrails_script: script}
@@ -1588,10 +1596,11 @@ defmodule Ledger.EpochBoundary do
          owner_stake,
          delegators,
          owners_set,
-         forgo_prefilter?,
+         prev_pv_major,
          accounts,
          min_margin
        ) do
+    forgo_prefilter? = prev_pv_major >= 7
     cost = Map.get(pool_params, :cost, 0)
     margin = max_rat(Map.get(pool_params, :margin, {0, 1}), min_margin)
     reward_cred = pool_reward_cred(pool_params)
@@ -1633,7 +1642,8 @@ defmodule Ledger.EpochBoundary do
       end
 
     acc1 =
-      if leader_r > 0 and (forgo_prefilter? or Map.has_key?(accounts, reward_cred)) do
+      if (leader_r > 0 or prev_pv_major < 3) and
+           (forgo_prefilter? or Map.has_key?(accounts, reward_cred)) do
         Map.update(acc, reward_cred, [{:leader, pool_id, leader_r}], fn xs ->
           [{:leader, pool_id, leader_r} | xs]
         end)
@@ -1673,7 +1683,7 @@ defmodule Ledger.EpochBoundary do
         end
       end)
 
-    {ps_with_zero_delegated, active}
+    {ps_with_zero_delegated, max(active, 1)}
   end
 
   defp aggregate_snapshot(snap) do

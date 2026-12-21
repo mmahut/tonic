@@ -148,9 +148,13 @@ defmodule Ledger.MultiEraPreprodTest do
 
     assert {:ok, s_cur} = Ppup.apply_update(state, {%{gk1 => upd}, 20}, 1_762_559, ctx)
     assert Map.has_key?(s_cur.ppup.proposals, gk1)
-    assert {:error, "PPUpdateWrongEpoch"} = Ppup.apply_update(state, {%{gk1 => upd}, 21}, 1_762_559, ctx)
 
-    assert {:error, "PPUpdateWrongEpoch"} = Ppup.apply_update(state, {%{gk1 => upd}, 20}, 1_762_560, ctx)
+    assert {:error, "PPUpdateWrongEpoch"} =
+             Ppup.apply_update(state, {%{gk1 => upd}, 21}, 1_762_559, ctx)
+
+    assert {:error, "PPUpdateWrongEpoch"} =
+             Ppup.apply_update(state, {%{gk1 => upd}, 20}, 1_762_560, ctx)
+
     assert {:ok, s_edge} = Ppup.apply_update(state, {%{gk1 => upd}, 21}, 1_762_560, ctx)
     assert Map.has_key?(s_edge.ppup.future_proposals, gk1)
 
@@ -174,10 +178,17 @@ defmodule Ledger.MultiEraPreprodTest do
         reserves: 1_000_000,
         treasury: 200_000,
         accounts: %{cred => %{deposit: 2_000_000, rewards: 100, pool: nil, drep: nil}},
-        pparams: %PParams{protocol_version: {4, 0}, d: {0, 1}},
-        prev_pparams: %PParams{protocol_version: {4, 0}, d: {0, 1}},
+        pparams: %PParams{protocol_version: {5, 0}, d: {0, 1}},
+        prev_pparams: %PParams{protocol_version: {5, 0}, d: {0, 1}},
         gen_delegs: %{gk1 => %{delegate: <<11::224>>, vrf: <<21::256>>}}
       )
+
+    assert {:error, "MIRTransferNotCurrentlyAllowed"} =
+             Certs.apply_certs(
+               %{state | pparams: %PParams{protocol_version: {4, 0}, d: {0, 1}}},
+               [{:mir, :reserves, {:other_pot, 50_000}}],
+               %{}
+             )
 
     certs = [
       {:gen_deleg, gk1, <<99::224>>, <<88::256>>},
@@ -221,6 +232,7 @@ defmodule Ledger.MultiEraPreprodTest do
     assert shelley_pp.protocol_version == {2, 0}
 
     ada_out = %{value: %{coin: 1_000_000, multiasset: %{}}, datum: nil, raw: <<1, 2, 3>>}
+
     ma_out = %{
       value: %{coin: 1_500_000, multiasset: %{<<1::224>> => %{"tok" => 1}}},
       datum: {:hash, <<7::256>>},
@@ -299,7 +311,8 @@ defmodule Ledger.MultiEraPreprodTest do
       assert length(post_byron_blocks) == 72_414
 
       {final_ps, final_ls, _prev, epoch_snapshots} =
-        Enum.reduce(post_byron_blocks, {init_praos, init_ledger, nil, %{}}, fn {raw, expected_hash},
+        Enum.reduce(post_byron_blocks, {init_praos, init_ledger, nil, %{}}, fn {raw,
+                                                                                expected_hash},
                                                                                {ps, ls, prev_info,
                                                                                 ep_snaps} ->
           {:ok, dec} = Bbody.decode_block_raw(raw)
@@ -364,26 +377,46 @@ defmodule Ledger.MultiEraPreprodTest do
 
   test "ScriptIntegrity uses 0x80 empty redeemers before Conway and 0xA0 in Conway" do
     datums = <<0x81, 0xD8, 0x79, 0x80>>
-    expected_pre_conway = Base.decode16!("2f50ea2546f8ce020ca45bfcf2abeb02ff18af2283466f888ae489184b3d2d39", case: :lower)
-    expected_conway = Base.decode16!("244926529564c04ffdea89005076a6b6aac5e4a2f38182cd48bfbc734b3be296", case: :lower)
+
+    expected_pre_conway =
+      Base.decode16!("2f50ea2546f8ce020ca45bfcf2abeb02ff18af2283466f888ae489184b3d2d39",
+        case: :lower
+      )
+
+    expected_conway =
+      Base.decode16!("244926529564c04ffdea89005076a6b6aac5e4a2f38182cd48bfbc734b3be296",
+        case: :lower
+      )
 
     assert {:ok, ^expected_pre_conway} =
-             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{protocol_version: {6, 0}})
+             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{
+               protocol_version: {6, 0}
+             })
 
     assert {:ok, ^expected_pre_conway} =
-             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{protocol_version: {7, 0}})
+             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{
+               protocol_version: {7, 0}
+             })
 
     assert {:ok, ^expected_conway} =
-             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{protocol_version: {9, 0}})
+             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{
+               protocol_version: {9, 0}
+             })
 
     assert {:ok, ^expected_conway} =
-             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{protocol_version: {10, 0}})
+             Ledger.ScriptIntegrity.compute(nil, datums, [], %Ledger.PParams{
+               protocol_version: {10, 0}
+             })
 
     assert {:ok, ^expected_pre_conway} =
-             Ledger.ScriptIntegrity.compute(<<0x80>>, datums, [], %Ledger.PParams{protocol_version: {9, 0}})
+             Ledger.ScriptIntegrity.compute(<<0x80>>, datums, [], %Ledger.PParams{
+               protocol_version: {9, 0}
+             })
 
     assert {:ok, ^expected_conway} =
-             Ledger.ScriptIntegrity.compute(<<0xA0>>, datums, [], %Ledger.PParams{protocol_version: {7, 0}})
+             Ledger.ScriptIntegrity.compute(<<0xA0>>, datums, [], %Ledger.PParams{
+               protocol_version: {7, 0}
+             })
   end
 
   test "ScriptIntegrity ignores empty CBOR datum collections like cardano-ledger" do

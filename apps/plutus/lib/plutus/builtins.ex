@@ -1155,7 +1155,7 @@ defmodule Plutus.Builtins do
          logs
        ) do
     cond do
-      size < 0 ->
+      BigInt.negative?(size) ->
         {:error, :negative_size}
 
       size > @max_bytestring_output_length ->
@@ -1180,7 +1180,7 @@ defmodule Plutus.Builtins do
             size == 0 and integer_log2(input) >= 8 * @max_bytestring_output_length ->
               {:error, :size_too_big}
 
-            input < 0 ->
+            BigInt.negative?(input) ->
               {:error, :negative_input}
 
             input == 0 ->
@@ -1374,7 +1374,7 @@ defmodule Plutus.Builtins do
          logs
        ) do
     cond do
-      size < 0 ->
+      BigInt.negative?(size) ->
         {:error, :negative_size}
 
       size > @max_bytestring_output_length ->
@@ -1415,21 +1415,25 @@ defmodule Plutus.Builtins do
            ) do
       len = byte_size(bs)
       total_bits = len * 8
-      shift_abs = abs(shift)
 
       out =
         cond do
           len == 0 or shift == 0 ->
             bs
 
-          shift_abs >= total_bits ->
+          BigInt.is_big(shift) ->
+            :binary.copy(<<0>>, len)
+
+          abs(shift) >= total_bits ->
             :binary.copy(<<0>>, len)
 
           shift > 0 ->
+            shift_abs = abs(shift)
             <<_::bits-size(shift_abs), tail::bits>> = bs
             <<tail::bits, 0::size(shift_abs)>>
 
           true ->
+            shift_abs = abs(shift)
             keep = total_bits - shift_abs
             <<head::bits-size(keep), _::bits>> = bs
             <<0::size(shift_abs), head::bits>>
@@ -1456,22 +1460,25 @@ defmodule Plutus.Builtins do
            ) do
       len = byte_size(bs)
 
-      out =
-        if len == 0 do
-          bs
-        else
+      if len == 0 do
+        {:ok, bs}
+      else
+        with {:ok, shift_int} <- BigInt.to_integer(shift) do
           total_bits = len * 8
-          k = Integer.mod(shift, total_bits)
+          k = Integer.mod(shift_int, total_bits)
 
           if k == 0 do
-            bs
+            {:ok, bs}
           else
             <<head::bits-size(k), tail::bits>> = bs
-            <<tail::bits, head::bits>>
+            {:ok, <<tail::bits, head::bits>>}
           end
         end
-
-      {:ok, {:con, :bytestring, out}, cpu, mem, logs}
+      end
+      |> case do
+        {:ok, out} -> {:ok, {:con, :bytestring, out}, cpu, mem, logs}
+        {:error, _} = err -> err
+      end
     end
   end
 
@@ -1513,7 +1520,10 @@ defmodule Plutus.Builtins do
                Data.integer_size(exp),
                Data.integer_size(mod)
              )
-           ) do
+           ),
+         {:ok, base} <- BigInt.to_integer(base),
+         {:ok, exp} <- BigInt.to_integer(exp),
+         {:ok, mod} <- BigInt.to_integer(mod) do
       if mod <= 0 do
         {:error, :non_positive_modulus}
       else
@@ -1544,11 +1554,17 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    arg0 = min(abs(n), @max_int64)
+    arg0 = if BigInt.is_big(n), do: @max_int64, else: min(abs(n), @max_int64)
 
     with {:ok, cpu, mem} <-
            spend(cpu, mem, CostModel.eval_cost(costs, :drop_list, arg0, length(items))) do
-      remaining = if n <= 0, do: items, else: drop_items(items, n)
+      remaining =
+        cond do
+          BigInt.negative?(n) or n == 0 -> items
+          BigInt.is_big(n) -> []
+          true -> drop_items(items, n)
+        end
+
       {:ok, {:con, {:list, elem_type}, remaining}, cpu, mem, logs}
     end
   end
@@ -1806,11 +1822,16 @@ defmodule Plutus.Builtins do
     end
   end
 
-  defp clamp(n, lo, _hi) when n < lo, do: lo
-  defp clamp(n, _lo, hi) when n > hi, do: hi
-  defp clamp(n, _lo, _hi), do: n
+  defp clamp(n, lo, hi) do
+    cond do
+      BigInt.lt?(n, lo) -> lo
+      BigInt.lt?(hi, n) -> hi
+      true -> n
+    end
+  end
 
   defp integer_log2(0), do: 0
+  defp integer_log2({:big, _, _} = b), do: BigInt.bit_length(b) - 1
   defp integer_log2(n), do: Data.bit_length(abs(n)) - 1
 
   defp bitwise_combine(a, b, false, op) do

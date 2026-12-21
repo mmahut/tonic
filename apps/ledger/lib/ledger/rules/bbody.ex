@@ -147,6 +147,13 @@ defmodule Ledger.Rules.Bbody do
     pp = state.pparams
     pv_major = PParams.major_version(pp)
 
+    state =
+      if pv_major < 9 do
+        Ledger.EpochBoundary.adopt_future_gen_delegs(state, hb.slot)
+      else
+        state
+      end
+
     with :ok <- check_header_prot_ver_too_high(hb, state, pv_major),
          :ok <- check_leios_cert_consistency(hb, decoded_block),
          :ok <- check_body_size(decoded_block, hb, pp),
@@ -189,7 +196,11 @@ defmodule Ledger.Rules.Bbody do
 
   defp maybe_update_eb_announcement(state, _decoded_block, _hb), do: state
 
-  defp check_header_prot_ver_too_high(%{protocol_version: {bh_major, _}}, %State{network_id: 1, era: :conway}, pv_major)
+  defp check_header_prot_ver_too_high(
+         %{protocol_version: {bh_major, _}},
+         %State{network_id: 1, era: :conway},
+         pv_major
+       )
        when bh_major > pv_major + 1 do
     {:error, {:header_prot_ver_too_high, bh_major, pv_major + 1}}
   end

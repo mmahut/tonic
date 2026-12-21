@@ -133,14 +133,19 @@ defmodule Ledger.Rules.Certs do
   defp apply_cert(st, {:gen_deleg, gen_hash, del_hash, vrf_hash}, ctx) do
     other_delegs = Map.delete(st.gen_delegs, gen_hash)
 
+    other_future =
+      Enum.reject(st.future_gen_delegs, fn {{_slot, gh}, _pair} -> gh == gen_hash end)
+
     cond do
       not Map.has_key?(st.gen_delegs, gen_hash) ->
         {:error, "GenesisKeyNotInMappingDELEG"}
 
-      Enum.any?(other_delegs, fn {_gk, %{delegate: d}} -> d == del_hash end) ->
+      Enum.any?(other_delegs, fn {_gk, %{delegate: d}} -> d == del_hash end) or
+          Enum.any?(other_future, fn {_k, %{delegate: d}} -> d == del_hash end) ->
         {:error, "DuplicateGenesisDelegateDELEG"}
 
-      Enum.any?(other_delegs, fn {_gk, %{vrf: v}} -> v == vrf_hash end) ->
+      Enum.any?(other_delegs, fn {_gk, %{vrf: v}} -> v == vrf_hash end) or
+          Enum.any?(other_future, fn {_k, %{vrf: v}} -> v == vrf_hash end) ->
         {:error, "DuplicateGenesisVRFDELEG"}
 
       true ->
@@ -151,74 +156,37 @@ defmodule Ledger.Rules.Certs do
     end
   end
 
-  defp apply_cert(st, {:mir, pot, {:other_pot, coin}}, _ctx) do
+  defp apply_cert(st, {:mir, pot, {:other_pot, coin}}, ctx) do
     pv_major = elem(st.pparams.protocol_version, 0)
 
     cond do
       pv_major >= 9 ->
         {:error, "MIRCertificateNotSupportedInConway"}
 
-      pot == :reserves ->
-        avail = st.reserves - st.inst_rewards.delta_reserves - sum_map(st.inst_rewards.reserves)
+      pv_major < 5 ->
+        {:error, "MIRTransferNotCurrentlyAllowed"}
 
-        if coin > avail do
-          {:error, "InsufficientForInstantaneousRewardsMIR"}
-        else
-          next_ir = %{
-            st.inst_rewards
-            | delta_reserves: st.inst_rewards.delta_reserves + coin,
-              delta_treasury: st.inst_rewards.delta_treasury - coin
-          }
-
-          {:ok, %{st | inst_rewards: next_ir}, nil}
-        end
-
-      pot == :treasury ->
-        avail = st.treasury - st.inst_rewards.delta_treasury - sum_map(st.inst_rewards.treasury)
-
-        if coin > avail do
-          {:error, "InsufficientForInstantaneousRewardsMIR"}
-        else
-          next_ir = %{
-            st.inst_rewards
-            | delta_treasury: st.inst_rewards.delta_treasury + coin,
-              delta_reserves: st.inst_rewards.delta_reserves - coin
-          }
-
-          {:ok, %{st | inst_rewards: next_ir}, nil}
+      true ->
+        with :ok <- check_mir_deadline(st, ctx) do
+          apply_mir_other_pot(st, pot, coin)
         end
     end
   end
 
-  defp apply_cert(st, {:mir, pot, {:stake_creds, pairs}}, _ctx) do
+  defp apply_cert(st, {:mir, pot, {:stake_creds, pairs}}, ctx) do
     pv_major = elem(st.pparams.protocol_version, 0)
 
-    if pv_major >= 9 do
-      {:error, "MIRCertificateNotSupportedInConway"}
-    else
-      added = Map.new(pairs)
+    cond do
+      pv_major >= 9 ->
+        {:error, "MIRCertificateNotSupportedInConway"}
 
-      case pot do
-        :reserves ->
-          merged = Map.merge(st.inst_rewards.reserves, added)
-          needed = sum_map(merged) + st.inst_rewards.delta_reserves
+      pv_major < 5 and Enum.any?(pairs, fn {_k, v} -> v < 0 end) ->
+        {:error, "MIRNegativesNotCurrentlyAllowed"}
 
-          if needed > st.reserves do
-            {:error, "InsufficientForInstantaneousRewardsMIR"}
-          else
-            {:ok, %{st | inst_rewards: %{st.inst_rewards | reserves: merged}}, nil}
-          end
-
-        :treasury ->
-          merged = Map.merge(st.inst_rewards.treasury, added)
-          needed = sum_map(merged) + st.inst_rewards.delta_treasury
-
-          if needed > st.treasury do
-            {:error, "InsufficientForInstantaneousRewardsMIR"}
-          else
-            {:ok, %{st | inst_rewards: %{st.inst_rewards | treasury: merged}}, nil}
-          end
-      end
+      true ->
+        with :ok <- check_mir_deadline(st, ctx) do
+          apply_mir_stake_creds(st, pot, pairs, pv_major)
+        end
     end
   end
 
@@ -233,6 +201,85 @@ defmodule Ledger.Rules.Certs do
   end
 
   defp apply_cert(st, cert, _ctx), do: apply_cert(st, cert)
+
+  defp apply_mir_other_pot(st, :reserves, coin) do
+    avail = st.reserves - st.inst_rewards.delta_reserves - sum_map(st.inst_rewards.reserves)
+
+    if coin > avail do
+      {:error, "InsufficientForInstantaneousRewardsMIR"}
+    else
+      next_ir = %{
+        st.inst_rewards
+        | delta_reserves: st.inst_rewards.delta_reserves + coin,
+          delta_treasury: st.inst_rewards.delta_treasury - coin
+      }
+
+      {:ok, %{st | inst_rewards: next_ir}, nil}
+    end
+  end
+
+  defp apply_mir_other_pot(st, :treasury, coin) do
+    avail = st.treasury - st.inst_rewards.delta_treasury - sum_map(st.inst_rewards.treasury)
+
+    if coin > avail do
+      {:error, "InsufficientForInstantaneousRewardsMIR"}
+    else
+      next_ir = %{
+        st.inst_rewards
+        | delta_treasury: st.inst_rewards.delta_treasury + coin,
+          delta_reserves: st.inst_rewards.delta_reserves - coin
+      }
+
+      {:ok, %{st | inst_rewards: next_ir}, nil}
+    end
+  end
+
+  defp apply_mir_stake_creds(st, pot, pairs, pv_major) do
+    {existing, delta_pot, pot_total} =
+      case pot do
+        :reserves -> {st.inst_rewards.reserves, st.inst_rewards.delta_reserves, st.reserves}
+        :treasury -> {st.inst_rewards.treasury, st.inst_rewards.delta_treasury, st.treasury}
+      end
+
+    merged =
+      if pv_major >= 5 do
+        Enum.reduce(pairs, existing, fn {k, v}, acc -> Map.update(acc, k, v, &(&1 + v)) end)
+      else
+        Map.merge(existing, Map.new(pairs))
+      end
+
+    cond do
+      pv_major >= 5 and Enum.any?(merged, fn {_k, v} -> v < 0 end) ->
+        {:error, "MIRProducesNegativeUpdate"}
+
+      sum_map(merged) + delta_pot > pot_total ->
+        {:error, "InsufficientForInstantaneousRewardsMIR"}
+
+      pot == :reserves ->
+        {:ok, %{st | inst_rewards: %{st.inst_rewards | reserves: merged}}, nil}
+
+      pot == :treasury ->
+        {:ok, %{st | inst_rewards: %{st.inst_rewards | treasury: merged}}, nil}
+    end
+  end
+
+  defp check_mir_deadline(st, ctx) do
+    slot = Map.get(ctx, :slot)
+    stability_window = Map.get(ctx, :stability_window)
+
+    next_ep_first =
+      Map.get(ctx, :next_epoch_first_slot) ||
+        if is_integer(st.slots_per_epoch) and st.slots_per_epoch > 0 do
+          (st.epoch + 1) * st.slots_per_epoch
+        end
+
+    if is_integer(slot) and is_integer(stability_window) and stability_window > 0 and
+         is_integer(next_ep_first) and slot >= next_ep_first - stability_window do
+      {:error, "MIRCertificateTooLateinEpochDELEG"}
+    else
+      :ok
+    end
+  end
 
   defp maybe_put_cred_ptr(st, cred, ctx) do
     pv_major = elem(st.pparams.protocol_version, 0)

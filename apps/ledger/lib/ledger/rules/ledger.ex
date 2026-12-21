@@ -139,6 +139,13 @@ defmodule Ledger.Rules.Ledger do
   defp apply_valid_tx(tx, %State{} = state, ctx, pv_major, utxo_opts) when pv_major < 9 do
     certs = TxDecoder.unwrap_set(tx.body.certs)
 
+    state =
+      if is_integer(ctx[:slot]) do
+        Ledger.EpochBoundary.adopt_future_gen_delegs(state, ctx.slot)
+      else
+        state
+      end
+
     with {:ok, state_after_wdrls} <- apply_withdrawals(tx, state),
          {:ok, state_after_certs, _unreg_dreps} <-
            Certs.apply_certs(state_after_wdrls, certs, ctx),

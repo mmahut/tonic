@@ -668,4 +668,473 @@ defmodule Ledger.EpochBoundaryTest do
     assert ru_clamped.delta_t == ru_explicit.delta_t
     assert ru_clamped.delta_r == ru_explicit.delta_r
   end
+
+  test "Babbage to Conway transition increments drep_dormant_epochs and sets committee_present true even when members empty" do
+    gkey = :binary.copy(<<0xAB>>, 28)
+    empty_snap = %{stake: %{}, delegations: %{}, pools: %{}}
+
+    babbage_pp = %PParams{
+      protocol_version: {8, 0},
+      d: {0, 1},
+      rho: {3, 1000},
+      tau: {1, 5},
+      a0: {3, 10},
+      n_opt: 500,
+      max_tx_size: 16_384,
+      max_block_header_size: 1_100,
+      max_block_body_size: 65_536
+    }
+
+    st_babbage = %State{
+      epoch: 10,
+      era: :babbage,
+      update_quorum: 1,
+      active_slot_coeff: {1, 20},
+      slots_per_epoch: 100,
+      max_lovelace_supply: 45_000_000_000_000_000,
+      reserves: 15_000_000_000_000_000,
+      treasury: 0,
+      blocks_cur: %{},
+      blocks_prev: %{},
+      pparams: babbage_pp,
+      prev_pparams: babbage_pp,
+      ppup: %{proposals: %{gkey => %{14 => {9, 0}}}, future_proposals: %{}},
+      snapshots: %{mark: empty_snap, set: empty_snap, go: empty_snap, fee: 0},
+      conway_genesis: %{
+        "committee" => %{
+          "members" => %{},
+          "threshold" => %{"numerator" => 2, "denominator" => 3}
+        }
+      }
+    }
+
+    st_conway = EpochBoundary.apply_new_epoch(st_babbage, 11)
+    assert st_conway.era == :conway
+    assert st_conway.drep_dormant_epochs == 1
+    assert st_conway.committee_present == true
+    assert st_conway.committee_members == %{}
+  end
+
+  test "Conway RATIFY SPO denominator uses max(active, 1) when mark stake is 0 and proposals have deposits" do
+    p1 = :binary.copy(<<0x11>>, 28)
+    cred = {0, :binary.copy(<<0x22>>, 28)}
+    ret_acct = <<0xE0, 0x22::8, :binary.copy(<<0x22>>, 27)::binary>>
+    txid = :binary.copy(<<0x33>>, 32)
+    empty_snap = %{stake: %{}, delegations: %{}, pools: %{}}
+
+    pool = %{
+      owners: [elem(cred, 1)],
+      pledge: 0,
+      cost: 340_000_000,
+      margin: {0, 1},
+      reward_cred: cred,
+      deposit: 500_000_000
+    }
+
+    mark_snap = %{
+      stake: %{},
+      delegations: %{},
+      pools: %{p1 => Map.put(pool, :num_delegators, 1)}
+    }
+
+    pp = %PParams{
+      protocol_version: {10, 0},
+      pool_voting_thresholds: %{
+        motion_no_confidence: {1, 1},
+        committee_normal: {1, 1},
+        committee_no_confidence: {1, 1},
+        hard_fork_initiation: {1, 1},
+        security_relevant: {1, 1}
+      },
+      drep_voting_thresholds: %{
+        motion_no_confidence: {0, 1},
+        committee_normal: {0, 1},
+        committee_no_confidence: {0, 1},
+        update_constitution: {0, 1},
+        hard_fork_initiation: {0, 1},
+        pp_network_group: {0, 1},
+        pp_economic_group: {0, 1},
+        pp_technical_group: {0, 1},
+        pp_governance_group: {0, 1},
+        treasury_withdrawal: {0, 1}
+      }
+    }
+
+    st = %State{
+      epoch: 10,
+      era: :conway,
+      pools: %{p1 => pool},
+      accounts: %{cred => %{deposit: 2_000_000, rewards: 0, pool: p1, drep: nil}},
+      pparams: pp,
+      prev_pparams: pp,
+      proposals: [
+        %{
+          id: {txid, 0},
+          deposit: 100_000_000_000,
+          return_account: ret_acct,
+          action: {:no_confidence, nil},
+          spo_votes: %{p1 => 1},
+          drep_votes: %{},
+          committee_votes: %{},
+          expires_after: 20
+        }
+      ],
+      snapshots: %{mark: mark_snap, set: empty_snap, go: empty_snap, fee: 0}
+    }
+
+    pulser = EpochBoundary.compute_drep_pulser(st, 11)
+    assert pulser.ratify_state.enacted == []
+  end
+
+  test "Shelley PV2 unmet pledge emits 0-coin LeaderReward discarding MemberReward on same cred" do
+    p_unmet = :binary.copy(<<0x01>>, 28)
+    p_met = :binary.copy(<<0x02>>, 28)
+    shared_cred = {0, :binary.copy(<<0x0A>>, 28)}
+    owner_met = {0, :binary.copy(<<0x0B>>, 28)}
+
+    pool_unmet = %{
+      owners: [elem(shared_cred, 1)],
+      pledge: 100_000_000_000_000,
+      cost: 0,
+      margin: {0, 1},
+      reward_cred: shared_cred,
+      deposit: 500_000_000
+    }
+
+    pool_met = %{
+      owners: [elem(owner_met, 1)],
+      pledge: 1_000_000,
+      cost: 0,
+      margin: {0, 1},
+      reward_cred: owner_met,
+      deposit: 500_000_000
+    }
+
+    pp_v2 = %PParams{
+      protocol_version: {2, 0},
+      d: {0, 1},
+      rho: {3, 1000},
+      tau: {2, 10},
+      a0: {3, 10},
+      n_opt: 500
+    }
+
+    del_unmet = {0, :binary.copy(<<0x0C>>, 28)}
+
+    go_snap = %{
+      stake: %{
+        shared_cred => 50_000_000_000,
+        owner_met => 50_000_000_000,
+        del_unmet => 10_000_000
+      },
+      delegations: %{shared_cred => p_met, owner_met => p_met, del_unmet => p_unmet},
+      pools: %{p_unmet => pool_unmet, p_met => pool_met}
+    }
+
+    st = %State{
+      epoch: 10,
+      treasury: 0,
+      reserves: 14_000_000_000_000_000,
+      blocks_prev: %{p_unmet => 10, p_met => 10},
+      accounts: %{
+        shared_cred => %{rewards: 0, deposit: 2_000_000, pool: p_met, drep: nil},
+        owner_met => %{rewards: 0, deposit: 2_000_000, pool: p_met, drep: nil},
+        del_unmet => %{rewards: 0, deposit: 2_000_000, pool: p_unmet, drep: nil}
+      },
+      pools: %{p_unmet => pool_unmet, p_met => pool_met},
+      pparams: pp_v2,
+      prev_pparams: pp_v2,
+      snapshots: %{mark: go_snap, set: go_snap, go: go_snap, fee: 0}
+    }
+
+    ru = EpochBoundary.compute_reward_update(st)
+    assert Enum.any?(ru.rs[shared_cred], &(&1 == {:leader, p_unmet, 0}))
+
+    st_rupd = %{st | reward_update: ru}
+    st_after = EpochBoundary.apply_new_epoch(st_rupd, 11)
+    assert st_after.accounts[shared_cred].rewards == 0
+  end
+
+  test "Pre-Conway NEWEPOCH runs RUPD before MIR and enforces MIR solvency (NoMirTransfer)" do
+    cred = {0, :binary.copy(<<0x44>>, 28)}
+    empty_snap = %{stake: %{}, delegations: %{}, pools: %{}}
+    pp = %PParams{protocol_version: {6, 0}, d: {0, 1}}
+
+    st = %State{
+      epoch: 5,
+      reserves: 1_000,
+      treasury: 100,
+      accounts: %{cred => %{deposit: 2_000_000, rewards: 0, pool: nil, drep: nil}},
+      inst_rewards: %{
+        reserves: %{cred => 950},
+        treasury: %{},
+        delta_reserves: 0,
+        delta_treasury: 0
+      },
+      reward_update: %{delta_t: 0, delta_r: -100, rs: %{}, delta_f: 0},
+      pparams: pp,
+      prev_pparams: pp,
+      snapshots: %{mark: empty_snap, set: empty_snap, go: empty_snap, fee: 0}
+    }
+
+    st_next = EpochBoundary.apply_new_epoch(st, 6)
+    assert st_next.reserves == 900
+    assert st_next.accounts[cred].rewards == 0
+
+    assert st_next.inst_rewards == %{
+             reserves: %{},
+             treasury: %{},
+             delta_reserves: 0,
+             delta_treasury: 0
+           }
+  end
+
+  test "Pre-Conway PPUP rejects same PV and clears incompatible future_proposals; adopt_future_gen_delegs uses exact slot" do
+    gk = :binary.copy(<<0x55>>, 28)
+
+    pp_v8 = %PParams{
+      protocol_version: {8, 0},
+      max_tx_size: 16_384,
+      max_block_header_size: 1_100,
+      max_block_body_size: 65_536
+    }
+
+    st = %State{
+      epoch: 5,
+      update_quorum: 1,
+      slots_per_epoch: 100,
+      gen_delegs: %{gk => %{delegate: <<1::224>>, vrf: <<2::256>>}},
+      future_gen_delegs: %{{50, gk} => %{delegate: <<3::224>>, vrf: <<4::256>>}},
+      pparams: pp_v8,
+      prev_pparams: pp_v8,
+      ppup: %{
+        proposals: %{gk => %{14 => {8, 1}}},
+        future_proposals: %{gk => %{14 => {8, 1}}}
+      }
+    }
+
+    assert {:error, "PVCannotFollowPPUP"} =
+             Ledger.Rules.Ppup.apply_update(st, {%{gk => %{14 => {8, 0}}}, 5}, 10, %{})
+
+    adopted = Ledger.Rules.Ppup.adopt_epoch_ppup(st)
+    assert adopted.pparams.protocol_version == {8, 1}
+    assert adopted.ppup.proposals == %{}
+
+    st_before = EpochBoundary.adopt_future_gen_delegs(st, 49)
+    assert st_before.gen_delegs[gk].delegate == <<1::224>>
+    assert map_size(st_before.future_gen_delegs) == 1
+
+    st_at = EpochBoundary.adopt_future_gen_delegs(st, 50)
+    assert st_at.gen_delegs[gk].delegate == <<3::224>>
+    assert st_at.future_gen_delegs == %{}
+  end
+
+  test "Certs gen_deleg checks future_gen_delegs and MIR enforces deadline, PV<5 negatives, and PV5..8 additive merge" do
+    gk1 = <<1::224>>
+    gk2 = <<2::224>>
+    cred = {0, <<9::224>>}
+    del_dup = <<55::224>>
+    vrf_dup = <<66::256>>
+
+    st =
+      State.new(
+        epoch: 4,
+        slots_per_epoch: 100,
+        reserves: 1_000_000,
+        treasury: 200_000,
+        accounts: %{cred => %{deposit: 2_000_000, rewards: 0, pool: nil, drep: nil}},
+        pparams: %PParams{protocol_version: {6, 0}, d: {0, 1}},
+        prev_pparams: %PParams{protocol_version: {6, 0}, d: {0, 1}},
+        gen_delegs: %{
+          gk1 => %{delegate: <<11::224>>, vrf: <<21::256>>},
+          gk2 => %{delegate: <<12::224>>, vrf: <<22::256>>}
+        },
+        future_gen_delegs: %{{480, gk1} => %{delegate: del_dup, vrf: vrf_dup}}
+      )
+
+    assert {:error, "DuplicateGenesisDelegateDELEG"} =
+             Certs.apply_certs(st, [{:gen_deleg, gk2, del_dup, <<77::256>>}], %{slot: 420})
+
+    assert {:error, "DuplicateGenesisVRFDELEG"} =
+             Certs.apply_certs(st, [{:gen_deleg, gk2, <<78::224>>, vrf_dup}], %{slot: 420})
+
+    assert {:error, "MIRCertificateTooLateinEpochDELEG"} =
+             Certs.apply_certs(
+               st,
+               [{:mir, :reserves, {:stake_creds, [{cred, 100}]}}],
+               %{slot: 480, stability_window: 20}
+             )
+
+    assert {:error, "MIRNegativesNotCurrentlyAllowed"} =
+             Certs.apply_certs(
+               %{st | pparams: %PParams{protocol_version: {4, 0}}},
+               [{:mir, :reserves, {:stake_creds, [{cred, -10}]}}],
+               %{slot: 420}
+             )
+
+    assert {:ok, s_add, []} =
+             Certs.apply_certs(
+               st,
+               [
+                 {:mir, :reserves, {:stake_creds, [{cred, 100}]}},
+                 {:mir, :reserves, {:stake_creds, [{cred, 50}]}}
+               ],
+               %{slot: 420, stability_window: 20}
+             )
+
+    assert s_add.inst_rewards.reserves[cred] == 150
+
+    assert {:error, "MIRProducesNegativeUpdate"} =
+             Certs.apply_certs(
+               s_add,
+               [{:mir, :reserves, {:stake_creds, [{cred, -200}]}}],
+               %{slot: 420, stability_window: 20}
+             )
+  end
+
+  test "Alonzo/Babbage deduplicates identical script-witnessed certificates to first index" do
+    {:ok, dummy_flat} =
+      Plutus.Flat.encode({:program, {1, 0, 0}, {:lam, {:lam, {:con, :unit, :unit}}}})
+
+    v2_cbor = Cbor.encode({:bytes, dummy_flat})
+    sh = Crypto.blake2b_224(<<2>> <> v2_cbor)
+    cred = {1, sh}
+    pool = :binary.copy(<<0x77>>, 28)
+    seed = :binary.copy(<<0x11>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+
+    cert = {:deleg_pool, cred, pool}
+
+    redeemers = %{
+      format: :array,
+      entries: [
+        %{
+          tag: 2,
+          index: 0,
+          data: %{value: {:int, 0}, raw: <<0>>},
+          ex_units: {1_000_000, 100_000_000}
+        }
+      ]
+    }
+
+    tx_in = {:binary.copy(<<0xAA>>, 32), 0}
+    coll_in = {:binary.copy(<<0xBB>>, 32), 0}
+    addr = <<6::4, 0::4, pkh::binary-size(28)>>
+
+    out_cbor =
+      Cbor.encode({:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 1_800_000}}]})
+
+    out_norm = %{
+      address_info: %{
+        type: :enterprise,
+        network_id: 0,
+        payment_cred: {0, pkh},
+        stake_cred: nil,
+        raw: addr,
+        byron_attrs_size: 0
+      },
+      address: addr,
+      value: %{coin: 1_800_000, multiasset: %{}},
+      value_raw: Cbor.encode({:uint, 1_800_000}),
+      datum: nil,
+      script_ref: nil,
+      raw: out_cbor
+    }
+
+    redeemers_raw =
+      Cbor.encode(
+        {:array,
+         [
+           {:array,
+            [
+              {:uint, 2},
+              {:uint, 0},
+              {:uint, 0},
+              {:array, [{:uint, 1_000_000}, {:uint, 100_000_000}]}
+            ]}
+         ]}
+      )
+
+    pp_v8 = %PParams{
+      protocol_version: {8, 0},
+      cost_models: %{v2: List.duplicate(1, 175)},
+      max_tx_ex_units: %{mem: 10_000_000, steps: 10_000_000_000}
+    }
+
+    {:ok, sdh} = Ledger.ScriptIntegrity.compute(redeemers_raw, nil, [:v2], pp_v8)
+    tx_id = Crypto.blake2b_256(<<"dup_cert">>)
+    {:ok, sig} = Crypto.ed25519_sign(seed, tx_id)
+
+    tx = %{
+      tx_id: tx_id,
+      raw: :binary.copy(<<0>>, 200),
+      aux_raw: nil,
+      is_valid: true,
+      body: %{
+        raw: :binary.copy(<<0>>, 100),
+        inputs: [tx_in],
+        outputs: [out_cbor],
+        outputs_norm: [out_norm],
+        fee: 10_000_000,
+        ttl: nil,
+        certs: [cert, cert],
+        withdrawals: nil,
+        aux_data_hash: nil,
+        validity_start: nil,
+        mint: nil,
+        script_data_hash: sdh,
+        collateral: [coll_in],
+        required_signers: nil,
+        network_id: nil,
+        collateral_return: nil,
+        collateral_return_norm: nil,
+        total_collateral: nil,
+        reference_inputs: [],
+        voting_procedures: nil,
+        proposal_procedures: nil,
+        current_treasury: nil,
+        donation: nil
+      },
+      witness_set: %{
+        raw: :binary.copy(<<0>>, 100),
+        vkeys: [{pub, sig}],
+        native_scripts: [],
+        bootstrap_witnesses: [],
+        plutus_v1: [],
+        plutus_v2: [v2_cbor],
+        plutus_v3: [],
+        plutus_v4: [],
+        plutus_data: [],
+        datums_raw: nil,
+        redeemers: redeemers,
+        redeemers_raw: redeemers_raw
+      },
+      auxiliary_data: nil
+    }
+
+    st = %State{
+      era: :babbage,
+      epoch: 10,
+      network_id: 0,
+      pparams: pp_v8,
+      prev_pparams: pp_v8,
+      utxo: %{
+        tx_in => %{out_norm | value: %{coin: 11_800_000, multiasset: %{}}},
+        coll_in => %{out_norm | value: %{coin: 20_000_000, multiasset: %{}}}
+      }
+    }
+
+    assert {:ok, _} = Utxow.validate_and_apply(tx, st, %{slot: 10}, %{skip_phase2: true})
+
+    pp_v9 = %{pp_v8 | protocol_version: {9, 0}}
+
+    assert {:error, "MissingRedeemers"} =
+             Utxow.validate_and_apply(
+               tx,
+               %{st | era: :conway, pparams: pp_v9, prev_pparams: pp_v9},
+               %{slot: 10},
+               %{skip_phase2: true}
+             )
+  end
 end

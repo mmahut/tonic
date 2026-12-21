@@ -29,6 +29,8 @@ defmodule Plutus.BigInt do
     assemble_limbs(rest, shift + @limb_bits, acc + bsl(limb, shift))
   end
 
+  def bit_length({:big, 0, []}), do: 0
+
   def bit_length({:big, _sign, limbs}) do
     {top, count} = last_and_count(limbs, 0)
     (count - 1) * @limb_bits + Data.bit_length(top)
@@ -101,6 +103,10 @@ defmodule Plutus.BigInt do
   end
 
   def sub(a, b), do: add_big(to_big(a), negate(to_big(b)))
+
+  def negative?({:big, -1, _}), do: true
+  def negative?({:big, _, _}), do: false
+  def negative?(n) when is_integer(n), do: n < 0
 
   def eq?(a, b) when is_integer(a) and is_integer(b), do: a == b
   def eq?(a, b), do: to_big(a) == to_big(b)

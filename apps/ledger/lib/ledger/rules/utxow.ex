@@ -543,23 +543,27 @@ defmodule Ledger.Rules.Utxow do
         |> Enum.with_index()
         |> Enum.map(fn {pid, ix} -> {{1, ix}, pid, {:minting, pid}} end)
 
-      {cert_purposes, cert_vkeys} =
+      {cert_purposes, cert_vkeys, _seen_certs} =
         tx.body.certs
         |> TxDecoder.unwrap_set()
         |> Enum.with_index()
-        |> Enum.reduce({[], MapSet.new()}, fn {cert, ix}, {sp, vk} ->
+        |> Enum.reduce({[], MapSet.new(), MapSet.new()}, fn {cert, ix}, {sp, vk, seen} ->
           case cert_witness_requirement(cert, initial_state, pv_major, is_phase2_valid) do
             :none ->
-              {sp, vk}
+              {sp, vk, seen}
 
             {:vkeys, list} ->
-              {sp, Enum.reduce(list, vk, &MapSet.put(&2, &1))}
+              {sp, Enum.reduce(list, vk, &MapSet.put(&2, &1)), seen}
 
             {:cred, {0, kh}} ->
-              {sp, MapSet.put(vk, kh)}
+              {sp, MapSet.put(vk, kh), seen}
 
             {:cred, {1, sh}} ->
-              {[{{2, ix}, sh, {:certifying, ix, cert}} | sp], vk}
+              if pv_major < 9 and MapSet.member?(seen, cert) do
+                {sp, vk, seen}
+              else
+                {[{{2, ix}, sh, {:certifying, ix, cert}} | sp], vk, MapSet.put(seen, cert)}
+              end
           end
         end)
 
