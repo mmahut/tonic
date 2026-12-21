@@ -1732,6 +1732,279 @@ defmodule TonicNode.SyncManagerTest do
     GenServer.stop(db)
   end
 
+  test "deduplicates in-flight batch fetches across peers, drains applied headers, and fails over cleanly",
+       %{tmp: tmp} do
+    alias TonicNode.TestChainHelper
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        genesis_mode: false,
+        batch_size: 2
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 10, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 20, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 30, b2.hash, [])
+    b4 = TestChainHelper.build_conway_block(4, 40, b3.hash, [])
+
+    blocks_by_from = %{
+      {b1.slot, b1.hash} => {:ok, [b1.raw_wrapped, b2.raw_wrapped]},
+      {b3.slot, b3.hash} => {:ok, [b3.raw_wrapped, b4.raw_wrapped]}
+    }
+
+    test_pid = self()
+
+    make_peer = fn name ->
+      spawn(fn ->
+        loop = fn self_fn ->
+          receive do
+            {:"$gen_call", from, {:fetch_range, from_pt, to_pt, _timeout}} ->
+              send(test_pid, {:fetch_called, name, self(), from_pt, to_pt})
+
+              receive do
+                {:finish_fetch, mode} ->
+                  case mode do
+                    :ok ->
+                      GenServer.reply(from, Map.fetch!(blocks_by_from, from_pt))
+
+                    :error ->
+                      GenServer.reply(from, {:error, :closed})
+                  end
+              end
+
+              self_fn.(self_fn)
+
+            {:"$gen_cast", _msg} ->
+              self_fn.(self_fn)
+
+            :stop ->
+              :ok
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    p1 = make_peer.(:p1)
+    p2 = make_peer.(:p2)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{
+            p1 => %{host: "127.0.0.1", port: 39_301},
+            p2 => %{host: "127.0.0.1", port: 39_302}
+          }
+      }
+    end)
+
+    for peer <- [p1, p2] do
+      send(
+        mgr,
+        {:network_peer, peer,
+         {:roll_forward, %{slot: b1.slot, block_no: 1, hash: b1.hash, prev_hash: nil},
+          %{block_no: 4}}}
+      )
+
+      send(
+        mgr,
+        {:network_peer, peer,
+         {:roll_forward, %{slot: b2.slot, block_no: 2, hash: b2.hash, prev_hash: b1.hash},
+          %{block_no: 4}}}
+      )
+    end
+
+    assert_receive {:fetch_called, :p1, ^p1, {10, _}, {20, _}}, 1_000
+    refute_receive {:fetch_called, :p2, ^p2, _, _}, 100
+
+    st1 = :sys.get_state(mgr)
+    assert MapSet.member?(st1.fetching_hashes, b1.hash)
+    assert MapSet.member?(st1.fetching_hashes, b2.hash)
+    assert MapSet.member?(st1.fetch_inflight, p1)
+    refute MapSet.member?(st1.fetch_inflight, p2)
+
+    send(p1, {:finish_fetch, :ok})
+
+    wait_until(1_000, fn ->
+      st = :sys.get_state(mgr)
+
+      ChainDB.tip(db) == {:ok, %{point: {b2.slot, b2.hash}, block_no: 2}} and
+        not MapSet.member?(st.fetching_hashes, b1.hash) and
+        Map.get(st.pending_counts, p2, 0) == 0
+    end)
+
+    refute_receive {:fetch_called, :p2, ^p2, _, _}, 50
+
+    for peer <- [p1, p2] do
+      send(
+        mgr,
+        {:network_peer, peer,
+         {:roll_forward, %{slot: b3.slot, block_no: 3, hash: b3.hash, prev_hash: b2.hash},
+          %{block_no: 4}}}
+      )
+
+      send(
+        mgr,
+        {:network_peer, peer,
+         {:roll_forward, %{slot: b4.slot, block_no: 4, hash: b4.hash, prev_hash: b3.hash},
+          %{block_no: 4}}}
+      )
+    end
+
+    assert_receive {:fetch_called, :p1, ^p1, {30, _}, {40, _}}, 1_000
+    refute_receive {:fetch_called, :p2, ^p2, _, _}, 100
+
+    send(mgr, {:network_peer, p1, {:disconnected, :closed}})
+
+    assert_receive {:fetch_called, :p2, ^p2, {30, _}, {40, _}}, 1_000
+    send(p2, {:finish_fetch, :ok})
+
+    wait_until(1_000, fn ->
+      ChainDB.tip(db) == {:ok, %{point: {b4.slot, b4.hash}, block_no: 4}}
+    end)
+
+    send(p1, {:finish_fetch, :error})
+    send(p1, :stop)
+    send(p2, :stop)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
+  test "maybe_unthrottle_peer uses dynamic low_water when Genesis is diverged", %{tmp: tmp} do
+    alias TonicNode.TestChainHelper
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        genesis_mode: true,
+        genesis_opts: [sgen_window_slots: 129_600],
+        batch_size: 2
+      )
+
+    test_pid = self()
+
+    make_peer = fn name ->
+      spawn(fn ->
+        loop = fn self_fn ->
+          receive do
+            {:"$gen_cast", msg} ->
+              send(test_pid, {:cast, name, msg})
+              self_fn.(self_fn)
+
+            {:"$gen_call", from, _msg} ->
+              GenServer.reply(from, {:ok, []})
+              self_fn.(self_fn)
+
+            :stop ->
+              :ok
+          end
+        end
+
+        loop.(loop)
+      end)
+    end
+
+    p1 = make_peer.(:p1)
+    p2 = make_peer.(:p2)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{
+            p1 => %{host: "127.0.0.1", port: 39_401},
+            p2 => %{host: "127.0.0.1", port: 39_402}
+          }
+      }
+    end)
+
+    h1 = :binary.copy(<<11>>, 32)
+    h2a = :binary.copy(<<12>>, 32)
+    h2b = :binary.copy(<<22>>, 32)
+
+    send(
+      mgr,
+      {:network_peer, p1, {:roll_forward, %{slot: 10, block_no: 1, hash: h1}, %{block_no: 2}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, p2, {:roll_forward, %{slot: 10, block_no: 1, hash: h1}, %{block_no: 2}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, p1,
+       {:roll_forward, %{slot: 20, block_no: 2, hash: h2a, prev_hash: h1}, %{block_no: 2}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, p2,
+       {:roll_forward, %{slot: 25, block_no: 2, hash: h2b, prev_hash: h1}, %{block_no: 2}}}
+    )
+
+    wait_until(1_000, fn ->
+      st = :sys.get_state(mgr)
+      Consensus.Genesis.diverged?(st.genesis)
+    end)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | sync_throttled: MapSet.put(s.sync_throttled, p1),
+          pending_by_peer: Map.put(s.pending_by_peer, p1, []),
+          pending_counts: Map.put(s.pending_counts, p1, 300),
+          pending_oldest_slot: Map.delete(s.pending_oldest_slot, p1)
+      }
+    end)
+
+    send(mgr, {:network_peer, p1, {:at_tip, %{block_no: 2}}})
+
+    assert_receive {:cast, :p1, :resume_sync}, 1_000
+
+    wait_until(1_000, fn ->
+      st = :sys.get_state(mgr)
+      not MapSet.member?(st.sync_throttled, p1)
+    end)
+
+    send(p1, :stop)
+    send(p2, :stop)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
   defp wait_until(timeout_ms, fun) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(deadline, fun)

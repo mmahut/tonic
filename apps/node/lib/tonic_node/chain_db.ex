@@ -98,12 +98,24 @@ defmodule TonicNode.ChainDB do
     :exit, _ -> true
   end
 
+  def on_active_chain_fast?(db, hash) when is_binary(hash) do
+    case lookup_read_view(db) do
+      {:ok, _tab, view} -> point_hash_on_active_chain?(view, hash)
+      :none -> false
+    end
+  rescue
+    ArgumentError -> false
+  catch
+    :exit, _ -> false
+  end
+
   def immutable_slot(db) do
-    case read_with_view_retry(db, fn view ->
-           {:ok, immutable_slot_from_view(view)}
-         end) do
-      {:ok, slot} when is_integer(slot) -> slot
-      :fallback -> GenServer.call(db, :immutable_slot, 30_000)
+    with {:ok, rv} <- lookup_read_view_table(db),
+         [{:immutable_slot, slot}] when is_integer(slot) <-
+           safe_ets_lookup(rv, :immutable_slot) do
+      slot
+    else
+      _ -> GenServer.call(db, :immutable_slot, 30_000)
     end
   catch
     :exit, _ -> 0
@@ -709,28 +721,23 @@ defmodule TonicNode.ChainDB do
   end
 
   def handle_call({:add_block, block_or_raw, opts}, _from, state) do
-    raw_wrapped = extract_raw_wrapped(block_or_raw)
+    case block_or_raw do
+      %{slot: slot, hash: hash, raw_wrapped: raw_wrapped}
+      when is_integer(slot) and is_binary(hash) and is_binary(raw_wrapped) ->
+        cond do
+          known_invalid_block?(state, hash) ->
+            {:reply, {:error, :known_invalid_block}, state}
 
-    case do_add_block(raw_wrapped, opts, state) do
-      {:ok, status, next_state} ->
-        published_state = publish_read_view(next_state)
-        {:reply, {:ok, status, published_state.tip}, published_state}
+          point_known?(state, slot, hash) ->
+            {:reply, {:ok, :duplicate, state.tip}, state}
 
-      {:error, {:storage_write_failed, _op, _reason} = err} ->
-        {:stop, {:shutdown, err}, {:error, err}, state}
+          true ->
+            handle_add_block_raw(raw_wrapped, opts, state)
+        end
 
-      {:error, {:storage_inconsistent, _reason} = err} ->
-        Log.error("chain_db", "storage_inconsistent_abort", %{reason: inspect(err)})
-        {:stop, {:shutdown, err}, {:error, err}, state}
-
-      {:error, {:extends_invalid_block, bad_hash}} ->
-        {:reply, {:error, :extends_invalid_block}, record_invalid_block(state, bad_hash)}
-
-      {:error, {:invalid_block, bad_hash, reason}} ->
-        {:reply, {:error, reason}, record_invalid_block(state, bad_hash)}
-
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
+      _ ->
+        raw_wrapped = extract_raw_wrapped(block_or_raw)
+        handle_add_block_raw(raw_wrapped, opts, state)
     end
   end
 
@@ -2422,6 +2429,33 @@ defmodule TonicNode.ChainDB do
 
       _ ->
         ChainSelection.new(clock, tip, praos_state)
+    end
+  end
+
+  defp handle_add_block_raw(raw_wrapped, opts, state) do
+    case do_add_block(raw_wrapped, opts, state) do
+      {:ok, :duplicate, next_state} ->
+        {:reply, {:ok, :duplicate, next_state.tip}, next_state}
+
+      {:ok, status, next_state} ->
+        published_state = publish_read_view(next_state)
+        {:reply, {:ok, status, published_state.tip}, published_state}
+
+      {:error, {:storage_write_failed, _op, _reason} = err} ->
+        {:stop, {:shutdown, err}, {:error, err}, state}
+
+      {:error, {:storage_inconsistent, _reason} = err} ->
+        Log.error("chain_db", "storage_inconsistent_abort", %{reason: inspect(err)})
+        {:stop, {:shutdown, err}, {:error, err}, state}
+
+      {:error, {:extends_invalid_block, bad_hash}} ->
+        {:reply, {:error, :extends_invalid_block}, record_invalid_block(state, bad_hash)}
+
+      {:error, {:invalid_block, bad_hash, reason}} ->
+        {:reply, {:error, reason}, record_invalid_block(state, bad_hash)}
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
@@ -5439,17 +5473,31 @@ defmodule TonicNode.ChainDB do
     ArgumentError -> :ok
   end
 
-  defp lookup_read_view(db) do
+  defp lookup_read_view_table(db) do
     with pid when is_pid(pid) <- GenServer.whereis(db),
          tab when tab != :undefined <- :ets.whereis(@read_view_registry),
-         [{^pid, rv}] <- :ets.lookup(tab, pid),
-         [{:view, view}] <- :ets.lookup(rv, :view) do
-      {:ok, rv, view}
+         [{^pid, rv}] <- :ets.lookup(tab, pid) do
+      {:ok, rv}
     else
       _ -> :none
     end
   rescue
     ArgumentError -> :none
+  end
+
+  defp safe_ets_lookup(tab, key) do
+    :ets.lookup(tab, key)
+  rescue
+    ArgumentError -> []
+  end
+
+  defp lookup_read_view(db) do
+    with {:ok, rv} <- lookup_read_view_table(db),
+         [{:view, view}] <- safe_ets_lookup(rv, :view) do
+      {:ok, rv, view}
+    else
+      _ -> :none
+    end
   end
 
   defp read_with_view_retry(db, fun, attempts \\ 3) do
@@ -5515,7 +5563,8 @@ defmodule TonicNode.ChainDB do
       active_vol_hashes: vol_hashes
     }
 
-    :ets.insert(read_view, {:view, view})
+    imm_slot = immutable_slot_from_view(state)
+    :ets.insert(read_view, [{:view, view}, {:immutable_slot, imm_slot}])
     %{state | read_view_gen: next_gen}
   end
 
@@ -6545,7 +6594,10 @@ defmodule TonicNode.ChainDB do
   end
 
   defp point_known?(state, slot, hash) do
-    point_on_active_chain?(state, slot, hash) or
+    (state.tip != :origin and state.tip.slot == slot and state.tip.hash == hash) or
+      (state.snapshot_tip != :origin and state.snapshot_tip.slot == slot and
+         state.snapshot_tip.hash == hash) or
+      match?([{^hash, ^slot, _}], :ets.lookup(state.imm_by_hash, hash)) or
       match?({:ok, _}, Volatile.get_info(state.vol, hash))
   end
 

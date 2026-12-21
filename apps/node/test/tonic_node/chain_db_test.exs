@@ -2683,3 +2683,62 @@ defmodule TonicNode.ChainDBTest do
     GenServer.stop(db)
   end
 end
+
+defmodule TonicNode.ChainDBReadViewTest do
+  use ExUnit.Case, async: false
+
+  alias TonicNode.{ChainDB, Config, TestChainHelper}
+
+  test "wait-free immutable_slot, on_active_chain_fast?, and duplicate add_block skips read_view rebuild" do
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic-cdb-rv-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    b1 = TestChainHelper.build_conway_block(1, 100, nil, [])
+    b2 = TestChainHelper.build_conway_block(2, 200, b1.hash, [])
+    b3 = TestChainHelper.build_conway_block(3, 300, b2.hash, [])
+
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b1.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+    assert {:ok, :adopted, _} = ChainDB.add_block(db, b3.raw_wrapped, validate_header: false)
+
+    imm = ChainDB.immutable_slot(db)
+    assert imm >= 100
+    assert [{^db, rv}] = :ets.lookup(:tonic_chain_db_read_views, db)
+    assert [{:immutable_slot, ^imm}] = :ets.lookup(rv, :immutable_slot)
+
+    assert ChainDB.on_active_chain_fast?(db, b1.hash)
+    assert ChainDB.on_active_chain_fast?(db, b2.hash)
+    assert ChainDB.on_active_chain_fast?(db, b3.hash)
+    refute ChainDB.on_active_chain_fast?(db, :binary.copy(<<0xEE>>, 32))
+    refute ChainDB.on_active_chain_fast?(spawn(fn -> :ok end), b1.hash)
+
+    [{:view, %{gen: gen_before}}] = :ets.lookup(rv, :view)
+
+    assert {:ok, :duplicate, _tip} =
+             ChainDB.add_block(
+               db,
+               %{slot: b2.slot, hash: b2.hash, raw_wrapped: <<0>>},
+               validate_header: false
+             )
+
+    assert {:ok, :duplicate, _tip} =
+             ChainDB.add_block(db, b2.raw_wrapped, validate_header: false)
+
+    [{:view, %{gen: gen_after}}] = :ets.lookup(rv, :view)
+    assert gen_after == gen_before
+
+    GenServer.stop(db)
+  end
+end
