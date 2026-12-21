@@ -89,6 +89,55 @@ defmodule TonicNode.Phase3SecurityTest do
     GenServer.stop(g2)
   end
 
+  test "DoubleSignGuard scopes pool locks by network magic while blocking same-network duplicates",
+       %{tmp: tmp} do
+    lock_dir = Path.join(tmp, "pool_locks_by_network")
+    dir1 = Path.join(tmp, "preview_node1")
+    dir2 = Path.join(tmp, "preprod_node1")
+    dir3 = Path.join(tmp, "preview_node2")
+    pool_id = :binary.copy(<<0x43>>, 28)
+
+    {:ok, g_preview_1} =
+      DoubleSignGuard.start_link(
+        data_dir: dir1,
+        pool_lock_dir: lock_dir,
+        network: :preview,
+        network_magic: 2,
+        network_id: 0,
+        allow_preview_forging: true
+      )
+
+    {:ok, g_preprod} =
+      DoubleSignGuard.start_link(
+        data_dir: dir2,
+        pool_lock_dir: lock_dir,
+        network: :preprod,
+        network_magic: 1,
+        network_id: 0,
+        allow_preprod_forging: true
+      )
+
+    {:ok, g_preview_2} =
+      DoubleSignGuard.start_link(
+        data_dir: dir3,
+        pool_lock_dir: lock_dir,
+        network: :preview,
+        network_magic: 2,
+        network_id: 0,
+        allow_preview_forging: true
+      )
+
+    assert :ok = DoubleSignGuard.reserve_slot(g_preview_1, pool_id, 100, 1, 0)
+    assert :ok = DoubleSignGuard.reserve_slot(g_preprod, pool_id, 100, 1, 0)
+
+    assert {:error, {:double_sign_pool_locked, _, _}} =
+             DoubleSignGuard.reserve_slot(g_preview_2, pool_id, 101, 2, 0)
+
+    GenServer.stop(g_preview_1)
+    GenServer.stop(g_preprod)
+    GenServer.stop(g_preview_2)
+  end
+
   test "MED-17: BlockBuilder drops single tx exceeding capacity when selected_count == 0" do
     cold_seed = :binary.copy(<<11>>, 32)
     vrf_seed = :binary.copy(<<12>>, 32)

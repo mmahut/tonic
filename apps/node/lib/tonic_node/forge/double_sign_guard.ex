@@ -76,6 +76,7 @@ defmodule TonicNode.Forge.DoubleSignGuard do
            %{
              path: path,
              lock_port: lock_port,
+             network_magic: network_magic,
              pool_lock_dir: pool_lock_dir,
              pool_locks: %{},
              sync_bin: sync_bin,
@@ -189,6 +190,7 @@ defmodule TonicNode.Forge.DoubleSignGuard do
   @impl true
   def terminate(_reason, state) do
     FileLock.release(state.lock_port)
+    Enum.each(Map.values(state.pool_locks), &FileLock.release/1)
     :ok
   end
 
@@ -317,8 +319,8 @@ defmodule TonicNode.Forge.DoubleSignGuard do
       end
 
       pool_hex = Base.encode16(pool_id, case: :lower)
-      lock_path = Path.join(state.pool_lock_dir, "pool-#{pool_hex}.lock")
-      reg_key = {:double_sign_guard_pool_lock, state.pool_lock_dir, pool_id}
+      lock_path = Path.join(state.pool_lock_dir, "pool-#{state.network_magic}-#{pool_hex}.lock")
+      reg_key = {:double_sign_guard_pool_lock, state.pool_lock_dir, state.network_magic, pool_id}
 
       case Registry.register(TonicNode.Registry, reg_key, self()) do
         {:ok, _} ->

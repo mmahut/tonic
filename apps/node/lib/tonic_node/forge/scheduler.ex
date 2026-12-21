@@ -542,6 +542,13 @@ defmodule TonicNode.Forge.Scheduler do
 
           {:error, reason} ->
             Metrics.inc_counter(state.metrics, :tonic_forge_blocks_failed_total, 1)
+
+            Log.error("forge", "double_sign_guard_reserve_failed", %{
+              slot: slot,
+              block_no: next_bno,
+              reason: inspect(reason)
+            })
+
             next_state = %{state | blocks_failed: state.blocks_failed + 1}
             next_state = maybe_halt_on_guard_error(next_state, slot, next_bno, reason)
             {{:error, reason}, next_state}
