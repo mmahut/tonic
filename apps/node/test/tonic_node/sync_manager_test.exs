@@ -1615,6 +1615,123 @@ defmodule TonicNode.SyncManagerTest do
     GenServer.stop(db)
   end
 
+  test "tracks pending_oldest_slot across roll_forward, rollback, and LoE-gated batch dispatch",
+       %{tmp: tmp} do
+    alias TonicNode.TestChainHelper
+
+    {:ok, cfg} =
+      Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        genesis_mode: true,
+        batch_size: 2
+      )
+
+    peer_loop = fn loop ->
+      receive do
+        {:"$gen_call", from, _msg} ->
+          GenServer.reply(from, {:ok, []})
+          loop.(loop)
+
+        :stop ->
+          :ok
+      end
+    end
+
+    p1 = spawn(fn -> peer_loop.(peer_loop) end)
+    p2 = spawn(fn -> peer_loop.(peer_loop) end)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{
+            p1 => %{host: "127.0.0.1", port: 39_201},
+            p2 => %{host: "127.0.0.1", port: 39_202}
+          }
+      }
+    end)
+
+    h10 = :binary.copy(<<1>>, 32)
+    h20 = :binary.copy(<<2>>, 32)
+    h30 = :binary.copy(<<3>>, 32)
+    h40 = :binary.copy(<<4>>, 32)
+
+    send(
+      mgr,
+      {:network_peer, p1, {:roll_forward, %{slot: 10, block_no: 1, hash: h10}, %{block_no: 4}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, p2,
+       {:roll_forward, %{slot: 20, block_no: 2, hash: h20, prev_hash: h10}, %{block_no: 4}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, p2,
+       {:roll_forward, %{slot: 30, block_no: 3, hash: h30, prev_hash: h20}, %{block_no: 4}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, p2,
+       {:roll_forward, %{slot: 40, block_no: 4, hash: h40, prev_hash: h30}, %{block_no: 4}}}
+    )
+
+    st1 = :sys.get_state(mgr)
+    assert st1.pending_oldest_slot[p2] == 20
+    assert st1.pending_counts[p2] == 3
+    refute MapSet.member?(st1.fetch_inflight, p2)
+
+    send(mgr, {:network_peer, p2, {:roll_backward, {20, h20}, %{block_no: 4}}})
+    st2 = :sys.get_state(mgr)
+    assert st2.pending_oldest_slot[p2] == 20
+    assert st2.pending_counts[p2] == 1
+
+    send(
+      mgr,
+      {:network_peer, p2,
+       {:roll_forward, %{slot: 30, block_no: 3, hash: h30, prev_hash: h20}, %{block_no: 4}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, p2,
+       {:roll_forward, %{slot: 40, block_no: 4, hash: h40, prev_hash: h30}, %{block_no: 4}}}
+    )
+
+    send(
+      mgr,
+      {:network_peer, p1,
+       {:roll_forward, %{slot: 25, block_no: 3, hash: h30, prev_hash: h20}, %{block_no: 4}}}
+    )
+
+    wait_until(1_000, fn ->
+      st = :sys.get_state(mgr)
+      st.pending_counts[p2] == 2 and st.pending_oldest_slot[p2] == 30
+    end)
+
+    send(p1, :stop)
+    send(p2, :stop)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
   defp wait_until(timeout_ms, fun) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(deadline, fun)

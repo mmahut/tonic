@@ -80,10 +80,26 @@ defmodule Consensus.GenesisTest do
 
     g1 =
       g0
-      |> Genesis.record_peer_header(:honest, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, 1_000)
-      |> Genesis.record_peer_header(:honest, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, 1_100)
-      |> Genesis.record_peer_header(:adv, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, 1_000)
-      |> Genesis.record_peer_header(:adv, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, 1_100)
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 10, block_no: 1, hash: h1, prev_hash: nil},
+        1_000
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 20, block_no: 2, hash: h2, prev_hash: h1},
+        1_100
+      )
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 10, block_no: 1, hash: h1, prev_hash: nil},
+        1_000
+      )
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 20, block_no: 2, hash: h2, prev_hash: h1},
+        1_100
+      )
 
     refute Genesis.diverged?(g1)
     assert Genesis.loe_anchor_slot(g1) == 20
@@ -94,9 +110,21 @@ defmodule Consensus.GenesisTest do
 
     g2 =
       g1
-      |> Genesis.record_peer_header(:adv, %{slot: 50, block_no: 3, hash: hb3, prev_hash: h2}, 1_200)
-      |> Genesis.record_peer_header(:adv, %{slot: 120, block_no: 4, hash: <<204::256>>, prev_hash: hb3}, 1_300)
-      |> Genesis.record_peer_header(:honest, %{slot: 30, block_no: 3, hash: ha3, prev_hash: h2}, 1_400)
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 50, block_no: 3, hash: hb3, prev_hash: h2},
+        1_200
+      )
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 120, block_no: 4, hash: <<204::256>>, prev_hash: hb3},
+        1_300
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 30, block_no: 3, hash: ha3, prev_hash: h2},
+        1_400
+      )
 
     assert Genesis.diverged?(g2)
     assert Genesis.loe_anchor_slot(g2) == 20
@@ -104,9 +132,21 @@ defmodule Consensus.GenesisTest do
 
     g3 =
       g2
-      |> Genesis.record_peer_header(:honest, %{slot: 60, block_no: 4, hash: <<104::256>>, prev_hash: ha3}, 1_500)
-      |> Genesis.record_peer_header(:honest, %{slot: 90, block_no: 5, hash: <<105::256>>, prev_hash: <<104::256>>}, 1_600)
-      |> Genesis.record_peer_header(:honest, %{slot: 120, block_no: 6, hash: <<106::256>>, prev_hash: <<105::256>>}, 1_700)
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 60, block_no: 4, hash: <<104::256>>, prev_hash: ha3},
+        1_500
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 90, block_no: 5, hash: <<105::256>>, prev_hash: <<104::256>>},
+        1_600
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 120, block_no: 6, hash: <<106::256>>, prev_hash: <<105::256>>},
+        1_700
+      )
 
     assert Genesis.evaluate_gdd(g3) == {:disconnect, [:adv]}
 
@@ -129,10 +169,26 @@ defmodule Consensus.GenesisTest do
 
     g1 =
       g0
-      |> Genesis.record_peer_header(:p_old, %{slot: 10, block_no: 1, hash: h1, prev_hash: nil}, 1_000)
-      |> Genesis.record_peer_header(:p_old, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, 1_100)
-      |> Genesis.record_peer_header(:p_new, %{slot: 40, block_no: 4, hash: h4, prev_hash: h3}, 1_200)
-      |> Genesis.record_peer_header(:p_new, %{slot: 150, block_no: 5, hash: h5, prev_hash: h4}, 1_300)
+      |> Genesis.record_peer_header(
+        :p_old,
+        %{slot: 10, block_no: 1, hash: h1, prev_hash: nil},
+        1_000
+      )
+      |> Genesis.record_peer_header(
+        :p_old,
+        %{slot: 20, block_no: 2, hash: h2, prev_hash: h1},
+        1_100
+      )
+      |> Genesis.record_peer_header(
+        :p_new,
+        %{slot: 40, block_no: 4, hash: h4, prev_hash: h3},
+        1_200
+      )
+      |> Genesis.record_peer_header(
+        :p_new,
+        %{slot: 150, block_no: 5, hash: h5, prev_hash: h4},
+        1_300
+      )
 
     refute Genesis.diverged?(g1)
     assert Genesis.loe_anchor_slot(g1) == 20
@@ -140,11 +196,31 @@ defmodule Consensus.GenesisTest do
 
     g2 =
       g1
-      |> Genesis.record_peer_header(:p_mid, %{slot: 20, block_no: 2, hash: h2, prev_hash: h1}, 1_400)
-      |> Genesis.record_peer_header(:p_mid, %{slot: 30, block_no: 3, hash: h3, prev_hash: h2}, 1_450)
-      |> Genesis.record_peer_header(:p_mid, %{slot: 40, block_no: 4, hash: h4, prev_hash: h3}, 1_500)
-      |> Genesis.record_peer_header(:p_mid, %{slot: 150, block_no: 5, hash: h5, prev_hash: h4}, 1_550)
-      |> Genesis.record_peer_header(:p_mid, %{slot: 160, block_no: 6, hash: h6, prev_hash: h5}, 1_600)
+      |> Genesis.record_peer_header(
+        :p_mid,
+        %{slot: 20, block_no: 2, hash: h2, prev_hash: h1},
+        1_400
+      )
+      |> Genesis.record_peer_header(
+        :p_mid,
+        %{slot: 30, block_no: 3, hash: h3, prev_hash: h2},
+        1_450
+      )
+      |> Genesis.record_peer_header(
+        :p_mid,
+        %{slot: 40, block_no: 4, hash: h4, prev_hash: h3},
+        1_500
+      )
+      |> Genesis.record_peer_header(
+        :p_mid,
+        %{slot: 150, block_no: 5, hash: h5, prev_hash: h4},
+        1_550
+      )
+      |> Genesis.record_peer_header(
+        :p_mid,
+        %{slot: 160, block_no: 6, hash: h6, prev_hash: h5},
+        1_600
+      )
 
     refute Genesis.diverged?(g2)
     assert Genesis.loe_anchor_slot(g2) == 20
@@ -157,14 +233,28 @@ defmodule Consensus.GenesisTest do
 
     g1 =
       g0
-      |> Genesis.record_peer_header(:slow, %{slot: 10, block_no: 1, hash: <<1::256>>, prev_hash: nil}, 1_000)
-      |> Genesis.record_peer_header(:slow, %{slot: 20, block_no: 2, hash: <<2::256>>, prev_hash: <<1::256>>}, 1_100)
+      |> Genesis.record_peer_header(
+        :slow,
+        %{slot: 10, block_no: 1, hash: <<1::256>>, prev_hash: nil},
+        1_000
+      )
+      |> Genesis.record_peer_header(
+        :slow,
+        %{slot: 20, block_no: 2, hash: <<2::256>>, prev_hash: <<1::256>>},
+        1_100
+      )
 
     g2 =
       Enum.reduce(1..16_390, g1, fn i, acc ->
         hash = <<i::256>>
         prev = if i == 1, do: nil, else: <<i - 1::256>>
-        Genesis.record_peer_header(acc, :fast, %{slot: i * 10, block_no: i, hash: hash, prev_hash: prev}, 2_000 + i)
+
+        Genesis.record_peer_header(
+          acc,
+          :fast,
+          %{slot: i * 10, block_no: i, hash: hash, prev_hash: prev},
+          2_000 + i
+        )
       end)
 
     refute Genesis.diverged?(g2)
@@ -181,12 +271,36 @@ defmodule Consensus.GenesisTest do
 
     g1 =
       g0
-      |> Genesis.record_peer_header(:honest, %{slot: 30, block_no: 3, hash: ha3, prev_hash: h2}, 1_000)
-      |> Genesis.record_peer_header(:honest, %{slot: 60, block_no: 4, hash: <<124::256>>, prev_hash: ha3}, 1_100)
-      |> Genesis.record_peer_header(:honest, %{slot: 90, block_no: 5, hash: <<125::256>>, prev_hash: <<124::256>>}, 1_200)
-      |> Genesis.record_peer_header(:honest, %{slot: 140, block_no: 6, hash: <<126::256>>, prev_hash: <<125::256>>}, 1_300)
-      |> Genesis.record_peer_header(:adv, %{slot: 50, block_no: 3, hash: hb3, prev_hash: h2}, 1_400)
-      |> Genesis.record_peer_header(:adv, %{slot: 140, block_no: 4, hash: <<224::256>>, prev_hash: hb3}, 1_500)
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 30, block_no: 3, hash: ha3, prev_hash: h2},
+        1_000
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 60, block_no: 4, hash: <<124::256>>, prev_hash: ha3},
+        1_100
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 90, block_no: 5, hash: <<125::256>>, prev_hash: <<124::256>>},
+        1_200
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 140, block_no: 6, hash: <<126::256>>, prev_hash: <<125::256>>},
+        1_300
+      )
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 50, block_no: 3, hash: hb3, prev_hash: h2},
+        1_400
+      )
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 140, block_no: 4, hash: <<224::256>>, prev_hash: hb3},
+        1_500
+      )
 
     assert Genesis.diverged?(g1)
     assert Genesis.loe_anchor_slot(g1) == 29
@@ -194,8 +308,16 @@ defmodule Consensus.GenesisTest do
 
     g2 =
       g1
-      |> Genesis.record_peer_header(:late_honest, %{slot: 90, block_no: 5, hash: <<125::256>>, prev_hash: <<124::256>>}, 1_600)
-      |> Genesis.record_peer_header(:late_honest, %{slot: 140, block_no: 6, hash: <<126::256>>, prev_hash: <<125::256>>}, 1_700)
+      |> Genesis.record_peer_header(
+        :late_honest,
+        %{slot: 90, block_no: 5, hash: <<125::256>>, prev_hash: <<124::256>>},
+        1_600
+      )
+      |> Genesis.record_peer_header(
+        :late_honest,
+        %{slot: 140, block_no: 6, hash: <<126::256>>, prev_hash: <<125::256>>},
+        1_700
+      )
 
     assert Genesis.diverged?(g2)
     assert Genesis.evaluate_gdd(g2) == {:disconnect, [:adv]}
@@ -204,7 +326,9 @@ defmodule Consensus.GenesisTest do
   test "pause_peer_lop preserves tokens while paused and reset_peers clears Genesis peer tracking" do
     clock = SlotClock.preprod()
     g0 = Genesis.new(clock, lop_max_tokens: 100, lop_drain_per_sec: 10, lop_token_per_header: 20)
-    g1 = Genesis.record_peer_header(g0, :paused, %{slot: 10, block_no: 1, hash: <<1::256>>}, 1_000)
+
+    g1 =
+      Genesis.record_peer_header(g0, :paused, %{slot: 10, block_no: 1, hash: <<1::256>>}, 1_000)
 
     g2 = Genesis.pause_peer_lop(g1, :paused, 20_000)
     assert {g3, []} = Genesis.evaluate_lop(g2, 20_000)
@@ -214,5 +338,114 @@ defmodule Consensus.GenesisTest do
     assert g4.peer_tips == %{}
     assert g4.peer_chains == %{}
     assert g4.peer_buckets == %{}
+    assert g4.gdd_cache_fork == nil
+    assert g4.gdd_window_counts == %{}
+  end
+
+  test "evaluate_gdd_cached and incremental pair_forks handle rollback, append, and 32-peer diverged catchup fast" do
+    clock = SlotClock.preprod()
+    g0 = Genesis.new(clock, sgen_window_slots: 100)
+
+    h1 = <<10::256>>
+    h2 = <<20::256>>
+    ha3 = <<103::256>>
+    hb3 = <<203::256>>
+
+    g1 =
+      g0
+      |> Genesis.record_peer_header(:honest, %{slot: 10, block_no: 1, hash: h1}, 1_000)
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 20, block_no: 2, hash: h2, prev_hash: h1},
+        1_010
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 30, block_no: 3, hash: ha3, prev_hash: h2},
+        1_020
+      )
+      |> Genesis.record_peer_header(:adv, %{slot: 10, block_no: 1, hash: h1}, 1_030)
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 20, block_no: 2, hash: h2, prev_hash: h1},
+        1_040
+      )
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 50, block_no: 3, hash: hb3, prev_hash: h2},
+        1_050
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 60, block_no: 4, hash: <<104::256>>, prev_hash: ha3},
+        1_060
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 125, block_no: 5, hash: <<105::256>>, prev_hash: <<104::256>>},
+        1_070
+      )
+      |> Genesis.record_peer_header(
+        :adv,
+        %{slot: 130, block_no: 4, hash: <<204::256>>, prev_hash: hb3},
+        1_080
+      )
+
+    {g2, res1} = Genesis.evaluate_gdd_cached(g1)
+    assert res1 == {:disconnect, [:adv]}
+    assert g2.gdd_cache_fork == {20, 120}
+    assert g2.gdd_window_counts == %{honest: 2, adv: 1}
+
+    g3 =
+      g2
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 90, block_no: 6, hash: <<106::256>>, prev_hash: <<105::256>>},
+        1_090
+      )
+      |> Genesis.record_peer_header(
+        :honest,
+        %{slot: 135, block_no: 7, hash: <<107::256>>, prev_hash: <<106::256>>},
+        1_095
+      )
+
+    {g4, res2} = Genesis.evaluate_gdd_cached(g3)
+    assert res2 == {:disconnect, [:adv]}
+    assert g4.gdd_window_counts[:honest] == 3
+
+    g5 = Genesis.record_peer_rollback(g4, :adv, {20, h2})
+    refute Genesis.diverged?(g5)
+    assert {g6, :ok} = Genesis.evaluate_gdd_cached(g5)
+    assert g6.gdd_cache_fork == nil
+
+    peers = Enum.map(1..32, &:"peer_#{&1}")
+
+    t0 = System.monotonic_time(:millisecond)
+
+    {final_g, _res} =
+      Enum.reduce(1..400, {Genesis.new(clock, sgen_window_slots: 129_600), :ok}, fn step,
+                                                                                    {acc, _} ->
+        slot = step * 20
+        prev_h = if step == 1, do: nil, else: <<step - 1::256>>
+
+        next_acc =
+          Enum.reduce(peers, acc, fn peer, g_acc ->
+            h =
+              if peer == :peer_32 and step >= 10, do: <<10_000 + step::256>>, else: <<step::256>>
+
+            hdr = %{slot: slot, block_no: step, hash: h, prev_hash: prev_h}
+
+            g_acc
+            |> Genesis.record_peer_header(peer, hdr, 10_000 + step)
+            |> Genesis.evaluate_gdd_cached()
+            |> elem(0)
+          end)
+
+        {next_acc, :ok}
+      end)
+
+    elapsed_ms = System.monotonic_time(:millisecond) - t0
+    assert elapsed_ms < 2_000
+    assert map_size(final_g.peer_chains) == 32
   end
 end

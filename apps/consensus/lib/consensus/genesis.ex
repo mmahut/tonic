@@ -16,6 +16,8 @@ defmodule Consensus.Genesis do
             peer_chains: %{},
             pair_forks: %{},
             peer_buckets: %{},
+            gdd_cache_fork: nil,
+            gdd_window_counts: %{},
             lop_max_tokens: @default_lop_max_tokens,
             lop_drain_per_sec: @default_lop_drain_per_sec,
             lop_token_per_header: @default_lop_token_per_header
@@ -43,7 +45,8 @@ defmodule Consensus.Genesis do
       sgen_window_slots: Keyword.get(opts, :sgen_window_slots, sgen),
       lop_max_tokens: Keyword.get(opts, :lop_max_tokens, @default_lop_max_tokens),
       lop_drain_per_sec: Keyword.get(opts, :lop_drain_per_sec, @default_lop_drain_per_sec),
-      lop_token_per_header: Keyword.get(opts, :lop_token_per_header, @default_lop_token_per_header)
+      lop_token_per_header:
+        Keyword.get(opts, :lop_token_per_header, @default_lop_token_per_header)
     }
   end
 
@@ -104,14 +107,37 @@ defmodule Consensus.Genesis do
 
     max_len = max(@max_peer_chain_headers, g.sgen_window_slots + 2_048)
 
-    next_chain =
-      g.peer_chains
-      |> Map.get(peer_id, empty_chain())
-      |> append_bounded_header(tip_entry, max_len)
+    prev_chain = Map.get(g.peer_chains, peer_id, empty_chain())
+    next_chain = append_bounded_header(prev_chain, tip_entry, max_len)
+    trimmed? = prev_chain.min_slot != nil and next_chain.min_slot != prev_chain.min_slot
+    changed? = next_chain != prev_chain
 
     bucket = %{tokens: div(credited_milli, 1_000), tokens_milli: credited_milli, last_ms: now_ms}
-    next_chains = Map.put(g.peer_chains, peer_id, next_chain)
-    next_pair_forks = update_pair_forks_for_peer(g.pair_forks, next_chains, peer_id)
+
+    next_chains =
+      if changed?, do: Map.put(g.peer_chains, peer_id, next_chain), else: g.peer_chains
+
+    next_pair_forks =
+      if changed? do
+        update_pair_forks_for_peer(
+          g.pair_forks,
+          next_chains,
+          peer_id,
+          {:append, prev_tip, tip_entry, trimmed?}
+        )
+      else
+        g.pair_forks
+      end
+
+    next_gdd_counts =
+      update_gdd_count_on_append(
+        g.gdd_window_counts,
+        g.gdd_cache_fork,
+        peer_id,
+        tip_entry.slot,
+        changed?,
+        trimmed?
+      )
 
     next_tips =
       if advances? or prev_tip == nil do
@@ -125,6 +151,7 @@ defmodule Consensus.Genesis do
       | peer_tips: next_tips,
         peer_chains: next_chains,
         pair_forks: next_pair_forks,
+        gdd_window_counts: next_gdd_counts,
         peer_buckets: Map.put(g.peer_buckets, peer_id, bucket)
     }
   end
@@ -137,7 +164,8 @@ defmodule Consensus.Genesis do
       g
       | peer_tips: Map.delete(g.peer_tips, peer_id),
         peer_chains: next_chains,
-        pair_forks: delete_pair_forks_for_peer(g.pair_forks, peer_id)
+        pair_forks: delete_pair_forks_for_peer(g.pair_forks, peer_id),
+        gdd_window_counts: Map.delete(g.gdd_window_counts, peer_id)
     }
   end
 
@@ -152,7 +180,8 @@ defmodule Consensus.Genesis do
           g
           | peer_tips: Map.delete(g.peer_tips, peer_id),
             peer_chains: Map.delete(g.peer_chains, peer_id),
-            pair_forks: delete_pair_forks_for_peer(g.pair_forks, peer_id)
+            pair_forks: delete_pair_forks_for_peer(g.pair_forks, peer_id),
+            gdd_window_counts: Map.delete(g.gdd_window_counts, peer_id)
         }
 
       last_entry ->
@@ -162,7 +191,8 @@ defmodule Consensus.Genesis do
           g
           | peer_tips: Map.put(g.peer_tips, peer_id, last_entry),
             peer_chains: next_chains,
-            pair_forks: update_pair_forks_for_peer(g.pair_forks, next_chains, peer_id)
+            pair_forks: update_pair_forks_for_peer(g.pair_forks, next_chains, peer_id, :rebuild),
+            gdd_window_counts: Map.delete(g.gdd_window_counts, peer_id)
         }
     end
   end
@@ -174,7 +204,15 @@ defmodule Consensus.Genesis do
 
   @spec reset_peers(t()) :: t()
   def reset_peers(%__MODULE__{} = g) do
-    %{g | peer_tips: %{}, peer_chains: %{}, pair_forks: %{}, peer_buckets: %{}}
+    %{
+      g
+      | peer_tips: %{},
+        peer_chains: %{},
+        pair_forks: %{},
+        peer_buckets: %{},
+        gdd_cache_fork: nil,
+        gdd_window_counts: %{}
+    }
   end
 
   @spec pause_peer_lop(t(), term(), integer()) :: t()
@@ -195,6 +233,7 @@ defmodule Consensus.Genesis do
       | peer_tips: Map.delete(g.peer_tips, peer_id),
         peer_chains: Map.delete(g.peer_chains, peer_id),
         pair_forks: delete_pair_forks_for_peer(g.pair_forks, peer_id),
+        gdd_window_counts: Map.delete(g.gdd_window_counts, peer_id),
         peer_buckets: Map.delete(g.peer_buckets, peer_id)
     }
   end
@@ -219,12 +258,13 @@ defmodule Consensus.Genesis do
     end
   end
 
-  @spec evaluate_gdd(t()) :: :ok | {:disconnect, [term()]}
-  def evaluate_gdd(%__MODULE__{gsm_state: :caught_up}), do: :ok
+  @spec evaluate_gdd_cached(t()) :: {t(), :ok | {:disconnect, [term()]}}
+  def evaluate_gdd_cached(%__MODULE__{gsm_state: :caught_up} = g), do: {g, :ok}
 
-  def evaluate_gdd(%__MODULE__{peer_chains: chains}) when map_size(chains) < 2, do: :ok
+  def evaluate_gdd_cached(%__MODULE__{peer_chains: chains} = g) when map_size(chains) < 2,
+    do: {g, :ok}
 
-  def evaluate_gdd(%__MODULE__{} = g) do
+  def evaluate_gdd_cached(%__MODULE__{} = g) do
     case analyze_peer_forks(g) do
       {:fork, fork_slot, chains, boundary_peers} ->
         window_end = fork_slot + g.sgen_window_slots
@@ -243,23 +283,50 @@ defmodule Consensus.Genesis do
           end)
 
         if length(ready_chains) < 2 do
-          :ok
+          {g, :ok}
         else
-          peer_densities =
-            Map.new(ready_chains, fn {peer, chain} ->
-              count = count_in_window_r(chain.queue, fork_slot, window_end, 0)
-              {peer, %{fork_slot: fork_slot, blocks_in_window: count}}
+          fork_key = {fork_slot, window_end}
+          base_counts = if g.gdd_cache_fork == fork_key, do: g.gdd_window_counts, else: %{}
+
+          {next_counts, peer_densities} =
+            Enum.reduce(ready_chains, {base_counts, %{}}, fn {peer, chain}, {c_acc, d_acc} ->
+              {count, next_c} =
+                case Map.fetch(c_acc, peer) do
+                  {:ok, cached} ->
+                    {cached, c_acc}
+
+                  :error ->
+                    computed = count_in_window_r(chain.queue, fork_slot, window_end, 0)
+                    {computed, Map.put(c_acc, peer, computed)}
+                end
+
+              {next_c, Map.put(d_acc, peer, %{fork_slot: fork_slot, blocks_in_window: count})}
             end)
 
-          evaluate_gdd(g, peer_densities)
+          next_g = %{g | gdd_cache_fork: fork_key, gdd_window_counts: next_counts}
+          {next_g, evaluate_gdd(next_g, peer_densities)}
         end
 
       :aligned ->
-        :ok
+        next_g =
+          if g.gdd_cache_fork == nil and map_size(g.gdd_window_counts) == 0 do
+            g
+          else
+            %{g | gdd_cache_fork: nil, gdd_window_counts: %{}}
+          end
+
+        {next_g, :ok}
     end
   end
 
-  @spec evaluate_gdd(t(), %{term() => %{fork_slot: non_neg_integer(), blocks_in_window: non_neg_integer()}}) ::
+  @spec evaluate_gdd(t()) :: :ok | {:disconnect, [term()]}
+  def evaluate_gdd(%__MODULE__{} = g) do
+    g |> evaluate_gdd_cached() |> elem(1)
+  end
+
+  @spec evaluate_gdd(t(), %{
+          term() => %{fork_slot: non_neg_integer(), blocks_in_window: non_neg_integer()}
+        }) ::
           :ok | {:disconnect, [term()]}
   def evaluate_gdd(%__MODULE__{} = _g, peer_chains) when map_size(peer_chains) < 2, do: :ok
 
@@ -460,7 +527,25 @@ defmodule Consensus.Genesis do
     end)
   end
 
-  defp update_pair_forks_for_peer(pair_forks, chains, peer_id) do
+  defp update_gdd_count_on_append(counts, _cache_fork, _peer_id, _slot, false, _trimmed?),
+    do: counts
+
+  defp update_gdd_count_on_append(counts, _cache_fork, peer_id, _slot, true, true),
+    do: Map.delete(counts, peer_id)
+
+  defp update_gdd_count_on_append(counts, {fork_slot, window_end}, peer_id, slot, true, false) do
+    case Map.fetch(counts, peer_id) do
+      {:ok, count} when slot > fork_slot and slot <= window_end ->
+        Map.put(counts, peer_id, count + 1)
+
+      _ ->
+        counts
+    end
+  end
+
+  defp update_gdd_count_on_append(counts, _cache_fork, _peer_id, _slot, true, false), do: counts
+
+  defp update_pair_forks_for_peer(pair_forks, chains, peer_id, mode) do
     case Map.get(chains, peer_id) do
       %{count: c} = chain when c > 0 ->
         Enum.reduce(chains, pair_forks, fn
@@ -472,7 +557,13 @@ defmodule Consensus.Genesis do
 
             val =
               if pair_diverged?(chain, other_chain) do
-                pair_fork_info({peer_id, chain}, {other_id, other_chain})
+                pair_fork_info_incremental(
+                  acc,
+                  key,
+                  {peer_id, chain},
+                  {other_id, other_chain},
+                  mode
+                )
               else
                 nil
               end
@@ -488,7 +579,41 @@ defmodule Consensus.Genesis do
     end
   end
 
-  defp analyze_peer_forks(%__MODULE__{peer_chains: chains}) when map_size(chains) < 2, do: :aligned
+  defp pair_fork_info_incremental(
+         pair_forks,
+         key,
+         {peer_id, chain},
+         {other_id, other_chain},
+         {:append, prev_tip, tip_entry, trimmed?}
+       ) do
+    case Map.get(pair_forks, key) do
+      {fork_slot, _peers} = existing
+      when not trimmed? and (chain.min_slot == nil or chain.min_slot <= fork_slot) and
+             (other_chain.min_slot == nil or other_chain.min_slot <= fork_slot) ->
+        existing
+
+      nil
+      when not trimmed? and prev_tip != nil and chain.newest.slot <= other_chain.newest.slot and
+             is_binary(tip_entry.prev_hash) ->
+        if MapSet.member?(other_chain.hashes, tip_entry.prev_hash) do
+          {prev_tip.slot, MapSet.new()}
+        else
+          pair_fork_info({peer_id, chain}, {other_id, other_chain})
+        end
+
+      _ ->
+        pair_fork_info({peer_id, chain}, {other_id, other_chain})
+    end
+  end
+
+  defp pair_fork_info_incremental(_pair_forks, _key, pair_a, pair_b, _mode) do
+    pair_fork_info(pair_a, pair_b)
+  end
+
+  defp analyze_peer_forks(%__MODULE__{pair_forks: pf}) when map_size(pf) == 0, do: :aligned
+
+  defp analyze_peer_forks(%__MODULE__{peer_chains: chains}) when map_size(chains) < 2,
+    do: :aligned
 
   defp analyze_peer_forks(%__MODULE__{peer_chains: chains, pair_forks: pair_forks}) do
     non_empty = Enum.filter(chains, fn {_p, %{count: count}} -> count > 0 end)
@@ -559,7 +684,8 @@ defmodule Consensus.Genesis do
             {{p_b, c_b}, {p_a, c_a}}
           end
 
-        case is_binary(later.oldest.prev_hash) and Map.get(earlier.by_prev, later.oldest.prev_hash) do
+        case is_binary(later.oldest.prev_hash) and
+               Map.get(earlier.by_prev, later.oldest.prev_hash) do
           {_h_e, slot_e} ->
             {max(min(slot_e, later.oldest.slot) - 1, 0), MapSet.new([p_e, p_l])}
 
