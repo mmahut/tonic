@@ -144,7 +144,10 @@ defmodule Conformance.StateParity do
 
             txs
             |> Enum.flat_map(fn entry ->
-              raw = if is_map(entry), do: entry.raw, else: entry
+              raw =
+                if is_map(entry),
+                  do: Map.get(entry, :raw_tx) || Map.get(entry, :raw),
+                  else: entry
 
               case TxDecoder.decode_tx(raw) do
                 {:ok, tx} ->
