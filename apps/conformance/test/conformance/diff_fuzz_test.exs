@@ -497,4 +497,68 @@ defmodule Conformance.DiffFuzzTest do
     assert {:array, [%Cbor.Annotated{term: {:uint, 500}}, %Cbor.Annotated{term: {:uint, 899}}]} =
              ex_steps_ann.term
   end
+
+  test "MempoolMirror.extract_block_txs decodes concatenated era-7 Conway blocks with valid and invalid txs" do
+    vk1 = :binary.copy(<<0x01>>, 32)
+    sig1 = :binary.copy(<<0xAA>>, 64)
+    in0 = :binary.copy(<<0x31>>, 32)
+    in1 = :binary.copy(<<0x32>>, 32)
+    addr = <<0x60>> <> :binary.copy(<<0x22>>, 28)
+
+    b0 =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, in0}, {:uint, 0}]}]}}},
+         {{:uint, 1},
+          {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 2_000_000}}]}]}},
+         {{:uint, 2}, {:uint, 200_000}}
+       ]}
+
+    b1 =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, in1}, {:uint, 1}]}]}}},
+         {{:uint, 1},
+          {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 3_000_000}}]}]}},
+         {{:uint, 2}, {:uint, 210_000}}
+       ]}
+
+    w0 =
+      {:map, [{{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, vk1}, {:bytes, sig1}]}]}}}]}
+
+    w1 =
+      {:map, [{{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, vk1}, {:bytes, sig1}]}]}}}]}
+
+    aux1 = {:map, [{{:uint, 0}, {:text, "meta1"}}]}
+
+    blk =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 7},
+           {:array,
+            [
+              {:array, [{:array, []}, {:bytes, <<>>}]},
+              {:array, [b0, b1]},
+              {:array, [w0, w1]},
+              {:map, [{{:uint, 1}, aux1}]},
+              {:array, [{:uint, 1}]}
+            ]}
+         ]}
+      )
+
+    txs = Conformance.DiffFuzz.MempoolMirror.extract_block_txs(blk <> blk)
+    assert length(txs) == 4
+    [first, second | _] = txs
+    assert first.era_idx == 6
+    assert second.era_idx == 6
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [_, _, v0, a0]}}} = Cbor.decode(first.raw_tx)
+    assert v0.term == {:simple, 21}
+    assert a0.term == {:simple, 22}
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [_, _, v1, a1]}}} = Cbor.decode(second.raw_tx)
+    assert v1.term == {:simple, 20}
+    assert {:map, _} = a1.term
+  end
 end

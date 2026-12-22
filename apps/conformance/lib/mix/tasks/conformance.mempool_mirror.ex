@@ -14,7 +14,9 @@ defmodule Mix.Tasks.Conformance.MempoolMirror do
     max_txs: :integer,
     mutate: :boolean,
     repro_dir: :string,
-    report_path: :string
+    report_path: :string,
+    replay_volatile_dir: :string,
+    replay_max_txs: :integer
   ]
 
   @impl Mix.Task
@@ -41,8 +43,16 @@ defmodule Mix.Tasks.Conformance.MempoolMirror do
       |> maybe_put(:max_txs, normalize_max_txs(opts[:max_txs]))
       |> maybe_put(:repro_dir, opts[:repro_dir])
       |> maybe_put(:report_path, opts[:report_path])
+      |> maybe_put(:replay_volatile_dir, opts[:replay_volatile_dir])
+      |> maybe_put(:replay_max_txs, opts[:replay_max_txs])
 
-    report = MempoolMirror.run(run_opts)
+    report =
+      if run_opts[:replay_volatile_dir] do
+        MempoolMirror.replay_volatile_dir(run_opts)
+      else
+        MempoolMirror.run(run_opts)
+      end
+
     IO.puts("Report: #{run_opts[:report_path] || Path.expand("data/mempool-mirror/report.json")}")
 
     if report.total_divergences > 0 do

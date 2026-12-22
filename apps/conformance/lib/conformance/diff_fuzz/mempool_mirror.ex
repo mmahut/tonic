@@ -72,6 +72,357 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
     report
   end
 
+  @doc "Replays real transactions extracted from a cardano-node volatile directory with all adversarial mutations."
+  def replay_volatile_dir(opts) when is_list(opts) do
+    network = normalize_network(Keyword.get(opts, :network, :mainnet))
+
+    magic =
+      Keyword.get_lazy(opts, :network_magic, fn ->
+        Map.fetch!(@magics, network)
+      end)
+
+    volatile_dir = Path.expand(Keyword.fetch!(opts, :replay_volatile_dir))
+    cnode_socket = Keyword.fetch!(opts, :cnode_socket)
+    tonic_socket = Keyword.fetch!(opts, :tonic_socket)
+    max_txs = Keyword.get(opts, :replay_max_txs, 500)
+    repro_dir = Path.expand(Keyword.get(opts, :repro_dir, "tmp/mempool-mirror-repros"))
+
+    report_path =
+      Path.expand(Keyword.get(opts, :report_path, "data/mempool-mirror/volatile_report.json"))
+
+    File.mkdir_p!(Path.dirname(report_path))
+    File.mkdir_p!(repro_dir)
+
+    started_ms = System.monotonic_time(:millisecond)
+    started_at = iso_now()
+
+    oracle_slot = fetch_oracle_slot(cnode_socket, magic)
+    txs = load_prioritized_volatile_txs(volatile_dir, max_txs)
+
+    oracle_n2c = N2CClient.new(:oracle_n2c, cnode_socket, network_magic: magic)
+    tonic_n2c = N2CClient.new(:tonic_n2c, tonic_socket, network_magic: magic)
+
+    init_acc = %{
+      oracle_n2c: oracle_n2c,
+      tonic_n2c: tonic_n2c,
+      orig_tested: 0,
+      orig_counts: %{},
+      mutated_tested: 0,
+      mutated_counts: %{},
+      divergences: [],
+      repro_dir: repro_dir
+    }
+
+    final_acc =
+      Enum.reduce(txs, init_acc, fn %{era_idx: era_idx, raw_tx: raw_tx, tx_id: tx_id}, acc ->
+        tx_hex = Base.encode16(tx_id, case: :lower)
+
+        {orig_res, next_o, next_t} =
+          N2CClient.submit_both(acc.oracle_n2c, acc.tonic_n2c, era_idx, raw_tx, 15_000)
+
+        orig_key = Atom.to_string(orig_res.status)
+
+        acc1 = %{
+          acc
+          | oracle_n2c: next_o,
+            tonic_n2c: next_t,
+            orig_tested: acc.orig_tested + 1,
+            orig_counts: Map.update(acc.orig_counts, orig_key, 1, &(&1 + 1))
+        }
+
+        acc2 =
+          if orig_res.divergence? do
+            div_entry = %{
+              type: "volatile_orig_divergence",
+              tx_id: tx_hex,
+              era_idx: era_idx,
+              status: orig_key,
+              oracle_outcome: Atom.to_string(orig_res.oracle_outcome),
+              oracle_reason: orig_res.oracle_reason,
+              oracle_detail: orig_res.oracle_detail,
+              tonic_outcome: Atom.to_string(orig_res.tonic_outcome),
+              tonic_reason: orig_res.tonic_reason,
+              tonic_detail: orig_res.tonic_detail
+            }
+
+            dump_live_repro!(acc1.repro_dir, tx_hex, raw_tx, div_entry)
+            IO.puts("DIVERGENCE volatile orig tx #{tx_hex}: #{orig_key}")
+            %{acc1 | divergences: [div_entry | acc1.divergences]}
+          else
+            acc1
+          end
+
+        raw_tx
+        |> build_mutations(oracle_slot: oracle_slot)
+        |> Enum.reduce(acc2, fn {mut_name, mut_raw}, m_acc ->
+          {res, mo, mt} =
+            N2CClient.submit_both(m_acc.oracle_n2c, m_acc.tonic_n2c, era_idx, mut_raw, 15_000)
+
+          status_key = Atom.to_string(res.status)
+
+          m_acc2 = %{
+            m_acc
+            | oracle_n2c: mo,
+              tonic_n2c: mt,
+              mutated_tested: m_acc.mutated_tested + 1,
+              mutated_counts: Map.update(m_acc.mutated_counts, status_key, 1, &(&1 + 1))
+          }
+
+          if res.divergence? do
+            div_entry = %{
+              type: "volatile_mutation_divergence",
+              mutation: mut_name,
+              orig_tx_id: tx_hex,
+              era_idx: era_idx,
+              status: status_key,
+              oracle_outcome: Atom.to_string(res.oracle_outcome),
+              oracle_reason: res.oracle_reason,
+              oracle_detail: res.oracle_detail,
+              tonic_outcome: Atom.to_string(res.tonic_outcome),
+              tonic_reason: res.tonic_reason,
+              tonic_detail: res.tonic_detail
+            }
+
+            dump_mutation_repro!(
+              m_acc2.repro_dir,
+              "#{tx_hex}_#{mut_name}",
+              raw_tx,
+              mut_raw,
+              div_entry
+            )
+
+            IO.puts("DIVERGENCE volatile mutation #{mut_name} on #{tx_hex}: #{status_key}")
+            %{m_acc2 | divergences: [div_entry | m_acc2.divergences]}
+          else
+            m_acc2
+          end
+        end)
+      end)
+
+    N2CClient.close(final_acc.oracle_n2c)
+    N2CClient.close(final_acc.tonic_n2c)
+
+    elapsed_s = Float.round((System.monotonic_time(:millisecond) - started_ms) / 1_000.0, 2)
+
+    report = %{
+      mode: "volatile_replay",
+      network: Atom.to_string(network),
+      network_magic: magic,
+      volatile_dir: volatile_dir,
+      oracle_slot: oracle_slot,
+      started_at: started_at,
+      updated_at: iso_now(),
+      elapsed_seconds: elapsed_s,
+      orig_tested: final_acc.orig_tested,
+      orig_counts: final_acc.orig_counts,
+      mutated_tested: final_acc.mutated_tested,
+      mutated_counts: final_acc.mutated_counts,
+      total_divergences: length(final_acc.divergences),
+      divergences: Enum.reverse(final_acc.divergences)
+    }
+
+    write_report!(report_path, report)
+    IO.puts("\n=== VOLATILE BLOCK REPLAY SCOREBOARD ===")
+
+    IO.puts(
+      "Network: #{report.network} | Elapsed: #{report.elapsed_seconds}s | Oracle slot: #{inspect(oracle_slot)}"
+    )
+
+    IO.puts("Orig txs tested: #{report.orig_tested} counts=#{inspect(report.orig_counts)}")
+    IO.puts("Mutations: tested=#{report.mutated_tested} counts=#{inspect(report.mutated_counts)}")
+    IO.puts("TOTAL DIVERGENCES: #{report.total_divergences}")
+    report
+  end
+
+  @doc "Extracts individual wire transactions from concatenated cardano-node volatile CBOR blocks."
+  def extract_block_txs(binary) when is_binary(binary) do
+    do_extract_block_txs(binary, []) |> Enum.reverse()
+  end
+
+  defp do_extract_block_txs(<<>>, acc), do: acc
+
+  defp do_extract_block_txs(bin, acc) do
+    case Cbor.decode_prefix(bin, max_depth: Cbor.block_max_depth()) do
+      {:ok, %Annotated{term: {:array, [%Annotated{term: {:uint, era_tag}}, block_ann]}}, rest}
+      when era_tag >= 2 ->
+        txs = extract_shelley_plus_block_txs(era_tag - 1, block_ann)
+        do_extract_block_txs(rest, Enum.reverse(txs, acc))
+
+      {:ok, _other, rest} ->
+        do_extract_block_txs(rest, acc)
+
+      {:error, _} ->
+        acc
+    end
+  end
+
+  defp extract_shelley_plus_block_txs(era_idx, %Annotated{term: block_term}) do
+    elems =
+      case block_term do
+        {:array, items} -> items
+        {:array_indef, items} -> items
+        _ -> []
+      end
+
+    case elems do
+      [_hdr, bodies_ann, wits_ann, aux_ann] ->
+        build_block_tx_records(era_idx, bodies_ann, wits_ann, aux_ann, MapSet.new())
+
+      [_hdr, bodies_ann, wits_ann, aux_ann, invalid_ann] ->
+        invalid_set =
+          invalid_ann
+          |> unwrap_seq()
+          |> Enum.reduce(MapSet.new(), fn
+            %Annotated{term: {:uint, idx}}, set -> MapSet.put(set, idx)
+            _, set -> set
+          end)
+
+        build_block_tx_records(era_idx, bodies_ann, wits_ann, aux_ann, invalid_set)
+
+      _ ->
+        []
+    end
+  end
+
+  defp build_block_tx_records(era_idx, bodies_ann, wits_ann, aux_ann, invalid_set) do
+    bodies = unwrap_seq(bodies_ann)
+    wits = unwrap_seq(wits_ann)
+
+    if length(bodies) != length(wits) or bodies == [] do
+      []
+    else
+      aux_map = unwrap_uint_raw_map(aux_ann)
+      has_invalid_flag? = era_idx >= 4
+
+      bodies
+      |> Enum.zip(wits)
+      |> Enum.with_index()
+      |> Enum.map(fn {{body_ann, wit_ann}, idx} ->
+        aux_term = Map.get(aux_map, idx, {:simple, 22})
+
+        raw_tx =
+          if has_invalid_flag? do
+            is_valid_term =
+              if MapSet.member?(invalid_set, idx), do: {:simple, 20}, else: {:simple, 21}
+
+            Cbor.encode(
+              {:array, [{:raw, body_ann.raw}, {:raw, wit_ann.raw}, is_valid_term, aux_term]}
+            )
+          else
+            Cbor.encode({:array, [{:raw, body_ann.raw}, {:raw, wit_ann.raw}, aux_term]})
+          end
+
+        %{
+          era_idx: era_idx,
+          raw_tx: raw_tx,
+          tx_id: Crypto.blake2b_256(body_ann.raw),
+          rich_score: score_tx_richness(body_ann, wit_ann)
+        }
+      end)
+    end
+  end
+
+  defp unwrap_seq(%Annotated{term: {:tag, 258, inner}}), do: unwrap_seq(inner)
+  defp unwrap_seq(%Annotated{term: {:array, items}}), do: items
+  defp unwrap_seq(%Annotated{term: {:array_indef, items}}), do: items
+  defp unwrap_seq(_), do: []
+
+  defp unwrap_uint_raw_map(%Annotated{term: {:map, entries}}), do: collect_uint_raw_map(entries)
+
+  defp unwrap_uint_raw_map(%Annotated{term: {:map_indef, entries}}),
+    do: collect_uint_raw_map(entries)
+
+  defp unwrap_uint_raw_map(_), do: %{}
+
+  defp collect_uint_raw_map(entries) do
+    Enum.reduce(entries, %{}, fn
+      {%Annotated{term: {:uint, idx}}, %Annotated{raw: v_raw}}, acc ->
+        Map.put(acc, idx, {:raw, v_raw})
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp score_tx_richness(body_ann, wit_ann) do
+    body_score =
+      case body_ann.term do
+        {:map, entries} ->
+          keys = MapSet.new(entries, fn {k, _} -> k.term end)
+
+          if(MapSet.member?(keys, {:uint, 13}), do: 8, else: 0) +
+            if(MapSet.member?(keys, {:uint, 16}), do: 4, else: 0) +
+            if(MapSet.member?(keys, {:uint, 17}), do: 4, else: 0) +
+            if(MapSet.member?(keys, {:uint, 18}), do: 4, else: 0)
+
+        _ ->
+          0
+      end
+
+    wit_score =
+      case wit_ann.term do
+        {:map, entries} ->
+          has_redeemers =
+            if Enum.any?(entries, fn {k, _} -> k.term == {:uint, 5} end), do: 16, else: 0
+
+          multi_vk =
+            case find_uint_entry(entries, 0) do
+              {_idx, v_ann} ->
+                if length(unwrap_seq(v_ann)) >= 2, do: 2, else: 0
+
+              nil ->
+                0
+            end
+
+          has_redeemers + multi_vk
+
+        _ ->
+          0
+      end
+
+    body_score + wit_score
+  end
+
+  defp fetch_oracle_slot(cnode_socket, magic) do
+    ltm = LtmClient.new(:volatile_slot_ltm, cnode_socket, network_magic: magic)
+
+    try do
+      with {:ok, slot, ltm1} <- LtmClient.acquire(ltm, 10_000),
+           {:ok, _ltm2} <- LtmClient.release(ltm1, 5_000) do
+        slot
+      else
+        _ -> nil
+      end
+    after
+      LtmClient.close(ltm)
+    end
+  end
+
+  defp load_prioritized_volatile_txs(volatile_dir, max_txs) do
+    files =
+      volatile_dir
+      |> Path.join("blocks-*.dat")
+      |> Path.wildcard()
+      |> Enum.sort(&(&1 >= &2))
+
+    txs =
+      files
+      |> Enum.flat_map(fn path ->
+        case File.read(path) do
+          {:ok, bin} -> extract_block_txs(bin)
+          _ -> []
+        end
+      end)
+      |> Enum.uniq_by(& &1.tx_id)
+      |> Enum.sort_by(& &1.rich_score, :desc)
+
+    if is_integer(max_txs) and max_txs > 0 do
+      Enum.take(txs, max_txs)
+    else
+      txs
+    end
+  end
+
   @doc "Generates deterministic adversarial CBOR mutations from a raw transaction."
   def build_mutations(raw_tx, opts \\ []) when is_binary(raw_tx) and is_list(opts) do
     base = [{"trailing_byte", raw_tx <> <<0xFF>>}]
