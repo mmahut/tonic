@@ -327,11 +327,7 @@ defmodule Network.Protocol.LocalTxMonitorServer do
   end
 
   defp fetch_snapshot(data) do
-    if function_exported?(data.provider_mod, :snapshot_meta, 1) do
-      data.provider_mod.snapshot_meta(data.provider_arg)
-    else
-      data.provider_mod.snapshot(data.provider_arg)
-    end
+    data.provider_mod.snapshot(data.provider_arg)
   end
 
   defp acquire_current_snapshot(data) do

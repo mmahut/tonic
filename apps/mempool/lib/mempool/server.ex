@@ -324,7 +324,10 @@ defmodule Mempool.Server do
                   notify_subscribers(next_state)
 
                   drained =
-                    if(next_state.waiter_count > 0, do: drain_waiters(next_state), else: next_state)
+                    if(next_state.waiter_count > 0,
+                      do: drain_waiters(next_state),
+                      else: next_state
+                    )
 
                   {:reply, {:ok, entry}, drained}
 
@@ -536,6 +539,8 @@ defmodule Mempool.Server do
 
     if state.use_wall_clock do
       cur_slot = current_validation_slot(state)
+      wall_epoch = SlotClock.slot_to_epoch(state.clock, cur_slot)
+      epoch_rolled? = wall_epoch > state.base_state.epoch
 
       expired_any? =
         Enum.any?(state.entries, fn entry ->
@@ -544,25 +549,8 @@ defmodule Mempool.Server do
         end)
 
       next_state =
-        if expired_any? do
-          fresh = %{
-            state
-            | slot: cur_slot,
-              working_state: state.base_state,
-              spent_utxos: MapSet.new(),
-              created_utxos: %{},
-              used: Measure.zero(),
-              entries: [],
-              by_tx_id: %{},
-              by_ticket: %{},
-              mempool_gen: state.mempool_gen + 1
-          }
-
-          {revalidated, _dropped} = revalidate_entries(state.entries, fresh)
-          sync_entry_tables(state.by_tx_id, state.by_ticket, revalidated)
-          revalidated = publish_read_view(revalidated)
-          notify_subscribers(revalidated)
-          drain_waiters(revalidated)
+        if epoch_rolled? or expired_any? do
+          revalidate_for_slot_and_epoch(state, cur_slot)
         else
           if cur_slot != state.slot do
             publish_read_view(%{state | slot: cur_slot})
@@ -605,7 +593,10 @@ defmodule Mempool.Server do
   defp precheck_tx(raw_tx, opts, state) do
     era_idx = Keyword.get(opts, :era_idx, @conway_era_idx)
 
-    if era_idx != @conway_era_idx do
+    valid_era? =
+      era_idx == @conway_era_idx or (era_idx == 7 and state.base_state.era == :dijkstra)
+
+    if not valid_era? do
       {:error, {:unsupported_era, era_idx}, nil}
     else
       raw_tx = :binary.copy(raw_tx)
@@ -657,7 +648,15 @@ defmodule Mempool.Server do
 
   defp complete_add_tx(prepared, state) do
     cur_slot = current_validation_slot(state)
-    state = %{state | slot: cur_slot}
+
+    state =
+      if state.use_wall_clock and
+           SlotClock.slot_to_epoch(state.clock, cur_slot) > state.base_state.epoch do
+        revalidate_for_slot_and_epoch(state, cur_slot)
+      else
+        %{state | slot: cur_slot}
+      end
+
     pp = state.base_state.pparams
 
     try do
@@ -676,7 +675,8 @@ defmodule Mempool.Server do
                else: :ok
              ),
            measure = Measure.tx_measure(prepared.raw_tx, prepared.decoded, ref_bytes),
-           :ok <- check_fits_mempool_and_block(measure, state.capacity, Measure.block_capacity(pp)),
+           :ok <-
+             check_fits_mempool_and_block(measure, state.capacity, Measure.block_capacity(pp)),
            :ok <- check_capacity_measure(state.used, measure, state.capacity),
            {:ok, next_ledger, next_spent, next_created} <-
              validate_against_ledger(prepared.decoded, fetched, state) do
@@ -733,8 +733,15 @@ defmodule Mempool.Server do
     over_cap? =
       src_len >= src_cap or (source == :remote and state.waiter_count >= state.max_waiters)
 
+    already_queued? =
+      if source == :remote do
+        MapSet.member?(state.waiter_tx_ids, prepared.tx_id)
+      else
+        Enum.any?(:queue.to_list(state.local_waiters), &(&1.tx_id == prepared.tx_id))
+      end
+
     cond do
-      MapSet.member?(state.waiter_tx_ids, prepared.tx_id) ->
+      already_queued? ->
         notify_reject(state, source, :already_in_mempool, prepared.tx_id)
         {:reply, {:error, :already_in_mempool}, state}
 
@@ -1160,12 +1167,7 @@ defmodule Mempool.Server do
   end
 
   defp fetch_tx_utxos(decoded, state) do
-    body = decoded.body
-
-    needed =
-      TxDecoder.unwrap_set(body.inputs) ++
-        TxDecoder.unwrap_set(body.reference_inputs) ++
-        TxDecoder.unwrap_set(body.collateral)
+    needed = TxDecoder.all_referenced_tx_ins(decoded)
 
     needed
     |> Enum.uniq()
@@ -1181,6 +1183,7 @@ defmodule Mempool.Server do
           case state.utxo_lookup.(tx_in) do
             {:ok, out} -> {:cont, {:ok, Map.put(acc, tx_in, out)}}
             :not_found -> {:cont, {:ok, acc}}
+            :error -> {:cont, {:ok, acc}}
             {:error, reason} -> {:halt, {:error, reason}}
           end
       end
@@ -1229,11 +1232,15 @@ defmodule Mempool.Server do
   end
 
   defp maybe_precheck_utxo(%{body: body} = decoded, ledger_input, slot) do
-    if body.certs in [nil, []] and
+    if Map.get(body, :sub_transactions_norm, []) == [] and
+         body.certs in [nil, []] and
          body.proposal_procedures in [nil, []] and
          (body.withdrawals == nil or body.withdrawals == %{} or body.withdrawals == []) and
          body.donation in [nil, 0] do
-      Utxo.validate(decoded, ledger_input, slot)
+      Utxo.validate(decoded, ledger_input, slot, %{
+        initial_state: ledger_input,
+        cert_state: ledger_input
+      })
     else
       :ok
     end
@@ -1310,6 +1317,14 @@ defmodule Mempool.Server do
 
     clean_base = %{new_base_state | utxo: %{}}
     mempool_slot = compute_validation_slot(new_tip, state.clock, state.use_wall_clock)
+
+    clean_base =
+      if state.use_wall_clock do
+        tick_ledger_to_slot(clean_base, state.clock, mempool_slot)
+      else
+        clean_base
+      end
+
     forecast_slot = tip_slot(new_tip)
     capacity = Measure.mempool_capacity(clean_base.pparams, state.capacity_override)
 
@@ -1523,6 +1538,8 @@ defmodule Mempool.Server do
   defp cacheable_rejection?(:mempool_full), do: false
   defp cacheable_rejection?({:mempool_full, _}), do: false
   defp cacheable_rejection?(:mempool_waiter_queue_full), do: false
+  defp cacheable_rejection?(:script_eval_timeout), do: false
+  defp cacheable_rejection?({:validation_exception, _}), do: false
   defp cacheable_rejection?(_), do: true
 
   defp normalize_lookup_opt({fun, rel}) when is_function(fun, 1) and is_function(rel, 0),
@@ -1618,6 +1635,44 @@ defmodule Mempool.Server do
       true ->
         find_horizon_era(rest, slot, forecast_slot, sw)
     end
+  end
+
+  defp tick_ledger_to_slot(base_state, clock, slot) do
+    target_epoch = SlotClock.slot_to_epoch(clock, slot)
+
+    if target_epoch > base_state.epoch do
+      Enum.reduce((base_state.epoch + 1)..target_epoch, base_state, fn ep, acc ->
+        Ledger.EpochBoundary.apply_new_epoch(acc, ep)
+      end)
+    else
+      base_state
+    end
+  end
+
+  defp revalidate_for_slot_and_epoch(state, cur_slot) do
+    next_base = tick_ledger_to_slot(state.base_state, state.clock, cur_slot)
+    next_cap = Measure.mempool_capacity(next_base.pparams, state.capacity_override)
+
+    fresh = %{
+      state
+      | slot: cur_slot,
+        base_state: next_base,
+        working_state: next_base,
+        capacity: next_cap,
+        spent_utxos: MapSet.new(),
+        created_utxos: %{},
+        used: Measure.zero(),
+        entries: [],
+        by_tx_id: %{},
+        by_ticket: %{},
+        mempool_gen: state.mempool_gen + 1
+    }
+
+    {revalidated, _dropped} = revalidate_entries(state.entries, fresh)
+    sync_entry_tables(state.by_tx_id, state.by_ticket, revalidated)
+    revalidated = publish_read_view(revalidated)
+    notify_subscribers(revalidated)
+    drain_waiters(revalidated)
   end
 
   defp compute_validation_slot(tip, clock, true) do

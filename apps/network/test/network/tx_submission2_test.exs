@@ -481,6 +481,60 @@ defmodule Network.TxSubmission2Test do
     :gen_tcp.close(listen)
   end
 
+  test "TxSubmission2.Server lowers max_msg_size on tx_ids states, defers ack until worker finishes, and accepts era 7" do
+    tx1 = make_dummy_raw_tx(99)
+    {:ok, body_ann} = Cbor.decode(tx1)
+    {:array, [body | _]} = body_ann.term
+    tx1_id = Crypto.blake2b_256(body.raw)
+    wire_size = TxSubmission2.tx_wire_size(tx1, 7)
+    {:ok, mp} = MockMempoolProvider.start_link([])
+
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    task =
+      Task.async(fn ->
+        {:ok, s} = :gen_tcp.accept(listen, 2_000)
+        {:ok, hs} = Network.Protocol.Handshake.accept(s, network_magic: 1, initiator_only: false)
+        {:ok, m} = Mux.start_link(socket: s, handshake: hs)
+        :ok = :gen_tcp.controlling_process(s, m)
+
+        {:ok, srv} =
+          TxSubmission2.Server.start_link(mux: m, provider: {MockMempoolProvider, mp})
+
+        :ok = Mux.activate(m)
+        {m, srv}
+      end)
+
+    {:ok, c_mux} =
+      Mux.start_link(host: "127.0.0.1", port: port, network_magic: 1, initiator_only: false)
+
+    :ok = Mux.register(c_mux, 4, self(), role: :initiator, max_msg_size: 2_500_000)
+    :ok = Mux.activate(c_mux)
+    {s_mux, srv} = Task.await(task, 2_000)
+
+    :ok = Mux.send_payload(c_mux, 4, TxSubmission2.encode_init())
+    assert_receive {:mux_msg, 4, _req_ids}, 2_000
+
+    assert %{framers: %{{4, :responder} => %{max_msg_size: 65_535}}} = :sys.get_state(s_mux)
+
+    :ok =
+      Mux.send_payload(c_mux, 4, TxSubmission2.encode_reply_tx_ids([{7, tx1_id, wire_size}]))
+
+    assert_receive {:mux_msg, 4, _req_txs}, 2_000
+    assert %{framers: %{{4, :responder} => %{max_msg_size: 2_500_000}}} = :sys.get_state(s_mux)
+
+    :ok = Mux.send_payload(c_mux, 4, TxSubmission2.encode_reply_txs([{7, tx1}]))
+    assert_receive {:mux_msg, 4, _req_ids_next}, 2_000
+
+    assert %{framers: %{{4, :responder} => %{max_msg_size: 65_535}}} = :sys.get_state(s_mux)
+    assert MockMempoolProvider.has_tx?(mp, tx1_id)
+
+    GenServer.stop(srv)
+    Mux.close(c_mux)
+    :gen_tcp.close(listen)
+  end
+
   defp wait_until(fun, attempts \\ 60) do
     if fun.() do
       :ok

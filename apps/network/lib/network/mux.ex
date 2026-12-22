@@ -311,7 +311,7 @@ defmodule Network.Mux do
         if :queue.is_empty(state.egress_order) do
           case :gen_tcp.send(state.socket, single_frame) do
             :ok ->
-              {:reply, :ok, state}
+              {:reply, :ok, maybe_reset_inactivity_timer_on_send(state)}
 
             {:error, reason} ->
               notify_closed(state, reason)
@@ -647,13 +647,20 @@ defmodule Network.Mux do
         prev -> prev <> payload
       end
 
-    total = byte_size(combined) + framer.unacked_bytes
+    buf_size = byte_size(combined)
+    buf_limit = min(framer.ingress_limit, max(framer.max_msg_size, 65_536) * 2)
+    total = buf_size + framer.unacked_bytes
 
-    if total > framer.ingress_limit do
-      {:error, {:ingress_limit_exceeded, proto_id, total, framer.ingress_limit}}
-    else
-      next = %{state | framers: Map.put(state.framers, key, %{framer | buffer: combined})}
-      dispatch_sdus(rest, next)
+    cond do
+      buf_size > buf_limit ->
+        {:error, {:ingress_limit_exceeded, proto_id, buf_size, buf_limit}}
+
+      total > framer.ingress_limit ->
+        {:error, {:ingress_limit_exceeded, proto_id, total, framer.ingress_limit}}
+
+      true ->
+        next = %{state | framers: Map.put(state.framers, key, %{framer | buffer: combined})}
+        dispatch_sdus(rest, next)
     end
   end
 

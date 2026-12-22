@@ -275,4 +275,50 @@ defmodule Network.ChainSyncAndBlockFetchTest do
 
     Task.await(server, 5_000)
   end
+
+  test "BlockFetch accepts exact max_batch_blocks followed by MsgBatchDone without off-by-one disconnect" do
+    Process.flag(:trap_exit, true)
+    vd = Handshake.version_data(network_magic: 1)
+    hdr1 = make_dummy_conway_header(1, 10, nil)
+    hash1 = Crypto.blake2b_256(hdr1)
+    hdr2 = make_dummy_conway_header(2, 20, hash1)
+    hash2 = Crypto.blake2b_256(hdr2)
+
+    raw_blk1 =
+      Cbor.encode(
+        {:array,
+         [{:raw, hdr1}, {:raw, <<0x80>>}, {:raw, <<0x80>>}, {:raw, <<0xA0>>}, {:raw, <<0x80>>}]}
+      )
+
+    wrapped1 = Cbor.encode({:array, [{:uint, 6}, {:raw, raw_blk1}]})
+
+    raw_blk2 =
+      Cbor.encode(
+        {:array,
+         [{:raw, hdr2}, {:raw, <<0x80>>}, {:raw, <<0x80>>}, {:raw, <<0xA0>>}, {:raw, <<0x80>>}]}
+      )
+
+    wrapped2 = Cbor.encode({:array, [{:uint, 6}, {:raw, raw_blk2}]})
+
+    {port, server} =
+      start_mock_server(fn sock ->
+        {:initiator, 0, _} = recv_one_sdu(sock)
+        send_sdu(sock, 0, :responder, Handshake.encode_accept_version(15, vd))
+        {:initiator, 3, _req_range} = recv_one_sdu(sock)
+        send_sdu(sock, 3, :responder, BlockFetch.encode_start_batch())
+        send_sdu(sock, 3, :responder, BlockFetch.encode_block(wrapped1))
+        send_sdu(sock, 3, :responder, BlockFetch.encode_block(wrapped2))
+        send_sdu(sock, 3, :responder, BlockFetch.encode_batch_done())
+      end)
+
+    {:ok, mux} = Mux.start_link(host: "127.0.0.1", port: port, network_magic: 1)
+    {:ok, bf} = BlockFetch.start_link(mux: mux, max_batch_blocks: 2)
+    :ok = Mux.activate(mux)
+
+    assert {:ok, [b1, b2]} = BlockFetch.fetch_range(bf, {10, hash1}, {20, hash2})
+    assert b1.hash == hash1
+    assert b2.hash == hash2
+
+    Task.await(server, 5_000)
+  end
 end

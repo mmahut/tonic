@@ -1542,4 +1542,126 @@ defmodule Network.N2CTest do
     GenServer.stop(server)
     GenServer.stop(mp)
   end
+
+  test "LocalStateQuery enforces 28B pool hashes, rejects invalid proposal sets, and preserves zero stake snapshot totals" do
+    alias Network.Protocol.LocalStateQuery
+
+    bad_hash = {:tag, 258, {:array, [{:bytes, :binary.copy(<<1>>, 27)}]}}
+
+    for tag <- [19, 20, 21, 36] do
+      {:ok, ann} = Cbor.decode(Cbor.encode({:array, [{:uint, tag}, bad_hash]}))
+      assert {:error, :invalid_hash28} = LocalStateQuery.decode_shelley_query(ann)
+    end
+
+    {:ok, bad_props} = Cbor.decode(Cbor.encode({:array, [{:uint, 30}, {:uint, 99}]}))
+    assert {:error, :invalid_set} = LocalStateQuery.decode_shelley_query(bad_props)
+
+    assert {:array, [{:map, []}, {:uint, 0}, {:uint, 0}, {:uint, 0}]} =
+             LocalStateQuery.encode_stake_snapshots(%{
+               pools: %{},
+               mark_total: 0,
+               set_total: 0,
+               go_total: 0
+             })
+  end
+
+  test "N2C.Connection keeps :infinity timeouts and LocalTxMonitorServer serves immutable snapshots" do
+    seed = :binary.copy(<<0xC1>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    addr = <<6::4, 0::4, pkh::binary-size(28)>>
+    tx_in = {:binary.copy(<<0xD1>>, 32), 0}
+
+    utxos = %{
+      tx_in => %{
+        address_info: Ledger.TxDecoder.parse_address(addr),
+        address: addr,
+        value: %{coin: 5_000_000, multiasset: %{}},
+        value_raw: Cbor.encode({:uint, 5_000_000}),
+        datum: nil,
+        script_ref: nil,
+        raw: Cbor.encode({:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 5_000_000}}]})
+      }
+    }
+
+    body_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0},
+            {:tag, 258, {:array, [{:array, [{:bytes, elem(tx_in, 0)}, {:uint, 0}]}]}}},
+           {{:uint, 1},
+            {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 4_800_000}}]}]}},
+           {{:uint, 2}, {:uint, 200_000}}
+         ]}
+      )
+
+    tx_id = Crypto.blake2b_256(body_raw)
+    {:ok, sig} = Crypto.ed25519_sign(seed, tx_id)
+
+    wits_raw =
+      Cbor.encode(
+        {:map, [{{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}}}]}
+      )
+
+    raw_tx = Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, true, nil]})
+
+    st = Ledger.State.new(network_id: 0, utxo: utxos)
+    {:ok, mp} = Mempool.start_link(base_state: st, utxo_lookup: fn k -> Map.fetch(utxos, k) end)
+    {:ok, _entry} = Mempool.add_tx(mp, raw_tx)
+
+    sock_path =
+      Path.join(System.tmp_dir!(), "n2c_ltm_atomic_#{System.unique_integer([:positive])}.sock")
+
+    File.rm(sock_path)
+
+    {:ok, server} =
+      Network.N2C.Server.start_link(
+        socket_path: sock_path,
+        network_magic: 1,
+        chain_provider: {MockN2CChainProvider, %{}},
+        state_provider: {MockN2CStateProvider, %{}},
+        mempool_provider: {Mempool, mp}
+      )
+
+    {:ok, c} = unix_connect(sock_path)
+
+    hs_payload =
+      HandshakeN2C.encode_propose_versions(%{32791 => %{network_magic: 1, query: false}})
+
+    :ok = send_msg(c, 0, hs_payload)
+    {:ok, _, <<>>} = recv_msg(c, 0)
+
+    conns = DynamicSupervisor.which_children(:sys.get_state(server).conn_sup_pool)
+    assert [{_, conn_pid, _, _} | _] = conns
+    %{mux: mux_pid} = Network.N2C.Connection.pids(conn_pid)
+
+    assert %{sdu_timeout_ms: :infinity, inactivity_timeout_ms: :infinity} =
+             :sys.get_state(mux_pid)
+
+    :ok = send_msg(c, 9, Cbor.encode({:array, [{:uint, 1}]}))
+    {:ok, acq_ann, <<>>} = recv_msg(c, 9)
+    assert {:array, [%{term: {:uint, 2}}, _]} = acq_ann.term
+
+    assert :ok = Mempool.remove_txs(mp, [tx_id])
+    assert {:ok, [], _} = Mempool.txs_after(mp, 0, 10)
+
+    :ok = send_msg(c, 9, Cbor.encode({:array, [{:uint, 5}]}))
+    {:ok, next_ann, <<>>} = recv_msg(c, 9)
+
+    assert {:array,
+            [
+              %{term: {:uint, 6}},
+              %{
+                term:
+                  {:array, [%{term: {:uint, 6}}, %{term: {:tag, 24, %{term: {:bytes, ^raw_tx}}}}]}
+              }
+            ]} =
+             next_ann.term
+
+    :gen_tcp.close(c)
+    GenServer.stop(server)
+    GenServer.stop(mp)
+    File.rm(sock_path)
+  end
 end

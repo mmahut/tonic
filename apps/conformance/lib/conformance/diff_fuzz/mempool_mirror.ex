@@ -44,6 +44,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
       repro_dir: repro_dir,
       report_path: report_path,
       oracle_ltm: LtmClient.new(:oracle_ltm, cnode_socket, network_magic: magic),
+      oracle_check_ltm: LtmClient.new(:oracle_check_ltm, cnode_socket, network_magic: magic),
       tonic_ltm: LtmClient.new(:tonic_ltm, tonic_socket, network_magic: magic),
       oracle_n2c: N2CClient.new(:oracle_n2c, cnode_socket, network_magic: magic),
       tonic_n2c: N2CClient.new(:tonic_n2c, tonic_socket, network_magic: magic),
@@ -231,16 +232,23 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
         end
 
       :acquired ->
-        remaining =
-          max(1_000, min(60_000, state.deadline_ms - System.monotonic_time(:millisecond)))
+        run_await_acquire(state)
 
-        with {:ok, slot, ltm1} <- LtmClient.await_acquire(state.oracle_ltm, remaining),
-             {:ok, entries, ltm2} <- LtmClient.drain_snapshot(ltm1, 15_000) do
-          {:ok, slot, entries, %{state | oracle_ltm: ltm2}}
-        else
-          {:error, :timeout, ltm_err} -> {:timeout, %{state | oracle_ltm: ltm_err}}
-          {:error, reason, ltm_err} -> {:error, reason, %{state | oracle_ltm: ltm_err}}
-        end
+      :acquiring ->
+        run_await_acquire(state)
+    end
+  end
+
+  defp run_await_acquire(state) do
+    remaining =
+      max(1_000, min(60_000, state.deadline_ms - System.monotonic_time(:millisecond)))
+
+    with {:ok, slot, ltm1} <- LtmClient.await_acquire(state.oracle_ltm, remaining),
+         {:ok, entries, ltm2} <- LtmClient.drain_snapshot(ltm1, 15_000) do
+      {:ok, slot, entries, %{state | oracle_ltm: ltm2}}
+    else
+      {:error, :timeout, ltm_err} -> {:timeout, %{state | oracle_ltm: ltm_err}}
+      {:error, reason, ltm_err} -> {:error, reason, %{state | oracle_ltm: ltm_err}}
     end
   end
 
@@ -305,7 +313,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
         has? ->
           {:ok, true, ltm3}
 
-        t_slot >= oracle_slot or System.monotonic_time(:millisecond) >= deadline ->
+        t_slot > oracle_slot or System.monotonic_time(:millisecond) >= deadline ->
           {:ok, false, ltm3}
 
         true ->
@@ -326,15 +334,15 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
       {outcome, reason_raw, next_tonic_n2c} ->
         updated = %{state | tonic_n2c: next_tonic_n2c}
 
-        case check_oracle_still_has(updated.oracle_ltm, era_idx, tx_id, oracle_slot) do
-          {:mined_race, next_oracle_ltm} ->
+        case check_oracle_still_has(updated.oracle_check_ltm, era_idx, tx_id, oracle_slot) do
+          {:mined_race, next_check_ltm} ->
             %{
               updated
-              | oracle_ltm: next_oracle_ltm,
+              | oracle_check_ltm: next_check_ltm,
                 skipped_already_mined: updated.skipped_already_mined + 1
             }
 
-          {:confirmed, next_oracle_ltm} ->
+          {:confirmed, next_check_ltm} ->
             tx_hex = Base.encode16(tx_id, case: :lower)
             {label, detail} = summarize_outcome(outcome, reason_raw)
 
@@ -353,20 +361,21 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
 
             %{
               updated
-              | oracle_ltm: next_oracle_ltm,
+              | oracle_check_ltm: next_check_ltm,
                 divergences: [div_entry | updated.divergences]
             }
         end
     end
   end
 
-  defp check_oracle_still_has(oracle_ltm, era_idx, tx_id, prev_slot) do
-    with {:ok, new_slot, ltm1} <- LtmClient.acquire(oracle_ltm, 10_000),
-         {:ok, has?, ltm2} <- LtmClient.has_tx?(ltm1, era_idx, tx_id, 10_000) do
+  defp check_oracle_still_has(oracle_check_ltm, era_idx, tx_id, prev_slot) do
+    with {:ok, new_slot, ltm1} <- LtmClient.acquire(oracle_check_ltm, 10_000),
+         {:ok, has?, ltm2} <- LtmClient.has_tx?(ltm1, era_idx, tx_id, 10_000),
+         {:ok, ltm3} <- LtmClient.release(ltm2, 10_000) do
       if not has? and new_slot > prev_slot do
-        {:mined_race, ltm2}
+        {:mined_race, ltm3}
       else
-        {:confirmed, ltm2}
+        {:confirmed, ltm3}
       end
     else
       {:error, _reason, closed_ltm} ->
@@ -484,6 +493,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
 
   defp close_all_clients(state) do
     LtmClient.close(state.oracle_ltm)
+    LtmClient.close(state.oracle_check_ltm)
     LtmClient.close(state.tonic_ltm)
     N2CClient.close(state.oracle_n2c)
     N2CClient.close(state.tonic_n2c)

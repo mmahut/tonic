@@ -95,6 +95,10 @@ defmodule Conformance.DiffFuzz.LtmClient do
     send_acquire(client, timeout_ms)
   end
 
+  def await_acquire(%__MODULE__{state: :acquiring} = client, timeout_ms) do
+    await_pending_acquire(client, timeout_ms)
+  end
+
   def await_acquire(%__MODULE__{state: :idle} = client, timeout_ms) do
     with {:ok, _slot, acquired} <- acquire(client, timeout_ms) do
       send_acquire(acquired, timeout_ms)
@@ -160,9 +164,16 @@ defmodule Conformance.DiffFuzz.LtmClient do
     payload = Cbor.encode({:array, [{:uint, 1}]})
 
     with {:ok, conn_client} <- ensure_connected(client),
-         :ok <- send_payload(conn_client, payload),
-         {:ok, ann, next_client} <- recv_msg(conn_client, timeout_ms) do
-      decode_acquired(ann, next_client)
+         :ok <- send_payload(conn_client, payload) do
+      await_pending_acquire(%{conn_client | state: :acquiring}, timeout_ms)
+    end
+  end
+
+  defp await_pending_acquire(client, timeout_ms) do
+    case recv_msg(client, timeout_ms) do
+      {:ok, ann, next_client} -> decode_acquired(ann, next_client)
+      {:error, :timeout, timeout_client} -> {:error, :timeout, timeout_client}
+      {:error, _reason, _closed} = err -> err
     end
   end
 
@@ -215,7 +226,7 @@ defmodule Conformance.DiffFuzz.LtmClient do
     remaining = deadline - System.monotonic_time(:millisecond)
 
     if remaining <= 0 do
-      {:error, :timeout, close(client)}
+      timeout_or_close(client)
     else
       chunk_ms = min(remaining, 5_000)
 
@@ -235,7 +246,7 @@ defmodule Conformance.DiffFuzz.LtmClient do
           remaining_after = deadline - System.monotonic_time(:millisecond)
 
           if remaining_after <= 0 do
-            {:error, :timeout, close(client)}
+            timeout_or_close(client)
           else
             do_recv_msg(client, deadline)
           end
@@ -245,6 +256,9 @@ defmodule Conformance.DiffFuzz.LtmClient do
       end
     end
   end
+
+  defp timeout_or_close(%__MODULE__{state: :acquiring} = client), do: {:error, :timeout, client}
+  defp timeout_or_close(client), do: {:error, :timeout, close(client)}
 
   defp decode_acquired(
          %Annotated{

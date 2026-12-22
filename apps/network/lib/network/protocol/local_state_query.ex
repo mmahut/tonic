@@ -220,7 +220,7 @@ defmodule Network.Protocol.LocalStateQuery do
   def decode_shelley_query(%Annotated{
         term: {:array, [%Annotated{term: {:uint, 19}}, maybe_set_ann]}
       }) do
-    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_bytes/1) do
+    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_hash28/1) do
       {:ok, {:get_pool_state, pool_ids}}
     end
   end
@@ -228,7 +228,7 @@ defmodule Network.Protocol.LocalStateQuery do
   def decode_shelley_query(%Annotated{
         term: {:array, [%Annotated{term: {:uint, 20}}, maybe_set_ann]}
       }) do
-    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_bytes/1) do
+    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_hash28/1) do
       {:ok, {:get_stake_snapshots, pool_ids}}
     end
   end
@@ -236,7 +236,7 @@ defmodule Network.Protocol.LocalStateQuery do
   def decode_shelley_query(%Annotated{
         term: {:array, [%Annotated{term: {:uint, 21}}, maybe_set_ann]}
       }) do
-    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_bytes/1) do
+    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_hash28/1) do
       {:ok, {:get_pool_distr, pool_ids}}
     end
   end
@@ -314,7 +314,7 @@ defmodule Network.Protocol.LocalStateQuery do
   def decode_shelley_query(%Annotated{
         term: {:array, [%Annotated{term: {:uint, 36}}, maybe_set_ann]}
       }) do
-    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_bytes/1) do
+    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_hash28/1) do
       {:ok, {:get_pool_distr2, pool_ids}}
     end
   end
@@ -331,17 +331,18 @@ defmodule Network.Protocol.LocalStateQuery do
   def decode_shelley_query(_), do: {:error, :unsupported_shelley_query}
 
   defp decode_gov_action_id_set(set_ann) do
-    set_ann
-    |> extract_set_raw()
-    |> Enum.reduce_while({:ok, []}, fn item_ann, {:ok, acc} ->
-      case Governance.decode_gov_action_id(item_ann) do
-        {:ok, id} -> {:cont, {:ok, [id | acc]}}
-        {:error, _} -> {:halt, {:error, :invalid_gov_action_id}}
+    with {:ok, raw_items} <- extract_set_raw(set_ann) do
+      raw_items
+      |> Enum.reduce_while({:ok, []}, fn item_ann, {:ok, acc} ->
+        case Governance.decode_gov_action_id(item_ann) do
+          {:ok, id} -> {:cont, {:ok, [id | acc]}}
+          {:error, _} -> {:halt, {:error, :invalid_gov_action_id}}
+        end
+      end)
+      |> case do
+        {:ok, rev} -> {:ok, Enum.reverse(rev)}
+        {:error, _} = err -> err
       end
-    end)
-    |> case do
-      {:ok, rev} -> {:ok, Enum.reverse(rev)}
-      {:error, _} = err -> err
     end
   end
 
@@ -686,7 +687,7 @@ defmodule Network.Protocol.LocalStateQuery do
         {{:bytes, pid}, {:array, [{:uint, snap.mark}, {:uint, snap.set}, {:uint, snap.go}]}}
       end)
 
-    {:array, [{:map, entries}, {:uint, max(mt, 1)}, {:uint, max(st, 1)}, {:uint, max(gt, 1)}]}
+    {:array, [{:map, entries}, {:uint, mt}, {:uint, st}, {:uint, gt}]}
   end
 
   def encode_committee_members_state(%{committee: cms, threshold: thresh, epoch: ep}) do
@@ -1082,11 +1083,16 @@ defmodule Network.Protocol.LocalStateQuery do
 
   defp extract_set_raw(%Annotated{term: {:tag, 258, %Annotated{term: {k, items}}}})
        when k in [:array, :array_indef] do
-    items
+    {:ok, items}
   end
 
-  defp extract_set_raw(%Annotated{term: {k, items}}) when k in [:array, :array_indef], do: items
-  defp extract_set_raw(_), do: []
+  defp extract_set_raw(%Annotated{term: {k, items}}) when k in [:array, :array_indef],
+    do: {:ok, items}
+
+  defp extract_set_raw(_), do: {:error, :invalid_set}
+
+  defp decode_hash28(%Annotated{term: {:bytes, b}}) when byte_size(b) == 28, do: {:ok, b}
+  defp decode_hash28(_), do: {:error, :invalid_hash28}
 
   defp decode_bytes(%Annotated{term: {:bytes, b}}), do: {:ok, b}
   defp decode_bytes(_), do: {:error, :invalid_bytes}

@@ -104,6 +104,78 @@ defmodule Network.MuxTest do
     assert idx_8 < last_3
   end
 
+  test "Mux resets inactivity timer on single-frame sends and caps buffer_only payload while awaiting_ack" do
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    server =
+      Task.async(fn ->
+        {:ok, sock} = :gen_tcp.accept(listen, 5_000)
+        :gen_tcp.close(listen)
+        {:ok, _hs} = Network.Protocol.Handshake.accept(sock, network_magic: 1)
+
+        {:ok, hdr} = :gen_tcp.recv(sock, 8, 5_000)
+        <<_ts::32-big, _mode::1, _pid::15-big, len::16-big>> = hdr
+        {:ok, _payload} = :gen_tcp.recv(sock, len, 5_000)
+
+        {:ok, valid_frames} = SDU.encode_chunks(4, :responder, <<0x81, 0x01>>)
+        :gen_tcp.send(sock, IO.iodata_to_binary(valid_frames))
+        Process.sleep(30)
+
+        oversized = Cbor.encode({:bytes, :binary.copy(<<0xAA>>, 200_000)})
+        {:ok, frames} = SDU.encode_chunks(4, :responder, oversized)
+        :gen_tcp.send(sock, IO.iodata_to_binary(frames))
+
+        receive do: (:stop -> :ok)
+        :gen_tcp.close(sock)
+      end)
+
+    {:ok, mux} =
+      Network.Mux.start_link(
+        host: "127.0.0.1",
+        port: port,
+        network_magic: 1,
+        inactivity_timeout_ms: 5_000
+      )
+
+    test_pid = self()
+
+    handler =
+      spawn(fn ->
+        loop = fn f ->
+          receive do
+            msg ->
+              send(test_pid, {:handler_msg, msg})
+              f.(f)
+          end
+        end
+
+        loop.(loop)
+      end)
+
+    :ok =
+      Network.Mux.register(mux, 4, handler,
+        role: :initiator,
+        one_by_one: true,
+        max_msg_size: 4_096,
+        raw: true
+      )
+
+    :ok = Network.Mux.activate(mux)
+    %{inactivity_timer_id: id0} = :sys.get_state(mux)
+    assert :ok = Network.Mux.send_payload(mux, 4, :initiator, <<1, 2>>, 5_000)
+    %{inactivity_timer_id: id1} = :sys.get_state(mux)
+    assert id1 > id0
+
+    assert_receive {:handler_msg, {:mux_raw, 4, _}}, 2_000
+
+    assert_receive {:handler_msg, {:mux_closed, 4, {:ingress_limit_exceeded, 4, _, 131_072}}},
+                   2_000
+
+    send(server.pid, :stop)
+    Task.await(server, 5_000)
+  end
+
   defp recv_sdus_until(_sock, acc, target) when length(acc) >= target, do: Enum.take(acc, target)
 
   defp recv_sdus_until(sock, acc, target) do

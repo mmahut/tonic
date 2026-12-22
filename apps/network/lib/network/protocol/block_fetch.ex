@@ -313,24 +313,22 @@ defmodule Network.Protocol.BlockFetch do
   defp handle_streaming_wire(raw, decode_fn, data) do
     raw_size = byte_size(raw)
 
-    cond do
-      raw_size > @large_msg_limit ->
-        err = {:message_size_exceeded, @protocol_id, raw_size, @large_msg_limit}
-        reply_if_present(data.pending_from, {:error, err})
-        {:stop, {:shutdown, err}, data}
-
-      data.batch_blocks + 1 > data.max_batch_blocks or
-          data.batch_bytes + raw_size > data.max_batch_bytes ->
-        Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @small_msg_limit)
-        err = {:batch_limit_exceeded, data.batch_blocks + 1, data.batch_bytes + raw_size}
-        reply_if_present(data.pending_from, {:error, err})
-        {:stop, {:shutdown, err}, data}
-
-      true ->
-        with {:ok, decoded} <- decode_fn.(),
-             {:ok, next_state} <- transition(:bf_streaming, {:recv, msg_tag(decoded)}) do
-          case {decoded, next_state} do
-            {{:block, block}, :bf_streaming} ->
+    if raw_size > @large_msg_limit do
+      err = {:message_size_exceeded, @protocol_id, raw_size, @large_msg_limit}
+      reply_if_present(data.pending_from, {:error, err})
+      {:stop, {:shutdown, err}, data}
+    else
+      with {:ok, decoded} <- decode_fn.(),
+           {:ok, next_state} <- transition(:bf_streaming, {:recv, msg_tag(decoded)}) do
+        case {decoded, next_state} do
+          {{:block, block}, :bf_streaming} ->
+            if data.batch_blocks + 1 > data.max_batch_blocks or
+                 data.batch_bytes + raw_size > data.max_batch_bytes do
+              Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @small_msg_limit)
+              err = {:batch_limit_exceeded, data.batch_blocks + 1, data.batch_bytes + raw_size}
+              reply_if_present(data.pending_from, {:error, err})
+              {:stop, {:shutdown, err}, data}
+            else
               Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @large_msg_limit)
 
               next = %{
@@ -342,36 +340,37 @@ defmodule Network.Protocol.BlockFetch do
 
               {:keep_state, next,
                [{:state_timeout, data.streaming_timeout_ms, :streaming_timeout}]}
+            end
 
-            {:batch_done, :bf_idle} ->
-              Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @small_msg_limit)
-              blocks = Enum.reverse(data.blocks)
-              {from_pt, to_pt} = data.requested_range
-
-              case validate_range_blocks(blocks, from_pt, to_pt) do
-                :ok ->
-                  next = %{
-                    data
-                    | pending_from: nil,
-                      requested_range: nil,
-                      blocks: [],
-                      batch_blocks: 0,
-                      batch_bytes: 0
-                  }
-
-                  {:next_state, :bf_idle, next, [{:reply, data.pending_from, {:ok, blocks}}]}
-
-                {:error, reason} ->
-                  reply_if_present(data.pending_from, {:error, reason})
-                  {:stop, {:shutdown, reason}, data}
-              end
-          end
-        else
-          {:error, reason} ->
+          {:batch_done, :bf_idle} ->
             Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @small_msg_limit)
-            reply_error_with_prefix(data, reason)
-            {:stop, {:shutdown, reason}, data}
+            blocks = Enum.reverse(data.blocks)
+            {from_pt, to_pt} = data.requested_range
+
+            case validate_range_blocks(blocks, from_pt, to_pt) do
+              :ok ->
+                next = %{
+                  data
+                  | pending_from: nil,
+                    requested_range: nil,
+                    blocks: [],
+                    batch_blocks: 0,
+                    batch_bytes: 0
+                }
+
+                {:next_state, :bf_idle, next, [{:reply, data.pending_from, {:ok, blocks}}]}
+
+              {:error, reason} ->
+                reply_if_present(data.pending_from, {:error, reason})
+                {:stop, {:shutdown, reason}, data}
+            end
         end
+      else
+        {:error, reason} ->
+          Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @small_msg_limit)
+          reply_error_with_prefix(data, reason)
+          {:stop, {:shutdown, reason}, data}
+      end
     end
   end
 

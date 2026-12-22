@@ -38,20 +38,20 @@ defmodule Mempool.Measure do
   def mempool_capacity(%PParams{} = pp, override_bytes \\ nil) do
     one_block = block_capacity(pp)
 
-    units =
-      case override_bytes do
-        nil ->
-          2
+    case override_bytes do
+      nil ->
+        scale(one_block, 2)
 
-        bytes when is_integer(bytes) and bytes > 0 ->
+      bytes when is_integer(bytes) and bytes > 0 ->
+        units =
           if one_block.bytes > 0 do
             max(1, div(bytes + one_block.bytes - 1, one_block.bytes))
           else
             1
           end
-      end
 
-    scale(one_block, units)
+        %{scale(one_block, units) | bytes: bytes}
+    end
   end
 
   @spec scale(t(), non_neg_integer()) :: t()

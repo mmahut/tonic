@@ -597,8 +597,12 @@ defmodule Mempool.MempoolTest do
       start_mempool(utxos, pparams: pp, drain_interval_ms: 5_000)
 
     assert byte_size(tx_big_raw) + 4 <= block_cap.bytes
-    assert byte_size(tx_small_raw) + byte_size(tx_med_raw) + byte_size(tx_follow_raw) + 12 <= cap.bytes
-    assert byte_size(tx_small_raw) + byte_size(tx_med_raw) + byte_size(tx_big_raw) + 12 > cap.bytes
+
+    assert byte_size(tx_small_raw) + byte_size(tx_med_raw) + byte_size(tx_follow_raw) + 12 <=
+             cap.bytes
+
+    assert byte_size(tx_small_raw) + byte_size(tx_med_raw) + byte_size(tx_big_raw) + 12 >
+             cap.bytes
 
     assert {:ok, _} = Mempool.add_tx(mp, tx_small_raw)
     assert {:ok, _} = Mempool.add_tx(mp, tx_med_raw)
@@ -1422,6 +1426,57 @@ defmodule Mempool.MempoolTest do
 
     assert {:ok, e2} = Mempool.lookup_tx_by_id(mp, tx_id)
     assert e2.phase2_key != e0.phase2_key
+    GenServer.stop(mp)
+  end
+
+  test "Measure honors exact byte capacity_override and Server handles epoch tick & transient non-caching" do
+    pp = base_pparams(%{max_block_body_size: 88_000})
+    small_cap = Measure.mempool_capacity(pp, 10_000)
+    assert small_cap.bytes == 10_000
+
+    epoch_ms = 100 * 1_000
+    now_ms = System.system_time(:millisecond)
+
+    clock =
+      SlotClock.devnet(
+        epoch_length: 100,
+        slot_length_ms: 1_000,
+        system_start_ms: now_ms - epoch_ms - 5_000
+      )
+
+    base_state = State.new(epoch: 0, network_id: 0, slots_per_epoch: 100, pparams: pp)
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: clock,
+        network_id: 0,
+        tip: %{slot: 95, block_no: 1, hash: <<1::256>>},
+        base_state: base_state,
+        use_wall_clock: true,
+        expire_interval_ms: 60_000,
+        utxo_lookup: fn _ -> :error end
+      )
+
+    send(mp, :expire_tick)
+    st_after = :sys.get_state(mp)
+    assert st_after.base_state.epoch >= 1
+
+    seed = :binary.copy(<<0xF1>>, 32)
+    {_, _, addr} = key_addr(seed)
+
+    {bad_id, bad_raw} =
+      build_signed_tx([{:binary.copy(<<0xF2>>, 32), 0}], [{addr, 1_000_000}], 200_000, [seed])
+
+    :sys.replace_state(mp, fn s ->
+      %{
+        s
+        | rejected_txs: %{},
+          waiter_tx_ids: MapSet.put(s.waiter_tx_ids, bad_id)
+      }
+    end)
+
+    assert {:error, "BadInputsUTxO"} = Mempool.add_tx(mp, bad_raw, source: :local)
+
     GenServer.stop(mp)
   end
 end

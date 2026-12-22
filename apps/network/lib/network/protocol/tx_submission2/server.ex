@@ -61,6 +61,7 @@ defmodule Network.Protocol.TxSubmission2.Server do
           pending_req_count: 0,
           requested_batch: %{},
           pending_worker: nil,
+          pending_txs_bytes: 0,
           on_tx_accepted: Keyword.get(opts, :on_tx_accepted),
           on_tx_rejected: Keyword.get(opts, :on_tx_rejected)
         }
@@ -87,7 +88,7 @@ defmodule Network.Protocol.TxSubmission2.Server do
          {:ok, :st_idle} <- TxSubmission2.transition(:st_init, :init) do
       Mux.ack(data.mux, @protocol_id, byte_size(ann.raw),
         role: :responder,
-        max_msg_size: @large_msg_limit
+        max_msg_size: @small_msg_limit
       )
 
       drive_idle(data)
@@ -153,15 +154,17 @@ defmodule Network.Protocol.TxSubmission2.Server do
   end
 
   def st_txs(:info, {:mux_msg, @protocol_id, ann}, data) do
-    Mux.ack(data.mux, @protocol_id, byte_size(ann.raw),
-      role: :responder,
-      max_msg_size: @large_msg_limit
-    )
+    msg_bytes = byte_size(ann.raw)
 
     with {:ok, {:reply_txs, txs}} <- TxSubmission2.decode_message(ann),
          {:ok, :st_idle} <- TxSubmission2.transition(:st_txs, {:reply_txs, txs}),
          {:ok, validated} <- validate_received_txs(txs, data) do
       if validated == [] do
+        Mux.ack(data.mux, @protocol_id, msg_bytes,
+          role: :responder,
+          max_msg_size: @small_msg_limit
+        )
+
         updated = mark_batch_done(data.unacked, data.requested_batch)
         drive_idle(%{data | unacked: updated, requested_batch: %{}})
       else
@@ -174,10 +177,16 @@ defmodule Network.Protocol.TxSubmission2.Server do
             send(parent, {:txs_added, req_ref})
           end)
 
-        {:next_state, :st_adding_txs, %{data | pending_worker: {worker_pid, mref, req_ref}}}
+        {:next_state, :st_adding_txs,
+         %{data | pending_worker: {worker_pid, mref, req_ref}, pending_txs_bytes: msg_bytes}}
       end
     else
       {:error, reason} ->
+        Mux.ack(data.mux, @protocol_id, msg_bytes,
+          role: :responder,
+          max_msg_size: @small_msg_limit
+        )
+
         {:stop, {:shutdown, reason}, data}
     end
   end
@@ -192,8 +201,21 @@ defmodule Network.Protocol.TxSubmission2.Server do
 
   def st_adding_txs(:info, {:txs_added, req_ref}, %{pending_worker: {_pid, mref, req_ref}} = data) do
     Process.demonitor(mref, [:flush])
+
+    Mux.ack(data.mux, @protocol_id, data.pending_txs_bytes,
+      role: :responder,
+      max_msg_size: @small_msg_limit
+    )
+
     updated = mark_batch_done(data.unacked, data.requested_batch)
-    drive_idle(%{data | unacked: updated, requested_batch: %{}, pending_worker: nil})
+
+    drive_idle(%{
+      data
+      | unacked: updated,
+        requested_batch: %{},
+        pending_worker: nil,
+        pending_txs_bytes: 0
+    })
   end
 
   def st_adding_txs(
@@ -201,7 +223,13 @@ defmodule Network.Protocol.TxSubmission2.Server do
         {:DOWN, mref, :process, pid, reason},
         %{pending_worker: {pid, mref, _}} = data
       ) do
-    {:stop, {:shutdown, {:tx_add_worker_crashed, reason}}, %{data | pending_worker: nil}}
+    Mux.ack(data.mux, @protocol_id, data.pending_txs_bytes,
+      role: :responder,
+      max_msg_size: @small_msg_limit
+    )
+
+    {:stop, {:shutdown, {:tx_add_worker_crashed, reason}},
+     %{data | pending_worker: nil, pending_txs_bytes: 0}}
   end
 
   def st_adding_txs(:info, {:mux_closed, @protocol_id, reason}, data) do
@@ -255,7 +283,7 @@ defmodule Network.Protocol.TxSubmission2.Server do
   defp handle_reply_tx_ids(ann, state, data) do
     Mux.ack(data.mux, @protocol_id, byte_size(ann.raw),
       role: :responder,
-      max_msg_size: @large_msg_limit
+      max_msg_size: @small_msg_limit
     )
 
     with {:ok, msg} <- TxSubmission2.decode_message(ann),
@@ -293,7 +321,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
               new_items =
                 Enum.map(pairs, fn {era_idx, tx_id, wire_size} ->
                   status =
-                    if era_idx != 6 or data.provider_mod.has_tx?(data.provider_arg, tx_id) do
+                    if era_idx not in [6, 7] or
+                         data.provider_mod.has_tx?(data.provider_arg, tx_id) do
                       :done
                     else
                       :pending
@@ -328,6 +357,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
         end)
 
       with {:ok, :st_txs} <- TxSubmission2.transition(:st_idle, {:request_txs, refs}),
+           :ok <-
+             Mux.set_max_msg_size(data.mux, @protocol_id, @large_msg_limit, role: :responder),
            :ok <- safe_send(data.mux, TxSubmission2.encode_request_txs(refs)) do
         next = %{data | unacked: updated_unacked, requested_batch: batch_map}
         {:next_state, :st_txs, next, [{:state_timeout, data.short_wait_ms, :short_wait}]}
@@ -343,6 +374,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
       if rem_len == 0 do
         with {:ok, :st_tx_ids_blocking} <-
                TxSubmission2.transition(:st_idle, {:request_tx_ids, true, ack_count, req_count}),
+             :ok <-
+               Mux.set_max_msg_size(data.mux, @protocol_id, @small_msg_limit, role: :responder),
              :ok <-
                safe_send(
                  data.mux,
@@ -363,6 +396,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
                    {:request_tx_ids, false, ack_count, req_count}
                  ),
                :ok <-
+                 Mux.set_max_msg_size(data.mux, @protocol_id, @small_msg_limit, role: :responder),
+               :ok <-
                  safe_send(
                    data.mux,
                    TxSubmission2.encode_request_tx_ids(false, ack_count, req_count)
@@ -382,7 +417,7 @@ defmodule Network.Protocol.TxSubmission2.Server do
     txs
     |> Enum.reduce_while({:ok, MapSet.new(), []}, fn gen_tx, {:ok, seen, acc} ->
       cond do
-        gen_tx.era_idx != 6 ->
+        gen_tx.era_idx not in [6, 7] ->
           {:halt, {:error, :protocol_error_unsupported_era}}
 
         gen_tx.wire_size > TxSubmission2.max_tx_size() ->
@@ -488,7 +523,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
       | unacked: [],
         pending_req_count: 0,
         requested_batch: %{},
-        pending_worker: nil
+        pending_worker: nil,
+        pending_txs_bytes: 0
     }
   end
 
