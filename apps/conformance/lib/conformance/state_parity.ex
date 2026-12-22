@@ -151,7 +151,9 @@ defmodule Conformance.StateParity do
 
               case TxDecoder.decode_tx(raw) do
                 {:ok, tx} ->
-                  Enum.map(tx.body.inputs, fn {hash, idx} ->
+                  tx.body.inputs
+                  |> TxDecoder.unwrap_set()
+                  |> Enum.map(fn {hash, idx} ->
                     Base.encode16(hash, case: :lower) <> "#" <> Integer.to_string(idx)
                   end)
 
