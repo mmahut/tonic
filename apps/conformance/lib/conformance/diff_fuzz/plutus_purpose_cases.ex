@@ -710,7 +710,7 @@ defmodule Conformance.DiffFuzz.PlutusPurposeCases do
     {st, drep_ok?} = submit_purpose(st, "purpose_multi6_prep_drep_reg", :v3, raw_prep_drep)
 
     if stake_ok? and drep_ok? do
-      {_, ins_term} = CborMutator.get_body_uint(v3_ctx_seed.ast, 0)
+      ins_term = CborMutator.get_body_uint(v3_ctx_seed.ast, 0)
       {_, ctx_in_items} = CborMutator.unwrap_set_items(ins_term)
 
       ctx_ins =
@@ -721,7 +721,7 @@ defmodule Conformance.DiffFuzz.PlutusPurposeCases do
       spend_ix =
         Enum.find_index(all_ins, fn inp ->
           case Map.get(devnet.frozen_ledger_state.utxo, inp) do
-            %{address_info: %{payment: {:script, ^v3_spend_sh}}} -> true
+            %{address_info: %{payment_cred: {1, ^v3_spend_sh}}} -> true
             _ -> false
           end
         end)
