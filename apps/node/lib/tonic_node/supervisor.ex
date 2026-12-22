@@ -2,7 +2,7 @@ defmodule TonicNode.Supervisor do
   use Supervisor
 
   alias TonicNode.{ChainDB, Config, Log, Metrics, SoakRecorder, SyncManager}
-  alias TonicNode.Forge.{DoubleSignGuard, Scheduler}
+  alias TonicNode.Forge.{DoubleSignGuard, Manager, Scheduler}
   alias TonicNode.Leios.VotePool
 
   def start_link(opts) do
@@ -33,6 +33,14 @@ defmodule TonicNode.Supervisor do
     periph_children = if is_pid(periph_sup), do: Supervisor.which_children(periph_sup), else: []
     forge_sup = find_child(periph_children, __MODULE__.Forge)
     forge_children = if is_pid(forge_sup), do: Supervisor.which_children(forge_sup), else: []
+    forge_manager = find_child(forge_children, Manager)
+
+    forge_schedulers =
+      if is_pid(forge_manager) and Process.alive?(forge_manager) do
+        Manager.schedulers(forge_manager)
+      else
+        %{}
+      end
 
     %{
       metrics: find_child(children, Metrics),
@@ -44,7 +52,9 @@ defmodule TonicNode.Supervisor do
       n2n_server: find_child(periph_children, Network.N2N.Server),
       n2c_server: find_child(periph_children, Network.N2C.Server),
       double_sign_guard: find_child(forge_children, DoubleSignGuard),
-      forge_scheduler: find_child(forge_children, Scheduler)
+      forge_scheduler: find_child(forge_children, Scheduler),
+      forge_manager: forge_manager,
+      forge_schedulers: forge_schedulers
     }
   end
 
@@ -344,8 +354,10 @@ defmodule TonicNode.Supervisor do
         []
       end
 
+    multi_pool? = config.pools_dir != nil or Keyword.has_key?(opts, :pools)
+
     forge_children =
-      if config.forge != nil or Keyword.has_key?(opts, :credentials) do
+      if config.forge != nil or Keyword.has_key?(opts, :credentials) or multi_pool? do
         guard_name = {:via, Registry, {TonicNode.Registry, {node_id, :double_sign_guard}}}
 
         scheduler_opts =
@@ -399,10 +411,31 @@ defmodule TonicNode.Supervisor do
               else: []
             )
 
-        forge_workers = [
-          {DoubleSignGuard, double_sign_opts},
-          {Scheduler, scheduler_opts}
-        ]
+        forge_workers =
+          if multi_pool? do
+            pool_sup_name = {:via, Registry, {TonicNode.Registry, {node_id, :forge_pool_sup}}}
+            manager_name = {:via, Registry, {TonicNode.Registry, {node_id, :forge_manager}}}
+
+            manager_opts = [
+              name: manager_name,
+              node_id: node_id,
+              pool_supervisor: pool_sup_name,
+              pools_dir: config.pools_dir,
+              pools: Keyword.get(opts, :pools),
+              scheduler_base_opts: scheduler_opts
+            ]
+
+            [
+              {DoubleSignGuard, double_sign_opts},
+              {DynamicSupervisor, strategy: :one_for_one, name: pool_sup_name},
+              {Manager, manager_opts}
+            ]
+          else
+            [
+              {DoubleSignGuard, double_sign_opts},
+              {Scheduler, scheduler_opts}
+            ]
+          end
 
         [
           %{

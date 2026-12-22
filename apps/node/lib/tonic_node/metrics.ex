@@ -93,6 +93,56 @@ defmodule TonicNode.Metrics do
     _, _ -> :ok
   end
 
+  def set_labeled_gauge(nil, _metric, _labels, _value), do: :ok
+
+  def set_labeled_gauge(server, metric, labels, value)
+      when is_atom(metric) and (is_map(labels) or is_list(labels)) and is_integer(value) do
+    table = table_for(server)
+    sorted_labels = labels |> Enum.map(fn {k, v} -> {to_string(k), to_string(v)} end) |> Enum.sort()
+    ets_key = {:labeled_gauge, Atom.to_string(metric), sorted_labels}
+    :ets.insert(table, {ets_key, value})
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  def set_pool_kes_remaining(nil, _pool_id_hex, _remaining), do: :ok
+
+  def set_pool_kes_remaining(server, pool_id_hex, remaining)
+      when is_binary(pool_id_hex) and is_integer(remaining) do
+    table = table_for(server)
+    :ets.insert(table, {{:__pool_kes__, pool_id_hex}, remaining})
+    recompute_min_pool_kes(table)
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  def clear_pool_kes_remaining(nil, _pool_id_hex), do: :ok
+
+  def clear_pool_kes_remaining(server, pool_id_hex) when is_binary(pool_id_hex) do
+    table = table_for(server)
+    :ets.delete(table, {:__pool_kes__, pool_id_hex})
+    recompute_min_pool_kes(table)
+    :ok
+  catch
+    _, _ -> :ok
+  end
+
+  defp recompute_min_pool_kes(table) do
+    values =
+      :ets.match_object(table, {{:__pool_kes__, :_}, :_})
+      |> Enum.map(fn {_k, v} -> v end)
+
+    min_val =
+      case values do
+        [] -> 0
+        list -> Enum.min(list)
+      end
+
+    :ets.insert(table, {:tonic_forge_kes_remaining_periods, min_val})
+  end
+
   def observe_forge_latency(nil, _ms), do: :ok
 
   def observe_forge_latency(server, ms) when is_integer(ms) and ms >= 0 do
@@ -140,9 +190,11 @@ defmodule TonicNode.Metrics do
       end)
 
     labeled_lines = format_labeled_counters(table)
+    labeled_gauge_lines = format_labeled_gauges(table)
     hist_lines = format_forge_latency_histogram(table)
 
-    Enum.join(gauge_lines ++ counter_lines ++ labeled_lines ++ hist_lines, "\n") <> "\n"
+    Enum.join(gauge_lines ++ counter_lines ++ labeled_lines ++ labeled_gauge_lines ++ hist_lines, "\n") <>
+      "\n"
   end
 
   @max_http_conns 32
@@ -350,6 +402,29 @@ defmodule TonicNode.Metrics do
         end)
 
       ["# TYPE #{name} counter" | lines]
+    end)
+  end
+
+  defp format_labeled_gauges(table) do
+    entries = :ets.match_object(table, {{:labeled_gauge, :_, :_}, :_})
+
+    entries
+    |> Enum.group_by(fn {{:labeled_gauge, name, _labels}, _v} -> name end)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.flat_map(fn {name, items} ->
+      lines =
+        items
+        |> Enum.sort_by(fn {{:labeled_gauge, _, labels}, _} -> labels end)
+        |> Enum.map(fn {{:labeled_gauge, _, labels}, val} ->
+          label_str =
+            Enum.map_join(labels, ",", fn {k, v} ->
+              ~s(#{k}="#{escape_label(v)}")
+            end)
+
+          "#{name}{#{label_str}} #{val}"
+        end)
+
+      ["# TYPE #{name} gauge" | lines]
     end)
   end
 

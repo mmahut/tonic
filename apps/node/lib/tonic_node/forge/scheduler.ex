@@ -4,7 +4,7 @@ defmodule TonicNode.Forge.Scheduler do
   alias Consensus.Leios.CertTiming
   alias Consensus.SlotClock
   alias TonicNode.{ChainDB, Config, Log, Metrics}
-  alias TonicNode.Forge.{BlockBuilder, Cip0203, Credentials, DoubleSignGuard, SchedulePrinter}
+  alias TonicNode.Forge.{BlockBuilder, Cip0203, Credentials, DoubleSignGuard, Manager, SchedulePrinter}
   alias TonicNode.Leios.VotePool
 
   @default_max_public_forge_lag_slots 300
@@ -49,6 +49,10 @@ defmodule TonicNode.Forge.Scheduler do
     print_schedule? = Keyword.get(opts, :print_leader_schedule, false) == true
     auto_tick? = Keyword.get(opts, :auto_tick, true)
     data_dir = Keyword.get(opts, :data_dir)
+    guard = Keyword.fetch!(opts, :guard)
+    multi_pool? = Keyword.get(opts, :multi_pool, false) == true
+    schedule_limiter = Keyword.get(opts, :schedule_limiter)
+    manager = Keyword.get(opts, :manager)
 
     with :ok <-
            Config.validate_forge_allowed(network, clock.network_magic, network_id, true,
@@ -63,14 +67,23 @@ defmodule TonicNode.Forge.Scheduler do
              producer_id: producer_id,
              cip0203_payload: cip0203_payload
            ),
-         {:ok, creds} <- load_credentials(opts, clock) do
+         {:ok, creds} <- load_credentials(opts, clock),
+         :ok <- acquire_guard_pool_lock(guard, creds.pool_id) do
+      pool_id_hex = Base.encode16(creds.pool_id, case: :lower)
+      pool_name = Keyword.get(opts, :pool_name) || if(multi_pool?, do: String.slice(pool_id_hex, 0, 12), else: "default")
+
       state = %{
         creds: creds,
-        guard: Keyword.fetch!(opts, :guard),
+        pool_name: pool_name,
+        pool_id_hex: pool_id_hex,
+        multi_pool: multi_pool?,
+        guard: guard,
         chain_db: Keyword.fetch!(opts, :chain_db),
         mempool: Keyword.get(opts, :mempool),
         vote_pool: Keyword.get(opts, :vote_pool),
         metrics: Keyword.get(opts, :metrics),
+        schedule_limiter: schedule_limiter,
+        holding_schedule_slot: false,
         clock: clock,
         network: network,
         data_dir: data_dir,
@@ -119,6 +132,10 @@ defmodule TonicNode.Forge.Scheduler do
         cached_leadership: nil
       }
 
+      if is_pid(manager) do
+        send(manager, {:scheduler_registered, creds.pool_id, self()})
+      end
+
       if not shadow_forge? do
         try do
           ChainDB.subscribe(state.chain_db, self())
@@ -128,12 +145,10 @@ defmodule TonicNode.Forge.Scheduler do
       end
 
       if state.vote_pool != nil and creds.bls_keys != [] do
-        try do
-          VotePool.set_bls_keys(state.vote_pool, creds.bls_keys)
-        catch
-          _, _ -> :ok
-        end
+        VotePool.put_pool_bls_keys(state.vote_pool, creds.pool_id, creds.bls_keys)
       end
+
+      Metrics.set_labeled_gauge(state.metrics, :tonic_forge_pool_halted, pool_labels(state), 0)
 
       if state.print_leader_schedule or state.shadow_forge do
         send(self(), :refresh_startup_schedule)
@@ -146,7 +161,7 @@ defmodule TonicNode.Forge.Scheduler do
           state
         end
 
-      Log.info("forge", "scheduler_started", public_status(next_state))
+      log_forge(next_state, :info, "scheduler_started", public_status(next_state))
       {:ok, next_state}
     else
       {:error, reason} -> {:stop, reason}
@@ -170,18 +185,13 @@ defmodule TonicNode.Forge.Scheduler do
             {:reply, {:error, :ocert_seq_regressed}, state}
 
           true ->
-            Log.info("forge", "credentials_reloaded", %{
-              pool_id: Base.encode16(reloaded.pool_id, case: :lower),
+            log_forge(state, :info, "credentials_reloaded", %{
               ocert_seq_no: reloaded.ocert_seq_no,
               start_kes_period: reloaded.start_kes_period
             })
 
-            if state.vote_pool != nil and reloaded.bls_keys != [] do
-              try do
-                VotePool.set_bls_keys(state.vote_pool, reloaded.bls_keys)
-              catch
-                _, _ -> :ok
-              end
+            if state.vote_pool != nil do
+              VotePool.put_pool_bls_keys(state.vote_pool, reloaded.pool_id, reloaded.bls_keys)
             end
 
             if state.pre_timer_ref != nil do
@@ -275,6 +285,10 @@ defmodule TonicNode.Forge.Scheduler do
     {:noreply, maybe_print_startup_schedule(state)}
   end
 
+  def handle_info(:retry_schedule_worker, state) do
+    {:noreply, maybe_start_schedule_worker(state)}
+  end
+
   def handle_info({:schedule_worker_done, kind, input_key, tip, sched}, state) do
     expected = Map.get(state.expected_schedule_keys, kind)
 
@@ -289,8 +303,8 @@ defmodule TonicNode.Forge.Scheduler do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{schedule_worker_ref: ref} = state) do
-    next_state = %{state | schedule_worker_ref: nil, schedule_active_job: nil}
-    {:noreply, maybe_start_schedule_worker(next_state)}
+    state = release_schedule_slot_if_held(%{state | schedule_worker_ref: nil, schedule_active_job: nil})
+    {:noreply, maybe_start_schedule_worker(state)}
   end
 
   def handle_info({:chain_update, %{point: {tip_slot, tip_hash}, block_no: tip_bno}}, state) do
@@ -316,6 +330,13 @@ defmodule TonicNode.Forge.Scheduler do
       Process.cancel_timer(state.pre_timer_ref)
     end
 
+    _ = release_schedule_slot_if_held(state)
+
+    if state.vote_pool != nil do
+      VotePool.delete_pool_bls_keys(state.vote_pool, state.creds.pool_id)
+    end
+
+    Metrics.clear_pool_kes_remaining(state.metrics, state.pool_id_hex)
     :ok
   end
 
@@ -337,9 +358,17 @@ defmodule TonicNode.Forge.Scheduler do
   defp do_check_slot(slot, state) do
     creds = state.creds
     abs_kes = SlotClock.slot_to_kes_period(state.clock, slot)
-    remaining_kes = Credentials.remaining_kes_periods(creds, abs_kes)
+    remaining_kes = max(Credentials.remaining_kes_periods(creds, abs_kes), 0)
     Metrics.set_gauge(state.metrics, :tonic_forge_kes_period, abs_kes)
-    Metrics.set_gauge(state.metrics, :tonic_forge_kes_remaining_periods, max(remaining_kes, 0))
+
+    Metrics.set_labeled_gauge(
+      state.metrics,
+      :tonic_forge_pool_kes_remaining_periods,
+      pool_labels(state),
+      remaining_kes
+    )
+
+    Metrics.set_pool_kes_remaining(state.metrics, state.pool_id_hex, remaining_kes)
     state = %{state | last_checked_slot: slot}
 
     {ctx_us, light_res, state} = fetch_leadership_context(slot, state)
@@ -362,12 +391,21 @@ defmodule TonicNode.Forge.Scheduler do
                 {{:ok, :not_leader}, state}
 
               {:ok, :leader, vrf_result} ->
-                Metrics.inc_counter(state.metrics, :tonic_forge_leader_slots_total, 1)
+                inc_forge_counter(
+                  state,
+                  :tonic_forge_leader_slots_total,
+                  :tonic_forge_pool_leader_slots_total
+                )
+
                 state = %{state | leader_slots: state.leader_slots + 1}
 
                 case check_signing_deadline(state, slot) do
                   {:error, reason} ->
-                    Metrics.inc_counter(state.metrics, :tonic_forge_slots_missed_total, 1)
+                    inc_forge_counter(
+                      state,
+                      :tonic_forge_slots_missed_total,
+                      :tonic_forge_pool_slots_missed_total
+                    )
 
                     {{:ok, {:skipped, reason}},
                      %{state | slots_missed: state.slots_missed + 1, pre_reserved: nil}}
@@ -384,12 +422,22 @@ defmodule TonicNode.Forge.Scheduler do
                 end
 
               {:error, reason} ->
-                Metrics.inc_counter(state.metrics, :tonic_forge_slots_missed_total, 1)
+                inc_forge_counter(
+                  state,
+                  :tonic_forge_slots_missed_total,
+                  :tonic_forge_pool_slots_missed_total
+                )
+
                 {{:error, reason}, %{state | slots_missed: state.slots_missed + 1}}
             end
           else
             {:error, reason} ->
-              Metrics.inc_counter(state.metrics, :tonic_forge_slots_missed_total, 1)
+              inc_forge_counter(
+                state,
+                :tonic_forge_slots_missed_total,
+                :tonic_forge_pool_slots_missed_total
+              )
+
               {{:ok, {:skipped, reason}}, %{state | slots_missed: state.slots_missed + 1}}
           end
         end
@@ -398,7 +446,12 @@ defmodule TonicNode.Forge.Scheduler do
         {{:ok, {:skipped, reason}}, state}
 
       {:error, reason} ->
-        Metrics.inc_counter(state.metrics, :tonic_forge_slots_missed_total, 1)
+        inc_forge_counter(
+          state,
+          :tonic_forge_slots_missed_total,
+          :tonic_forge_pool_slots_missed_total
+        )
+
         {{:ok, {:skipped, reason}}, %{state | slots_missed: state.slots_missed + 1}}
     end
   end
@@ -443,7 +496,12 @@ defmodule TonicNode.Forge.Scheduler do
               {{:ok, :not_leader}, state}
 
             {:error, reason} ->
-              Metrics.inc_counter(state.metrics, :tonic_forge_slots_missed_total, 1)
+              inc_forge_counter(
+                state,
+                :tonic_forge_slots_missed_total,
+                :tonic_forge_pool_slots_missed_total
+              )
+
               {{:ok, {:skipped, reason}}, %{state | slots_missed: state.slots_missed + 1}}
           end
         after
@@ -454,7 +512,12 @@ defmodule TonicNode.Forge.Scheduler do
         {{:ok, {:skipped, reason}}, state}
 
       {:error, reason} ->
-        Metrics.inc_counter(state.metrics, :tonic_forge_slots_missed_total, 1)
+        inc_forge_counter(
+          state,
+          :tonic_forge_slots_missed_total,
+          :tonic_forge_pool_slots_missed_total
+        )
+
         {{:ok, {:skipped, reason}}, %{state | slots_missed: state.slots_missed + 1}}
     end
   end
@@ -500,7 +563,11 @@ defmodule TonicNode.Forge.Scheduler do
   defp handle_leader_slot(slot, vrf_result, ctx, pinned_lookup, timings, state) do
     case check_signing_deadline(state, slot) do
       {:error, reason} ->
-        Metrics.inc_counter(state.metrics, :tonic_forge_slots_missed_total, 1)
+        inc_forge_counter(
+          state,
+          :tonic_forge_slots_missed_total,
+          :tonic_forge_pool_slots_missed_total
+        )
 
         {{:ok, {:skipped, reason}},
          %{state | slots_missed: state.slots_missed + 1, pre_reserved: nil}}
@@ -541,9 +608,13 @@ defmodule TonicNode.Forge.Scheduler do
             )
 
           {:error, {:double_sign_prevented, _, _, _} = reason} ->
-            Metrics.inc_counter(state.metrics, :tonic_forge_double_sign_prevented_total, 1)
+            inc_forge_counter(
+              state,
+              :tonic_forge_double_sign_prevented_total,
+              :tonic_forge_pool_double_sign_prevented_total
+            )
 
-            Log.warning("forge", "double_sign_prevented", %{
+            log_forge(state, :warning, "double_sign_prevented", %{
               slot: slot,
               block_no: next_bno,
               reason: inspect(reason)
@@ -553,9 +624,13 @@ defmodule TonicNode.Forge.Scheduler do
              %{state | double_sign_refusals: state.double_sign_refusals + 1}}
 
           {:error, reason} ->
-            Metrics.inc_counter(state.metrics, :tonic_forge_blocks_failed_total, 1)
+            inc_forge_counter(
+              state,
+              :tonic_forge_blocks_failed_total,
+              :tonic_forge_pool_blocks_failed_total
+            )
 
-            Log.error("forge", "double_sign_guard_reserve_failed", %{
+            log_forge(state, :error, "double_sign_guard_reserve_failed", %{
               slot: slot,
               block_no: next_bno,
               reason: inspect(reason)
@@ -580,13 +655,14 @@ defmodule TonicNode.Forge.Scheduler do
 
   defp halt_for_guard_error(state, slot, block_no, reason) do
     if state.forging_halted_reason == nil do
-      Log.error("forge", "forging_halted", %{
+      log_forge(state, :error, "forging_halted", %{
         reason: :double_sign_guard_persistence_failed,
         detail: inspect(reason),
         slot: slot,
         block_no: block_no
       })
 
+      Metrics.set_labeled_gauge(state.metrics, :tonic_forge_pool_halted, pool_labels(state), 1)
       %{state | forging_halted_reason: {:double_sign_guard_error, reason}}
     else
       state
@@ -645,7 +721,12 @@ defmodule TonicNode.Forge.Scheduler do
 
     with {:ok, built, updated_creds} <- build_res,
          :ok <- verify_forged_vrf_proof(built.raw_wrapped, updated_creds, slot, ctx) do
-      Metrics.inc_counter(state.metrics, :tonic_forge_blocks_forged_total, 1)
+      inc_forge_counter(
+        state,
+        :tonic_forge_blocks_forged_total,
+        :tonic_forge_pool_blocks_forged_total
+      )
+
       state = %{state | creds: updated_creds, blocks_forged: state.blocks_forged + 1}
 
       {adopt_us, adopt_res} =
@@ -684,9 +765,14 @@ defmodule TonicNode.Forge.Scheduler do
             evict_dropped_txs(state.mempool, Map.get(built, :dropped_tx_ids, []))
           end
 
-          Metrics.inc_counter(state.metrics, :tonic_forge_blocks_adopted_total, 1)
+          inc_forge_counter(
+            state,
+            :tonic_forge_blocks_adopted_total,
+            :tonic_forge_pool_blocks_adopted_total
+          )
+
           Metrics.observe_forge_latency(state.metrics, latency_ms)
-          Log.info("forge", "block_forged", Map.put(log_fields, :status, status))
+          log_forge(state, :info, "block_forged", Map.put(log_fields, :status, status))
 
           if Map.get(ctx.ledger_state, :era) == :dijkstra and state.vote_pool != nil and
                is_binary(Map.get(built, :raw_header)) and
@@ -713,13 +799,17 @@ defmodule TonicNode.Forge.Scheduler do
 
         {:ok, other_status, _tip} ->
           Metrics.observe_forge_latency(state.metrics, latency_ms)
-          Log.warning("forge", "forged_block_not_tip", Map.put(log_fields, :status, other_status))
+          log_forge(state, :warning, "forged_block_not_tip", Map.put(log_fields, :status, other_status))
           {{:ok, {:forged, built}}, %{state | consecutive_self_check_failures: 0}}
 
         {:error, reason} ->
-          Metrics.inc_counter(state.metrics, :tonic_forge_blocks_failed_total, 1)
+          inc_forge_counter(
+            state,
+            :tonic_forge_blocks_failed_total,
+            :tonic_forge_pool_blocks_failed_total
+          )
 
-          Log.error("forge", "forged_block_rejected", %{
+          log_forge(state, :error, "forged_block_rejected", %{
             slot: slot,
             reason: inspect(reason)
           })
@@ -728,24 +818,30 @@ defmodule TonicNode.Forge.Scheduler do
       end
     else
       {:error, {:self_verification_failed, reason}} ->
-        Metrics.inc_counter(state.metrics, :tonic_forge_blocks_failed_total, 1)
+        inc_forge_counter(
+          state,
+          :tonic_forge_blocks_failed_total,
+          :tonic_forge_pool_blocks_failed_total
+        )
+
         next_fails = state.consecutive_self_check_failures + 1
 
         next_halted =
           if next_fails >= state.max_consecutive_self_check_failures and
                state.forging_halted_reason == nil do
-            Log.error("forge", "forging_halted", %{
+            log_forge(state, :error, "forging_halted", %{
               reason: :consecutive_self_check_failures,
               count: next_fails,
               threshold: state.max_consecutive_self_check_failures
             })
 
+            Metrics.set_labeled_gauge(state.metrics, :tonic_forge_pool_halted, pool_labels(state), 1)
             :consecutive_self_check_failures
           else
             state.forging_halted_reason
           end
 
-        Log.error("forge", "forged_header_self_check_failed", %{
+        log_forge(state, :error, "forged_header_self_check_failed", %{
           slot: slot,
           reason: inspect(reason),
           consecutive_self_check_failures: next_fails
@@ -760,9 +856,13 @@ defmodule TonicNode.Forge.Scheduler do
          }}
 
       {:error, reason} ->
-        Metrics.inc_counter(state.metrics, :tonic_forge_blocks_failed_total, 1)
+        inc_forge_counter(
+          state,
+          :tonic_forge_blocks_failed_total,
+          :tonic_forge_pool_blocks_failed_total
+        )
 
-        Log.error("forge", "block_build_failed", %{
+        log_forge(state, :error, "block_build_failed", %{
           slot: slot,
           reason: inspect(reason)
         })
@@ -1210,26 +1310,33 @@ defmodule TonicNode.Forge.Scheduler do
   defp maybe_start_schedule_worker(%{schedule_queue: []} = state), do: state
 
   defp maybe_start_schedule_worker(%{schedule_queue: [job | rest]} = state) do
-    parent = self()
-    creds = state.creds
-    max_conc = state.schedule_max_concurrency
+    case acquire_schedule_slot_if_limited(state) do
+      {:ok, state} ->
+        parent = self()
+        creds = state.creds
+        max_conc = state.schedule_max_concurrency
 
-    {_pid, ref} =
-      spawn_monitor(fn ->
-        sched =
-          SchedulePrinter.compute_epoch_schedule(creds, job.ctx, job.epoch,
-            max_concurrency: max_conc
-          )
+        {_pid, ref} =
+          spawn_monitor(fn ->
+            sched =
+              SchedulePrinter.compute_epoch_schedule(creds, job.ctx, job.epoch,
+                max_concurrency: max_conc
+              )
 
-        send(parent, {:schedule_worker_done, job.kind, job.input_key, job.tip, sched})
-      end)
+            send(parent, {:schedule_worker_done, job.kind, job.input_key, job.tip, sched})
+          end)
 
-    %{
-      state
-      | schedule_worker_ref: ref,
-        schedule_active_job: %{kind: job.kind, input_key: job.input_key},
-        schedule_queue: rest
-    }
+        %{
+          state
+          | schedule_worker_ref: ref,
+            schedule_active_job: %{kind: job.kind, input_key: job.input_key},
+            schedule_queue: rest
+        }
+
+      :busy ->
+        Process.send_after(self(), :retry_schedule_worker, 250)
+        state
+    end
   end
 
   defp apply_computed_schedule(state, :current, input_key, tip, sched) do
@@ -1321,18 +1428,29 @@ defmodule TonicNode.Forge.Scheduler do
   end
 
   defp persist_leader_schedule(%{data_dir: dir} = state, tip) when is_binary(dir) do
-    File.mkdir_p!(dir)
+    {target_dir, filename} =
+      if state.multi_pool do
+        {Path.join(dir, "leader_schedules"), "#{state.pool_id_hex}.json"}
+      else
+        {dir, "leader_schedule.json"}
+      end
 
-    payload = %{
-      "updated_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
-      "network" => Atom.to_string(state.network),
-      "pool_id" => Base.encode16(state.creds.pool_id, case: :lower),
-      "tip" => format_tip(tip),
-      "current" => schedule_to_json(state.current_schedule),
-      "next" => schedule_to_json(state.next_schedule)
-    }
+    File.mkdir_p!(target_dir)
 
-    path = Path.join(dir, "leader_schedule.json")
+    payload =
+      %{
+        "updated_at" => DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601(),
+        "network" => Atom.to_string(state.network),
+        "pool_id" => state.pool_id_hex,
+        "tip" => format_tip(tip),
+        "current" => schedule_to_json(state.current_schedule),
+        "next" => schedule_to_json(state.next_schedule)
+      }
+      |> then(fn p ->
+        if state.multi_pool, do: Map.put(p, "pool_name", state.pool_name), else: p
+      end)
+
+    path = Path.join(target_dir, filename)
     tmp = path <> ".tmp"
     File.write!(tmp, IO.iodata_to_binary(:json.encode(payload)))
     File.chmod!(tmp, 0o600)
@@ -1432,7 +1550,7 @@ defmodule TonicNode.Forge.Scheduler do
 
           next_cnt = acc.consecutive_orphaned + 1
 
-          Log.warning("forge", "forged_block_orphaned", %{
+          log_forge(acc, :warning, "forged_block_orphaned", %{
             slot: entry.slot,
             block_no: entry.block_no,
             forged_hash: Base.encode16(entry.hash, case: :lower),
@@ -1444,12 +1562,13 @@ defmodule TonicNode.Forge.Scheduler do
 
           next_halted =
             if next_cnt >= acc.max_consecutive_orphaned and acc.forging_halted_reason == nil do
-              Log.error("forge", "forging_halted", %{
+              log_forge(acc, :error, "forging_halted", %{
                 reason: :consecutive_own_blocks_orphaned,
                 consecutive_orphaned: next_cnt,
                 threshold: acc.max_consecutive_orphaned
               })
 
+              Metrics.set_labeled_gauge(acc.metrics, :tonic_forge_pool_halted, pool_labels(acc), 1)
               :consecutive_own_blocks_orphaned
             else
               acc.forging_halted_reason
@@ -1460,9 +1579,54 @@ defmodule TonicNode.Forge.Scheduler do
     end)
   end
 
+  defp acquire_guard_pool_lock(guard, pool_id) when is_pid(guard) or is_atom(guard) or is_tuple(guard) do
+    DoubleSignGuard.acquire_pool_lock(guard, pool_id)
+  catch
+    :exit, reason -> {:error, {:double_sign_guard_unavailable, reason}}
+  end
+
+  defp acquire_schedule_slot_if_limited(%{schedule_limiter: nil} = state), do: {:ok, state}
+  defp acquire_schedule_slot_if_limited(%{holding_schedule_slot: true} = state), do: {:ok, state}
+
+  defp acquire_schedule_slot_if_limited(%{schedule_limiter: limiter} = state) do
+    case Manager.acquire_schedule_slot(limiter, self()) do
+      :ok -> {:ok, %{state | holding_schedule_slot: true}}
+      :busy -> :busy
+    end
+  end
+
+  defp release_schedule_slot_if_held(%{holding_schedule_slot: true, schedule_limiter: limiter} = state)
+       when not is_nil(limiter) do
+    Manager.release_schedule_slot(limiter, self())
+    %{state | holding_schedule_slot: false}
+  end
+
+  defp release_schedule_slot_if_held(state), do: %{state | holding_schedule_slot: false}
+
+  defp pool_labels(state), do: %{pool: state.pool_name, pool_id: state.pool_id_hex}
+
+  defp inc_forge_counter(state, agg_key, pool_key, delta \\ 1) do
+    Metrics.inc_counter(state.metrics, agg_key, delta)
+    Metrics.inc_labeled_counter(state.metrics, pool_key, pool_labels(state), delta)
+  end
+
+  defp log_forge(state, level, event, fields) do
+    enriched =
+      fields
+      |> Map.put(:pool_name, state.pool_name)
+      |> Map.put(:pool_id, state.pool_id_hex)
+
+    case level do
+      :info -> Log.info("forge", event, enriched)
+      :warning -> Log.warning("forge", event, enriched)
+      :error -> Log.error("forge", event, enriched)
+    end
+  end
+
   defp public_status(state) do
     %{
-      pool_id_hex: Base.encode16(state.creds.pool_id, case: :lower),
+      pool_name: state.pool_name,
+      pool_id_hex: state.pool_id_hex,
       kes_period: state.creds.kes_period,
       start_kes_period: state.creds.start_kes_period,
       ocert_seq_no: state.creds.ocert_seq_no,

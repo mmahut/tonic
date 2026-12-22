@@ -10,6 +10,18 @@ defmodule TonicNode.Forge.DoubleSignGuard do
     GenServer.start_link(__MODULE__, server_opts, gen_opts)
   end
 
+  @spec acquire_pool_lock(GenServer.server(), <<_::224>>) :: :ok | {:error, term()}
+  def acquire_pool_lock(server, <<pool_id::binary-size(28)>>) do
+    GenServer.call(server, {:acquire_pool_lock, pool_id}, 10_000)
+  end
+
+  @spec release_pool_lock(GenServer.server(), <<_::224>>) :: :ok
+  def release_pool_lock(server, <<pool_id::binary-size(28)>>) do
+    GenServer.call(server, {:release_pool_lock, pool_id}, 10_000)
+  catch
+    :exit, _ -> :ok
+  end
+
   @spec reserve_slot(
           GenServer.server(),
           <<_::224>>,
@@ -79,6 +91,7 @@ defmodule TonicNode.Forge.DoubleSignGuard do
              network_magic: network_magic,
              pool_lock_dir: pool_lock_dir,
              pool_locks: %{},
+             halted_pools: MapSet.new(),
              sync_bin: sync_bin,
              records: records,
              halted_reason: nil
@@ -95,6 +108,28 @@ defmodule TonicNode.Forge.DoubleSignGuard do
   end
 
   @impl true
+  def handle_call({:acquire_pool_lock, _pool_id}, _from, %{halted_reason: reason} = state)
+      when not is_nil(reason) do
+    {:reply, {:error, {:double_sign_guard_halted, reason}}, state}
+  end
+
+  def handle_call({:acquire_pool_lock, pool_id}, _from, state) do
+    if MapSet.member?(state.halted_pools, pool_id) do
+      pool_hex = Base.encode16(pool_id, case: :lower)
+      {:reply, {:error, {:double_sign_guard_halted, {:pool_lock_lost, pool_hex}}}, state}
+    else
+      case ensure_pool_lock(pool_id, state) do
+        {:ok, next_state} -> {:reply, :ok, next_state}
+        {:error, _} = err -> {:reply, err, state}
+      end
+    end
+  end
+
+  def handle_call({:release_pool_lock, pool_id}, _from, state) do
+    next_state = release_single_pool_lock(pool_id, state)
+    {:reply, :ok, %{next_state | halted_pools: MapSet.delete(next_state.halted_pools, pool_id)}}
+  end
+
   def handle_call(
         {:reserve_slot, _pool_id, _slot, _block_no, _ocert_seq_no},
         _from,
@@ -105,38 +140,43 @@ defmodule TonicNode.Forge.DoubleSignGuard do
   end
 
   def handle_call({:reserve_slot, pool_id, slot, block_no, ocert_seq_no}, _from, state) do
-    case ensure_pool_lock(pool_id, state) do
-      {:ok, state} ->
-        case check_reservation(Map.get(state.records, pool_id), slot, ocert_seq_no) do
-          :ok ->
-            next_rec = %{
-              last_slot: slot,
-              last_block_no: block_no,
-              last_ocert_seq_no: ocert_seq_no
-            }
+    if MapSet.member?(state.halted_pools, pool_id) do
+      pool_hex = Base.encode16(pool_id, case: :lower)
+      {:reply, {:error, {:double_sign_guard_halted, {:pool_lock_lost, pool_hex}}}, state}
+    else
+      case ensure_pool_lock(pool_id, state) do
+        {:ok, state} ->
+          case check_reservation(Map.get(state.records, pool_id), slot, ocert_seq_no) do
+            :ok ->
+              next_rec = %{
+                last_slot: slot,
+                last_block_no: block_no,
+                last_ocert_seq_no: ocert_seq_no
+              }
 
-            next_records = Map.put(state.records, pool_id, next_rec)
+              next_records = Map.put(state.records, pool_id, next_rec)
 
-            case write_atomic(state.path, next_records, state.sync_bin) do
-              :ok ->
-                {:reply, :ok, %{state | records: next_records}}
+              case write_atomic(state.path, next_records, state.sync_bin) do
+                :ok ->
+                  {:reply, :ok, %{state | records: next_records}}
 
-              {:error, :pre_rename, reason} ->
-                {:reply, {:error, {:forged_slots_write_error, reason}}, state}
+                {:error, :pre_rename, reason} ->
+                  {:reply, {:error, {:forged_slots_write_error, reason}}, state}
 
-              {:error, :ambiguous_post_rename, reason} ->
-                halted = {:ambiguous_write, reason}
+                {:error, :ambiguous_post_rename, reason} ->
+                  halted = {:ambiguous_write, reason}
 
-                {:reply, {:error, {:forged_slots_write_error, reason}},
-                 %{state | records: next_records, halted_reason: halted}}
-            end
+                  {:reply, {:error, {:forged_slots_write_error, reason}},
+                   %{state | records: next_records, halted_reason: halted}}
+              end
 
-          {:error, _} = err ->
-            {:reply, err, state}
-        end
+            {:error, _} = err ->
+              {:reply, err, state}
+          end
 
-      {:error, _} = err ->
-        {:reply, err, state}
+        {:error, _} = err ->
+          {:reply, err, state}
+      end
     end
   end
 
@@ -154,14 +194,14 @@ defmodule TonicNode.Forge.DoubleSignGuard do
         reason = {:exit_status, status}
         {:stop, {:lock_lost, reason}, %{state | lock_port: nil, halted_reason: {:lock_lost, reason}}}
 
-      pool_lock_port?(state.pool_locks, port) ->
-        reason = {:pool_lock_exit_status, status}
-
-        {:stop, {:lock_lost, reason},
-         %{state | pool_locks: drop_pool_port(state.pool_locks, port), halted_reason: {:lock_lost, reason}}}
-
       true ->
-        {:noreply, state}
+        case find_pool_by_port(state.pool_locks, port) do
+          {:ok, pool_id} ->
+            {:noreply, halt_pool_lock(pool_id, state)}
+
+          :none ->
+            {:noreply, state}
+        end
     end
   end
 
@@ -170,12 +210,14 @@ defmodule TonicNode.Forge.DoubleSignGuard do
       port == state.lock_port ->
         {:stop, {:lock_lost, reason}, %{state | lock_port: nil, halted_reason: {:lock_lost, reason}}}
 
-      pool_lock_port?(state.pool_locks, port) ->
-        {:stop, {:lock_lost, reason},
-         %{state | pool_locks: drop_pool_port(state.pool_locks, port), halted_reason: {:lock_lost, reason}}}
-
       true ->
-        {:noreply, state}
+        case find_pool_by_port(state.pool_locks, port) do
+          {:ok, pool_id} ->
+            {:noreply, halt_pool_lock(pool_id, state)}
+
+          :none ->
+            {:noreply, state}
+        end
     end
   end
 
@@ -347,11 +389,39 @@ defmodule TonicNode.Forge.DoubleSignGuard do
     end
   end
 
-  defp pool_lock_port?(pool_locks, port) do
-    Enum.any?(pool_locks, fn {_pid, p} -> p == port end)
+  defp find_pool_by_port(pool_locks, port) do
+    case Enum.find(pool_locks, fn {_pid, p} -> p == port end) do
+      {pool_id, _p} -> {:ok, pool_id}
+      nil -> :none
+    end
   end
 
-  defp drop_pool_port(pool_locks, port) do
-    Map.reject(pool_locks, fn {_pid, p} -> p == port end)
+  defp halt_pool_lock(pool_id, state) do
+    unregister_pool_lock(pool_id, state)
+
+    %{
+      state
+      | pool_locks: Map.delete(state.pool_locks, pool_id),
+        halted_pools: MapSet.put(state.halted_pools, pool_id)
+    }
+  end
+
+  defp release_single_pool_lock(pool_id, state) do
+    case Map.pop(state.pool_locks, pool_id) do
+      {nil, _} ->
+        state
+
+      {port, rest} ->
+        FileLock.release(port)
+        unregister_pool_lock(pool_id, state)
+        %{state | pool_locks: rest}
+    end
+  end
+
+  defp unregister_pool_lock(pool_id, state) do
+    if Process.whereis(TonicNode.Registry) != nil do
+      reg_key = {:double_sign_guard_pool_lock, state.pool_lock_dir, state.network_magic, pool_id}
+      Registry.unregister(TonicNode.Registry, reg_key)
+    end
   end
 end

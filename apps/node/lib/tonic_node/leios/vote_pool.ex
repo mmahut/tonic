@@ -22,7 +22,23 @@ defmodule TonicNode.Leios.VotePool do
   end
 
   def set_bls_keys(server, bls_keys) when is_list(bls_keys) do
-    GenServer.call(server, {:set_bls_keys, bls_keys}, 10_000)
+    put_pool_bls_keys(server, :default, bls_keys)
+  end
+
+  def put_pool_bls_keys(nil, _pool_id, _bls_keys), do: :ok
+
+  def put_pool_bls_keys(server, pool_id, bls_keys) when is_list(bls_keys) do
+    GenServer.call(server, {:put_pool_bls_keys, pool_id, bls_keys}, 10_000)
+  catch
+    :exit, _ -> :ok
+  end
+
+  def delete_pool_bls_keys(nil, _pool_id), do: :ok
+
+  def delete_pool_bls_keys(server, pool_id) do
+    GenServer.call(server, {:delete_pool_bls_keys, pool_id}, 10_000)
+  catch
+    :exit, _ -> :ok
   end
 
   def subscribe(server, pid \\ self()) when is_pid(pid) do
@@ -60,6 +76,7 @@ defmodule TonicNode.Leios.VotePool do
     chain_db = Keyword.fetch!(opts, :chain_db)
     metrics = Keyword.get(opts, :metrics)
     bls_keys = opts |> Keyword.get(:bls_keys, []) |> wrap_bls_keys()
+    bls_keys_by_pool = if bls_keys == [], do: %{}, else: %{default: bls_keys}
     tau = resolve_tau(Keyword.get(opts, :leios_params), Keyword.get(opts, :tau))
 
     {:ok,
@@ -67,6 +84,7 @@ defmodule TonicNode.Leios.VotePool do
        chain_db: chain_db,
        metrics: metrics,
        bls_keys: bls_keys,
+       bls_keys_by_pool: bls_keys_by_pool,
        tau: tau,
        votes_by_rb: %{},
        certs_by_rb: %{},
@@ -81,8 +99,14 @@ defmodule TonicNode.Leios.VotePool do
   def format_status(status) when is_map(status) do
     Map.update(status, :state, nil, fn
       state when is_map(state) ->
-        Map.update(state, :bls_keys, [], fn keys ->
+        state
+        |> Map.update(:bls_keys, [], fn keys ->
           Enum.map(keys, &Map.put(&1, :skey, "REDACTED"))
+        end)
+        |> Map.update(:bls_keys_by_pool, %{}, fn by_pool ->
+          Map.new(by_pool, fn {k, keys} ->
+            {k, Enum.map(keys, &Map.put(&1, :skey, "REDACTED"))}
+          end)
         end)
 
       other ->
@@ -91,8 +115,22 @@ defmodule TonicNode.Leios.VotePool do
   end
 
   @impl true
-  def handle_call({:set_bls_keys, bls_keys}, _from, state) do
-    {:reply, :ok, %{state | bls_keys: wrap_bls_keys(bls_keys)}}
+  def handle_call({:put_pool_bls_keys, pool_id, bls_keys}, _from, state) do
+    wrapped = wrap_bls_keys(bls_keys)
+
+    next_by_pool =
+      if wrapped == [] do
+        Map.delete(state.bls_keys_by_pool, pool_id)
+      else
+        Map.put(state.bls_keys_by_pool, pool_id, wrapped)
+      end
+
+    {:reply, :ok, %{state | bls_keys_by_pool: next_by_pool, bls_keys: flatten_pool_bls_keys(next_by_pool)}}
+  end
+
+  def handle_call({:delete_pool_bls_keys, pool_id}, _from, state) do
+    next_by_pool = Map.delete(state.bls_keys_by_pool, pool_id)
+    {:reply, :ok, %{state | bls_keys_by_pool: next_by_pool, bls_keys: flatten_pool_bls_keys(next_by_pool)}}
   end
 
   def handle_call({:subscribe, pid}, _from, state) do
@@ -325,6 +363,16 @@ defmodule TonicNode.Leios.VotePool do
       send(pid, {:leios_event, event})
     end)
   end
+
+  defp flatten_pool_bls_keys(by_pool) do
+    by_pool
+    |> Enum.sort_by(fn {k, _} -> to_string_key(k) end)
+    |> Enum.flat_map(fn {_k, keys} -> keys end)
+    |> Enum.uniq_by(& &1.vkey_compressed)
+  end
+
+  defp to_string_key(k) when is_binary(k), do: k
+  defp to_string_key(k), do: inspect(k)
 
   defp wrap_bls_keys(keys) when is_list(keys) do
     Enum.map(keys, fn

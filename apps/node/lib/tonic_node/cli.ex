@@ -1,7 +1,7 @@
 defmodule TonicNode.CLI do
   alias Consensus.SlotClock
   alias TonicNode.{ChainDB, Config, Log}
-  alias TonicNode.Forge.{Credentials, SchedulePrinter}
+  alias TonicNode.Forge.{Credentials, Manager, PoolDiscovery, SchedulePrinter}
 
   def main(["run" | rest]), do: run_node(rest, on_error: &halt_error/1)
   def main(["leader-schedule" | rest]), do: leader_schedule(rest, on_error: &halt_error/1)
@@ -88,6 +88,7 @@ defmodule TonicNode.CLI do
           shelley_vrf_key: :string,
           shelley_operational_certificate: :string,
           shelley_bls_key: :string,
+          pools_dir: :string,
           producer_id: :integer,
           cip0203_payload: :boolean,
           allow_preprod_forging: :boolean,
@@ -141,6 +142,7 @@ defmodule TonicNode.CLI do
           unless(non_producing?, do: opts[:shelley_operational_certificate])
         )
         |> maybe_put(:bls_path, unless(non_producing?, do: opts[:shelley_bls_key]))
+        |> maybe_put(:pools_dir, unless(non_producing?, do: opts[:pools_dir]))
         |> maybe_put(:producer_id, opts[:producer_id])
         |> maybe_put(:cip0203_payload, opts[:cip0203_payload])
         |> maybe_put(:allow_preprod_forging, opts[:allow_preprod_forging])
@@ -203,6 +205,7 @@ defmodule TonicNode.CLI do
             shelley_vrf_key: :string,
             shelley_operational_certificate: :string,
             shelley_bls_key: :string,
+            pools_dir: :string,
             producer_id: :integer,
             cip0203_payload: :boolean,
             allow_preprod_forging: :boolean,
@@ -232,6 +235,7 @@ defmodule TonicNode.CLI do
           |> maybe_put(:vrf_path, opts[:shelley_vrf_key])
           |> maybe_put(:ocert_path, opts[:shelley_operational_certificate])
           |> maybe_put(:bls_path, opts[:shelley_bls_key])
+          |> maybe_put(:pools_dir, opts[:pools_dir])
           |> maybe_put(:producer_id, opts[:producer_id])
           |> maybe_put(:cip0203_payload, opts[:cip0203_payload])
           |> maybe_put(:allow_preprod_forging, opts[:allow_preprod_forging])
@@ -242,21 +246,7 @@ defmodule TonicNode.CLI do
           |> maybe_put(:genesis_dir, opts[:genesis_dir])
 
         with {:ok, config} <- Config.load(node_opts),
-             :ok <-
-               if(config.forge == nil,
-                 do:
-                   {:error,
-                    "Missing pool credentials (--shelley-kes-key, --shelley-vrf-key, --shelley-operational-certificate)"},
-                 else: :ok
-               ),
-             {:ok, creds} <-
-               Credentials.load(
-                 kes_path: Map.fetch!(config.forge, :kes_path),
-                 vrf_path: Map.fetch!(config.forge, :vrf_path),
-                 ocert_path: Map.fetch!(config.forge, :ocert_path),
-                 bls_path: Map.get(config.forge, :bls_path),
-                 max_kes_evolutions: config.clock.max_kes_evolutions
-               ),
+             {:ok, pool_entries} <- resolve_schedule_entries(config),
              {:ok, db} <- ChainDB.start_link(config: config) do
           try do
             {:ok, net_tip} = ChainDB.tip(db)
@@ -289,33 +279,7 @@ defmodule TonicNode.CLI do
               end
 
             {:ok, ctx} = ChainDB.forging_context(db, query_slot)
-
-            if opts[:json] do
-              schedule = SchedulePrinter.compute_epoch_schedule(creds, ctx, epoch)
-
-              json_map = %{
-                "epoch" => schedule.epoch,
-                "epoch_start_slot" => schedule.epoch_start_slot,
-                "epoch_end_slot" => schedule.epoch_end_slot,
-                "pool_id" => schedule.pool_id_hex,
-                "registered" => schedule.registered,
-                "status" => inspect(schedule.status),
-                "stake" => schedule.stake,
-                "total_stake" => schedule.total_stake,
-                "leader_slots_count" => schedule.leader_slots_count,
-                "slots" =>
-                  Enum.map(schedule.slots, fn item ->
-                    %{"slot" => item.slot, "utc" => item.utc}
-                  end)
-              }
-
-              IO.puts(IO.iodata_to_binary(:json.encode(json_map)))
-            else
-              SchedulePrinter.compute_and_print(creds, ctx, epoch,
-                network: config.network,
-                producer_id: config.producer_id
-              )
-            end
+            render_schedule_entries(pool_entries, config, ctx, epoch, opts[:json] == true)
           after
             if Process.alive?(db), do: GenServer.stop(db, :normal, 30_000)
           end
@@ -380,6 +344,7 @@ defmodule TonicNode.CLI do
       --shelley-vrf-key <path>
       --shelley-operational-certificate <path>
       --shelley-bls-key <path>
+      --pools-dir <dir>
       --start-as-non-producing-node
       --non-producing-node
       --producer-id <int>
@@ -409,6 +374,7 @@ defmodule TonicNode.CLI do
       --shelley-vrf-key <path>
       --shelley-operational-certificate <path>
       --shelley-bls-key <path>
+      --pools-dir <dir>
       --producer-id <int>
       --allow-mainnet-forging
       --allow-preview-forging
@@ -416,6 +382,100 @@ defmodule TonicNode.CLI do
       --epoch <int>
       --json
     """)
+  end
+
+  defp resolve_schedule_entries(%Config{pools_dir: dir} = config) when is_binary(dir) do
+    with {:ok, loaded} <-
+           PoolDiscovery.load_all(dir, config.clock,
+             producer_id: config.producer_id || 0,
+             cip0203_payload: config.cip0203_payload == true
+           ) do
+      {:ok, {:multi, loaded}}
+    end
+  end
+
+  defp resolve_schedule_entries(%Config{forge: nil}) do
+    {:error,
+     "Missing pool credentials (--shelley-kes-key, --shelley-vrf-key, --shelley-operational-certificate, or --pools-dir)"}
+  end
+
+  defp resolve_schedule_entries(%Config{forge: forge} = config) do
+    with {:ok, creds} <-
+           Credentials.load(
+             kes_path: Map.fetch!(forge, :kes_path),
+             vrf_path: Map.fetch!(forge, :vrf_path),
+             ocert_path: Map.fetch!(forge, :ocert_path),
+             bls_path: Map.get(forge, :bls_path),
+             max_kes_evolutions: config.clock.max_kes_evolutions
+           ) do
+      {:ok, {:single, creds}}
+    end
+  end
+
+  defp render_schedule_entries({:single, creds}, _config, ctx, epoch, true) do
+    schedule = SchedulePrinter.compute_epoch_schedule(creds, ctx, epoch)
+
+    json_map = %{
+      "epoch" => schedule.epoch,
+      "epoch_start_slot" => schedule.epoch_start_slot,
+      "epoch_end_slot" => schedule.epoch_end_slot,
+      "pool_id" => schedule.pool_id_hex,
+      "registered" => schedule.registered,
+      "status" => inspect(schedule.status),
+      "stake" => schedule.stake,
+      "total_stake" => schedule.total_stake,
+      "leader_slots_count" => schedule.leader_slots_count,
+      "slots" =>
+        Enum.map(schedule.slots, fn item ->
+          %{"slot" => item.slot, "utc" => item.utc}
+        end)
+    }
+
+    IO.puts(IO.iodata_to_binary(:json.encode(json_map)))
+  end
+
+  defp render_schedule_entries({:single, creds}, config, ctx, epoch, false) do
+    SchedulePrinter.compute_and_print(creds, ctx, epoch,
+      network: config.network,
+      producer_id: config.producer_id
+    )
+  end
+
+  defp render_schedule_entries({:multi, entries}, _config, ctx, epoch, true) do
+    pools_json =
+      Enum.map(entries, fn entry ->
+        schedule = SchedulePrinter.compute_epoch_schedule(entry.credentials, ctx, epoch)
+
+        %{
+          "pool_name" => entry.pool_name,
+          "pool_id" => schedule.pool_id_hex,
+          "producer_id" => entry.producer_id,
+          "registered" => schedule.registered,
+          "status" => inspect(schedule.status),
+          "stake" => schedule.stake,
+          "total_stake" => schedule.total_stake,
+          "leader_slots_count" => schedule.leader_slots_count,
+          "epoch_start_slot" => schedule.epoch_start_slot,
+          "epoch_end_slot" => schedule.epoch_end_slot,
+          "slots" =>
+            Enum.map(schedule.slots, fn item ->
+              %{"slot" => item.slot, "utc" => item.utc}
+            end)
+        }
+      end)
+
+    IO.puts(IO.iodata_to_binary(:json.encode(%{"epoch" => epoch, "pools" => pools_json})))
+  end
+
+  defp render_schedule_entries({:multi, entries}, config, ctx, epoch, false) do
+    Enum.each(entries, fn entry ->
+      IO.puts("=== Pool: #{entry.pool_name} ===")
+
+      SchedulePrinter.compute_and_print(entry.credentials, ctx, epoch,
+        network: config.network,
+        producer_id: entry.producer_id
+      )
+    end)
   end
 
   defp validate_requested_epoch!(ep, tip_epoch, _tip_slot, _clock, on_error)
@@ -522,8 +582,15 @@ defmodule TonicNode.CLI do
           try do
             pids = TonicNode.pids(sup)
 
-            if is_pid(pids.forge_scheduler) and Process.alive?(pids.forge_scheduler) do
-              _ = TonicNode.Forge.Scheduler.reload_credentials(pids.forge_scheduler)
+            cond do
+              is_pid(pids[:forge_manager]) and Process.alive?(pids.forge_manager) ->
+                _ = Manager.reload(pids.forge_manager)
+
+              is_pid(pids.forge_scheduler) and Process.alive?(pids.forge_scheduler) ->
+                _ = TonicNode.Forge.Scheduler.reload_credentials(pids.forge_scheduler)
+
+              true ->
+                :ok
             end
           catch
             _, _ -> :ok

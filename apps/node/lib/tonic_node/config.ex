@@ -1,7 +1,7 @@
 defmodule TonicNode.Config do
   alias Consensus.SlotClock
   alias Network.Topology
-  alias TonicNode.Forge.Cip0203
+  alias TonicNode.Forge.{Cip0203, PoolDiscovery}
 
   @preprod_rupd_offset 172_800
   @preview_rupd_offset 34_560
@@ -33,6 +33,7 @@ defmodule TonicNode.Config do
     :validate_headers,
     :k,
     :forge,
+    :pools_dir,
     :genesis_dir,
     :config_path,
     :config_json,
@@ -59,6 +60,7 @@ defmodule TonicNode.Config do
     config_path = Keyword.get(opts, :config_path)
     topology_path = Keyword.get(opts, :topology_path)
     genesis_dir = Keyword.get(opts, :genesis_dir)
+    pools_dir = Keyword.get(opts, :pools_dir)
     forge = resolve_forge(opts)
     producer_id = Keyword.get(opts, :producer_id, 0)
     cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
@@ -67,7 +69,7 @@ defmodule TonicNode.Config do
     allow_musashi_forging = Keyword.get(opts, :allow_musashi_forging, false) == true
     allow_mainnet_forging = Keyword.get(opts, :allow_mainnet_forging, false) == true
     shadow_forge = Keyword.get(opts, :shadow_forge, false) == true
-    forging? = forge != nil or Keyword.has_key?(opts, :credentials)
+    forging? = forge != nil or pools_dir != nil or Keyword.has_key?(opts, :credentials) or Keyword.has_key?(opts, :pools)
     validate_headers = Keyword.get(opts, :validate_headers, true)
     allow_whole_utxo = Keyword.get(opts, :allow_whole_utxo, false) == true
     allow_unverified_snapshot = Keyword.get(opts, :allow_unverified_snapshot, false) == true
@@ -76,11 +78,13 @@ defmodule TonicNode.Config do
       Keyword.get(opts, :listen_host) ||
         if(shadow_forge or forging?, do: {127, 0, 0, 1}, else: {0, 0, 0, 0})
 
-    with {:ok, cfg_json, shelley_json, dijkstra_json} <-
+    with :ok <- validate_forge_sources(forge, pools_dir),
+         {:ok, cfg_json, shelley_json, dijkstra_json} <-
            maybe_load_config_json(config_path, genesis_dir),
          {:ok, topo} <- load_topology(topology_path, Keyword.get(opts, :peers, [])),
          :ok <- validate_listen_host(listen_host),
-         :ok <- validate_shadow_host(listen_host, shadow_forge) do
+         :ok <- validate_shadow_host(listen_host, shadow_forge),
+         :ok <- validate_pools_dir_layout(pools_dir) do
       peers = topo.peers
       use_ledger_after_slot = topo.use_ledger_after_slot
       peer_snapshot_peers = topo.peer_snapshot_peers
@@ -198,6 +202,7 @@ defmodule TonicNode.Config do
            validate_headers: validate_headers,
            k: k,
            forge: forge,
+           pools_dir: pools_dir,
            genesis_dir: genesis_dir,
            config_path: config_path,
            config_json: cfg_json,
@@ -228,14 +233,18 @@ defmodule TonicNode.Config do
 
   @spec validate_config_forging(t(), keyword()) :: :ok | {:error, term()}
   def validate_config_forging(%__MODULE__{} = cfg, opts \\ []) when is_list(opts) do
-    forging? = cfg.forge != nil or Keyword.has_key?(opts, :credentials)
+    forging? =
+      cfg.forge != nil or cfg.pools_dir != nil or Keyword.has_key?(opts, :credentials) or
+        Keyword.has_key?(opts, :pools)
+
     allow_preprod? = Keyword.get(opts, :allow_preprod_forging, cfg.allow_preprod_forging == true)
     allow_preview? = Keyword.get(opts, :allow_preview_forging, cfg.allow_preview_forging == true)
     allow_musashi? = Keyword.get(opts, :allow_musashi_forging, cfg.allow_musashi_forging == true)
     allow_mainnet? = Keyword.get(opts, :allow_mainnet_forging, cfg.allow_mainnet_forging == true)
     shadow_forge? = Keyword.get(opts, :shadow_forge, cfg.shadow_forge == true)
 
-    with :ok <- validate_shadow_host(cfg.listen_host, shadow_forge?),
+    with :ok <- validate_forge_sources(cfg.forge, cfg.pools_dir),
+         :ok <- validate_shadow_host(cfg.listen_host, shadow_forge?),
          :ok <-
            validate_forge_allowed(
              cfg.network,
@@ -259,8 +268,35 @@ defmodule TonicNode.Config do
            Cip0203.resolve_header_minor(
              producer_id: cfg.producer_id || 0,
              cip0203_payload: cfg.cip0203_payload || false
-           ) do
+           ),
+         :ok <- validate_pools_dir_credentials(cfg, opts) do
       :ok
+    end
+  end
+
+  defp validate_forge_sources(forge, pools_dir) when forge != nil and is_binary(pools_dir),
+    do: {:error, :conflicting_pool_and_single_key_opts}
+
+  defp validate_forge_sources(_forge, _pools_dir), do: :ok
+
+  defp validate_pools_dir_layout(nil), do: :ok
+
+  defp validate_pools_dir_layout(pools_dir) do
+    with {:ok, _entries} <- PoolDiscovery.discover(pools_dir), do: :ok
+  end
+
+  defp validate_pools_dir_credentials(%__MODULE__{pools_dir: nil}, _opts), do: :ok
+
+  defp validate_pools_dir_credentials(%__MODULE__{pools_dir: pools_dir} = cfg, opts) do
+    if Keyword.has_key?(opts, :pools) do
+      :ok
+    else
+      with {:ok, _loaded} <-
+             PoolDiscovery.load_all(pools_dir, cfg.clock,
+               producer_id: cfg.producer_id || 0,
+               cip0203_payload: cfg.cip0203_payload == true
+             ),
+           do: :ok
     end
   end
 
