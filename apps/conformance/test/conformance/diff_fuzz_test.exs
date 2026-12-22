@@ -298,4 +298,24 @@ defmodule Conformance.DiffFuzzTest do
     assert File.exists?(Path.join(fail_report.repro_bundle, "marathon_failure.json"))
     assert File.exists?(Path.join(fail_report.repro_bundle, "work_dir/fuzz_report.json"))
   end
+
+  test "PlutusFuzzer deterministic corpus parses/encodes cleanly and covers all 87 PV10 builtins" do
+    corpus = Conformance.DiffFuzz.PlutusFuzzer.deterministic_corpus()
+    assert length(corpus) >= 160
+
+    Enum.each(corpus, fn spec ->
+      assert {:ok, _} = Conformance.DiffFuzz.PlutusFuzzer.compile_spec(spec)
+    end)
+
+    all_src = Enum.map_join(corpus, "\n", & &1.src)
+
+    pv10_names =
+      for id <- 0..86 do
+        {:ok, atom} = Plutus.BuiltinInfo.from_id(id)
+        Plutus.BuiltinInfo.to_name(atom)
+      end
+
+    missing = Enum.reject(pv10_names, &String.contains?(all_src, "(builtin #{&1}"))
+    assert missing == []
+  end
 end

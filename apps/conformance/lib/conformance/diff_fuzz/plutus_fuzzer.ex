@@ -1668,6 +1668,316 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
       spec("v3_raw_flat_debruijn_0_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x00, 0x01>>),
       spec("v3_raw_flat_trailing_bytes_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x61, 0xAA>>),
       spec("v3_raw_flat_unknown_builtin_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x77, 0xF1>>)
+    ] ++ tier2_builtin_edge_corpus()
+  end
+
+  defp tier2_builtin_edge_corpus do
+    v3_unit = fn name, cond_expr ->
+      spec(name, :v3, :pass, wrap_policy(:v3, assert_bool_unit(cond_expr)))
+    end
+
+    v2_unit = fn name, cond_expr ->
+      spec(name, :v2, :pass, wrap_policy(:v2, assert_bool_unit(cond_expr)))
+    end
+
+    v2_fail = fn name, body_expr, opts ->
+      spec(name, :v2, :fail, wrap_policy(:v2, body_expr), opts)
+    end
+
+    and_all = fn clauses ->
+      List.foldr(clauses, "(con bool True)", fn clause, acc ->
+        "[ [ [ (force (builtin ifThenElse)) #{clause} ] #{acc} ] (con bool False) ]"
+      end)
+    end
+
+    curve_order = "52435875175126190479447740508185965837690552500527637822603658699938581184513"
+    bs_120 = "#" <> String.duplicate("61", 120)
+    bs_128 = "#" <> String.duplicate("62", 128)
+    bs_256 = "#" <> String.duplicate("63", 256)
+    h120 = "#" <> Base.encode16(Crypto.ripemd_160(String.duplicate("a", 120)), case: :lower)
+    h128 = "#" <> Base.encode16(Crypto.ripemd_160(String.duplicate("b", 128)), case: :lower)
+    h256 = "#" <> Base.encode16(Crypto.ripemd_160(String.duplicate("c", 256)), case: :lower)
+    bs_130 = String.duplicate("cd", 130)
+    chunk_a = String.duplicate("cd", 64)
+    chunk_b = String.duplicate("cd", 64)
+    chunk_c = "cdcd"
+
+    [
+      v3_unit.(
+        "v3_less_than_integer_edges",
+        and_all.([
+          "[ [ (builtin lessThanInteger) (con integer -5) ] (con integer 5) ]",
+          "[ [ [ (force (builtin ifThenElse)) [ [ (builtin lessThanInteger) (con integer 5) ] (con integer 5) ] ] (con bool False) ] (con bool True) ]",
+          "[ [ (builtin lessThanEqualsInteger) (con integer 5) ] (con integer 5) ]",
+          "[ [ [ (force (builtin ifThenElse)) [ [ (builtin lessThanEqualsInteger) (con integer 6) ] (con integer 5) ] ] (con bool False) ] (con bool True) ]"
+        ])
+      ),
+      v3_unit.(
+        "v3_append_string_edges",
+        str_eq(
+          "[ [ (builtin appendString) [ [ (builtin appendString) (con string \"\") ] (con string \"tonic-\") ] ] (con string \"λ€\") ]",
+          "(con string \"tonic-λ€\")"
+        )
+      ),
+      v3_unit.(
+        "v3_choose_unit_pass",
+        int_eq(
+          "[ [ (force (builtin chooseUnit)) (con unit ()) ] (con integer 77) ]",
+          "(con integer 77)"
+        )
+      ),
+      v3_unit.(
+        "v3_snd_pair_and_choose_list",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsInteger) [ (builtin unIData) [ (force (force (builtin sndPair))) [ [ (builtin mkPairData) (con data (I 1)) ] (con data (I 99)) ] ] ] ] (con integer 99) ] ] [ [ (builtin equalsInteger) [ [ [ (force (force (builtin chooseList))) (con (list integer) []) ] (con integer 1) ] (con integer 2) ] ] (con integer 1) ] ] (con bool False) ]"
+      ),
+      v3_unit.(
+        "v3_choose_list_non_empty",
+        int_eq(
+          "[ [ [ (force (force (builtin chooseList))) (con (list integer) [10, 20]) ] (con integer 1) ] (con integer 2) ]",
+          "(con integer 2)"
+        )
+      ),
+      v3_unit.(
+        "v3_un_constr_map_list_data_roundtrip",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsInteger) [ (force (force (builtin fstPair))) [ (builtin unConstrData) (con data (Constr 7 [I 3])) ] ] ] (con integer 7) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsInteger) [ (builtin unIData) [ (force (force (builtin sndPair))) [ (force (builtin headList)) [ (builtin unMapData) (con data (Map [(I 1, I 88)])) ] ] ] ] ] (con integer 88) ] ] [ [ (builtin equalsInteger) [ (builtin unIData) [ (force (builtin headList)) [ (builtin unListData) (con data (List [I 55])) ] ] ] ] (con integer 55) ] ] (con bool False) ] ] (con bool False) ]"
+      ),
+      spec(
+        "v3_un_constr_data_wrong_tag_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            int_eq(
+              "[ (force (force (builtin fstPair))) [ (builtin unConstrData) (con data (I 1)) ] ]",
+              "(con integer 0)"
+            )
+          )
+        )
+      ),
+      spec(
+        "v3_un_map_data_wrong_tag_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ (force (builtin nullList)) [ (builtin unMapData) (con data (I 1)) ] ]"
+          )
+        )
+      ),
+      spec(
+        "v3_un_list_data_wrong_tag_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ (force (builtin nullList)) [ (builtin unListData) (con data (B #00)) ] ]"
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_ripemd160_120_128_256",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ (builtin ripemd_160) (con bytestring #{bs_120}) ] ] (con bytestring #{h120}) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ (builtin ripemd_160) (con bytestring #{bs_128}) ] ] (con bytestring #{h128}) ] ] [ [ (builtin equalsByteString) [ (builtin ripemd_160) (con bytestring #{bs_256}) ] ] (con bytestring #{h256}) ] ] (con bool False) ] ] (con bool False) ]"
+      ),
+      v2_fail.(
+        "v2_disallowed_ripemd_160_pv10_fail",
+        assert_bool_unit(
+          int_eq(
+            "[ (builtin lengthOfByteString) [ (builtin ripemd_160) (con bytestring #01) ] ]",
+            "(con integer 20)"
+          )
+        ),
+        check_builtins: false
+      ),
+      v2_unit.(
+        "v2_i2bs_bs2i_8192_and_bignum_pv10",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsInteger) [ (builtin lengthOfByteString) [ [ [ (builtin integerToByteString) (con bool False) ] (con integer 8192) ] (con integer 0) ] ] ] (con integer 8192) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsInteger) [ [ (builtin byteStringToInteger) (con bool False) ] [ [ [ (builtin integerToByteString) (con bool False) ] (con integer 0) ] (con integer 340282366920938463463374607431768211456) ] ] ] (con integer 340282366920938463463374607431768211456) ] ] [ [ (builtin equalsInteger) [ [ (builtin byteStringToInteger) (con bool True) ] (con bytestring #) ] ] (con integer 0) ] ] (con bool False) ] ] (con bool False) ]"
+      ),
+      v2_fail.(
+        "v2_i2bs_8193_fail",
+        assert_bool_unit(
+          int_eq(
+            "[ (builtin lengthOfByteString) [ [ [ (builtin integerToByteString) (con bool True) ] (con integer 8193) ] (con integer 0) ] ]",
+            "(con integer 8193)"
+          )
+        ),
+        []
+      ),
+      v2_fail.(
+        "v2_i2bs_negative_input_fail",
+        assert_bool_unit(
+          bs_eq(
+            "[ [ [ (builtin integerToByteString) (con bool True) ] (con integer 4) ] (con integer -1) ]",
+            "(con bytestring #)"
+          )
+        ),
+        []
+      ),
+      v3_unit.(
+        "v3_i2bs_zero_dynamic_width_be_le",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ [ [ (builtin integerToByteString) (con bool True) ] (con integer 0) ] (con integer 0) ] ] (con bytestring #) ] ] [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ [ [ (builtin integerToByteString) (con bool True) ] (con integer 0) ] (con integer 256) ] ] (con bytestring #0100) ] ] [ [ (builtin equalsByteString) [ [ [ (builtin integerToByteString) (con bool False) ] (con integer 0) ] (con integer 256) ] ] (con bytestring #0001) ] ] (con bool False) ] ] (con bool False) ]"
+      ),
+      spec(
+        "v3_i2bs_neg_width_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            bs_eq(
+              "[ [ [ (builtin integerToByteString) (con bool True) ] (con integer -1) ] (con integer 0) ]",
+              "(con bytestring #)"
+            )
+          )
+        )
+      ),
+      spec(
+        "v3_i2bs_8193_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            int_eq(
+              "[ (builtin lengthOfByteString) [ [ [ (builtin integerToByteString) (con bool True) ] (con integer 8193) ] (con integer 0) ] ]",
+              "(con integer 8193)"
+            )
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_replicate_byte_0_and_255_vals",
+        "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ [ (builtin replicateByte) (con integer 3) ] (con integer 0) ] ] (con bytestring #000000) ] ] [ [ (builtin equalsByteString) [ [ (builtin replicateByte) (con integer 3) ] (con integer 255) ] ] (con bytestring #ffffff) ] ] (con bool False) ]"
+      ),
+      v3_unit.(
+        "v3_bit_ops_exact_edges_pass",
+        and_all.([
+          "[ [ (builtin readBit) (con bytestring #0100) ] (con integer 8) ]",
+          bs_eq(
+            "[ [ [ (builtin writeBits) (con bytestring #0000) ] (con (list integer) []) ] (con bool True) ]",
+            "(con bytestring #0000)"
+          ),
+          bs_eq(
+            "[ [ [ (builtin writeBits) (con bytestring #00) ] (con (list integer) [0, 7, 7]) ] (con bool True) ]",
+            "(con bytestring #81)"
+          ),
+          bs_eq(
+            "[ [ (builtin shiftByteString) (con bytestring #deadbeef) ] (con integer 10000000) ]",
+            "(con bytestring #00000000)"
+          ),
+          bs_eq(
+            "[ [ (builtin shiftByteString) (con bytestring #deadbeef) ] (con integer -10000000) ]",
+            "(con bytestring #00000000)"
+          ),
+          bs_eq(
+            "[ [ (builtin rotateByteString) (con bytestring #deadbeef) ] (con integer 10000000) ]",
+            "[ [ (builtin rotateByteString) (con bytestring #deadbeef) ] (con integer #{rem(10_000_000, 32)}) ]"
+          )
+        ])
+      ),
+      spec(
+        "v3_read_bit_empty_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit("[ [ (builtin readBit) (con bytestring #) ] (con integer 0) ]")
+        )
+      ),
+      spec(
+        "v3_read_bit_len_times_8_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit("[ [ (builtin readBit) (con bytestring #ff) ] (con integer 8) ]")
+        )
+      ),
+      spec(
+        "v3_write_bits_neg_index_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            bs_eq(
+              "[ [ [ (builtin writeBits) (con bytestring #00) ] (con (list integer) [-1]) ] (con bool True) ]",
+              "(con bytestring #)"
+            )
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_bls_scalar_mul_curve_order_infinity",
+        "[ (lam g1 [ [ (builtin bls12_381_G1_equal) [ [ (builtin bls12_381_G1_scalarMul) (con integer #{curve_order}) ] g1 ] ] [ [ (builtin bls12_381_G1_scalarMul) (con integer 0) ] g1 ] ]) [ [ (builtin bls12_381_G1_hashToGroup) (con bytestring #07) ] (con bytestring #08) ] ]"
+      ),
+      v3_unit.(
+        "v3_bls_g2_hash_to_group_dst_255",
+        "[ (lam g2 [ [ (builtin bls12_381_G2_equal) g2 ] g2 ]) [ [ (builtin bls12_381_G2_hashToGroup) (con bytestring #6d) ] (con bytestring #" <>
+          String.duplicate("bb", 255) <>
+          ") ] ]"
+      ),
+      spec(
+        "v3_bls_g2_hash_to_group_dst_256_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ (lam g2 [ [ (builtin bls12_381_G2_equal) g2 ] g2 ]) [ [ (builtin bls12_381_G2_hashToGroup) (con bytestring #6d) ] (con bytestring #" <>
+              String.duplicate("bb", 256) <>
+              ") ] ]"
+          )
+        )
+      ),
+      spec(
+        "v3_bls_g1_non_subgroup_torsion_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ (lam p [ [ (builtin bls12_381_G1_equal) p ] p ]) [ (builtin bls12_381_G1_uncompress) (con bytestring #80" <>
+              String.duplicate("00", 47) <>
+              ") ] ]"
+          )
+        )
+      ),
+      spec(
+        "v3_bls_g1_wrong_len_47_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ (lam p [ [ (builtin bls12_381_G1_equal) p ] p ]) [ (builtin bls12_381_G1_uncompress) (con bytestring #c0" <>
+              String.duplicate("00", 46) <>
+              ") ] ]"
+          )
+        )
+      ),
+      spec(
+        "v3_bls_g2_wrong_len_95_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            "[ (lam p [ [ (builtin bls12_381_G2_equal) p ] p ]) [ (builtin bls12_381_G2_uncompress) (con bytestring #c0" <>
+              String.duplicate("00", 94) <>
+              ") ] ]"
+          )
+        )
+      ),
+      v3_unit.(
+        "v3_serialise_data_nested_and_130b_chunks",
+        bs_eq(
+          "[ (builtin serialiseData) (con data (Constr 1 [Map [(B ##{bs_130}, List [I 1, B #])]])) ]",
+          "(con bytestring #d87a9fa15f5840#{chunk_a}5840#{chunk_b}42#{chunk_c}ff9f0140ffff)"
+        )
+      )
     ]
   end
 
