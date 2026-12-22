@@ -318,4 +318,183 @@ defmodule Conformance.DiffFuzzTest do
     missing = Enum.reject(pv10_names, &String.contains?(all_src, "(builtin #{&1}"))
     assert missing == []
   end
+
+  test "MempoolMirror.build_mutations produces all 13 extended mutations for Conway and legacy redeemers" do
+    vk1 = :binary.copy(<<0x01>>, 32)
+    sig1 = :binary.copy(<<0xAA>>, 64)
+    vk2 = :binary.copy(<<0x02>>, 32)
+    sig2 = :binary.copy(<<0xBB>>, 64)
+    txin0 = :binary.copy(<<0x10>>, 32)
+    coll_txin = :binary.copy(<<0x11>>, 32)
+    ref_txin = :binary.copy(<<0x12>>, 32)
+    addr = <<0x60>> <> :binary.copy(<<0x22>>, 28)
+
+    body =
+      {:map,
+       [
+         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, txin0}, {:uint, 0}]}]}}},
+         {{:uint, 1},
+          {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 2_000_000}}]}]}},
+         {{:uint, 2}, {:uint, 250_000}},
+         {{:uint, 3}, {:uint, 200_000_000}},
+         {{:uint, 13}, {:tag, 258, {:array, [{:array, [{:bytes, coll_txin}, {:uint, 1}]}]}}},
+         {{:uint, 16}, {:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 1_500_000}}]}},
+         {{:uint, 17}, {:uint, 375_000}},
+         {{:uint, 18}, {:tag, 258, {:array, [{:array, [{:bytes, ref_txin}, {:uint, 2}]}]}}}
+       ]}
+
+    conway_redeemers =
+      {:map,
+       [
+         {{:array, [{:uint, 0}, {:uint, 0}]},
+          {:array, [{:uint, 0}, {:array, [{:uint, 1200}, {:uint, 340_000}]}]}}
+       ]}
+
+    conway_wits =
+      {:map,
+       [
+         {{:uint, 0},
+          {:tag, 258,
+           {:array,
+            [
+              {:array, [{:bytes, vk1}, {:bytes, sig1}]},
+              {:array, [{:bytes, vk2}, {:bytes, sig2}]}
+            ]}}},
+         {{:uint, 5}, conway_redeemers}
+       ]}
+
+    conway_raw = Cbor.encode({:array, [body, conway_wits, {:simple, 21}, {:simple, 22}]})
+
+    muts =
+      Conformance.DiffFuzz.MempoolMirror.build_mutations(conway_raw, oracle_slot: 150_000_000)
+      |> Map.new()
+
+    expected_keys = [
+      "trailing_byte",
+      "fee_minus_1",
+      "noncanonical_fee_uint64",
+      "ttl_expired_zero",
+      "ttl_minus_1",
+      "validity_start_future",
+      "drop_collateral_input",
+      "drop_collateral_return",
+      "total_collateral_minus_1",
+      "drop_ref_input",
+      "dup_first_input",
+      "drop_vkey_wits",
+      "drop_last_vkey_wit",
+      "sig_truncated_63b",
+      "sig_corrupt_1bit",
+      "exunits_mem_minus_1",
+      "exunits_steps_minus_1",
+      "flip_is_valid"
+    ]
+
+    for key <- expected_keys do
+      assert Map.has_key?(muts, key), "missing mutation #{key}"
+      refute muts[key] == conway_raw
+    end
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [b0, _, _, _]}}} =
+             Cbor.decode(muts["ttl_minus_1"])
+
+    assert {:map, b0_entries} = b0.term
+
+    assert Enum.any?(b0_entries, fn {k, v} ->
+             k.term == {:uint, 3} and v.term == {:uint, 149_999_999}
+           end)
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [b_ttl0, _, _, _]}}} =
+             Cbor.decode(muts["ttl_expired_zero"])
+
+    assert {:map, b_ttl0_entries} = b_ttl0.term
+
+    assert Enum.any?(b_ttl0_entries, fn {k, v} ->
+             k.term == {:uint, 3} and v.term == {:uint, 0}
+           end)
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [b_vs, _, _, _]}}} =
+             Cbor.decode(muts["validity_start_future"])
+
+    assert {:map, b_vs_entries} = b_vs.term
+
+    assert Enum.any?(b_vs_entries, fn {k, v} ->
+             k.term == {:uint, 8} and v.term == {:uint, 150_010_000}
+           end)
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [b_nc, _, _, _]}}} =
+             Cbor.decode(muts["noncanonical_fee_uint64"])
+
+    assert {:map, b_nc_entries} = b_nc.term
+    {_, fee_ann} = Enum.find(b_nc_entries, fn {k, _} -> k.term == {:uint, 2} end)
+    assert fee_ann.raw == <<27, 250_000::unsigned-big-64>>
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [b_dup, _, _, _]}}} =
+             Cbor.decode(muts["dup_first_input"])
+
+    assert {:map, b_dup_entries} = b_dup.term
+    {_, in_ann} = Enum.find(b_dup_entries, fn {k, _} -> k.term == {:uint, 0} end)
+    assert {:tag, 258, %Cbor.Annotated{term: {:array, dup_items}}} = in_ann.term
+    assert length(dup_items) == 2
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [_, w_drop, _, _]}}} =
+             Cbor.decode(muts["drop_last_vkey_wit"])
+
+    assert {:map, w_drop_entries} = w_drop.term
+    {_, vk_ann} = Enum.find(w_drop_entries, fn {k, _} -> k.term == {:uint, 0} end)
+    assert {:tag, 258, %Cbor.Annotated{term: {:array, [_only_vk1]}}} = vk_ann.term
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [_, _, is_valid_ann, _]}}} =
+             Cbor.decode(muts["flip_is_valid"])
+
+    assert is_valid_ann.term == {:simple, 20}
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [_, w_mem, _, _]}}} =
+             Cbor.decode(muts["exunits_mem_minus_1"])
+
+    assert {:map, w_mem_entries} = w_mem.term
+    {_, r_mem_ann} = Enum.find(w_mem_entries, fn {k, _} -> k.term == {:uint, 5} end)
+    assert {:map, [{_, %Cbor.Annotated{term: {:array, [_, ex_mem_ann]}}}]} = r_mem_ann.term
+
+    assert {:array,
+            [%Cbor.Annotated{term: {:uint, 1199}}, %Cbor.Annotated{term: {:uint, 340_000}}]} =
+             ex_mem_ann.term
+
+    legacy_wits =
+      {:map,
+       [
+         {{:uint, 0}, {:array, [{:array, [{:bytes, vk1}, {:bytes, sig1}]}]}},
+         {{:uint, 5},
+          {:array,
+           [
+             {:array,
+              [{:uint, 0}, {:uint, 0}, {:uint, 0}, {:array, [{:uint, 500}, {:uint, 900}]}]}
+           ]}}
+       ]}
+
+    legacy_raw = Cbor.encode({:array, [body, legacy_wits, {:simple, 20}, {:simple, 22}]})
+    legacy_muts = Conformance.DiffFuzz.MempoolMirror.build_mutations(legacy_raw) |> Map.new()
+
+    assert Map.has_key?(legacy_muts, "exunits_mem_minus_1")
+    assert Map.has_key?(legacy_muts, "exunits_steps_minus_1")
+    refute Map.has_key?(legacy_muts, "ttl_minus_1")
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [_, w_l_steps, is_valid_l, _]}}} =
+             Cbor.decode(legacy_muts["flip_is_valid"])
+
+    assert is_valid_l.term == {:simple, 21}
+    assert {:map, _} = w_l_steps.term
+
+    assert {:ok, %Cbor.Annotated{term: {:array, [_, w_steps, _, _]}}} =
+             Cbor.decode(legacy_muts["exunits_steps_minus_1"])
+
+    assert {:map, w_steps_entries} = w_steps.term
+    {_, r_steps_ann} = Enum.find(w_steps_entries, fn {k, _} -> k.term == {:uint, 5} end)
+
+    assert {:array, [%Cbor.Annotated{term: {:array, [_, _, _, ex_steps_ann]}}]} =
+             r_steps_ann.term
+
+    assert {:array, [%Cbor.Annotated{term: {:uint, 500}}, %Cbor.Annotated{term: {:uint, 899}}]} =
+             ex_steps_ann.term
+  end
 end

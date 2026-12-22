@@ -38,7 +38,7 @@ defmodule Mix.Tasks.Conformance.MempoolMirror do
         mutate: Keyword.get(opts, :mutate, true)
       ]
       |> maybe_put(:network_magic, opts[:network_magic])
-      |> maybe_put(:max_txs, opts[:max_txs])
+      |> maybe_put(:max_txs, normalize_max_txs(opts[:max_txs]))
       |> maybe_put(:repro_dir, opts[:repro_dir])
       |> maybe_put(:report_path, opts[:report_path])
 
@@ -49,6 +49,9 @@ defmodule Mix.Tasks.Conformance.MempoolMirror do
       Mix.raise("MempoolMirror found #{report.total_divergences} divergences")
     end
   end
+
+  defp normalize_max_txs(0), do: nil
+  defp normalize_max_txs(val), do: val
 
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, key, val), do: Keyword.put(opts, key, val)

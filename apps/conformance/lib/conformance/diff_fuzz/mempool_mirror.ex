@@ -73,74 +73,157 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
   end
 
   @doc "Generates deterministic adversarial CBOR mutations from a raw transaction."
-  def build_mutations(raw_tx) when is_binary(raw_tx) do
+  def build_mutations(raw_tx, opts \\ []) when is_binary(raw_tx) and is_list(opts) do
     base = [{"trailing_byte", raw_tx <> <<0xFF>>}]
+    oracle_slot = Keyword.get(opts, :oracle_slot)
 
     case Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()) do
       {:ok, %Annotated{term: {:array, [body_ann, wit_ann | rest]}}} ->
-        body_muts = mutate_body(body_ann, wit_ann, rest)
+        body_muts = mutate_body(body_ann, wit_ann, rest, oracle_slot)
         wit_muts = mutate_witness_set(body_ann, wit_ann, rest)
-        (Enum.reverse(base) ++ body_muts ++ wit_muts) |> Enum.reverse()
+        top_muts = mutate_top_level(body_ann, wit_ann, rest)
+        base ++ body_muts ++ wit_muts ++ top_muts
 
       _ ->
         base
     end
   end
 
-  defp mutate_body(
-         %Annotated{term: {:map, entries}},
-         wit_ann,
-         rest
-       ) do
-    case Enum.find_index(entries, fn {k_ann, v_ann} ->
-           k_ann.term == {:uint, 2} and match?({:uint, fee} when fee > 0, v_ann.term)
-         end) do
-      nil ->
-        []
-
-      idx ->
-        {k_ann, %Annotated{term: {:uint, fee}}} = Enum.at(entries, idx)
-
-        raw_entries =
-          entries
-          |> List.replace_at(idx, {{:raw, k_ann.raw}, {:uint, fee - 1}})
-          |> Enum.map(fn
-            {k, %Annotated{raw: vr}} when is_binary(vr) -> {{:raw, k.raw}, {:raw, vr}}
-            pair -> pair
-          end)
-
-        tail = Enum.map(rest, &{:raw, &1.raw})
-        mut_raw = Cbor.encode({:array, [{:map, raw_entries}, {:raw, wit_ann.raw} | tail]})
-        [{"fee_minus_1", mut_raw}]
-    end
-  end
-
-  defp mutate_body(_body_ann, _wit_ann, _rest), do: []
-
-  defp mutate_witness_set(body_ann, %Annotated{term: {:map, wit_entries}}, rest) do
+  defp mutate_body(%Annotated{term: {:map, entries}}, wit_ann, rest, oracle_slot) do
     tail = Enum.map(rest, &{:raw, &1.raw})
 
-    drop_mut =
-      if Enum.any?(wit_entries, fn {k_ann, _v} -> k_ann.term == {:uint, 0} end) do
-        kept =
-          wit_entries
-          |> Enum.reject(fn {k_ann, _v} -> k_ann.term == {:uint, 0} end)
-          |> Enum.map(fn {k, v} -> {{:raw, k.raw}, {:raw, v.raw}} end)
+    encode_body = fn raw_entries ->
+      Cbor.encode({:array, [{:map, raw_entries}, {:raw, wit_ann.raw} | tail]})
+    end
 
-        mut_raw = Cbor.encode({:array, [{:raw, body_ann.raw}, {:map, kept} | tail]})
-        [{"drop_vkey_wits", mut_raw}]
+    fee_muts =
+      case find_uint_entry(entries, 2) do
+        {_idx, %Annotated{term: {:uint, fee}}} when fee > 0 ->
+          [
+            {"fee_minus_1", encode_body.(replace_uint_entry(entries, 2, {:uint, fee - 1}))},
+            {"noncanonical_fee_uint64",
+             encode_body.(replace_uint_entry(entries, 2, {:raw, <<27, fee::unsigned-big-64>>}))}
+          ]
+
+        _ ->
+          []
+      end
+
+    ttl_zero_mut = [
+      {"ttl_expired_zero", encode_body.(put_uint_entry(entries, 3, {:uint, 0}))}
+    ]
+
+    ttl_minus_1_mut =
+      if is_integer(oracle_slot) and oracle_slot > 0 do
+        [
+          {"ttl_minus_1",
+           encode_body.(put_uint_entry(entries, 3, {:uint, max(oracle_slot - 1, 0)}))}
+        ]
       else
         []
       end
 
+    future_start_slot = if(is_integer(oracle_slot), do: oracle_slot, else: 200_000_000) + 10_000
+
+    validity_future_mut = [
+      {"validity_start_future",
+       encode_body.(put_uint_entry(entries, 8, {:uint, future_start_slot}))}
+    ]
+
+    drop_muts =
+      [
+        {13, "drop_collateral_input"},
+        {16, "drop_collateral_return"},
+        {18, "drop_ref_input"}
+      ]
+      |> Enum.flat_map(fn {key_int, label} ->
+        case delete_uint_entry(entries, key_int) do
+          {:ok, kept} -> [{label, encode_body.(kept)}]
+          :none -> []
+        end
+      end)
+
+    total_coll_mut =
+      case find_uint_entry(entries, 17) do
+        {_idx, %Annotated{term: {:uint, val}}} when val > 0 ->
+          [
+            {"total_collateral_minus_1",
+             encode_body.(replace_uint_entry(entries, 17, {:uint, val - 1}))}
+          ]
+
+        _ ->
+          []
+      end
+
+    dup_input_mut =
+      case find_uint_entry(entries, 0) do
+        {_idx, inputs_ann} ->
+          case duplicate_first_item(inputs_ann) do
+            {:ok, mutated_inputs} ->
+              [{"dup_first_input", encode_body.(replace_uint_entry(entries, 0, mutated_inputs))}]
+
+            :none ->
+              []
+          end
+
+        nil ->
+          []
+      end
+
+    fee_muts ++
+      ttl_zero_mut ++
+      ttl_minus_1_mut ++
+      validity_future_mut ++
+      drop_muts ++
+      total_coll_mut ++
+      dup_input_mut
+  end
+
+  defp mutate_body(_body_ann, _wit_ann, _rest, _oracle_slot), do: []
+
+  defp mutate_witness_set(body_ann, %Annotated{term: {:map, wit_entries}}, rest) do
+    tail = Enum.map(rest, &{:raw, &1.raw})
+
+    encode_wits = fn raw_wits ->
+      Cbor.encode({:array, [{:raw, body_ann.raw}, {:map, raw_wits} | tail]})
+    end
+
+    drop_mut =
+      case delete_uint_entry(wit_entries, 0) do
+        {:ok, kept} -> [{"drop_vkey_wits", encode_wits.(kept)}]
+        :none -> []
+      end
+
+    drop_last_mut =
+      case find_uint_entry(wit_entries, 0) do
+        {_idx, v_ann} ->
+          case drop_last_vk_item(v_ann) do
+            {:ok, :empty} ->
+              case delete_uint_entry(wit_entries, 0) do
+                {:ok, kept} -> [{"drop_last_vkey_wit", encode_wits.(kept)}]
+                :none -> []
+              end
+
+            {:ok, mutated_v} ->
+              [
+                {"drop_last_vkey_wit",
+                 encode_wits.(replace_uint_entry(wit_entries, 0, mutated_v))}
+              ]
+
+            :none ->
+              []
+          end
+
+        nil ->
+          []
+      end
+
     sig_muts =
-      case Enum.find_index(wit_entries, fn {k_ann, _v} -> k_ann.term == {:uint, 0} end) do
+      case find_uint_entry(wit_entries, 0) do
         nil ->
           []
 
-        idx ->
-          {k_ann, v_ann} = Enum.at(wit_entries, idx)
-
+        {_idx, v_ann} ->
           [
             {"sig_truncated_63b", fn sig -> binary_part(sig, 0, 63) end},
             {"sig_corrupt_1bit",
@@ -149,13 +232,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
           |> Enum.flat_map(fn {label, mut_fn} ->
             case mutate_first_vk_sig(v_ann, mut_fn) do
               {:ok, mutated_v} ->
-                raw_wits =
-                  wit_entries
-                  |> Enum.map(fn {k, v} -> {{:raw, k.raw}, {:raw, v.raw}} end)
-                  |> List.replace_at(idx, {{:raw, k_ann.raw}, mutated_v})
-
-                mut_raw = Cbor.encode({:array, [{:raw, body_ann.raw}, {:map, raw_wits} | tail]})
-                [{label, mut_raw}]
+                [{label, encode_wits.(replace_uint_entry(wit_entries, 0, mutated_v))}]
 
               :none ->
                 []
@@ -163,10 +240,237 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
           end)
       end
 
-    drop_mut ++ sig_muts
+    redeemer_muts =
+      case find_uint_entry(wit_entries, 5) do
+        nil ->
+          []
+
+        {_idx, redeemers_ann} ->
+          [
+            {"exunits_mem_minus_1", :mem},
+            {"exunits_steps_minus_1", :steps}
+          ]
+          |> Enum.flat_map(fn {label, field} ->
+            case mutate_first_redeemer(redeemers_ann, field) do
+              {:ok, mutated_r} ->
+                [{label, encode_wits.(replace_uint_entry(wit_entries, 5, mutated_r))}]
+
+              :none ->
+                []
+            end
+          end)
+      end
+
+    drop_mut ++ drop_last_mut ++ sig_muts ++ redeemer_muts
   end
 
   defp mutate_witness_set(_body_ann, _wit_ann, _rest), do: []
+
+  defp mutate_top_level(body_ann, wit_ann, [is_valid_ann, aux_ann]) do
+    case is_valid_ann.term do
+      {:simple, 21} ->
+        [
+          {"flip_is_valid",
+           Cbor.encode(
+             {:array,
+              [{:raw, body_ann.raw}, {:raw, wit_ann.raw}, {:simple, 20}, {:raw, aux_ann.raw}]}
+           )}
+        ]
+
+      {:simple, 20} ->
+        [
+          {"flip_is_valid",
+           Cbor.encode(
+             {:array,
+              [{:raw, body_ann.raw}, {:raw, wit_ann.raw}, {:simple, 21}, {:raw, aux_ann.raw}]}
+           )}
+        ]
+
+      _ ->
+        []
+    end
+  end
+
+  defp mutate_top_level(_body_ann, _wit_ann, _rest), do: []
+
+  defp find_uint_entry(entries, key_int) do
+    case Enum.find_index(entries, fn {k_ann, _v_ann} -> k_ann.term == {:uint, key_int} end) do
+      nil ->
+        nil
+
+      idx ->
+        {_k_ann, v_ann} = Enum.at(entries, idx)
+        {idx, v_ann}
+    end
+  end
+
+  defp preserve_entries(entries) do
+    Enum.map(entries, fn {k, v} -> {{:raw, k.raw}, {:raw, v.raw}} end)
+  end
+
+  defp replace_uint_entry(entries, key_int, new_val_term) do
+    idx = Enum.find_index(entries, fn {k_ann, _v_ann} -> k_ann.term == {:uint, key_int} end)
+    {k_ann, _v_ann} = Enum.at(entries, idx)
+
+    entries
+    |> preserve_entries()
+    |> List.replace_at(idx, {{:raw, k_ann.raw}, new_val_term})
+  end
+
+  defp put_uint_entry(entries, key_int, new_val_term) do
+    case find_uint_entry(entries, key_int) do
+      nil -> preserve_entries(entries) ++ [{{:uint, key_int}, new_val_term}]
+      _ -> replace_uint_entry(entries, key_int, new_val_term)
+    end
+  end
+
+  defp delete_uint_entry(entries, key_int) do
+    if Enum.any?(entries, fn {k_ann, _v_ann} -> k_ann.term == {:uint, key_int} end) do
+      kept =
+        entries
+        |> Enum.reject(fn {k_ann, _v_ann} -> k_ann.term == {:uint, key_int} end)
+        |> preserve_entries()
+
+      {:ok, kept}
+    else
+      :none
+    end
+  end
+
+  defp duplicate_first_item(%Annotated{
+         term: {:tag, 258, %Annotated{term: {:array, [first | _] = items}}}
+       }) do
+    {:ok, {:tag, 258, {:array, [{:raw, first.raw} | Enum.map(items, &{:raw, &1.raw})]}}}
+  end
+
+  defp duplicate_first_item(%Annotated{term: {:array, [first | _] = items}}) do
+    {:ok, {:array, [{:raw, first.raw} | Enum.map(items, &{:raw, &1.raw})]}}
+  end
+
+  defp duplicate_first_item(_), do: :none
+
+  defp drop_last_vk_item(%Annotated{term: {:tag, 258, %Annotated{term: {:array, items}}}}) do
+    case items do
+      [_only] -> {:ok, :empty}
+      [_ | _] -> {:ok, {:tag, 258, {:array, items |> Enum.drop(-1) |> Enum.map(&{:raw, &1.raw})}}}
+      _ -> :none
+    end
+  end
+
+  defp drop_last_vk_item(%Annotated{term: {:array, items}}) do
+    case items do
+      [_only] -> {:ok, :empty}
+      [_ | _] -> {:ok, {:array, items |> Enum.drop(-1) |> Enum.map(&{:raw, &1.raw})}}
+      _ -> :none
+    end
+  end
+
+  defp drop_last_vk_item(_), do: :none
+
+  defp mutate_first_redeemer(%Annotated{term: {:map, r_entries}}, field) do
+    idx =
+      Enum.find_index(r_entries, fn {_k_ann, v_ann} ->
+        match?({:ok, _}, mutate_redeemer_map_val(v_ann, field))
+      end)
+
+    case idx do
+      nil ->
+        :none
+
+      i ->
+        {k_ann, v_ann} = Enum.at(r_entries, i)
+        {:ok, mutated_val} = mutate_redeemer_map_val(v_ann, field)
+
+        raw_entries =
+          r_entries
+          |> preserve_entries()
+          |> List.replace_at(i, {{:raw, k_ann.raw}, mutated_val})
+
+        {:ok, {:map, raw_entries}}
+    end
+  end
+
+  defp mutate_first_redeemer(%Annotated{term: {:array, r_items}}, field) do
+    idx =
+      Enum.find_index(r_items, fn item_ann ->
+        match?({:ok, _}, mutate_redeemer_array_item(item_ann, field))
+      end)
+
+    case idx do
+      nil ->
+        :none
+
+      i ->
+        {:ok, mutated_item} = mutate_redeemer_array_item(Enum.at(r_items, i), field)
+
+        raw_items =
+          r_items
+          |> Enum.map(&{:raw, &1.raw})
+          |> List.replace_at(i, mutated_item)
+
+        {:ok, {:array, raw_items}}
+    end
+  end
+
+  defp mutate_first_redeemer(_, _field), do: :none
+
+  defp mutate_redeemer_map_val(
+         %Annotated{
+           term:
+             {:array,
+              [
+                data_ann,
+                %Annotated{term: {:array, [mem_ann, steps_ann]}}
+              ]}
+         },
+         field
+       ) do
+    with {:ok, ex_pair} <- decrement_exunits_pair(mem_ann, steps_ann, field) do
+      {:ok, {:array, [{:raw, data_ann.raw}, ex_pair]}}
+    end
+  end
+
+  defp mutate_redeemer_map_val(_, _field), do: :none
+
+  defp mutate_redeemer_array_item(
+         %Annotated{
+           term:
+             {:array,
+              [
+                tag_ann,
+                idx_ann,
+                data_ann,
+                %Annotated{term: {:array, [mem_ann, steps_ann]}}
+              ]}
+         },
+         field
+       ) do
+    with {:ok, ex_pair} <- decrement_exunits_pair(mem_ann, steps_ann, field) do
+      {:ok, {:array, [{:raw, tag_ann.raw}, {:raw, idx_ann.raw}, {:raw, data_ann.raw}, ex_pair]}}
+    end
+  end
+
+  defp mutate_redeemer_array_item(_, _field), do: :none
+
+  defp decrement_exunits_pair(
+         %Annotated{term: {:uint, mem}},
+         %Annotated{raw: steps_raw},
+         :mem
+       )
+       when mem > 0 do
+    {:ok, {:array, [{:uint, mem - 1}, {:raw, steps_raw}]}}
+  end
+
+  defp decrement_exunits_pair(
+         %Annotated{raw: mem_raw},
+         %Annotated{term: {:uint, steps}},
+         :steps
+       )
+       when steps > 0 do
+    {:ok, {:array, [{:raw, mem_raw}, {:uint, steps - 1}]}}
+  end
+
+  defp decrement_exunits_pair(_, _, _), do: :none
 
   defp mutate_first_vk_sig(
          %Annotated{term: {:tag, 258, %Annotated{term: {:array, items}}}},
@@ -268,7 +572,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
           |> Map.update!(:seen, &MapSet.put(&1, tx_id))
           |> Map.update!(:live_seen, &(&1 + 1))
           |> verify_live_tx(entry, tx_id, oracle_slot)
-          |> maybe_run_mutations(entry, tx_id)
+          |> maybe_run_mutations(entry, tx_id, oracle_slot)
         end
 
       process_entries(rest, oracle_slot, next_state)
@@ -383,13 +687,13 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
     end
   end
 
-  defp maybe_run_mutations(%{mutate?: false} = state, _entry, _tx_id), do: state
+  defp maybe_run_mutations(%{mutate?: false} = state, _entry, _tx_id, _oracle_slot), do: state
 
-  defp maybe_run_mutations(state, %{era_idx: era_idx, raw_tx: raw_tx}, tx_id) do
+  defp maybe_run_mutations(state, %{era_idx: era_idx, raw_tx: raw_tx}, tx_id, oracle_slot) do
     tx_hex = Base.encode16(tx_id, case: :lower)
 
     raw_tx
-    |> build_mutations()
+    |> build_mutations(oracle_slot: oracle_slot)
     |> Enum.reduce(state, fn {mut_name, mut_raw}, acc ->
       {res, next_o, next_t} =
         N2CClient.submit_both(acc.oracle_n2c, acc.tonic_n2c, era_idx, mut_raw, 15_000)
@@ -457,12 +761,15 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
 
   defp stop?(state) do
     time_up? = System.monotonic_time(:millisecond) >= state.deadline_ms
-    count_up? = state.max_txs != nil and state.live_seen >= state.max_txs
+
+    count_up? =
+      is_integer(state.max_txs) and state.max_txs > 0 and state.live_seen >= state.max_txs
+
     time_up? or count_up?
   end
 
   defp maybe_flush_report(state) do
-    if state.live_seen > 0 and rem(state.live_seen, 10) == 0 do
+    if state.live_seen > 0 and rem(state.live_seen, 25) == 0 do
       write_report!(state.report_path, build_report(state))
     end
   end
