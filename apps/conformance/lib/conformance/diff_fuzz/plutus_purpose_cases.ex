@@ -32,6 +32,10 @@ defmodule Conformance.DiffFuzz.PlutusPurposeCases do
     |> reset_devnet_mempools()
     |> run_multi_purpose_and_redeemer_matrix(scripts)
     |> reset_devnet_mempools()
+    |> run_multi_version_v1_v2_v3_variant(scripts)
+    |> reset_devnet_mempools()
+    |> run_collateral_and_invalid_variants(scripts)
+    |> reset_devnet_mempools()
     |> run_exunits_cliffs(scripts)
     |> reset_devnet_mempools()
   end
@@ -776,6 +780,276 @@ defmodule Conformance.DiffFuzz.PlutusPurposeCases do
     else
       st
     end
+  end
+
+  defp run_multi_version_v1_v2_v3_variant(st, scripts) do
+    devnet = st.devnet
+    pp = devnet.pparams
+    coll_pct = pp.collateral_percentage || 150
+    v1_seed = Map.fetch!(devnet.seeds.by_name, :plutus_v1_ctx_parity)
+    v2_ns = scripts.v2_ns
+    v3_ns = scripts.v3_ns
+    addr2 = first_output_addr(v1_seed.ast)
+
+    sorted_policies =
+      [
+        {v2_ns.script_hash, "v2mix"},
+        {v3_ns.script_hash, "v3mix"}
+      ]
+      |> Enum.sort_by(&elem(&1, 0))
+
+    mint_entries =
+      Enum.map(sorted_policies, fn {pid, tok} ->
+        {{:bytes, pid}, {:map, [{{:bytes, tok}, {:uint, 1}}]}}
+      end)
+
+    mint_map = {:map, mint_entries}
+    spend_rk = first_redeemer_key(v1_seed.ast)
+
+    ast_v123 =
+      v1_seed.ast
+      |> CborMutator.put_body_uint(9, mint_map)
+      |> append_ma_to_first_output(addr2, mint_map)
+      |> put_script_wit(:v2, v2_ns.script_bytes)
+      |> put_script_wit(:v3, v3_ns.script_bytes)
+      |> CborMutator.update_wits_uint(5, fn {:map, kvs} ->
+        {:map,
+         kvs ++
+           [
+             {{:array, [{:uint, 1}, {:uint, 0}]},
+              {:array, [{:uint, 0}, {:array, [{:uint, 2_000_000}, {:uint, 1_000_000_000}]}]}},
+             {{:array, [{:uint, 1}, {:uint, 1}]},
+              {:array, [{:uint, 0}, {:array, [{:uint, 2_000_000}, {:uint, 1_000_000_000}]}]}}
+           ]}
+      end)
+      |> bump_fee_and_collateral_safe(2_800_000, coll_pct)
+
+    {:ok, raw_v123, ast_final} =
+      finalize_ast_and_ast(ast_v123, v1_seed.skey_seeds, [:v1, :v2, :v3], devnet)
+
+    {st, _} = submit_purpose(st, "purpose_multi_v1_v2_v3_compound_accept", :v3, raw_v123)
+    st = reset_devnet_mempools(st)
+
+    inspected =
+      PlutusProbes.inspect_raw_tx!(
+        raw_v123,
+        devnet.frozen_ledger_state,
+        devnet.frozen_clock,
+        devnet.era_history,
+        devnet.frozen_tip["slot"]
+      )
+
+    Enum.reduce(inspected, st, fn item, acc ->
+      rk = item.redeemer_key
+      {_tag, idx} = rk
+      eu = %{mem: item.spent_mem, steps: item.spent_steps}
+      label = if rk == spend_rk, do: "v1spend", else: "mint_#{idx}"
+
+      {acc2, _} =
+        submit_tight_pair(
+          acc,
+          "purpose_multi_v123_#{label}",
+          :v3,
+          ast_final,
+          v1_seed.skey_seeds,
+          rk,
+          eu,
+          [:v1, :v2, :v3],
+          pp
+        )
+
+      acc2
+    end)
+  end
+
+  defp run_collateral_and_invalid_variants(st, scripts) do
+    devnet = st.devnet
+    pp = devnet.pparams
+    coll_pct = pp.collateral_percentage || 150
+    v3_ns = scripts.v3_ns
+    utxo1_seed = devnet.keys.utxo1_seed
+    plain_seed = Map.fetch!(devnet.seeds.by_name, :plain_ada)
+
+    addr1_bytes =
+      CborMutator.get_body_uint(plain_seed.ast, 1) |> elem(1) |> hd() |> extract_out_addr()
+
+    {lane_a, _} = Enum.at(st.avail_lanes, 20)
+    {lane_b, _} = Enum.at(st.avail_lanes, 21)
+    {lane_c, _} = Enum.at(st.avail_lanes, 22)
+    {lane_d, _} = Enum.at(st.avail_lanes, 23)
+    {lane_e, _} = Enum.at(st.avail_lanes, 24)
+    {lane_f, _} = Enum.at(st.avail_lanes, 25)
+
+    ma_coll_txin = CborMutator.parse_txin_tuple(hd(devnet.utxos.ma_utxos))
+    ma_utxo = Map.fetch!(devnet.frozen_ledger_state.utxo, ma_coll_txin)
+    ma_coin = ma_utxo.value.coin
+    ma_cbor = encode_multi_asset_map(ma_utxo.value.multiasset)
+
+    coll0_txin = CborMutator.parse_txin_tuple(hd(devnet.utxos.coll_utxos))
+    coll0_utxo = Map.fetch!(devnet.frozen_ledger_state.utxo, coll0_txin)
+    coll0_coin = coll0_utxo.value.coin
+
+    build_v3_mint_ast = fn lane_str ->
+      {raw0, _} =
+        build_mint_base_tx(
+          devnet,
+          :v3,
+          v3_ns.script_bytes,
+          v3_ns.script_hash,
+          {lane_str,
+           Map.fetch!(devnet.frozen_ledger_state.utxo, CborMutator.parse_txin_tuple(lane_str)).value.coin}
+        )
+
+      {:ok, ast0} = CborMutator.decode_tx_ast(raw0)
+      {:ok, _r, ast_fin} = finalize_ast_and_ast(ast0, [utxo1_seed], [:v3], devnet)
+      ast_fin
+    end
+
+    ast_a = build_v3_mint_ast.(lane_a)
+    {:uint, fee_a} = CborMutator.get_body_uint(ast_a, 2)
+    req_coll_a = div(fee_a * coll_pct + 99, 100)
+
+    ma_ret_out =
+      {:map,
+       [
+         {{:uint, 0}, {:bytes, addr1_bytes}},
+         {{:uint, 1}, {:array, [{:uint, ma_coin - req_coll_a}, ma_cbor]}}
+       ]}
+
+    ast_ma_ok =
+      ast_a
+      |> CborMutator.put_body_uint(
+        13,
+        {:tag, 258, {:array, [CborMutator.txin_cbor(ma_coll_txin)]}}
+      )
+      |> CborMutator.put_body_uint(16, ma_ret_out)
+      |> CborMutator.put_body_uint(17, {:uint, req_coll_a})
+
+    {raw_ma_ok, _} =
+      CborMutator.encode_and_resign(ast_ma_ok, [utxo1_seed],
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: pp
+      )
+
+    {st, _} = submit_purpose(st, "purpose_coll_ma_with_return_accept", :v3, raw_ma_ok)
+    st = reset_devnet_mempools(st)
+
+    ast_b = build_v3_mint_ast.(lane_b)
+
+    ast_ma_noret =
+      ast_b
+      |> CborMutator.put_body_uint(
+        13,
+        {:tag, 258, {:array, [CborMutator.txin_cbor(ma_coll_txin)]}}
+      )
+      |> Map.update!(:body, fn b ->
+        b
+        |> CborMutator.delete_map_entry({:uint, 16})
+        |> CborMutator.delete_map_entry({:uint, 17})
+      end)
+
+    {raw_ma_noret, _} =
+      CborMutator.encode_and_resign(ast_ma_noret, [utxo1_seed],
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: pp
+      )
+
+    {st, _} = submit_purpose(st, "purpose_coll_ma_without_return_reject", :v3, raw_ma_noret)
+
+    ast_c = build_v3_mint_ast.(lane_c)
+    tiny_ret = {:map, [{{:uint, 0}, {:bytes, addr1_bytes}}, {{:uint, 1}, {:uint, 500_000}}]}
+
+    ast_min_ret =
+      ast_c
+      |> CborMutator.put_body_uint(13, {:tag, 258, {:array, [CborMutator.txin_cbor(coll0_txin)]}})
+      |> CborMutator.put_body_uint(16, tiny_ret)
+      |> CborMutator.put_body_uint(17, {:uint, coll0_coin - 500_000})
+
+    {raw_min_ret, _} =
+      CborMutator.encode_and_resign(ast_min_ret, [utxo1_seed],
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: pp
+      )
+
+    {st, _} = submit_purpose(st, "purpose_coll_return_below_min_utxo_reject", :v3, raw_min_ret)
+
+    ast_d = build_v3_mint_ast.(lane_d)
+    {:uint, fee_d} = CborMutator.get_body_uint(ast_d, 2)
+    req_coll_d = div(fee_d * coll_pct + 99, 100)
+
+    exact_ret_d =
+      {:map,
+       [{{:uint, 0}, {:bytes, addr1_bytes}}, {{:uint, 1}, {:uint, coll0_coin - req_coll_d}}]}
+
+    ast_tot_m1 =
+      ast_d
+      |> CborMutator.put_body_uint(13, {:tag, 258, {:array, [CborMutator.txin_cbor(coll0_txin)]}})
+      |> CborMutator.put_body_uint(16, exact_ret_d)
+      |> CborMutator.put_body_uint(17, {:uint, req_coll_d - 1})
+
+    {raw_tot_m1, _} =
+      CborMutator.encode_and_resign(ast_tot_m1, [utxo1_seed],
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: pp
+      )
+
+    {st, _} = submit_purpose(st, "purpose_coll_total_minus_1_reject", :v3, raw_tot_m1)
+
+    ast_e = build_v3_mint_ast.(lane_e)
+    {:uint, fee_e} = CborMutator.get_body_uint(ast_e, 2)
+    req_coll_e = div(fee_e * coll_pct + 99, 100)
+
+    exact_ret_e =
+      {:map,
+       [{{:uint, 0}, {:bytes, addr1_bytes}}, {{:uint, 1}, {:uint, coll0_coin - req_coll_e}}]}
+
+    ast_tot_p1 =
+      ast_e
+      |> CborMutator.put_body_uint(13, {:tag, 258, {:array, [CborMutator.txin_cbor(coll0_txin)]}})
+      |> CborMutator.put_body_uint(16, exact_ret_e)
+      |> CborMutator.put_body_uint(17, {:uint, req_coll_e + 1})
+
+    {raw_tot_p1, _} =
+      CborMutator.encode_and_resign(ast_tot_p1, [utxo1_seed],
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: pp
+      )
+
+    {st, _} = submit_purpose(st, "purpose_coll_total_plus_1_reject", :v3, raw_tot_p1)
+
+    ast_f = build_v3_mint_ast.(lane_f)
+    ast_is_valid_false = %{ast_f | is_valid: false}
+
+    {raw_ivf, _} =
+      CborMutator.encode_and_resign(ast_is_valid_false, [utxo1_seed],
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: pp
+      )
+
+    {st, _} = submit_purpose(st, "purpose_phase2_passing_is_valid_false_n2c_reject", :v3, raw_ivf)
+    st
+  end
+
+  defp encode_multi_asset_map(ma_map) when is_map(ma_map) do
+    entries =
+      ma_map
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map(fn {pid, assets} ->
+        asset_entries =
+          assets
+          |> Enum.sort_by(&elem(&1, 0))
+          |> Enum.map(fn {aname, qty} -> {{:bytes, aname}, {:uint, qty}} end)
+
+        {{:bytes, pid}, {:map, asset_entries}}
+      end)
+
+    {:map, entries}
   end
 
   defp run_exunits_cliffs(st, scripts) do

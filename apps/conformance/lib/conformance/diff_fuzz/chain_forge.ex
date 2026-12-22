@@ -303,6 +303,7 @@ defmodule Conformance.DiffFuzz.ChainForge do
     extra_sum = Enum.reduce(extra_outputs, 0, fn {_a, c}, acc -> acc + c end)
     change_coin = max(in_coin - send_coin - fee - deposit - extra_sum + out_delta, 0)
     ttl = Keyword.get(opts, :ttl)
+    validity_start = Keyword.get(opts, :validity_interval_start)
     certs = Keyword.get(opts, :certs)
     pad_aux_bytes = Keyword.get(opts, :pad_aux_bytes)
 
@@ -352,12 +353,15 @@ defmodule Conformance.DiffFuzz.ChainForge do
         []
       end
 
+    vstart_entries =
+      if is_integer(validity_start), do: [{{:uint, 8}, {:uint, validity_start}}], else: []
+
     body_entries =
       [
         {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, in_txid}, {:uint, in_ix}]}]}}},
         {{:uint, 1}, {:array, outputs}},
         {{:uint, 2}, {:uint, fee}}
-      ] ++ ttl_entries ++ cert_entries ++ aux_hash_entries
+      ] ++ ttl_entries ++ cert_entries ++ aux_hash_entries ++ vstart_entries
 
     body_raw = Cbor.encode({:map, body_entries})
     tx_id = Crypto.blake2b_256(body_raw)
@@ -406,6 +410,7 @@ defmodule Conformance.DiffFuzz.ChainForge do
     mark_is_valid? = Keyword.get(opts, :mark_is_valid?, false)
     {eu_mem, eu_steps} = Keyword.get(opts, :ex_units, {100_000, 50_000_000})
     bad_fee? = Keyword.get(opts, :bad_fee?, false)
+    omit_coll? = Keyword.get(opts, :omit_collateral?, false)
 
     clean_utxos =
       state.ledger_state.utxo
@@ -464,18 +469,31 @@ defmodule Conformance.DiffFuzz.ChainForge do
         {:map, [{{:uint, 0}, {:bytes, state.utxo2_addr}}, {{:uint, 1}, {:uint, change_coin}}]}
       ]
 
-      body_entries = [
-        {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, in_txid}, {:uint, in_ix}]}]}}},
-        {{:uint, 1}, {:array, outputs}},
-        {{:uint, 2}, {:uint, fee}},
-        {{:uint, 9}, {:map, [{{:bytes, pid}, {:map, [{{:bytes, "p2"}, {:uint, 100}}]}}]}},
-        {{:uint, 11}, {:bytes, sdh}},
-        {{:uint, 13}, {:tag, 258, {:array, [{:array, [{:bytes, col_txid}, {:uint, col_ix}]}]}}},
-        {{:uint, 16},
-         {:map,
-          [{{:uint, 0}, {:bytes, state.utxo2_addr}}, {{:uint, 1}, {:uint, coll_return_coin}}]}},
-        {{:uint, 17}, {:uint, total_coll}}
-      ]
+      coll_entries =
+        if omit_coll? do
+          []
+        else
+          [
+            {{:uint, 13},
+             {:tag, 258, {:array, [{:array, [{:bytes, col_txid}, {:uint, col_ix}]}]}}}
+          ]
+        end
+
+      body_entries =
+        [
+          {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, in_txid}, {:uint, in_ix}]}]}}},
+          {{:uint, 1}, {:array, outputs}},
+          {{:uint, 2}, {:uint, fee}},
+          {{:uint, 9}, {:map, [{{:bytes, pid}, {:map, [{{:bytes, "p2"}, {:uint, 100}}]}}]}},
+          {{:uint, 11}, {:bytes, sdh}}
+        ] ++
+          coll_entries ++
+          [
+            {{:uint, 16},
+             {:map,
+              [{{:uint, 0}, {:bytes, state.utxo2_addr}}, {{:uint, 1}, {:uint, coll_return_coin}}]}},
+            {{:uint, 17}, {:uint, total_coll}}
+          ]
 
       body_raw = Cbor.encode({:map, body_entries})
       tx_id = Crypto.blake2b_256(body_raw)
@@ -621,9 +639,10 @@ defmodule Conformance.DiffFuzz.ChainForge do
       end
 
     final_invalids = Keyword.get(opts, :override_invalids, invalids)
+    final_aux_pairs = aux_pairs ++ Keyword.get(opts, :extra_aux_pairs, [])
     bodies_raw = Cbor.encode({:array, bodies})
     wits_raw = Cbor.encode({:array, final_wits})
-    aux_raw = Cbor.encode({:map, aux_pairs})
+    aux_raw = Cbor.encode({:map, final_aux_pairs})
     invalid_raw = Cbor.encode({:array, final_invalids})
     {bodies_raw, wits_raw, aux_raw, invalid_raw}
   end

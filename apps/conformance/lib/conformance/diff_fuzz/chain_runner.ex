@@ -3,7 +3,9 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     BlockMutators,
     ChainForge,
     Devnet,
+    LtmClient,
     MockPeer,
+    N2CClient,
     ReproBundle,
     SoakRunner
   }
@@ -137,22 +139,32 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       {suite_2a, chain_after_2a, state_after_2a} =
         run_suite_2a(env, base_chain, base_state)
 
-      {suite_3a, env, final_oracle_tip, final_tonic_tip} =
+      {suite_3a, env, chain_after_3a, state_after_3a, final_oracle_tip, final_tonic_tip} =
         if suite_2a.divergences == [] do
           run_suite_3a(env, chain_after_2a, state_after_2a, seed, fork_steps)
         else
           {ot, tt} = settle_and_read_tips(env, 500)
-          {%{scenarios: [], divergences: [], skipped_due_to_2a_divergence: true}, env, ot, tt}
+
+          {%{scenarios: [], divergences: [], skipped_due_to_2a_divergence: true}, env,
+           chain_after_2a, state_after_2a, ot, tt}
+        end
+
+      suite_3b =
+        if suite_2a.divergences == [] and suite_3a.divergences == [] do
+          run_suite_3b_mempool_rollback(env, chain_after_3a, state_after_3a)
+        else
+          %{scenarios: [], divergences: [], skipped: true}
         end
 
       total_divergences =
-        length(suite_2a.divergences) + length(suite_3a.divergences)
+        length(suite_2a.divergences) + length(suite_3a.divergences) + length(suite_3b.divergences)
 
       report = %{
         seed: seed,
         fork_steps: fork_steps,
         suite_2a_block_mutations: suite_2a,
         suite_3a_fork_consensus: suite_3a,
+        suite_3b_mempool_rollback: suite_3b,
         final_oracle_tip: final_oracle_tip,
         final_tonic_tip: final_tonic_tip,
         total_divergences: total_divergences,
@@ -204,7 +216,8 @@ defmodule Conformance.DiffFuzz.ChainRunner do
         {:ok, mut_entry, next_state_if_valid} = mut_case.fun.(cur_state)
 
         MockPeer.set_chain(env.peer_a, cur_chain ++ [mut_entry])
-        outcome = wait_mutation_outcome(env, base_tip.hash, mut_entry.hash, 3_500)
+        wait_ms = if mut_case.expect_valid?, do: 12_000, else: 3_500
+        outcome = wait_mutation_outcome(env, base_tip.hash, mut_entry.hash, wait_ms)
 
         case outcome do
           {:both_adopt, ot, tt} ->
@@ -295,6 +308,15 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {acc, cur_chain, cur_state} = scenario_ocert_tiebreaker(env, acc, cur_chain, cur_state)
 
     {acc, cur_chain, cur_state} =
+      scenario_vrf_tiebreaker_within_5_slots(env, acc, cur_chain, cur_state)
+
+    {acc, cur_chain, cur_state} =
+      scenario_vrf_tiebreaker_beyond_5_slots(env, acc, cur_chain, cur_state)
+
+    {acc, cur_chain, cur_state} =
+      scenario_ocert_diff_slot_vs_same_slot(env, acc, cur_chain, cur_state)
+
+    {acc, cur_chain, cur_state} =
       scenario_valid_prefix_invalid_leaf(env, acc, cur_chain, cur_state)
 
     {acc, cur_chain, cur_state} = scenario_blockfetch_interruption(env, acc, cur_chain, cur_state)
@@ -306,7 +328,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
     {acc, env, cur_chain, cur_state} =
       scenario_chaos_forks(env, acc, cur_chain, cur_state, seed, fork_steps)
 
-    {acc, _cur_chain, _cur_state} =
+    {acc, final_chain, final_state} =
       scenario_k_over_refused(env, acc, cur_chain, cur_state)
 
     {ot, tt} = settle_and_read_tips(env, 3_000)
@@ -316,7 +338,7 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       divergences: Enum.reverse(acc.divergences)
     }
 
-    {res, env, ot, tt}
+    {res, env, final_chain, final_state, ot, tt}
   end
 
   defp scenario_longer_reorg(env, acc, base_chain, base_state) do
@@ -1340,7 +1362,413 @@ defmodule Conformance.DiffFuzz.ChainRunner do
       "Suite 3A (Fork consensus):  scenarios=#{length(report.suite_3a_fork_consensus.scenarios)} (divergences=#{length(report.suite_3a_fork_consensus.divergences)})"
     )
 
+    IO.puts(
+      "Suite 3B (Mempool reorg):   scenarios=#{length(report.suite_3b_mempool_rollback.scenarios)} (divergences=#{length(report.suite_3b_mempool_rollback.divergences)})"
+    )
+
     IO.puts("TOTAL DIVERGENCES: #{report.total_divergences}")
     IO.puts("Report: #{report_path}")
+  end
+
+  defp scenario_vrf_tiebreaker_within_5_slots(env, acc, base_chain, base_state) do
+    {base_chain, base_state} = refresh_pool_kes_for_3a(env, base_chain, base_state, 40)
+
+    {chain_high, _st_high, chain_low, st_low} =
+      case find_two_slot_leaders(base_state, base_state.tip.slot + 1, 1..5, fn o1, o2 ->
+             o1 != o2
+           end) do
+        {:ok, c1, s1, c2, s2} ->
+          {v1, _} = c1.header_body.vrf_result
+          {v2, _} = c2.header_body.vrf_result
+
+          if v1 < v2 do
+            {base_chain ++ [c2], s2, base_chain ++ [c1], s1}
+          else
+            {base_chain ++ [c1], s1, base_chain ++ [c2], s2}
+          end
+
+        :none ->
+          {:ok, b1, s1} = ChainForge.forge_next(base_state, pool: :pool1)
+          {:ok, b2, s2} = ChainForge.forge_next(base_state, pool: :pool2)
+          {base_chain ++ [b1], s1, base_chain ++ [b2], s2}
+      end
+
+    set_all_peers(env, chain_high)
+    wait_both_at_hash!(env, List.last(chain_high).hash, 15_000)
+
+    MockPeer.set_chain(env.peer_b, chain_low)
+    {ot, tt} = wait_both_at_hash!(env, List.last(chain_low).hash, 15_000)
+    set_all_peers(env, chain_low)
+
+    acc =
+      record_3a(
+        acc,
+        "vrf_tiebreaker_within_5_slots",
+        ot,
+        tt,
+        ot["hash"] == tt["hash"],
+        env.repros_dir
+      )
+
+    {acc, chain_low, st_low}
+  end
+
+  defp scenario_vrf_tiebreaker_beyond_5_slots(env, acc, base_chain, base_state) do
+    {base_chain, base_state} = refresh_pool_kes_for_3a(env, base_chain, base_state, 40)
+
+    {chain_first, st_first, chain_second} =
+      case find_two_slot_leaders(base_state, base_state.tip.slot + 1, 6..25, fn o1, o2 ->
+             o2 < o1
+           end) do
+        {:ok, c1, s1, c2, _s2} ->
+          {base_chain ++ [c1], s1, base_chain ++ [c2]}
+
+        :none ->
+          {:ok, c1, s1} = ChainForge.forge_next(base_state, pool: :pool1)
+          {:ok, c2, _s2} = ChainForge.forge_next(base_state, pool: :pool2, min_slot: c1.slot + 6)
+          {base_chain ++ [c1], s1, base_chain ++ [c2]}
+      end
+
+    set_all_peers(env, chain_first)
+    wait_both_at_hash!(env, List.last(chain_first).hash, 15_000)
+
+    MockPeer.set_chain(env.peer_b, chain_second)
+    {ot, tt} = settle_and_read_tips(env, 3_500)
+    set_all_peers(env, chain_first)
+
+    acc =
+      record_3a(
+        acc,
+        "vrf_tiebreaker_beyond_5_slots",
+        ot,
+        tt,
+        ot["hash"] == tt["hash"],
+        env.repros_dir
+      )
+
+    {acc, chain_first, st_first}
+  end
+
+  defp scenario_ocert_diff_slot_vs_same_slot(env, acc, base_chain, base_state) do
+    {base_chain, base_state} = refresh_pool_kes_for_3a(env, base_chain, base_state, 40)
+    seq_cur = base_state.pools.pool1.base_creds.ocert_seq_no
+
+    case find_two_slot_leaders(
+           base_state,
+           base_state.tip.slot + 1,
+           1..5,
+           fn o1, o2 -> o1 != o2 end,
+           same_pool: :pool1,
+           seq_first: seq_cur,
+           seq_second: seq_cur + 1
+         ) do
+      {:ok, b1, s1, b2, s2} ->
+        {v1, _} = b1.header_body.vrf_result
+        {v2, _} = b2.header_body.vrf_result
+        chain1 = base_chain ++ [b1]
+        chain2 = base_chain ++ [b2]
+        {win_chain, win_st} = if v2 < v1, do: {chain2, s2}, else: {chain1, s1}
+
+        set_all_peers(env, chain1)
+        wait_both_at_hash!(env, b1.hash, 15_000)
+
+        MockPeer.set_chain(env.peer_b, chain2)
+        {ot, tt} = settle_and_read_tips(env, 3_500)
+        set_all_peers(env, win_chain)
+        wait_both_at_hash!(env, List.last(win_chain).hash, 15_000)
+
+        ok? = ot["hash"] == tt["hash"] and ot["hash"] == to_hex(List.last(win_chain).hash)
+
+        acc =
+          record_3a(acc, "ocert_diff_slot_within_5_slots", ot, tt, ok?, env.repros_dir)
+
+        {acc, win_chain, win_st}
+
+      :none ->
+        {ot, tt} = settle_and_read_tips(env, 300)
+
+        acc =
+          record_3a(
+            acc,
+            "ocert_diff_slot_within_5_slots",
+            ot,
+            tt,
+            ot["hash"] == tt["hash"],
+            env.repros_dir
+          )
+
+        {acc, base_chain, base_state}
+    end
+  end
+
+  defp find_two_slot_leaders(base_state, start_slot, dist_range, vrf_pred, opts \\ []) do
+    same_pool = Keyword.get(opts, :same_pool)
+    seq1 = Keyword.get(opts, :seq_first)
+    seq2 = Keyword.get(opts, :seq_second)
+
+    Enum.find_value(start_slot..(start_slot + 180), fn s1 ->
+      opts1 =
+        [min_slot: s1, max_search: 0] ++
+          if(same_pool, do: [pool: same_pool], else: []) ++
+          if(seq1, do: [ocert_seq_no: seq1], else: [])
+
+      case ChainForge.forge_next(base_state, opts1) do
+        {:ok, b1, st1} ->
+          opts_base2 =
+            if(same_pool, do: [pool: same_pool], else: []) ++
+              if(seq2, do: [ocert_seq_no: seq2], else: [])
+
+          Enum.find_value(dist_range, fn d ->
+            s2 = b1.slot + d
+
+            case ChainForge.forge_next(base_state, [
+                   {:min_slot, s2},
+                   {:max_search, 0} | opts_base2
+                 ]) do
+              {:ok, b2, st2} ->
+                {o1, _} = b1.header_body.vrf_result
+                {o2, _} = b2.header_body.vrf_result
+                if vrf_pred.(o1, o2), do: {:ok, b1, st1, b2, st2}, else: nil
+
+              _ ->
+                nil
+            end
+          end)
+
+        _ ->
+          nil
+      end
+    end) || :none
+  end
+
+  defp run_suite_3b_mempool_rollback(env, cur_chain, cur_state) do
+    IO.puts("Running Suite 3B (mempool chaining + fork rollback parity)...")
+    {cur_chain, cur_state} = refresh_pool_kes_for_3a(env, cur_chain, cur_state, 40)
+
+    prep =
+      ChainForge.build_signed_tx(cur_state,
+        send_coin: 10_000_000,
+        fee: 250_000,
+        extra_outputs: [
+          {cur_state.utxo1_addr, 20_000_000},
+          {cur_state.utxo1_addr, 20_000_000},
+          {cur_state.utxo2_addr, 20_000_000},
+          {cur_state.utxo2_addr, 15_000_000}
+        ]
+      )
+
+    [o_a, o_d, o_p, o_coll] = prep.extra_outputs
+    {:ok, anchor_blk, anchor_state} = ChainForge.forge_next(cur_state, txs: [prep])
+    anchor_chain = cur_chain ++ [anchor_blk]
+    set_all_peers(env, anchor_chain)
+    wait_both_at_hash!(env, anchor_blk.hash, 15_000)
+    Process.sleep(300)
+
+    tx_a =
+      ChainForge.build_signed_tx(anchor_state,
+        input: o_a,
+        send_coin: 15_000_000,
+        send_addr: anchor_state.utxo1_addr,
+        change_addr: anchor_state.utxo1_addr,
+        fee: 200_000
+      )
+
+    tx_b =
+      ChainForge.build_signed_tx(anchor_state,
+        input: tx_a.send_output,
+        send_coin: 10_000_000,
+        send_addr: anchor_state.utxo1_addr,
+        change_addr: anchor_state.utxo1_addr,
+        fee: 200_000
+      )
+
+    tx_c =
+      ChainForge.build_signed_tx(anchor_state,
+        input: tx_b.send_output,
+        send_coin: 5_000_000,
+        send_addr: anchor_state.utxo1_addr,
+        change_addr: anchor_state.utxo1_addr,
+        fee: 200_000
+      )
+
+    tx_d =
+      ChainForge.build_signed_tx(anchor_state,
+        input: o_d,
+        send_coin: 12_000_000,
+        send_addr: anchor_state.utxo1_addr,
+        change_addr: anchor_state.utxo1_addr,
+        fee: 200_000
+      )
+
+    tx_p =
+      ChainForge.build_phase2_mint_tx(anchor_state, anchor_state.ledger_state.pparams,
+        input: o_p,
+        collateral: o_coll,
+        fail_script?: false,
+        mark_is_valid?: true,
+        ex_units: {200_000, 100_000_000}
+      )
+
+    tx_a_conflict =
+      ChainForge.build_signed_tx(anchor_state,
+        input: o_a,
+        send_coin: 14_000_000,
+        send_addr: anchor_state.utxo2_addr,
+        change_addr: anchor_state.utxo2_addr,
+        fee: 210_000
+      )
+
+    magic = Devnet.testnet_magic()
+    oc0 = N2CClient.new("3b_oracle", env.cnode_sock, network_magic: magic)
+    tc0 = N2CClient.new("3b_tonic", env.tonic_sock, network_magic: magic)
+    oltm0 = LtmClient.new("3b_o_ltm", env.cnode_sock, network_magic: magic)
+    tltm0 = LtmClient.new("3b_t_ltm", env.tonic_sock, network_magic: magic)
+
+    acc = %{scenarios: [], divergences: []}
+
+    try do
+      batch = [
+        {"tx_a", tx_a},
+        {"tx_b", tx_b},
+        {"tx_c", tx_c},
+        {"tx_d", tx_d},
+        {"tx_p", tx_p}
+      ]
+
+      {sub_ok?, oc1, tc1, sub_details} =
+        Enum.reduce(batch, {true, oc0, tc0, []}, fn {label, tx}, {ok_acc, o_c, t_c, dets} ->
+          raw = wrap_forge_tx_raw(tx)
+          {res, o_n, t_n} = N2CClient.submit_both(o_c, t_c, 6, raw, 15_000)
+
+          pass? =
+            not res.divergence? and res.oracle_outcome == :accept and res.tonic_outcome == :accept
+
+          {ok_acc and pass?, o_n, t_n, dets ++ [%{tx: label, status: res.status}]}
+        end)
+
+      {o_pre, oltm1} = snapshot_mempool_txids!(oltm0)
+      {t_pre, tltm1} = snapshot_mempool_txids!(tltm0)
+      expected_pre = Enum.map(batch, fn {_, tx} -> to_hex(tx.tx_id) end) |> Enum.sort()
+      pre_ok? = sub_ok? and o_pre == expected_pre and t_pre == expected_pre
+
+      {ot0, tt0} = settle_and_read_tips(env, 100)
+
+      acc =
+        record_3b(
+          acc,
+          "mempool_chain_submit_and_ltm_pre_reorg",
+          pre_ok?,
+          %{oracle_ids: o_pre, subs: sub_details, tip: ot0},
+          %{tonic_ids: t_pre, subs: sub_details, tip: tt0},
+          env.repros_dir
+        )
+
+      {:ok, a1, _st_a1} = ChainForge.forge_next(anchor_state, pool: :pool1, txs: [tx_a])
+      fork_a = anchor_chain ++ [a1]
+      set_all_peers(env, fork_a)
+      wait_both_at_hash!(env, a1.hash, 15_000)
+      Process.sleep(300)
+
+      {:ok, b1, st_b1} = ChainForge.forge_next(anchor_state, pool: :pool2, txs: [tx_a_conflict])
+      {:ok, b2, _st_b2} = ChainForge.forge_next(st_b1, pool: :pool2)
+      fork_b = anchor_chain ++ [b1, b2]
+      set_all_peers(env, fork_b)
+      {ot_reorg, tt_reorg} = wait_both_at_hash!(env, b2.hash, 15_000)
+      Process.sleep(500)
+
+      {o_post, _oltm2} = snapshot_mempool_txids!(oltm1)
+      {t_post, _tltm2} = snapshot_mempool_txids!(tltm1)
+      expected_post = Enum.sort([to_hex(tx_d.tx_id), to_hex(tx_p.tx_id)])
+
+      tx_d2 =
+        ChainForge.build_signed_tx(anchor_state,
+          input: tx_d.send_output,
+          send_coin: 8_000_000,
+          send_addr: anchor_state.utxo1_addr,
+          change_addr: anchor_state.utxo1_addr,
+          fee: 200_000
+        )
+
+      {res_d2, _oc2, _tc2} = N2CClient.submit_both(oc1, tc1, 6, wrap_forge_tx_raw(tx_d2), 15_000)
+      d2_ok? = not res_d2.divergence? and res_d2.oracle_outcome == :accept
+
+      post_ok? =
+        ot_reorg["hash"] == tt_reorg["hash"] and o_post == expected_post and
+          t_post == expected_post and d2_ok?
+
+      acc =
+        record_3b(
+          acc,
+          "mempool_rollback_survivors_and_followup_spend",
+          post_ok?,
+          %{
+            oracle_ids: o_post,
+            expected: expected_post,
+            followup: res_d2.oracle_outcome,
+            tip: ot_reorg
+          },
+          %{
+            tonic_ids: t_post,
+            expected: expected_post,
+            followup: res_d2.tonic_outcome,
+            tip: tt_reorg
+          },
+          env.repros_dir
+        )
+
+      %{scenarios: Enum.reverse(acc.scenarios), divergences: Enum.reverse(acc.divergences)}
+    after
+      LtmClient.close(oltm0)
+      LtmClient.close(tltm0)
+      N2CClient.close(oc0)
+      N2CClient.close(tc0)
+    end
+  end
+
+  defp wrap_forge_tx_raw(tx) do
+    aux_term = if tx.aux_raw == nil, do: nil, else: {:raw, tx.aux_raw}
+    Cbor.encode({:array, [{:raw, tx.body_raw}, {:raw, tx.wits_raw}, tx.is_valid, aux_term]})
+  end
+
+  defp snapshot_mempool_txids!(ltm) do
+    {:ok, _slot, ltm1} = LtmClient.acquire(ltm, 15_000)
+    {:ok, entries, ltm2} = LtmClient.drain_snapshot(ltm1, 15_000)
+    {:ok, ltm3} = LtmClient.release(ltm2, 15_000)
+
+    ids =
+      entries
+      |> Enum.map(fn entry ->
+        case Cbor.decode(entry.raw_tx, max_depth: Cbor.block_max_depth()) do
+          {:ok, %Cbor.Annotated{term: {:array, [body_ann | _]}}} ->
+            Crypto.blake2b_256(body_ann.raw) |> to_hex()
+
+          _ ->
+            Crypto.blake2b_256(entry.raw_tx) |> to_hex()
+        end
+      end)
+      |> Enum.sort()
+
+    {ids, ltm3}
+  end
+
+  defp record_3b(acc, name, ok?, oracle_res, tonic_res, repros_dir) do
+    entry = %{
+      name: name,
+      matched: ok?,
+      oracle: oracle_res,
+      tonic: tonic_res
+    }
+
+    divs =
+      if ok? do
+        acc.divergences
+      else
+        dir = Path.join(repros_dir, "suite3b_#{name}")
+        File.mkdir_p!(dir)
+        File.write!(Path.join(dir, "meta.json"), JSON.encode!(entry))
+        [entry | acc.divergences]
+      end
+
+    %{acc | scenarios: [entry | acc.scenarios], divergences: divs}
   end
 end

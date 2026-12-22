@@ -587,6 +587,91 @@ defmodule Conformance.DiffFuzz.BlockMutators do
 
         forge_cand_with_txs(st, cand, txs, override_invalids: [{:uint, 2}, {:uint, 1}])
       end),
+      mut_case("body_tx_multi_invalid_and_valid_mix", true, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        {synced_ls, _} = sync_epochs_view(st, cand.slot)
+        {prep, [o0, o1]} = prep_utxo2_outputs(st, 2)
+
+        valid_tx0 =
+          ChainForge.build_signed_tx(st, input: prep.change_output, send_coin: 2_500_000)
+
+        invalid_tx1 =
+          ChainForge.build_phase2_mint_tx(st, synced_ls.pparams,
+            input: o0,
+            collateral: o1,
+            fail_script?: true,
+            mark_is_valid?: false,
+            ex_units: {100_000, 50_000_000}
+          )
+
+        valid_tx2 =
+          ChainForge.build_signed_tx(st,
+            signer: :utxo2,
+            input: invalid_tx1.coll_return_output,
+            send_coin: 2_000_000,
+            fee: 175_000
+          )
+
+        ChainForge.forge_next(st, txs: [prep, valid_tx0, invalid_tx1, valid_tx2])
+      end),
+      mut_case("body_aux_data_extra_unreferenced_idx", false, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        tx = ChainForge.build_signed_tx(st)
+        dummy_aux = Cbor.encode({:map, [{{:uint, 674}, {:text, "unref"}}]})
+        forge_cand_with_txs(st, cand, [tx], extra_aux_pairs: [{{:uint, 0}, {:raw, dummy_aux}}])
+      end),
+      mut_case("body_aux_data_oob_idx", false, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        tx = ChainForge.build_signed_tx(st)
+        dummy_aux = Cbor.encode({:map, [{{:uint, 674}, {:text, "oob"}}]})
+        forge_cand_with_txs(st, cand, [tx], extra_aux_pairs: [{{:uint, 5}, {:raw, dummy_aux}}])
+      end),
+      mut_case("body_invalid_tx_missing_collateral", false, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        {synced_ls, _} = sync_epochs_view(st, cand.slot)
+        {prep, [o0, o1]} = prep_utxo2_outputs(st, 2)
+
+        bad_tx =
+          ChainForge.build_phase2_mint_tx(st, synced_ls.pparams,
+            input: o0,
+            collateral: o1,
+            fail_script?: true,
+            mark_is_valid?: false,
+            omit_collateral?: true
+          )
+
+        forge_cand_with_txs(st, cand, [prep, bad_tx])
+      end),
+      mut_case("body_tx_invalid_before_eq_slot_valid", true, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        tx = ChainForge.build_signed_tx(st, validity_interval_start: cand.slot)
+        ChainForge.forge_next(st, txs: [tx], min_slot: cand.slot)
+      end),
+      mut_case("body_tx_invalid_before_gt_slot_reject", false, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        tx = ChainForge.build_signed_tx(st, validity_interval_start: cand.slot + 1)
+        forge_cand_with_txs(st, cand, [tx])
+      end),
+      mut_case("body_agg_ex_units_multi_tx_exact_max_block_valid", true, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        {synced_ls, _} = sync_epochs_view(st, cand.slot)
+        txs = build_exact_block_ex_units_txs(st, synced_ls.pparams, false)
+        ChainForge.forge_next(st, txs: txs)
+      end),
+      mut_case("body_agg_ex_units_multi_tx_over_max_block_mem_reject", false, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        {synced_ls, _} = sync_epochs_view(st, cand.slot)
+        txs = build_exact_block_ex_units_txs(st, synced_ls.pparams, true)
+        forge_cand_with_txs(st, cand, txs)
+      end),
+      mut_case("header_kes_start_period_future_reject", false, fn st ->
+        {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
+        kp = SlotClock.slot_to_kes_period(st.clock, cand.slot)
+        forge_cand(st, cand, override_start_kes_period: kp + 5)
+      end),
+      mut_case("header_pv_major_below_current_valid", true, fn st ->
+        ChainForge.forge_next(st, override_pv: {9, 0})
+      end),
       mut_case("kes_before_start_reject", false, fn st ->
         {:ok, cand, _} = ChainForge.forge_next(st, mutate_only: true)
         kp = SlotClock.slot_to_kes_period(st.clock, cand.slot)
@@ -926,5 +1011,42 @@ defmodule Conformance.DiffFuzz.BlockMutators do
       override_body_hash: ref_cand.header_body.block_body_hash,
       override_body_parts: mut_parts
     )
+  end
+
+  defp build_exact_block_ex_units_txs(st, pp, over_mem_by_one?) do
+    max_blk_mem = pp.max_block_ex_units.mem
+    max_blk_steps = pp.max_block_ex_units.steps
+    max_tx_mem = max(pp.max_tx_ex_units.mem, 1)
+    max_tx_steps = max(pp.max_tx_ex_units.steps, 1)
+
+    count_mem = div(max_blk_mem + max_tx_mem - 1, max_tx_mem)
+    count_steps = div(max_blk_steps + max_tx_steps - 1, max_tx_steps)
+    count = max(max(count_mem, count_steps), 2)
+
+    base_mem = div(max_blk_mem, count)
+    rem_mem = rem(max_blk_mem, count)
+    base_steps = div(max_blk_steps, count)
+    rem_steps = rem(max_blk_steps, count)
+
+    {prep, [shared_coll | in_outs]} = prep_utxo2_outputs(st, count + 1)
+
+    p2_txs =
+      in_outs
+      |> Enum.with_index()
+      |> Enum.map(fn {in_out, idx} ->
+        m_extra = if idx < rem_mem, do: 1, else: 0
+        s_extra = if idx < rem_steps, do: 1, else: 0
+        bump = if over_mem_by_one? and idx == 0, do: 1, else: 0
+
+        ChainForge.build_phase2_mint_tx(st, pp,
+          input: in_out,
+          collateral: shared_coll,
+          fail_script?: false,
+          mark_is_valid?: true,
+          ex_units: {base_mem + m_extra + bump, base_steps + s_extra}
+        )
+      end)
+
+    [prep | p2_txs]
   end
 end
