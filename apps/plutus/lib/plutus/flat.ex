@@ -15,9 +15,9 @@ defmodule Plutus.Flat do
     check_builtins = Keyword.get(opts, :check_builtins, true)
     check_scope = Keyword.get(opts, :check_scope, true)
 
-    with {:ok, major, bits} <- read_word(binary),
-         {:ok, minor, bits} <- read_word(bits),
-         {:ok, patch, bits} <- read_word(bits) do
+    with {:ok, major, bits} <- read_natural(binary),
+         {:ok, minor, bits} <- read_natural(bits),
+         {:ok, patch, bits} <- read_natural(bits) do
       ctx = %{
         version: {major, minor, patch},
         plutus_version: plutus_version,
@@ -335,6 +335,8 @@ defmodule Plutus.Flat do
   end
 
   defp read_word64(_, _acc, _shift), do: {:error, :unexpected_eof}
+
+  defp read_natural(bits), do: read_big_word(bits, 0, 0)
 
   defp read_big_word(<<1::1, chunk::7, rest::bitstring>>, acc, shift) do
     read_big_word(rest, bor(acc, bsl(chunk, shift)), shift + 7)
