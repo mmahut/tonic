@@ -2439,6 +2439,15 @@ defmodule TonicNode.ChainDB do
 
       {:ok, status, next_state} ->
         published_state = publish_read_view(next_state)
+
+        if published_state.tip != state.tip do
+          broadcast_chain_update(published_state)
+
+          if published_state.byron_state == nil and Keyword.get(opts, :sync_mempool, true) do
+            do_sync_mempool(published_state)
+          end
+        end
+
         {:reply, {:ok, status, published_state.tip}, published_state}
 
       {:error, {:storage_write_failed, _op, _reason} = err} ->
@@ -2754,7 +2763,6 @@ defmodule TonicNode.ChainDB do
         Metrics.inc_counter(state.metrics, :tonic_blocks_applied_total, 1)
         Metrics.inc_counter(state.metrics, :tonic_txs_applied_total, tx_count)
         update_tip_metrics(next_state)
-        broadcast_chain_update(next_state)
         if promote_mode == :async, do: send(self(), :promote_immutable)
         {:ok, :adopted, next_state}
       end
@@ -3598,8 +3606,6 @@ defmodule TonicNode.ChainDB do
         end
 
         update_tip_metrics(next_state)
-        broadcast_chain_update(next_state)
-        if Keyword.get(opts, :sync_mempool, true), do: do_sync_mempool(next_state)
         if promote_mode == :async, do: send(self(), :promote_immutable)
         {:ok, :adopted, next_state}
       end
@@ -4648,7 +4654,6 @@ defmodule TonicNode.ChainDB do
             }
 
             rolled_back_count = length(drop_through_hash(old_branch, intersection_hash))
-            do_sync_mempool(final_switched)
             Metrics.inc_counter(state.metrics, :tonic_blocks_rolled_back_total, rolled_back_count)
             {:ok, :switched_fork, final_switched}
           end

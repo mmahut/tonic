@@ -3052,4 +3052,84 @@ defmodule TonicNode.ChainDBReadViewTest do
 
     GenServer.stop(db)
   end
+
+  test "chain_update subscribers always observe updated read_view via next_after" do
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic-cdb-sub-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    parent = self()
+
+    sub =
+      spawn_link(fn ->
+        :ok = ChainDB.subscribe(db, self())
+        send(parent, :subscribed)
+
+        loop = fn self_fn, cursor ->
+          receive do
+            {:chain_update, tip} ->
+              res = ChainDB.next_after(db, cursor, :headers)
+              send(parent, {:sub_update, tip, res})
+
+              case res do
+                {:roll_forward, _item, next_cursor, _tip} -> self_fn.(self_fn, next_cursor)
+                _ -> self_fn.(self_fn, cursor)
+              end
+          end
+        end
+
+        loop.(loop, :origin)
+      end)
+
+    assert_receive :subscribed, 5_000
+
+    blocks =
+      Enum.reduce(1..20, [], fn idx, acc ->
+        prev_hash =
+          case acc do
+            [] -> nil
+            [prev | _] -> prev.hash
+          end
+
+        blk = TestChainHelper.build_conway_block(idx, idx * 100, prev_hash, [])
+        [blk | acc]
+      end)
+      |> Enum.reverse()
+
+    for blk <- blocks do
+      assert {:ok, :adopted, _tip} =
+               ChainDB.add_block(db, blk.raw_wrapped, validate_header: false)
+
+      expected_slot = blk.slot
+      expected_hash = blk.hash
+
+      assert_receive {:sub_update, %{point: {^expected_slot, ^expected_hash}},
+                      {:roll_forward, _item, {^expected_slot, ^expected_hash},
+                       %{point: {^expected_slot, ^expected_hash}}}},
+                     5_000
+    end
+
+    prev_19 = Enum.at(blocks, 18)
+    fork_20 = TestChainHelper.build_conway_block(20, 2_050, prev_19.hash, [])
+
+    assert {:ok, :kept_fork, _tip} =
+             ChainDB.add_block(db, fork_20.raw_wrapped, validate_header: false)
+
+    refute_receive {:sub_update, _, _}, 100
+
+    Process.unlink(sub)
+    Process.exit(sub, :kill)
+    GenServer.stop(db)
+  end
 end

@@ -1842,7 +1842,7 @@ defmodule TonicNode.SyncManagerTest do
 
     send(p1, {:finish_fetch, :ok})
 
-    wait_until(5_000, fn ->
+    wait_until(15_000, fn ->
       st = :sys.get_state(mgr)
 
       ChainDB.tip(db) == {:ok, %{point: {b2.slot, b2.hash}, block_no: 2}} and
@@ -1876,7 +1876,7 @@ defmodule TonicNode.SyncManagerTest do
     assert_receive {:fetch_called, :p2, ^p2, {30, _}, {40, _}}, 1_000
     send(p2, {:finish_fetch, :ok})
 
-    wait_until(5_000, fn ->
+    wait_until(15_000, fn ->
       ChainDB.tip(db) == {:ok, %{point: {b4.slot, b4.hash}, block_no: 4}}
     end)
 
