@@ -72,6 +72,8 @@ defmodule Conformance.DiffFuzz.SoakRunner do
         current_proposal: devnet.active_proposal,
         tx_stats: %{counts: %{}, reason_pairs: %{}, divergences: [], rotated_lanes: 0},
         waves: [],
+        epoch_lsq_divergences: 0,
+        epoch_lsq_checks: [],
         restart_recovery: %{performed: false, ok: target_epochs < 2}
       }
 
@@ -98,7 +100,14 @@ defmodule Conformance.DiffFuzz.SoakRunner do
                   epoch_idx
                 )
 
-              %{st_after_wave | devnet: next_devnet}
+              {ep_divs, ep_check} = compare_epoch_lsq!(next_devnet, epoch_idx)
+
+              %{
+                st_after_wave
+                | devnet: next_devnet,
+                  epoch_lsq_divergences: st_after_wave.epoch_lsq_divergences + ep_divs,
+                  epoch_lsq_checks: [ep_check | st_after_wave.epoch_lsq_checks]
+              }
             else
               st_after_wave
             end
@@ -144,7 +153,12 @@ defmodule Conformance.DiffFuzz.SoakRunner do
           0
         end
 
-      lsq_diff = %{lsq_diff | state_divergences: lsq_diff.state_divergences + enact_divs}
+      lsq_diff = %{
+        lsq_diff
+        | state_divergences:
+            lsq_diff.state_divergences + enact_divs + soak_state.epoch_lsq_divergences
+      }
+
       cnode_block_errors = scan_cnode_block_errors(frozen_devnet.cnode_log)
 
       invariants =
@@ -186,6 +200,8 @@ defmodule Conformance.DiffFuzz.SoakRunner do
         },
         cnode_block_errors: cnode_block_errors,
         lsq_parity: lsq_diff.queries,
+        epoch_lsq_checks: Enum.reverse(soak_state.epoch_lsq_checks),
+        epoch_lsq_divergences: soak_state.epoch_lsq_divergences,
         state_divergences: lsq_diff.state_divergences,
         invariants_passed?: invariants.passed?,
         failed_invariants: invariants.failures,
@@ -835,6 +851,101 @@ defmodule Conformance.DiffFuzz.SoakRunner do
       end)
 
     %{queries: results, state_divergences: divs}
+  end
+
+  defp compare_epoch_lsq!(devnet, epoch_idx) do
+    {tip_info, oracle_data, tonic_data} = fetch_pinned_epoch_lsq!(devnet, 6)
+
+    epoch_queries = [
+      :gov_state,
+      :committee_state,
+      :drep_state,
+      :protocol_parameters,
+      :treasury
+    ]
+
+    {results, divs} =
+      Enum.reduce(epoch_queries, {%{}, 0}, fn q_name, {acc, d_count} ->
+        case diff_state_maps(
+               q_name,
+               Map.fetch!(oracle_data, q_name),
+               Map.fetch!(tonic_data, q_name)
+             ) do
+          {:ok, info} ->
+            {Map.put(acc, q_name, info), d_count}
+
+          {:mismatch, info} ->
+            File.mkdir_p!(devnet.repros_dir)
+            diff_path = Path.join(devnet.repros_dir, "epoch_#{epoch_idx}_diff_#{q_name}.json")
+            File.write!(diff_path, JSON.encode!(info))
+
+            IO.puts("WARNING: epoch #{epoch_idx} LSQ mismatch on #{q_name} -> #{diff_path}")
+
+            {Map.put(acc, q_name, Map.put(info, :repro_path, diff_path)), d_count + 1}
+        end
+      end)
+
+    IO.puts(
+      "Epoch #{epoch_idx} pinned LSQ parity (block=#{tip_info["block"]} slot=#{tip_info["slot"]}): divergences=#{divs}"
+    )
+
+    {divs,
+     %{
+       epoch: epoch_idx,
+       tip_block: tip_info["block"],
+       tip_slot: tip_info["slot"],
+       tip_hash: tip_info["hash"],
+       divergences: divs,
+       queries: results
+     }}
+  end
+
+  defp fetch_pinned_epoch_lsq!(devnet, attempts_left) do
+    Runner.wait_for_equal_tip!(devnet, 30_000)
+    cli = devnet.cli_bin
+    cs = devnet.cnode_sock
+    ts = devnet.tonic_sock
+
+    t_o1 = query_cli_json!(cli, cs, ["conway", "query", "tip"])
+    t_t1 = query_cli_json!(cli, ts, ["conway", "query", "tip"])
+
+    if t_o1["hash"] == t_t1["hash"] do
+      fetch_gov_snap = fn sock ->
+        %{
+          gov_state: query_cli_json!(cli, sock, ["conway", "query", "gov-state"]),
+          committee_state: query_cli_json!(cli, sock, ["conway", "query", "committee-state"]),
+          drep_state:
+            query_cli_json!(cli, sock, ["conway", "query", "drep-state", "--all-dreps"]),
+          protocol_parameters:
+            query_cli_json!(cli, sock, ["conway", "query", "protocol-parameters"]),
+          treasury: query_treasury!(cli, sock)
+        }
+      end
+
+      oracle_snap = fetch_gov_snap.(cs)
+      tonic_snap = fetch_gov_snap.(ts)
+      t_o2 = query_cli_json!(cli, cs, ["conway", "query", "tip"])
+      t_t2 = query_cli_json!(cli, ts, ["conway", "query", "tip"])
+
+      if t_o2["hash"] == t_o1["hash"] and t_t2["hash"] == t_t1["hash"] do
+        {t_o1, oracle_snap, tonic_snap}
+      else
+        retry_pinned_epoch_lsq!(devnet, attempts_left, t_o1, t_o2, t_t1, t_t2)
+      end
+    else
+      retry_pinned_epoch_lsq!(devnet, attempts_left, t_o1, t_o1, t_t1, t_t1)
+    end
+  end
+
+  defp retry_pinned_epoch_lsq!(devnet, attempts_left, t_o1, _t_o2, t_t1, _t_t2) do
+    if attempts_left <= 1 do
+      Mix.raise(
+        "Failed to capture race-free pinned LSQ snapshot across attempts (oracle=#{inspect(t_o1)}, tonic=#{inspect(t_t1)})"
+      )
+    else
+      Process.sleep(150)
+      fetch_pinned_epoch_lsq!(devnet, attempts_left - 1)
+    end
   end
 
   defp submit_wave_tx(o_c, t_c, raw, :both) do
