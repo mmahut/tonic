@@ -6,19 +6,27 @@ defmodule Conformance.Scenarios.CborDecoding do
   def report_filename, do: "cbor-decoding.json"
 
   def run(opts \\ []) do
+    run_era("conway", Codec, Conformance.protocol_version(), opts)
+  end
+
+  def run_dijkstra(opts \\ []) do
+    run_era("dijkstra", Codec.Dijkstra, "12.0", opts)
+  end
+
+  defp run_era(era, codec_mod, default_pv, opts) do
     sources = Keyword.get_lazy(opts, :sources, &Sources.load!/0)
     dataset_root = Sources.repo_path(sources, "cardano-cbor-dataset")
     dataset_commit = Sources.repo_commit(sources, "cardano-cbor-dataset")
     impl_commit = Keyword.get_lazy(opts, :implementation_commit, &Sources.implementation_commit/0)
-    protocol_version = Keyword.get(opts, :protocol_version, Conformance.protocol_version())
-    conway_dir = Path.join([dataset_root, "dataset", "conway"])
+    protocol_version = Keyword.get(opts, :protocol_version, default_pv)
+    era_dir = Path.join([dataset_root, "dataset", era])
 
-    samples = list_samples(conway_dir)
+    samples = list_samples(era_dir)
 
     results =
       samples
       |> Task.async_stream(
-        fn rel_path -> {rel_path, evaluate_sample(conway_dir, rel_path)} end,
+        fn rel_path -> {rel_path, evaluate_sample(era_dir, rel_path, codec_mod)} end,
         max_concurrency: System.schedulers_online(),
         ordered: false,
         timeout: 30_000
@@ -62,17 +70,17 @@ defmodule Conformance.Scenarios.CborDecoding do
     }
   end
 
-  defp evaluate_sample(conway_dir, rel_path) do
+  defp evaluate_sample(era_dir, rel_path, codec_mod) do
     [rule, category | _] = String.split(rel_path, "/")
-    input_path = Path.join(conway_dir, rel_path)
+    input_path = Path.join(era_dir, rel_path)
 
     case File.read(input_path) do
       {:ok, input_bytes} ->
         if valid_category?(category) do
           expected_path = String.replace_suffix(input_path, ".input.cbor", ".expected.cbor")
-          evaluate_valid(rule, input_bytes, expected_path)
+          evaluate_valid(codec_mod, rule, input_bytes, expected_path)
         else
-          evaluate_invalid(rule, input_bytes)
+          evaluate_invalid(rule, input_bytes, &codec_mod.decode/2)
         end
 
       {:error, reason} ->
@@ -80,11 +88,11 @@ defmodule Conformance.Scenarios.CborDecoding do
     end
   end
 
-  defp evaluate_valid(rule, input_bytes, expected_path) do
-    case Codec.decode(rule, input_bytes) do
+  defp evaluate_valid(codec_mod, rule, input_bytes, expected_path) do
+    case codec_mod.decode(rule, input_bytes) do
       {:ok, value} ->
-        reencoded = Codec.encode(rule, value)
-        compare_reencoded(rule, reencoded, expected_path)
+        reencoded = codec_mod.encode(rule, value)
+        compare_reencoded(codec_mod, rule, reencoded, input_bytes, expected_path)
 
       {:error, reason} ->
         "decode: #{inspect(reason)}"
@@ -93,30 +101,31 @@ defmodule Conformance.Scenarios.CborDecoding do
     e -> "decode: exception #{Exception.message(e)}"
   end
 
-  defp compare_reencoded(rule, reencoded, expected_path) do
-    case File.read(expected_path) do
-      {:ok, expected_bytes} ->
-        if Codec.byte_exact?(rule) do
-          if reencoded == expected_bytes do
-            true
-          else
-            "encode: byte-exact mismatch (got #{byte_size(reencoded)}B, expected #{byte_size(expected_bytes)}B)"
-          end
-        else
-          with {:ok, norm_got} <- Cbor.normalize(reencoded),
-               {:ok, norm_exp} <- Cbor.normalize(expected_bytes) do
-            if norm_got == norm_exp do
-              true
-            else
-              "encode: normalized mismatch (got #{byte_size(norm_got)}B, expected #{byte_size(norm_exp)}B)"
-            end
-          else
-            {:error, reason} -> "encode: normalization failed (#{inspect(reason)})"
-          end
-        end
+  defp compare_reencoded(codec_mod, rule, reencoded, input_bytes, expected_path) do
+    expected_bytes =
+      case File.read(expected_path) do
+        {:ok, bytes} -> bytes
+        {:error, :enoent} -> input_bytes
+        {:error, reason} -> raise "missing expected file (#{inspect(reason)})"
+      end
 
-      {:error, reason} ->
-        "encode: missing expected file (#{inspect(reason)})"
+    if codec_mod.byte_exact?(rule) do
+      if reencoded == expected_bytes do
+        true
+      else
+        "encode: byte-exact mismatch (got #{byte_size(reencoded)}B, expected #{byte_size(expected_bytes)}B)"
+      end
+    else
+      with {:ok, norm_got} <- Cbor.normalize(reencoded),
+           {:ok, norm_exp} <- Cbor.normalize(expected_bytes) do
+        if norm_got == norm_exp do
+          true
+        else
+          "encode: normalized mismatch (got #{byte_size(norm_got)}B, expected #{byte_size(norm_exp)}B)"
+        end
+      else
+        {:error, reason} -> "encode: normalization failed (#{inspect(reason)})"
+      end
     end
   rescue
     e -> "encode: exception #{Exception.message(e)}"

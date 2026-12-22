@@ -112,7 +112,7 @@ fuzz-soak:
 fuzz-marathon:
 	$(NIX) mix conformance.fuzz_marathon $(FUZZ_ARGS)
 
-.PHONY: ndc-pr31 state-parity upstream-conformance
+.PHONY: ndc-pr31 state-parity upstream-conformance conformance-publish
 ndc-pr31:
 	$(NIX) mix conformance.ndc_pr31
 
@@ -121,6 +121,9 @@ state-parity:
 
 mempool-mirror:
 	$(NIX) mix conformance.mempool_mirror $(MIRROR_ARGS)
+
+conformance-publish:
+	$(NIX) mix conformance.publish
 
 upstream-conformance:
 	$(NIX) mix conformance.upstream_plutus
@@ -243,6 +246,7 @@ help:
 	@printf "Conformance & Gates:\n"
 	@printf "  make sources                   Fetch pinned upstream reference sources\n"
 	@printf "  make conformance               Run conformance suites and write reports\n"
+	@printf "  make conformance-publish       Generate compressed node-diversity-conformance reports\n"
 	@printf "  make fuzz-tx                   Run differential tx fuzzer\n"
 	@printf "  make fuzz-plutus               Run differential Plutus fuzzer\n"
 	@printf "  make fuzz-chain                Run differential chain/fork fuzzer\n"

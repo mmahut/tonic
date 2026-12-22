@@ -1,0 +1,16 @@
+{
+  "id": "tonic",
+  "name": "Tonic",
+  "language": "Elixir",
+  "repository": "https://github.com/mmahut/tonic",
+  "color": "#7c5cbf",
+  "reports": {
+    "cbor-decoding": {
+      "conway": "https://raw.githubusercontent.com/mmahut/tonic/main/reports/conformance/cbor-decoding-conway.json.gz",
+      "dijkstra": "https://raw.githubusercontent.com/mmahut/tonic/main/reports/conformance/cbor-decoding-dijkstra.json.gz"
+    },
+    "ledger-rules": "https://raw.githubusercontent.com/mmahut/tonic/main/reports/conformance/ledger-rules.json.gz",
+    "uplc-conformance": "https://raw.githubusercontent.com/mmahut/tonic/main/reports/conformance/uplc-conformance.json.gz",
+    "uplc-turbo": "https://raw.githubusercontent.com/mmahut/tonic/main/reports/conformance/uplc-turbo.json.gz"
+  }
+}
