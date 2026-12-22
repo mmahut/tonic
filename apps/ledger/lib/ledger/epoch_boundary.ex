@@ -956,6 +956,14 @@ defmodule Ledger.EpochBoundary do
         st_ref.drep_dormant_epochs + 1
       end
 
+    pparams_changed? =
+      Enum.any?(rs.enacted, fn prop ->
+        match?(%{action: {:parameter_change, _, _, _}}, prop) or
+          match?(%{action: {:hard_fork, _, _}}, prop)
+      end)
+
+    next_pparams = if pparams_changed?, do: es.cur_pparams, else: old_cur_pparams
+
     %{
       st_ref
       | proposals: kept_proposals,
@@ -965,7 +973,7 @@ defmodule Ledger.EpochBoundary do
         committee_quorum: es.committee_quorum,
         committee_state: pruned_committee_state,
         constitution: es.constitution,
-        pparams: es.cur_pparams,
+        pparams: next_pparams,
         prev_pparams: old_cur_pparams,
         drep_dormant_epochs: next_dormant
     }

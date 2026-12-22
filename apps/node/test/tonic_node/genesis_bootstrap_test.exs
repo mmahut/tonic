@@ -245,6 +245,7 @@ defmodule TonicNode.GenesisBootstrapTest do
 
       assert {:ok, :adopted, tip3} =
                ChainDB.add_block(db1, blk3_raw, sync: false, validate_header: false)
+
       assert tip3.hash == blk3_hash
 
       assert {:ok, %{point: {1, ^blk2_hash}, block_no: 2}} = ChainDB.immutable_tip(db1)
@@ -289,7 +290,8 @@ defmodule TonicNode.GenesisBootstrapTest do
                {:uint, 2},
                {:array,
                 [
-                  {:array, [{:uint, 0}, {:bytes, <<1::512>>}, {:bytes, <<2::512>>}, {:bytes, <<3::512>>}]},
+                  {:array,
+                   [{:uint, 0}, {:bytes, <<1::512>>}, {:bytes, <<2::512>>}, {:bytes, <<3::512>>}]},
                   {:bytes, <<4::512>>}
                 ]}
              ]}
@@ -307,5 +309,49 @@ defmodule TonicNode.GenesisBootstrapTest do
     raw_wrapped = Cbor.encode({:array, [{:uint, 1}, {:array, [header, body, extra_cbor]}]})
     {:ok, dw} = Network.Point.decode_wrapped_block(raw_wrapped)
     {raw_wrapped, dw.hash}
+  end
+
+  test "DevnetGenesis applies alonzo extraConfig costModels only to cur_pparams at epoch 0" do
+    gen_dir = tmp_dir("tonic_devnet_extra_cms")
+
+    on_exit(fn ->
+      File.rm_rf(gen_dir)
+    end)
+
+    shelley = %{
+      "systemStart" => "2026-01-01T00:00:00Z",
+      "slotLength" => 1,
+      "activeSlotsCoeff" => 0.5,
+      "epochLength" => 100,
+      "securityParam" => 10,
+      "networkMagic" => 42,
+      "networkId" => "Testnet",
+      "protocolParams" => %{"protocolVersion" => %{"major" => 10, "minor" => 0}}
+    }
+
+    alonzo = %{
+      "costModels" => %{"PlutusV1" => [1, 2, 3]},
+      "extraConfig" => %{"costModels" => %{"PlutusV1" => [1, 2, 3], "PlutusV2" => [4, 5, 6]}}
+    }
+
+    conway = %{
+      "plutusV3CostModel" => [7, 8, 9]
+    }
+
+    File.write!(Path.join(gen_dir, "shelley-genesis.json"), JSON.encode!(shelley))
+    File.write!(Path.join(gen_dir, "alonzo-genesis.json"), JSON.encode!(alonzo))
+    File.write!(Path.join(gen_dir, "conway-genesis.json"), JSON.encode!(conway))
+
+    {:ok, loaded} = TonicNode.DevnetGenesis.load(gen_dir)
+    ls = loaded.ledger_state
+
+    assert Map.keys(ls.pparams.cost_models) |> Enum.sort() == [:v1, :v2, :v3]
+    assert ls.pparams.cost_models[:v2] == [4, 5, 6]
+    assert Map.keys(ls.prev_pparams.cost_models) |> Enum.sort() == [:v1, :v3]
+    refute Map.has_key?(ls.prev_pparams.cost_models, :v2)
+
+    enact_st = ls.drep_pulser_ratify.ratify_state.enact_state
+    assert Map.keys(enact_st.cur_pparams.cost_models) |> Enum.sort() == [:v1, :v3]
+    assert Map.keys(enact_st.prev_pparams.cost_models) |> Enum.sort() == [:v1, :v3]
   end
 end

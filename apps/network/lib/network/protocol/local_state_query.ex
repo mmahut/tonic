@@ -1002,6 +1002,7 @@ defmodule Network.Protocol.LocalStateQuery do
   defp encode_future_pparams(gs) do
     solidified? = Map.get(gs, :future_pparams_solidified, true)
     predicted? = Map.get(gs, :future_pparams_predicted, true)
+    force_none? = Map.get(gs, :future_pparams_none, false)
 
     next_pp =
       case Map.get(gs, :drep_pulser_ratify) do
@@ -1010,6 +1011,9 @@ defmodule Network.Protocol.LocalStateQuery do
       end
 
     cond do
+      force_none? ->
+        {:array, [{:uint, 0}]}
+
       solidified? and next_pp != nil and next_pp != gs.cur_pparams ->
         {:array, [{:uint, 1}, encode_pparams(next_pp)]}
 

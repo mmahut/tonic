@@ -19,10 +19,18 @@ defmodule TonicNode.DevnetGenesis do
   @spec load(String.t(), keyword()) :: {:ok, map()} | {:error, term()}
   def load(genesis_dir, opts \\ []) when is_binary(genesis_dir) and is_list(opts) do
     config_json = Keyword.get(opts, :config_json) || %{}
-    shelley_path = resolve_genesis_path(genesis_dir, config_json, "ShelleyGenesisFile", "shelley-genesis.json")
-    byron_path = resolve_genesis_path(genesis_dir, config_json, "ByronGenesisFile", "byron-genesis.json")
-    alonzo_path = resolve_genesis_path(genesis_dir, config_json, "AlonzoGenesisFile", "alonzo-genesis.json")
-    conway_path = resolve_genesis_path(genesis_dir, config_json, "ConwayGenesisFile", "conway-genesis.json")
+
+    shelley_path =
+      resolve_genesis_path(genesis_dir, config_json, "ShelleyGenesisFile", "shelley-genesis.json")
+
+    byron_path =
+      resolve_genesis_path(genesis_dir, config_json, "ByronGenesisFile", "byron-genesis.json")
+
+    alonzo_path =
+      resolve_genesis_path(genesis_dir, config_json, "AlonzoGenesisFile", "alonzo-genesis.json")
+
+    conway_path =
+      resolve_genesis_path(genesis_dir, config_json, "ConwayGenesisFile", "conway-genesis.json")
 
     with {:ok, shelley_raw} <- File.read(shelley_path),
          {:ok, sj} <- decode_json(shelley_raw),
@@ -39,7 +47,7 @@ defmodule TonicNode.DevnetGenesis do
              network_id,
              Keyword.get(opts, :forging?, true)
            ),
-         {:ok, pparams} <- build_pparams(sj, aj, cj, opts),
+         {:ok, pparams, prev_pparams} <- build_pparams(sj, aj, cj, opts),
          {:ok, {byron_utxos, byron_total}} <- parse_byron_non_avvm_balances(bj),
          {:ok, {comm_present, comm_members, comm_quorum}} <- parse_conway_committee(cj),
          {:ok, init_dreps} <- parse_initial_dreps(cj, pparams) do
@@ -88,7 +96,31 @@ defmodule TonicNode.DevnetGenesis do
             fee: 0
           },
           pparams: pparams,
-          prev_pparams: pparams,
+          prev_pparams: prev_pparams,
+          drep_pulser_ratify: %{
+            snapshot: %{proposals: [], drep_distr: %{}, drep_state: %{}, pool_distr: %{}},
+            ratify_state: %{
+              enact_state: %{
+                committee_present: comm_present,
+                committee_members: comm_members,
+                committee_quorum: comm_quorum,
+                constitution: constitution,
+                cur_pparams: prev_pparams,
+                prev_pparams: prev_pparams,
+                treasury: 0,
+                withdrawals: %{},
+                roots: %{
+                  protocol_parameters: nil,
+                  hard_fork: nil,
+                  constitutional_committee: nil,
+                  constitution: nil
+                }
+              },
+              enacted: [],
+              expired: MapSet.new(),
+              delayed: false
+            }
+          },
           max_lovelace_supply: max_supply,
           active_slot_coeff: clock.active_slot_coeff,
           slots_per_epoch: slots_per_epoch
@@ -421,7 +453,7 @@ defmodule TonicNode.DevnetGenesis do
       end
 
     with {:ok, pv} <- pv_res,
-         {:ok, conway_cms} <- parse_cost_models(aj, cj, base.cost_models),
+         {:ok, conway_cms, base_cms} <- parse_cost_models(aj, cj, base.cost_models),
          {:ok, committee_min_size} <-
            parse_optional_exact_non_neg_int(cj, "committeeMinSize", base.committee_min_size),
          {:ok, committee_max_term_length} <-
@@ -438,73 +470,74 @@ defmodule TonicNode.DevnetGenesis do
            parse_optional_exact_non_neg_int(cj, "dRepDeposit", base.drep_deposit),
          {:ok, drep_activity} <-
            parse_optional_exact_non_neg_int(cj, "dRepActivity", base.drep_activity) do
-      {:ok,
-       %PParams{
-         base
-         | min_fee_a: Map.get(sp, "minFeeA", base.min_fee_a),
-           min_fee_b: Map.get(sp, "minFeeB", base.min_fee_b),
-           coins_per_utxo_byte: coins_per_utxo_byte,
-           max_block_body_size: Map.get(sp, "maxBlockBodySize", base.max_block_body_size),
-           max_block_header_size: Map.get(sp, "maxBlockHeaderSize", base.max_block_header_size),
-           max_tx_size: Map.get(sp, "maxTxSize", base.max_tx_size),
-           max_val_size: Map.get(aj, "maxValueSize", base.max_val_size),
-           key_deposit: Map.get(sp, "keyDeposit", base.key_deposit),
-           pool_deposit: Map.get(sp, "poolDeposit", base.pool_deposit),
-           pool_retire_max_epoch: Map.get(sp, "eMax", base.pool_retire_max_epoch),
-           a0: parse_rational(Map.get(sp, "a0"), base.a0),
-           min_pool_cost: Map.get(sp, "minPoolCost", base.min_pool_cost),
-           n_opt: Map.get(sp, "nOpt", base.n_opt),
-           rho: parse_rational(Map.get(sp, "rho"), base.rho),
-           tau: parse_rational(Map.get(sp, "tau"), base.tau),
-           collateral_percentage: Map.get(aj, "collateralPercentage", base.collateral_percentage),
-           max_collateral_inputs: Map.get(aj, "maxCollateralInputs", base.max_collateral_inputs),
-           price_mem:
-             parse_unit_price(
-               Map.get(ex_prices, "prMem") || Map.get(ex_prices, "priceMemory"),
-               base.price_mem
-             ),
-           price_step:
-             parse_unit_price(
-               Map.get(ex_prices, "prSteps") || Map.get(ex_prices, "priceSteps"),
-               base.price_step
-             ),
-           max_tx_ex_units: %{
-             mem:
-               Map.get(max_tx_eu, "exUnitsMem") ||
-                 Map.get(max_tx_eu, "memory", base.max_tx_ex_units.mem),
-             steps:
-               Map.get(max_tx_eu, "exUnitsSteps") ||
-                 Map.get(max_tx_eu, "steps", base.max_tx_ex_units.steps)
-           },
-           max_block_ex_units: %{
-             mem:
-               Map.get(max_blk_eu, "exUnitsMem") ||
-                 Map.get(max_blk_eu, "memory", base.max_block_ex_units.mem),
-             steps:
-               Map.get(max_blk_eu, "exUnitsSteps") ||
-                 Map.get(max_blk_eu, "steps", base.max_block_ex_units.steps)
-           },
-           pool_voting_thresholds:
-             parse_pool_voting_thresholds(
-               Map.get(cj, "poolVotingThresholds"),
-               base.pool_voting_thresholds
-             ),
-           drep_voting_thresholds:
-             parse_drep_voting_thresholds(
-               Map.get(cj, "dRepVotingThresholds"),
-               base.drep_voting_thresholds
-             ),
-           committee_min_size: committee_min_size,
-           committee_max_term_length: committee_max_term_length,
-           gov_action_lifetime: gov_action_lifetime,
-           gov_action_deposit: gov_action_deposit,
-           drep_deposit: drep_deposit,
-           drep_activity: drep_activity,
-           ref_script_base:
-             parse_rational(Map.get(cj, "minFeeRefScriptCostPerByte"), base.ref_script_base),
-           protocol_version: pv,
-           cost_models: conway_cms
-       }}
+      pparams = %PParams{
+        base
+        | min_fee_a: Map.get(sp, "minFeeA", base.min_fee_a),
+          min_fee_b: Map.get(sp, "minFeeB", base.min_fee_b),
+          coins_per_utxo_byte: coins_per_utxo_byte,
+          max_block_body_size: Map.get(sp, "maxBlockBodySize", base.max_block_body_size),
+          max_block_header_size: Map.get(sp, "maxBlockHeaderSize", base.max_block_header_size),
+          max_tx_size: Map.get(sp, "maxTxSize", base.max_tx_size),
+          max_val_size: Map.get(aj, "maxValueSize", base.max_val_size),
+          key_deposit: Map.get(sp, "keyDeposit", base.key_deposit),
+          pool_deposit: Map.get(sp, "poolDeposit", base.pool_deposit),
+          pool_retire_max_epoch: Map.get(sp, "eMax", base.pool_retire_max_epoch),
+          a0: parse_rational(Map.get(sp, "a0"), base.a0),
+          min_pool_cost: Map.get(sp, "minPoolCost", base.min_pool_cost),
+          n_opt: Map.get(sp, "nOpt", base.n_opt),
+          rho: parse_rational(Map.get(sp, "rho"), base.rho),
+          tau: parse_rational(Map.get(sp, "tau"), base.tau),
+          collateral_percentage: Map.get(aj, "collateralPercentage", base.collateral_percentage),
+          max_collateral_inputs: Map.get(aj, "maxCollateralInputs", base.max_collateral_inputs),
+          price_mem:
+            parse_unit_price(
+              Map.get(ex_prices, "prMem") || Map.get(ex_prices, "priceMemory"),
+              base.price_mem
+            ),
+          price_step:
+            parse_unit_price(
+              Map.get(ex_prices, "prSteps") || Map.get(ex_prices, "priceSteps"),
+              base.price_step
+            ),
+          max_tx_ex_units: %{
+            mem:
+              Map.get(max_tx_eu, "exUnitsMem") ||
+                Map.get(max_tx_eu, "memory", base.max_tx_ex_units.mem),
+            steps:
+              Map.get(max_tx_eu, "exUnitsSteps") ||
+                Map.get(max_tx_eu, "steps", base.max_tx_ex_units.steps)
+          },
+          max_block_ex_units: %{
+            mem:
+              Map.get(max_blk_eu, "exUnitsMem") ||
+                Map.get(max_blk_eu, "memory", base.max_block_ex_units.mem),
+            steps:
+              Map.get(max_blk_eu, "exUnitsSteps") ||
+                Map.get(max_blk_eu, "steps", base.max_block_ex_units.steps)
+          },
+          pool_voting_thresholds:
+            parse_pool_voting_thresholds(
+              Map.get(cj, "poolVotingThresholds"),
+              base.pool_voting_thresholds
+            ),
+          drep_voting_thresholds:
+            parse_drep_voting_thresholds(
+              Map.get(cj, "dRepVotingThresholds"),
+              base.drep_voting_thresholds
+            ),
+          committee_min_size: committee_min_size,
+          committee_max_term_length: committee_max_term_length,
+          gov_action_lifetime: gov_action_lifetime,
+          gov_action_deposit: gov_action_deposit,
+          drep_deposit: drep_deposit,
+          drep_activity: drep_activity,
+          ref_script_base:
+            parse_rational(Map.get(cj, "minFeeRefScriptCostPerByte"), base.ref_script_base),
+          protocol_version: pv,
+          cost_models: conway_cms
+      }
+
+      {:ok, pparams, %{pparams | cost_models: base_cms}}
     end
   end
 
@@ -727,16 +760,26 @@ defmodule TonicNode.DevnetGenesis do
     base_cms = Map.get(aj, "costModels", %{})
     extra_cms = get_in(aj, ["extraConfig", "costModels"]) || %{}
 
-    candidates = [
+    base_candidates = [
       {:v1, Map.get(base_cms, "PlutusV1")},
       {:v2, Map.get(base_cms, "PlutusV2")},
-      {:v3, Map.get(cj, "plutusV3CostModel")},
+      {:v3, Map.get(cj, "plutusV3CostModel")}
+    ]
+
+    extra_candidates = [
       {:v1, Map.get(extra_cms, "PlutusV1")},
       {:v2, Map.get(extra_cms, "PlutusV2")},
       {:v3, Map.get(extra_cms, "PlutusV3")}
     ]
 
-    Enum.reduce_while(candidates, {:ok, default}, fn
+    with {:ok, resolved_base} <- apply_cost_model_candidates(base_candidates, default),
+         {:ok, resolved_full} <- apply_cost_model_candidates(extra_candidates, resolved_base) do
+      {:ok, resolved_full, resolved_base}
+    end
+  end
+
+  defp apply_cost_model_candidates(candidates, init_map) do
+    Enum.reduce_while(candidates, {:ok, init_map}, fn
       {_lang, nil}, {:ok, acc} ->
         {:cont, {:ok, acc}}
 

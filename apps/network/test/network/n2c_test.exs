@@ -1418,6 +1418,9 @@ defmodule Network.N2CTest do
     assert {:array, [_, _, _, _, _, {:array, [{:uint, 2}, {:array, []}]}, _]} =
              LocalStateQuery.encode_gov_state(gov_unpredicted)
 
+    assert {:array, [_, _, _, _, _, {:array, [{:uint, 0}]}, _]} =
+             LocalStateQuery.encode_gov_state(Map.put(gov_def_upd, :future_pparams_none, true))
+
     assert {:ok, rej_ann} =
              LocalTxSubmissionServer.encode_reject_conway("BadInputsUTxO") |> Cbor.decode()
 

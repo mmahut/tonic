@@ -6387,6 +6387,10 @@ defmodule TonicNode.ChainDB do
     future_pparams_solidified =
       ls.epoch == 0 or (blocks_in_epoch >= 2 and slot_in_epoch >= era.epoch_size - 2 * sw)
 
+    future_pparams_none =
+      ls.epoch == 0 and
+        not match?(%{ratify_state: %{enacted: [_ | _]}}, ls.drep_pulser_ratify)
+
     {:ok,
      %{
        proposals_roots: ls.proposals_roots,
@@ -6400,6 +6404,7 @@ defmodule TonicNode.ChainDB do
        drep_pulser_ratify: ls.drep_pulser_ratify,
        future_pparams_predicted: future_pparams_predicted,
        future_pparams_solidified: future_pparams_solidified,
+       future_pparams_none: future_pparams_none,
        dreps: ls.dreps,
        treasury: ls.treasury
      }}
