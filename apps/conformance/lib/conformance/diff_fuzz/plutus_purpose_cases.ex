@@ -444,6 +444,31 @@ defmodule Conformance.DiffFuzz.PlutusPurposeCases do
     {:ok, raw_tw} = finalize_ast(ast_tw, [utxo1_seed], [:v3], devnet)
     {st, _} = submit_purpose(st, "purpose_proposing_v3_treasury_guardrail", :v3, raw_tw)
 
+    {:ok, bad_tw_ast} = CborMutator.decode_tx_ast(raw_tw)
+
+    bad_tw_ast =
+      CborMutator.update_wits_uint(bad_tw_ast, 5, fn {:map, kvs} ->
+        {:map,
+         Enum.map(kvs, fn
+           {{:array, [{:uint, 5}, {:uint, 0}]}, {:array, [_d, ex]}} ->
+             {{:array, [{:uint, 5}, {:uint, 0}]},
+              {:array, [{:bytes, <<0xDE, 0xAD, 0xBE, 0xEF>>}, ex]}}
+
+           other ->
+             other
+         end)}
+      end)
+
+    {raw_tw_fail, _} =
+      CborMutator.encode_and_resign(bad_tw_ast, [utxo1_seed],
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: pp
+      )
+
+    {st, _} =
+      submit_purpose(st, "purpose_proposing_v3_treasury_guardrail_script_fail", :v3, raw_tw_fail)
+
     ppu_action =
       {:array, [{:uint, 0}, nil, {:map, [{{:uint, 2}, {:uint, 16_896}}]}, {:bytes, guard_sh}]}
 
@@ -468,6 +493,40 @@ defmodule Conformance.DiffFuzz.PlutusPurposeCases do
 
     {:ok, raw_ppu} = finalize_ast(ast_ppu, [utxo1_seed], [:v3], devnet)
     {st, _} = submit_purpose(st, "purpose_proposing_v3_param_change_guardrail", :v3, raw_ppu)
+
+    bad_guard_hash = :binary.copy(<<0x11>>, 28)
+
+    bad_ppu_action =
+      {:array,
+       [{:uint, 0}, nil, {:map, [{{:uint, 2}, {:uint, 16_896}}]}, {:bytes, bad_guard_hash}]}
+
+    bad_ppu_prop =
+      {:array, [{:uint, pp.gov_action_deposit}, {:bytes, reward_active}, bad_ppu_action, anc]}
+
+    {:ok, raw_ppu_wrong_hash_ast} = CborMutator.decode_tx_ast(raw_ppu)
+
+    raw_ppu_wrong_hash_ast =
+      CborMutator.put_body_uint(
+        raw_ppu_wrong_hash_ast,
+        20,
+        {:tag, 258, {:array, [bad_ppu_prop]}}
+      )
+
+    {raw_ppu_wrong_hash, _} =
+      CborMutator.encode_and_resign(raw_ppu_wrong_hash_ast, [utxo1_seed],
+        recompute_sdh: true,
+        used_langs: [:v3],
+        pparams: pp
+      )
+
+    {st, _} =
+      submit_purpose(
+        st,
+        "purpose_proposing_v3_param_change_wrong_guardrail_fail",
+        :v3,
+        raw_ppu_wrong_hash
+      )
+
     st
   end
 
@@ -608,7 +667,115 @@ defmodule Conformance.DiffFuzz.PlutusPurposeCases do
       )
 
     {st, _} = submit_purpose(st, "purpose_redeemer_missing_reject", :v3, raw_miss)
-    st
+    st = reset_devnet_mempools(st)
+
+    {lane_c1, coin_c1} = Enum.at(st.avail_lanes, 10)
+    {lane_c2, coin_c2} = Enum.at(st.avail_lanes, 11)
+    rich1_in = CborMutator.parse_txin_tuple(Enum.at(devnet.utxos.rich_utxos, 1))
+    v3_ctx_seed = Map.fetch!(devnet.seeds.by_name, :plutus_v3_ctx_parity)
+    v3_spend_sh = scripts.v3_spend_sh
+
+    reg_stake_cert = Certificates.encode_certificate({:reg_cert, {1, sh}})
+
+    ast_prep_stake =
+      build_plain_custom_ast(
+        [CborMutator.parse_txin_tuple(lane_c1)],
+        [{addr1_bytes, coin_c1 - pp.key_deposit - 300_000}],
+        300_000
+      )
+      |> CborMutator.put_body_uint(4, {:tag, 258, {:array, [reg_stake_cert]}})
+
+    {raw_prep_stake, _} = CborMutator.encode_and_resign(ast_prep_stake, [utxo1_seed])
+    {st, stake_ok?} = submit_purpose(st, "purpose_multi6_prep_stake_reg", :v3, raw_prep_stake)
+
+    reg_drep_cert = Certificates.encode_certificate({:reg_drep, {1, sh}, pp.drep_deposit, nil})
+
+    ast_prep_drep =
+      build_plain_custom_ast(
+        [CborMutator.parse_txin_tuple(lane_c2)],
+        [{addr1_bytes, coin_c2 - pp.drep_deposit - 1_800_000}],
+        1_800_000
+      )
+      |> CborMutator.put_body_uint(4, {:tag, 258, {:array, [reg_drep_cert]}})
+      |> add_script_execution_fields(
+        :v3,
+        v3_ns.script_bytes,
+        [{2, 0}],
+        coll_utxo,
+        1_800_000,
+        coll_pct
+      )
+
+    {:ok, raw_prep_drep} = finalize_ast(ast_prep_drep, [utxo1_seed], [:v3], devnet)
+    {st, drep_ok?} = submit_purpose(st, "purpose_multi6_prep_drep_reg", :v3, raw_prep_drep)
+
+    if stake_ok? and drep_ok? do
+      {_, ins_term} = CborMutator.get_body_uint(v3_ctx_seed.ast, 0)
+      {_, ctx_in_items} = CborMutator.unwrap_set_items(ins_term)
+
+      ctx_ins =
+        Enum.map(ctx_in_items, fn {:array, [{:bytes, h}, {:uint, i}]} -> {h, i} end)
+
+      all_ins = Enum.uniq(ctx_ins ++ [rich1_in]) |> Enum.sort()
+
+      spend_ix =
+        Enum.find_index(all_ins, fn inp ->
+          case Map.get(devnet.frozen_ledger_state.utxo, inp) do
+            %{address_info: %{payment: {:script, ^v3_spend_sh}}} -> true
+            _ -> false
+          end
+        end)
+
+      total_coin_in =
+        Enum.reduce(all_ins, 0, fn inp, acc ->
+          acc + Map.fetch!(devnet.frozen_ledger_state.utxo, inp).value.coin
+        end)
+
+      deleg_cert = Certificates.encode_certificate({:deleg_pool, {1, sh}, devnet.pool1.id_bytes})
+      reward_acct = <<0xF0>> <> sh
+      gaid = {devnet.active_proposal.txid_bytes, devnet.active_proposal.ix}
+      votes6 = Governance.encode_voting_procedures([{{3, sh}, [{gaid, {1, nil}}]}])
+      mint6 = {:map, [{{:bytes, sh}, {:map, [{{:bytes, "multi6"}, {:uint, 1}}]}}]}
+
+      out6_coin = total_coin_in - pp.gov_action_deposit - 3_500_000
+
+      out6 =
+        {:map,
+         [
+           {{:uint, 0}, {:bytes, addr1_bytes}},
+           {{:uint, 1},
+            {:array,
+             [
+               {:uint, out6_coin},
+               {:map, [{{:bytes, sh}, {:map, [{{:bytes, "multi6"}, {:uint, 1}}]}}]}
+             ]}}
+         ]}
+
+      all_skeys = Enum.uniq(v3_ctx_seed.skey_seeds ++ [utxo1_seed])
+
+      ast6 =
+        build_plain_custom_ast(all_ins, [], 3_500_000)
+        |> CborMutator.put_body_uint(1, {:array, [out6]})
+        |> CborMutator.put_body_uint(4, {:tag, 258, {:array, [deleg_cert]}})
+        |> CborMutator.put_body_uint(5, {:map, [{{:bytes, reward_acct}, {:uint, 0}}]})
+        |> CborMutator.put_body_uint(9, mint6)
+        |> CborMutator.put_body_uint(19, votes6)
+        |> CborMutator.put_body_uint(20, {:tag, 258, {:array, [prop]}})
+        |> add_script_execution_fields(
+          :v3,
+          v3_ns.script_bytes,
+          [{0, spend_ix}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}],
+          coll_utxo,
+          3_500_000,
+          coll_pct
+        )
+
+      {:ok, raw6} = finalize_ast(ast6, all_skeys, [:v3], devnet)
+      {st, _} = submit_purpose(st, "purpose_multi_6purpose_compound_accept", :v3, raw6)
+      st
+    else
+      st
+    end
   end
 
   defp run_exunits_cliffs(st, scripts) do

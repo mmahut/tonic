@@ -1635,6 +1635,32 @@ defmodule Conformance.DiffFuzz.PlutusFuzzer do
         "v3_serialise_data_constr_tags_and_dup_map",
         "[ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ (builtin serialiseData) (con data (List [Constr 0 [], Constr 6 [], Constr 7 [], Constr 127 [], Constr 128 [], Constr 1000 [], Map [(I 1, I 1), (I 1, I 2)]])) ] ] (con bytestring #9fd87980d87f80d9050080d9057880d86682188080d866821903e880a201010102ff) ] ] (con bool True) ] (con bool False) ]"
       ),
+      v3_unit.(
+        "v3_cek_slippage_forced_tail_and_if_chains",
+        "[ (lam xs [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsInteger) [ (force (builtin headList)) [ (force (builtin tailList)) xs ] ] ] (con integer 99) ] ] (force (delay [ [ (builtin equalsInteger) [ (force (builtin headList)) xs ] ] (con integer 42) ])) ] (con bool False) ]) (con (list integer) [42, 99]) ]"
+      ),
+      v3_unit.(
+        "v3_cek_slippage_deep_lam_apply_bigint_bs",
+        "[ (lam x [ [ [ (force (builtin ifThenElse)) [ [ (builtin equalsByteString) [ [ [ (builtin integerToByteString) (con bool True) ] (con integer 17) ] (con integer 340282366920938463463374607431768211456) ] ] [ [ (builtin consByteString) (con integer 1) ] [ [ (builtin replicateByte) (con integer 16) ] (con integer 0) ] ] ] ] [ [ (builtin equalsByteString) [ [ (builtin rotateByteString) x ] (con integer -4) ] ] (con bytestring #0f) ] ] (con bool False) ]) [ [ (builtin shiftByteString) (con bytestring #0f) ] (con integer 4) ] ]"
+      ),
+      v3_unit.(
+        "v3_cek_slippage_delay_force_integer_serialise_data",
+        "[ (lam d (force (delay [ [ (builtin equalsByteString) [ (builtin serialiseData) d ] ] (con bytestring #c2510100000000000000000000000000000000) ]))) (con data (I 340282366920938463463374607431768211456)) ]"
+      ),
+      spec(
+        "v3_i2bs_oversize_output_width_fail",
+        :v3,
+        :fail,
+        wrap_policy(
+          :v3,
+          assert_bool_unit(
+            bs_eq(
+              "[ [ [ (builtin integerToByteString) (con bool True) ] (con integer 1) ] (con integer 256) ]",
+              "(con bytestring #ff)"
+            )
+          )
+        )
+      ),
       spec("v3_raw_flat_empty_fail", :v3, :fail, "", raw_flat: <<>>),
       spec("v3_raw_flat_invalid_version_fail", :v3, :fail, "", raw_flat: <<9, 9, 9, 0x61>>),
       spec("v3_raw_flat_truncated_padding_fail", :v3, :fail, "", raw_flat: <<1, 1, 0, 0x60>>),

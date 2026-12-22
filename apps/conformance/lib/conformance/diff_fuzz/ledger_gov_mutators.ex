@@ -738,6 +738,14 @@ defmodule Conformance.DiffFuzz.LedgerGovMutators do
         act = {:array, [{:uint, 5}, nil, {:array, [anc, {:bytes, guard_script_hash}]}]}
         {replace_first_proposal_action(ast, act), []}
       end),
+      case_ast("gov_new_constitution_bad_guardrail_27b_fail", :gov_proposal_info, fn ast ->
+        act = {:array, [{:uint, 5}, nil, {:array, [anc, {:bytes, :binary.copy(<<0x77>>, 27)}]}]}
+        {replace_first_proposal_action(ast, act), []}
+      end),
+      case_ast("gov_treasury_withdrawal_zero_amount_invalid", :gov_proposal_info, fn ast ->
+        act = {:array, [{:uint, 2}, {:map, [{{:bytes, reward_active}, {:uint, 0}}]}, nil]}
+        {replace_first_proposal_action(ast, act), []}
+      end),
       case_ast("gov_proposal_unregistered_return_fail", :gov_proposal_info, fn ast ->
         ast2 =
           CborMutator.update_body_uint(ast, 20, fn props_term ->
