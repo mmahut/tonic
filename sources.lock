@@ -60,8 +60,8 @@
       "name": "amaru",
       "repository": "pragma-org/amaru",
       "url": "https://github.com/pragma-org/amaru.git",
-      "commit": "163af01f71435b704e39cb895429c81e8f4c5a49",
-      "ledger_scenarios_commit": "163af01f71435b704e39cb895429c81e8f4c5a49",
+      "commit": "d55c2af7e85b35c041d4fcb42a843f806b1c4799",
+      "ledger_scenarios_commit": "d55c2af7e85b35c041d4fcb42a843f806b1c4799",
       "license": "Apache-2.0",
       "path": "vendor/reference/amaru",
       "purpose": "Rust reference for ledger and consensus structure and ledger fixtures"
