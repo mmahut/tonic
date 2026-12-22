@@ -394,6 +394,8 @@ defmodule TonicNode.SyncManager do
       state = %{
         state
         | peer_last_progress_ms: Map.put(state.peer_last_progress_ms, peer_pid, now_ms),
+          fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid),
+          peer_paused: MapSet.delete(state.peer_paused, peer_pid),
           sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
           genesis: next_genesis
       }
@@ -489,6 +491,8 @@ defmodule TonicNode.SyncManager do
           | pending_by_peer: Map.delete(state.pending_by_peer, pid_for_dyn),
             pending_counts: Map.delete(state.pending_counts, pid_for_dyn),
             pending_oldest_slot: Map.delete(state.pending_oldest_slot, pid_for_dyn),
+            fetch_inflight: MapSet.delete(state.fetch_inflight, pid_for_dyn),
+            peer_paused: MapSet.delete(state.peer_paused, pid_for_dyn),
             timer_refs: Map.delete(state.timer_refs, pid_for_dyn),
             sync_throttled: MapSet.delete(state.sync_throttled, pid_for_dyn),
             non_extending_batches: Map.delete(state.non_extending_batches, pid_for_dyn),
@@ -691,16 +695,16 @@ defmodule TonicNode.SyncManager do
 
             reset_progress = Map.new(Map.keys(state.peers), fn pid -> {pid, now_ms} end)
 
-              %{
-                state
-                | pending_by_peer: %{},
-                  pending_counts: %{},
-                  pending_oldest_slot: %{},
-                  fetching_hashes: MapSet.new(),
-                  fetching_hash_counts: %{},
-                  fetching_by_peer: %{},
-                  fetching_refs: %{},
-                  sync_throttled: MapSet.new(),
+            %{
+              state
+              | pending_by_peer: %{},
+                pending_counts: %{},
+                pending_oldest_slot: %{},
+                fetching_hashes: MapSet.new(),
+                fetching_hash_counts: %{},
+                fetching_by_peer: %{},
+                fetching_refs: %{},
+                sync_throttled: MapSet.new(),
                 genesis:
                   if(state.genesis != nil, do: Genesis.reset_peers(state.genesis), else: nil),
                 last_tip_advance_ms: now_ms,
@@ -809,7 +813,9 @@ defmodule TonicNode.SyncManager do
 
         if dyn_info != nil do
           next = handle_dynamic_peer_down(dyn_info, next)
-          {:noreply, if(had_fetch? or next.genesis != nil, do: dispatch_all_ready_peers(next), else: next)}
+
+          {:noreply,
+           if(had_fetch? or next.genesis != nil, do: dispatch_all_ready_peers(next), else: next)}
         else
           wait_ms =
             max(
@@ -818,7 +824,9 @@ defmodule TonicNode.SyncManager do
             )
 
           Process.send_after(self(), {:restart_peer, peer_info}, wait_ms)
-          {:noreply, if(had_fetch? or next.genesis != nil, do: dispatch_all_ready_peers(next), else: next)}
+
+          {:noreply,
+           if(had_fetch? or next.genesis != nil, do: dispatch_all_ready_peers(next), else: next)}
         end
     end
   end
@@ -1321,7 +1329,8 @@ defmodule TonicNode.SyncManager do
     hashes = batch |> Enum.map(fn {{_, h}, _, _} -> h end) |> Enum.uniq()
 
     {next_counts, next_hashes} =
-      Enum.reduce(hashes, {state.fetching_hash_counts, state.fetching_hashes}, fn h, {c_acc, s_acc} ->
+      Enum.reduce(hashes, {state.fetching_hash_counts, state.fetching_hashes}, fn h,
+                                                                                  {c_acc, s_acc} ->
         next_c = Map.get(c_acc, h, 0) + 1
         {Map.put(c_acc, h, next_c), MapSet.put(s_acc, h)}
       end)
@@ -1345,7 +1354,8 @@ defmodule TonicNode.SyncManager do
       {hashes, rest_by_peer} ->
         {next_counts, next_hashes} =
           Enum.reduce(hashes, {state.fetching_hash_counts, state.fetching_hashes}, fn h,
-                                                                                      {c_acc, s_acc} ->
+                                                                                      {c_acc,
+                                                                                       s_acc} ->
             case Map.get(c_acc, h, 1) do
               c when c <= 1 -> {Map.delete(c_acc, h), MapSet.delete(s_acc, h)}
               c -> {Map.put(c_acc, h, c - 1), s_acc}
