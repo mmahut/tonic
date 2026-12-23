@@ -59,6 +59,10 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
       divergences: []
     }
 
+    IO.puts(
+      "MempoolMirror starting: network=#{network} max_txs=#{inspect(max_txs)} duration_minutes=#{duration_minutes} mutate=#{mutate?}"
+    )
+
     final_state =
       try do
         run_loop(state)
@@ -1152,6 +1156,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
       started_at: state.started_at,
       updated_at: iso_now(),
       elapsed_seconds: elapsed_s,
+      max_txs: if(state.max_txs == :infinity, do: "unlimited", else: state.max_txs),
       live_seen: state.live_seen,
       both_accept_n2n: state.both_accept_n2n,
       both_accept_n2c: state.both_accept_n2c,
