@@ -20,7 +20,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
     cnode_socket = Keyword.fetch!(opts, :cnode_socket)
     tonic_socket = Keyword.fetch!(opts, :tonic_socket)
     duration_minutes = Keyword.get(opts, :duration_minutes, 15)
-    max_txs = Keyword.get(opts, :max_txs, 200)
+    max_txs = normalize_max_txs(Keyword.get(opts, :max_txs, 200))
     mutate? = Keyword.get(opts, :mutate, true)
     repro_dir = Path.expand(Keyword.get(opts, :repro_dir, "tmp/mempool-mirror-repros"))
     report_path = Path.expand(Keyword.get(opts, :report_path, "data/mempool-mirror/report.json"))
@@ -50,6 +50,7 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
       tonic_n2c: N2CClient.new(:tonic_n2c, tonic_socket, network_magic: magic),
       seen: MapSet.new(),
       live_seen: 0,
+      last_flushed_live_seen: 0,
       both_accept_n2n: 0,
       both_accept_n2c: 0,
       skipped_already_mined: 0,
@@ -859,8 +860,11 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
     else
       case acquire_initial_or_await(state) do
         {:ok, oracle_slot, entries, next_state} ->
-          processed_state = process_entries(entries, oracle_slot, next_state)
-          maybe_flush_report(processed_state)
+          processed_state =
+            entries
+            |> process_entries(oracle_slot, next_state)
+            |> maybe_flush_report()
+
           run_loop(processed_state)
 
         {:timeout, next_state} ->
@@ -1110,7 +1114,8 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
     File.write!(Path.join(dir, "meta.json"), JSON.encode!(meta))
   end
 
-  defp stop?(state) do
+  @doc false
+  def stop?(state) do
     time_up? = System.monotonic_time(:millisecond) >= state.deadline_ms
 
     count_up? =
@@ -1120,10 +1125,23 @@ defmodule Conformance.DiffFuzz.MempoolMirror do
   end
 
   defp maybe_flush_report(state) do
-    if state.live_seen > 0 and rem(state.live_seen, 25) == 0 do
+    should_flush? =
+      state.live_seen > 0 and
+        (state.last_flushed_live_seen == 0 or
+           state.live_seen - state.last_flushed_live_seen >= 25)
+
+    if should_flush? do
       write_report!(state.report_path, build_report(state))
+      %{state | last_flushed_live_seen: state.live_seen}
+    else
+      state
     end
   end
+
+  defp normalize_max_txs(0), do: :infinity
+  defp normalize_max_txs(nil), do: :infinity
+  defp normalize_max_txs(:infinity), do: :infinity
+  defp normalize_max_txs(val) when is_integer(val) and val > 0, do: val
 
   defp build_report(state) do
     elapsed_s = Float.round((System.monotonic_time(:millisecond) - state.started_ms) / 1_000.0, 2)

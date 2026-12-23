@@ -561,4 +561,39 @@ defmodule Conformance.DiffFuzzTest do
     assert v1.term == {:simple, 20}
     assert {:map, _} = a1.term
   end
+
+  test "MempoolMirror CLI treats --max-txs 0 as unlimited and preserves omission or explicit integer" do
+    base = ["--cnode-socket", "/tmp/c.sock", "--tonic-socket", "/tmp/t.sock"]
+
+    zero_opts = Mix.Tasks.Conformance.MempoolMirror.parse_run_opts(base ++ ["--max-txs", "0"])
+    assert Keyword.fetch!(zero_opts, :max_txs) == :infinity
+
+    default_opts = Mix.Tasks.Conformance.MempoolMirror.parse_run_opts(base)
+    refute Keyword.has_key?(default_opts, :max_txs)
+
+    capped_opts = Mix.Tasks.Conformance.MempoolMirror.parse_run_opts(base ++ ["--max-txs", "50"])
+    assert Keyword.fetch!(capped_opts, :max_txs) == 50
+  end
+
+  test "MempoolMirror.stop?/1 honors :infinity vs integer max_txs caps" do
+    future_deadline = System.monotonic_time(:millisecond) + 60_000
+
+    refute Conformance.DiffFuzz.MempoolMirror.stop?(%{
+             max_txs: :infinity,
+             live_seen: 1000,
+             deadline_ms: future_deadline
+           })
+
+    assert Conformance.DiffFuzz.MempoolMirror.stop?(%{
+             max_txs: 200,
+             live_seen: 200,
+             deadline_ms: future_deadline
+           })
+
+    refute Conformance.DiffFuzz.MempoolMirror.stop?(%{
+             max_txs: 200,
+             live_seen: 199,
+             deadline_ms: future_deadline
+           })
+  end
 end
