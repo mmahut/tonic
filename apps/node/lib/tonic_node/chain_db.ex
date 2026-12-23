@@ -412,7 +412,12 @@ defmodule TonicNode.ChainDB do
               register_read_view(read_view)
               state = publish_read_view(state)
               update_tip_metrics(state)
-              {:ok, state}
+
+              if state.byron_state != nil do
+                {:ok, state, {:continue, :adopt_stored_successors}}
+              else
+                {:ok, state}
+              end
             else
               {:error, reason} ->
                 FileLock.release(lock_port)
@@ -423,6 +428,23 @@ defmodule TonicNode.ChainDB do
                 {:stop, reason}
             end
         end
+    end
+  end
+
+  @impl true
+  def handle_continue(:adopt_stored_successors, state) do
+    case adopt_stored_successors(state, []) do
+      {:ok, next_state} when next_state.tip != state.tip ->
+        next_state = publish_read_view(next_state)
+        update_tip_metrics(next_state)
+        broadcast_chain_update(next_state)
+        {:noreply, next_state}
+
+      {:ok, next_state} ->
+        {:noreply, next_state}
+
+      {:error, _reason} ->
+        {:noreply, state}
     end
   end
 
@@ -729,7 +751,11 @@ defmodule TonicNode.ChainDB do
             {:reply, {:error, :known_invalid_block}, state}
 
           point_known?(state, slot, hash) ->
-            {:reply, {:ok, :duplicate, state.tip}, state}
+            if volatile_extends_tip?(state, hash) do
+              handle_add_block_raw(raw_wrapped, opts, state)
+            else
+              {:reply, {:ok, :duplicate, state.tip}, state}
+            end
 
           true ->
             handle_add_block_raw(raw_wrapped, opts, state)
@@ -2482,7 +2508,7 @@ defmodule TonicNode.ChainDB do
           {:error, :known_invalid_block}
 
         point_known?(state, decoded_wrap.slot, hash) ->
-          {:ok, :duplicate, state}
+          maybe_adopt_known_volatile(decoded_wrap, opts, state)
 
         known_invalid_block?(state, decoded_wrap.prev_hash) ->
           {:error, {:extends_invalid_block, hash}}
@@ -2622,9 +2648,11 @@ defmodule TonicNode.ChainDB do
         {:ok, :adopted, final_state}
       end
     else
+      orphan_vol_meta = %{vol_meta | prev_hash: decoded_wrap.prev_hash || <<0::256>>}
+
       with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
            {:ok, vol2, _info} <-
-             Volatile.put_block(state.vol, vol_meta, sync: false)
+             Volatile.put_block(state.vol, orphan_vol_meta, sync: false)
              |> check_storage_write(:volatile_put_block, state.vol.dir) do
         {:ok, :stored_non_extending, %{state | vol: vol2}}
       end
@@ -3304,16 +3332,69 @@ defmodule TonicNode.ChainDB do
   end
 
   defp collect_reachable_paths(vol, parent_hash, parent_slot) do
+    collect_reachable_paths(vol, parent_hash, parent_slot, MapSet.new([parent_hash]))
+  end
+
+  defp collect_reachable_paths(vol, parent_hash, parent_slot, visited) do
     children =
       Volatile.successors(vol, parent_hash)
-      |> Enum.filter(fn c -> parent_slot == :origin or c.slot > parent_slot end)
+      |> Enum.filter(fn c ->
+        not MapSet.member?(visited, c.hash) and
+          (parent_slot == :origin or c.slot >= parent_slot)
+      end)
 
     Enum.flat_map(children, fn c ->
-      case collect_reachable_paths(vol, c.hash, c.slot) do
+      next_visited = MapSet.put(visited, c.hash)
+
+      case collect_reachable_paths(vol, c.hash, c.slot, next_visited) do
         [] -> [[c]]
         subpaths -> Enum.map(subpaths, fn path -> [c | path] end)
       end
     end)
+  end
+
+  defp maybe_adopt_known_volatile(decoded_wrap, opts, state) do
+    expected_prev =
+      cond do
+        state.tip != :origin ->
+          state.tip.hash
+
+        decoded_wrap.era_tag in [0, 1] and state.byron_pbft != nil ->
+          state.byron_pbft.last_hash
+
+        true ->
+          nil
+      end
+
+    hash = decoded_wrap.hash
+    not_tip? = state.tip == :origin or state.tip.hash != hash
+
+    if decoded_wrap.prev_hash == expected_prev and not_tip? and
+         match?({:ok, _}, Volatile.get_info(state.vol, hash)) do
+      case adopt_stored_successors(state, opts) do
+        {:ok, next_state} when next_state.tip != state.tip ->
+          {:ok, :adopted, next_state}
+
+        {:ok, next_state} ->
+          {:ok, :duplicate, next_state}
+
+        {:error, _} = err ->
+          err
+      end
+    else
+      {:ok, :duplicate, state}
+    end
+  end
+
+  defp volatile_extends_tip?(state, hash) do
+    not_tip? = state.tip == :origin or state.tip.hash != hash
+    expected_prev = if state.tip == :origin, do: <<0::256>>, else: state.tip.hash
+
+    not_tip? and
+      case Volatile.get_info(state.vol, hash) do
+        {:ok, info} -> info.prev_hash == expected_prev
+        :not_found -> false
+      end
   end
 
   defp sort_descendant_paths([single], _vol, _clock), do: [single]

@@ -2772,7 +2772,13 @@ defmodule TonicNode.ChainDBTest do
     end
 
     {:ok, base_cfg} = Config.load(network: :devnet, k: 6, validate_headers: true)
-    cfg = %{base_cfg | data_dir: Path.join(tmp, "nf_fork"), clock: clock, era_history: era_history}
+
+    cfg = %{
+      base_cfg
+      | data_dir: Path.join(tmp, "nf_fork"),
+        clock: clock,
+        era_history: era_history
+    }
 
     {:ok, db} =
       ChainDB.start_link(
@@ -2992,6 +2998,207 @@ defmodule TonicNode.ChainDBTest do
 
     GenServer.stop(db2)
     GenServer.stop(ref)
+  end
+
+  test "adopts same-slot Byron main block stored out-of-order before its epoch EBB", %{
+    tmp: tmp
+  } do
+    {cfg, init_opts, genesis_hash} = byron_chain_setup(tmp)
+
+    {:ok, db} = ChainDB.start_link([{:config, cfg} | init_opts])
+
+    ebb1 = build_byron_ebb(genesis_hash, 1, 1)
+    blk1 = build_byron_main(ebb1.hash, 1, 0, 2)
+
+    assert {:ok, :stored_non_extending, :origin} =
+             ChainDB.add_block(db, blk1.raw_wrapped, validate_header: false)
+
+    assert {:ok, :adopted, tip_after} =
+             ChainDB.add_block(db, ebb1.raw_wrapped, validate_header: false)
+
+    assert tip_after.slot == blk1.slot
+    assert tip_after.block_no == 2
+    assert tip_after.hash == blk1.hash
+    assert {:ok, %{point: {21_600, blk1_hash}, block_no: 2}} = ChainDB.tip(db)
+    assert blk1_hash == blk1.hash
+
+    assert {:ok, :duplicate, ^tip_after} =
+             ChainDB.add_block(db, blk1.raw_wrapped, validate_header: false)
+
+    assert {:ok, :duplicate, ^tip_after} =
+             ChainDB.add_block(
+               db,
+               %{slot: blk1.slot, hash: blk1.hash, raw_wrapped: blk1.raw_wrapped},
+               validate_header: false
+             )
+
+    GenServer.stop(db)
+  end
+
+  test "recovers stranded same-slot Byron successors in volatile on restart", %{tmp: tmp} do
+    {cfg, init_opts, genesis_hash} = byron_chain_setup(tmp)
+
+    {:ok, db1} = ChainDB.start_link([{:config, cfg} | init_opts])
+
+    ebb1 = build_byron_ebb(genesis_hash, 1, 1)
+    blk1 = build_byron_main(ebb1.hash, 1, 0, 2)
+    blk2 = build_byron_main(blk1.hash, 1, 1, 3)
+
+    assert {:ok, :adopted, tip_ebb} =
+             ChainDB.add_block(db1, ebb1.raw_wrapped, validate_header: false)
+
+    assert tip_ebb.hash == ebb1.hash
+    GenServer.stop(db1)
+
+    {:ok, vol} = Storage.Volatile.open(Path.join(tmp, "volatile"), recover_corrupt_files: true)
+
+    {:ok, vol, _} =
+      Storage.Volatile.put_block(
+        vol,
+        %{
+          slot: blk1.slot,
+          block_no: blk1.block_no,
+          hash: blk1.hash,
+          prev_hash: ebb1.hash,
+          bytes: blk1.raw_wrapped
+        },
+        sync: true
+      )
+
+    {:ok, _vol, _} =
+      Storage.Volatile.put_block(
+        vol,
+        %{
+          slot: blk2.slot,
+          block_no: blk2.block_no,
+          hash: blk2.hash,
+          prev_hash: blk1.hash,
+          bytes: blk2.raw_wrapped
+        },
+        sync: true
+      )
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+
+    expected_slot = blk2.slot
+    expected_hash = blk2.hash
+    assert {:ok, %{point: {^expected_slot, ^expected_hash}, block_no: 3}} = ChainDB.tip(db2)
+
+    assert {:ok, :duplicate, dup_tip} =
+             ChainDB.add_block(db2, blk1.raw_wrapped, validate_header: false)
+
+    assert dup_tip.hash == blk2.hash
+
+    GenServer.stop(db2)
+  end
+
+  defp byron_chain_setup(tmp) do
+    genesis_hash = :binary.copy(<<0xAA>>, 32)
+    protocol_magic = 76_482_407_3
+
+    byron_genesis = %{
+      genesis_hash: genesis_hash,
+      protocol_magic: protocol_magic,
+      k: 10,
+      epoch_slots: 21_600,
+      boot_stakeholders: %{},
+      heavy_delegations: %{},
+      utxo: %{},
+      bvd: %{
+        max_header_size: 2_000_000,
+        max_block_size: 2_000_000,
+        max_tx_size: 4_096,
+        max_proposal_size: 700,
+        unlock_stake_epoch: 18_446_744_073_709_551_615
+      }
+    }
+
+    byron_ls = Ledger.Byron.State.from_genesis(byron_genesis)
+    byron_pbft = Consensus.Byron.State.from_genesis(byron_genesis)
+    base_ls = TestChainHelper.base_ledger_state()
+
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, k: 10, validate_headers: false)
+
+    init_opts = [
+      initial_ledger_state: %{base_ls | era: :byron, epoch: 0},
+      initial_byron_state: byron_ls,
+      initial_byron_pbft: byron_pbft
+    ]
+
+    {cfg, init_opts, genesis_hash}
+  end
+
+  defp build_byron_ebb(prev_hash, epoch, difficulty) do
+    body_raw = Cbor.encode({:array, []})
+    body_proof = Crypto.blake2b_256(body_raw)
+
+    header =
+      {:array,
+       [
+         {:uint, 76_482_407_3},
+         {:bytes, prev_hash},
+         {:bytes, body_proof},
+         {:array, [{:uint, epoch}, {:array, [{:uint, difficulty}]}]},
+         {:array, []}
+       ]}
+
+    raw_wrapped =
+      Cbor.encode({:array, [{:uint, 0}, {:array, [header, {:raw, body_raw}, {:array, []}]}]})
+
+    {:ok, dw} = Network.Point.decode_wrapped_block(raw_wrapped)
+    Map.put(dw, :raw_wrapped, raw_wrapped)
+  end
+
+  defp build_byron_main(prev_hash, epoch, slot_in_epoch, block_no) do
+    empty_list_raw = Cbor.encode({:array, []})
+    tx_merkle = Codec.Byron.Block.tx_merkle_root([])
+    wit_hash = Crypto.blake2b_256(empty_list_raw)
+    dlg_raw = empty_list_raw
+    upd_raw = Cbor.encode({:array, [{:array, []}, {:array, []}]})
+    ssc_cbor = {:array, [{:uint, 3}, {:tag, 258, {:array, []}}]}
+    extra_cbor = {:array, [{:map, []}]}
+
+    header =
+      {:array,
+       [
+         {:uint, 76_482_407_3},
+         {:bytes, prev_hash},
+         {:array,
+          [
+            {:array, [{:uint, 0}, {:bytes, tx_merkle}, {:bytes, wit_hash}]},
+            {:array, [{:uint, 3}, {:bytes, Crypto.blake2b_256(Cbor.encode(ssc_cbor))}]},
+            {:bytes, Crypto.blake2b_256(dlg_raw)},
+            {:bytes, Crypto.blake2b_256(upd_raw)}
+          ]},
+         {:array,
+          [
+            {:array, [{:uint, epoch}, {:uint, slot_in_epoch}]},
+            {:bytes, <<1::512>>},
+            {:array, [{:uint, block_no}]},
+            {:array,
+             [
+               {:uint, 2},
+               {:array,
+                [
+                  {:array,
+                   [{:uint, 0}, {:bytes, <<1::512>>}, {:bytes, <<2::512>>}, {:bytes, <<3::512>>}]},
+                  {:bytes, <<4::512>>}
+                ]}
+             ]}
+          ]},
+         {:array,
+          [
+            {:array, [{:uint, 1}, {:uint, 0}, {:uint, 0}]},
+            {:array, [{:text, "cardano-sl"}, {:uint, 1}]},
+            {:map, []},
+            {:bytes, Crypto.blake2b_256(Cbor.encode(extra_cbor))}
+          ]}
+       ]}
+
+    body = {:array, [{:raw, empty_list_raw}, ssc_cbor, {:raw, dlg_raw}, {:raw, upd_raw}]}
+    raw_wrapped = Cbor.encode({:array, [{:uint, 1}, {:array, [header, body, extra_cbor]}]})
+    {:ok, dw} = Network.Point.decode_wrapped_block(raw_wrapped)
+    Map.put(dw, :raw_wrapped, raw_wrapped)
   end
 end
 
