@@ -4,7 +4,16 @@ defmodule TonicNode.Forge.Scheduler do
   alias Consensus.Leios.CertTiming
   alias Consensus.SlotClock
   alias TonicNode.{ChainDB, Config, Log, Metrics}
-  alias TonicNode.Forge.{BlockBuilder, Cip0203, Credentials, DoubleSignGuard, Manager, SchedulePrinter}
+
+  alias TonicNode.Forge.{
+    BlockBuilder,
+    Cip0203,
+    Credentials,
+    DoubleSignGuard,
+    Manager,
+    SchedulePrinter
+  }
+
   alias TonicNode.Leios.VotePool
 
   @default_max_public_forge_lag_slots 300
@@ -70,7 +79,10 @@ defmodule TonicNode.Forge.Scheduler do
          {:ok, creds} <- load_credentials(opts, clock),
          :ok <- acquire_guard_pool_lock(guard, creds.pool_id) do
       pool_id_hex = Base.encode16(creds.pool_id, case: :lower)
-      pool_name = Keyword.get(opts, :pool_name) || if(multi_pool?, do: String.slice(pool_id_hex, 0, 12), else: "default")
+
+      pool_name =
+        Keyword.get(opts, :pool_name) ||
+          if(multi_pool?, do: String.slice(pool_id_hex, 0, 12), else: "default")
 
       state = %{
         creds: creds,
@@ -303,7 +315,9 @@ defmodule TonicNode.Forge.Scheduler do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %{schedule_worker_ref: ref} = state) do
-    state = release_schedule_slot_if_held(%{state | schedule_worker_ref: nil, schedule_active_job: nil})
+    state =
+      release_schedule_slot_if_held(%{state | schedule_worker_ref: nil, schedule_active_job: nil})
+
     {:noreply, maybe_start_schedule_worker(state)}
   end
 
@@ -431,6 +445,9 @@ defmodule TonicNode.Forge.Scheduler do
                 {{:error, reason}, %{state | slots_missed: state.slots_missed + 1}}
             end
           else
+            {:error, :pool_not_in_stake_distr} ->
+              {{:ok, {:skipped, :pool_not_in_stake_distr}}, state}
+
             {:error, reason} ->
               inc_forge_counter(
                 state,
@@ -799,7 +816,14 @@ defmodule TonicNode.Forge.Scheduler do
 
         {:ok, other_status, _tip} ->
           Metrics.observe_forge_latency(state.metrics, latency_ms)
-          log_forge(state, :warning, "forged_block_not_tip", Map.put(log_fields, :status, other_status))
+
+          log_forge(
+            state,
+            :warning,
+            "forged_block_not_tip",
+            Map.put(log_fields, :status, other_status)
+          )
+
           {{:ok, {:forged, built}}, %{state | consecutive_self_check_failures: 0}}
 
         {:error, reason} ->
@@ -835,7 +859,13 @@ defmodule TonicNode.Forge.Scheduler do
               threshold: state.max_consecutive_self_check_failures
             })
 
-            Metrics.set_labeled_gauge(state.metrics, :tonic_forge_pool_halted, pool_labels(state), 1)
+            Metrics.set_labeled_gauge(
+              state.metrics,
+              :tonic_forge_pool_halted,
+              pool_labels(state),
+              1
+            )
+
             :consecutive_self_check_failures
           else
             state.forging_halted_reason
@@ -1568,7 +1598,13 @@ defmodule TonicNode.Forge.Scheduler do
                 threshold: acc.max_consecutive_orphaned
               })
 
-              Metrics.set_labeled_gauge(acc.metrics, :tonic_forge_pool_halted, pool_labels(acc), 1)
+              Metrics.set_labeled_gauge(
+                acc.metrics,
+                :tonic_forge_pool_halted,
+                pool_labels(acc),
+                1
+              )
+
               :consecutive_own_blocks_orphaned
             else
               acc.forging_halted_reason
@@ -1579,7 +1615,8 @@ defmodule TonicNode.Forge.Scheduler do
     end)
   end
 
-  defp acquire_guard_pool_lock(guard, pool_id) when is_pid(guard) or is_atom(guard) or is_tuple(guard) do
+  defp acquire_guard_pool_lock(guard, pool_id)
+       when is_pid(guard) or is_atom(guard) or is_tuple(guard) do
     DoubleSignGuard.acquire_pool_lock(guard, pool_id)
   catch
     :exit, reason -> {:error, {:double_sign_guard_unavailable, reason}}
@@ -1595,7 +1632,9 @@ defmodule TonicNode.Forge.Scheduler do
     end
   end
 
-  defp release_schedule_slot_if_held(%{holding_schedule_slot: true, schedule_limiter: limiter} = state)
+  defp release_schedule_slot_if_held(
+         %{holding_schedule_slot: true, schedule_limiter: limiter} = state
+       )
        when not is_nil(limiter) do
     Manager.release_schedule_slot(limiter, self())
     %{state | holding_schedule_slot: false}

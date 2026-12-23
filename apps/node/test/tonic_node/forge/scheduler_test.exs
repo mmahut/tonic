@@ -1471,7 +1471,11 @@ defmodule TonicNode.Forge.SchedulerTest do
         st
         | forging_halted_reason: :double_sign_refused,
           precomputed: %{slot: 15, epoch_nonce: light0.epoch_nonce, vrf_result: %{}},
-          pre_reserved: %{slot: 15, ocert_seq_no: creds.ocert_seq_no, epoch_nonce: light0.epoch_nonce}
+          pre_reserved: %{
+            slot: 15,
+            ocert_seq_no: creds.ocert_seq_no,
+            epoch_nonce: light0.epoch_nonce
+          }
       }
     end)
 
@@ -1486,6 +1490,80 @@ defmodule TonicNode.Forge.SchedulerTest do
     GenServer.stop(sched)
     GenServer.stop(guard)
     GenServer.stop(db)
+  end
+
+  test "skips newly registered pool with :pool_not_in_stake_distr without incrementing slots_missed" do
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic_sched_pending_#{System.unique_integer([:positive])}")
+
+    on_exit(fn -> File.rm_rf!(tmp) end)
+    genesis_dir = Path.join(tmp, "genesis")
+    data_dir = Path.join(tmp, "db")
+
+    start_iso =
+      DateTime.utc_now()
+      |> DateTime.add(-10, :second)
+      |> DateTime.truncate(:second)
+      |> DateTime.to_iso8601()
+
+    fix = write_devnet_fixture(genesis_dir, start_iso)
+
+    {:ok, cfg} =
+      Config.load(
+        network: :devnet,
+        genesis_dir: genesis_dir,
+        data_dir: data_dir,
+        validate_headers: false
+      )
+
+    {:ok, gen} = DevnetGenesis.load(genesis_dir)
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: gen.ledger_state,
+        initial_pool_distrs: %{0 => %{}},
+        initial_utxos: gen.utxos
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, guard} =
+      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard"))
+
+    {:ok, creds} =
+      Credentials.load(
+        kes_path: fix.kes_path,
+        vrf_path: fix.vrf_path,
+        ocert_path: fix.ocert_path,
+        max_kes_evolutions: gen.clock.max_kes_evolutions
+      )
+
+    {:ok, sched} =
+      Scheduler.start_link(
+        clock: gen.clock,
+        network: :devnet,
+        network_id: 0,
+        credentials: creds,
+        guard: guard,
+        chain_db: db,
+        data_dir: data_dir,
+        metrics: metrics,
+        pool_name: "pending_pool",
+        auto_tick: false
+      )
+
+    assert {:ok, {:skipped, :pool_not_in_stake_distr}} = Scheduler.check_slot(sched, 1)
+    assert Scheduler.status(sched).slots_missed == 0
+    assert Metrics.snapshot(metrics).tonic_forge_slots_missed_total == 0
+    rendered = Metrics.prometheus_text(metrics)
+    assert rendered =~ "tonic_forge_slots_missed_total 0"
+    refute rendered =~ "tonic_forge_pool_slots_missed_total"
+
+    GenServer.stop(sched)
+    GenServer.stop(guard)
+    GenServer.stop(db)
+    GenServer.stop(metrics)
   end
 
   defp wait_until(timeout_ms, fun) do
