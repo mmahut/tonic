@@ -596,4 +596,41 @@ defmodule Conformance.DiffFuzzTest do
              deadline_ms: future_deadline
            })
   end
+
+  test "N2CClient.classify_pair_status/4 distinguishes oracle timeouts from protocol disconnects" do
+    assert Conformance.DiffFuzz.N2CClient.classify_pair_status(
+             :disconnect,
+             {:recv_error, :timeout},
+             :reject,
+             "BadInputsUTxO"
+           ) == :oracle_timeout_tonic_reject
+
+    assert Conformance.DiffFuzz.N2CClient.classify_pair_status(
+             :disconnect,
+             :timeout,
+             :reject,
+             "already_in_mempool"
+           ) == :oracle_timeout_tonic_reject
+
+    assert Conformance.DiffFuzz.N2CClient.classify_pair_status(
+             :disconnect,
+             {:recv_error, :closed},
+             :reject,
+             "BadInputsUTxO"
+           ) == :oracle_disconnect_vs_tonic_ledger_reject
+
+    assert Conformance.DiffFuzz.N2CClient.classify_pair_status(
+             :disconnect,
+             {:recv_error, :closed},
+             :reject,
+             "DecodingFailure"
+           ) == :oracle_disconnect_tonic_decode_fail
+
+    assert Conformance.DiffFuzz.N2CClient.classify_pair_status(
+             :disconnect,
+             {:recv_error, :timeout},
+             :accept,
+             "accept"
+           ) == :accept_vs_reject
+  end
 end

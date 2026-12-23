@@ -36,8 +36,12 @@ defmodule Conformance.DiffFuzz.N2CClient do
     reused? = client.sock != nil and client.txs_on_conn > 0
 
     case do_submit(client, era_idx, raw_tx, timeout_ms) do
-      {:disconnect, _reason, closed_client} when reused? ->
-        do_submit(closed_client, era_idx, raw_tx, timeout_ms)
+      {:disconnect, reason, closed_client} when reused? ->
+        if timeout_reason?(reason) do
+          {:disconnect, reason, closed_client}
+        else
+          do_submit(closed_client, era_idx, raw_tx, timeout_ms)
+        end
 
       other ->
         other
@@ -48,13 +52,13 @@ defmodule Conformance.DiffFuzz.N2CClient do
     t_o = Task.async(fn -> submit_tx(oracle_client, era_idx, raw_tx, timeout_ms) end)
     t_t = Task.async(fn -> submit_tx(tonic_client, era_idx, raw_tx, timeout_ms) end)
 
-    {o_res, o_raw, next_o} = Task.await(t_o, timeout_ms + 5_000)
-    {t_res, t_raw, next_t} = Task.await(t_t, timeout_ms + 5_000)
+    {o_res, o_raw, next_o} = await_submit_task(t_o, oracle_client, timeout_ms + 10_000)
+    {t_res, t_raw, next_t} = await_submit_task(t_t, tonic_client, timeout_ms + 10_000)
 
     {o_reason, o_detail} = summarize_side(o_res, o_raw, &classify_oracle/1)
     {t_reason, t_detail} = summarize_side(t_res, t_raw, &classify_tonic/1)
 
-    status = classify_pair_status(o_res, t_res, t_reason)
+    status = classify_pair_status(o_res, o_raw, t_res, t_reason)
 
     result = %{
       status: status,
@@ -76,24 +80,41 @@ defmodule Conformance.DiffFuzz.N2CClient do
     {result, next_o, next_t}
   end
 
-  defp classify_pair_status(:accept, :accept, _t_reason), do: :both_accept
-  defp classify_pair_status(:disconnect, :disconnect, _t_reason), do: :both_disconnect
+  defp await_submit_task(task, fallback_client, wait_ms) do
+    case Task.yield(task, wait_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      {:exit, reason} -> {:disconnect, {:task_exit, reason}, close(fallback_client)}
+      nil -> {:disconnect, :timeout, close(fallback_client)}
+    end
+  end
 
-  defp classify_pair_status(:accept, _, _t_reason), do: :accept_vs_reject
-  defp classify_pair_status(_, :accept, _t_reason), do: :accept_vs_reject
+  @doc false
+  def classify_pair_status(:accept, _o_raw, :accept, _t_reason), do: :both_accept
+  def classify_pair_status(:disconnect, _o_raw, :disconnect, _t_reason), do: :both_disconnect
 
-  defp classify_pair_status(:reject, :reject, "DecodingFailure"),
+  def classify_pair_status(:accept, _o_raw, _, _t_reason), do: :accept_vs_reject
+  def classify_pair_status(_, _o_raw, :accept, _t_reason), do: :accept_vs_reject
+
+  def classify_pair_status(:reject, _o_raw, :reject, "DecodingFailure"),
     do: :oracle_reject_vs_tonic_decode_fail
 
-  defp classify_pair_status(:reject, :reject, _t_reason), do: :both_reject
+  def classify_pair_status(:reject, _o_raw, :reject, _t_reason), do: :both_reject
 
-  defp classify_pair_status(:disconnect, :reject, "DecodingFailure"),
+  def classify_pair_status(:disconnect, o_raw, :reject, _t_reason)
+      when o_raw in [:timeout, {:recv_error, :timeout}],
+      do: :oracle_timeout_tonic_reject
+
+  def classify_pair_status(:disconnect, _o_raw, :reject, "DecodingFailure"),
     do: :oracle_disconnect_tonic_decode_fail
 
-  defp classify_pair_status(:disconnect, :reject, _t_reason),
+  def classify_pair_status(:disconnect, _o_raw, :reject, _t_reason),
     do: :oracle_disconnect_vs_tonic_ledger_reject
 
-  defp classify_pair_status(:reject, :disconnect, _t_reason), do: :accept_vs_reject
+  def classify_pair_status(:reject, _o_raw, :disconnect, _t_reason), do: :accept_vs_reject
+
+  defp timeout_reason?(:timeout), do: true
+  defp timeout_reason?({:recv_error, :timeout}), do: true
+  defp timeout_reason?(_), do: false
 
   defp do_submit(client, era_idx, raw_tx, timeout_ms) do
     case ensure_connected(client) do
