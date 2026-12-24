@@ -91,17 +91,21 @@ defmodule Plutus.Cek do
       {:error, :out_of_budget}
     else
       res =
-        if uniform_steps?(costs) do
-          sc = costs.var_cpu
-          sm = costs.var_mem
+        try do
+          if uniform_steps?(costs) do
+            sc = costs.var_cpu
+            sm = costs.var_mem
 
-          cfg =
-            {init_cpu, init_mem, @slippage * sc, @slippage * sm, sc, sm, costs,
-             costs.builtins_tuple}
+            cfg =
+              {init_cpu, init_mem, @slippage * sc, @slippage * sm, sc, sm, costs,
+               costs.builtins_tuple}
 
-          ucompute(term, [], [], s_cpu, s_mem, @slippage, cfg, [])
-        else
-          compute(term, [], [], s_cpu, s_mem, init_cpu, init_mem, 0, 0, 0, costs, [])
+            ucompute(term, [], [], s_cpu, s_mem, @slippage, cfg, [])
+          else
+            compute(term, [], [], s_cpu, s_mem, init_cpu, init_mem, 0, 0, 0, costs, [])
+          end
+        catch
+          :__open_term__ -> {:error, :open_term}
         end
 
       case res do
@@ -144,26 +148,113 @@ defmodule Plutus.Cek do
     if next_cpu > lim_cpu or next_mem > lim_mem do
       {:error, :out_of_budget}
     else
-      case lookup_var(idx, env) do
-        :__open_term__ -> {:error, :open_term}
-        val -> ureturn(val, stack, next_cpu, next_mem, @slippage, cfg, logs)
-      end
+      ureturn(lookup_var(idx, env), stack, next_cpu, next_mem, @slippage, cfg, logs)
+    end
+  end
+
+  defp ucompute({:var, 1}, [v | _], [{:let_body, body, lenv} | stack], s_cpu, s_mem, u, cfg, logs)
+       when u > 1 do
+    ucompute(body, push_env(v, lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:var, 1},
+         [v | _],
+         [{:fun_val, {:v_lam, body, lenv}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 1 do
+    ucompute(body, push_env(v, lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute({:var, 1}, [v | _], stack, s_cpu, s_mem, u, cfg, logs) when u > 1 do
+    ureturn(v, stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute({:var, 2}, [_, v | _], stack, s_cpu, s_mem, u, cfg, logs) when u > 1 do
+    ureturn(v, stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute({:var, 3}, [_, _, v | _], stack, s_cpu, s_mem, u, cfg, logs) when u > 1 do
+    ureturn(v, stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute({:var, 4}, [_, _, _, v | _], stack, s_cpu, s_mem, u, cfg, logs) when u > 1 do
+    ureturn(v, stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:var, idx},
+         env,
+         [{:let_body, body, lenv} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 1 do
+    ucompute(body, push_env(lookup_var(idx, env), lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:var, idx},
+         env,
+         [{:fun_val, {:v_lam, body, lenv}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 1 do
+    ucompute(body, push_env(lookup_var(idx, env), lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute({:var, idx}, env, [:force | stack], s_cpu, s_mem, u, cfg, logs) when u > 1 do
+    case lookup_var(idx, env) do
+      {:v_delay, db, de} ->
+        ucompute(db, de, stack, s_cpu, s_mem, u - 1, cfg, logs)
+
+      val ->
+        ureturn(val, [:force | stack], s_cpu, s_mem, u - 1, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:var, idx},
+         env,
+         [{:arg_term, aenv, {:var, idx2}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 2 do
+    fun_v = lookup_var(idx, env)
+    arg_v = lookup_var(idx2, aenv)
+
+    case fun_v do
+      {:v_lam, body, lenv} ->
+        ucompute(body, push_env(arg_v, lenv), stack, s_cpu, s_mem, u - 2, cfg, logs)
+
+      _ ->
+        uapply(fun_v, arg_v, stack, s_cpu, s_mem, u - 2, cfg, logs)
     end
   end
 
   defp ucompute({:var, idx}, env, stack, s_cpu, s_mem, u, cfg, logs) do
-    case lookup_var(idx, env) do
-      :__open_term__ -> {:error, :open_term}
-      val -> ureturn(val, stack, s_cpu, s_mem, u - 1, cfg, logs)
-    end
+    ureturn(lookup_var(idx, env), stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
 
   defp ucompute({:apply, {:lam, body}, {:var, idx}}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 3 do
-    case lookup_var(idx, env) do
-      :__open_term__ -> {:error, :open_term}
-      val -> ucompute(body, push_env(val, env), stack, s_cpu, s_mem, u - 3, cfg, logs)
-    end
+    ucompute(body, push_env(lookup_var(idx, env), env), stack, s_cpu, s_mem, u - 3, cfg, logs)
   end
 
   defp ucompute(
@@ -219,16 +310,17 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 5 and op in @inline_binops do
-    case lookup_var(i1, env) do
-      :__open_term__ ->
-        {:error, :open_term}
-
-      v1 ->
-        case lookup_var(i2, env) do
-          :__open_term__ -> {:error, :open_term}
-          v2 -> uapply_binop(op, v1, v2, stack, s_cpu, s_mem, u - 5, cfg, logs)
-        end
-    end
+    uapply_binop(
+      op,
+      lookup_var(i1, env),
+      lookup_var(i2, env),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 5,
+      cfg,
+      logs
+    )
   end
 
   defp ucompute(
@@ -242,10 +334,7 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 5 and op in @inline_binops do
-    case lookup_var(i1, env) do
-      :__open_term__ -> {:error, :open_term}
-      v1 -> uapply_binop(op, v1, c2, stack, s_cpu, s_mem, u - 5, cfg, logs)
-    end
+    uapply_binop(op, lookup_var(i1, env), c2, stack, s_cpu, s_mem, u - 5, cfg, logs)
   end
 
   defp ucompute(
@@ -259,10 +348,7 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 5 and op in @inline_binops do
-    case lookup_var(i2, env) do
-      :__open_term__ -> {:error, :open_term}
-      v2 -> uapply_binop(op, c1, v2, stack, s_cpu, s_mem, u - 5, cfg, logs)
-    end
+    uapply_binop(op, c1, lookup_var(i2, env), stack, s_cpu, s_mem, u - 5, cfg, logs)
   end
 
   defp ucompute(
@@ -290,83 +376,51 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 6 do
-    case lookup_var(f_idx, env) do
-      :__open_term__ ->
-        {:error, :open_term}
+    fun_v = lookup_var(f_idx, env)
+    v1 = lookup_var(a1_idx, env)
 
-      fun_v ->
-        case lookup_var(a1_idx, env) do
-          :__open_term__ ->
-            {:error, :open_term}
+    case fun_v do
+      {:v_lam, {:lam, body}, lenv} ->
+        v2 = lookup_var(a2_idx, env)
+        ucompute(body, push_env(v2, push_env(v1, lenv)), stack, s_cpu, s_mem, u - 6, cfg, logs)
 
-          v1 ->
-            case fun_v do
-              {:v_lam, {:lam, body}, lenv} ->
-                case lookup_var(a2_idx, env) do
-                  :__open_term__ ->
-                    {:error, :open_term}
+      {:v_lam, other_body, lenv} ->
+        ucompute(
+          other_body,
+          push_env(v1, lenv),
+          [{:arg_term, env, {:var, a2_idx}} | stack],
+          s_cpu,
+          s_mem,
+          u - 4,
+          cfg,
+          logs
+        )
 
-                  v2 ->
-                    ucompute(
-                      body,
-                      push_env(v2, push_env(v1, lenv)),
-                      stack,
-                      s_cpu,
-                      s_mem,
-                      u - 6,
-                      cfg,
-                      logs
-                    )
-                end
-
-              {:v_lam, other_body, lenv} ->
-                ucompute(
-                  other_body,
-                  push_env(v1, lenv),
-                  [{:arg_term, env, {:var, a2_idx}} | stack],
-                  s_cpu,
-                  s_mem,
-                  u - 4,
-                  cfg,
-                  logs
-                )
-
-              _ ->
-                uapply(
-                  fun_v,
-                  v1,
-                  [{:arg_term, env, {:var, a2_idx}} | stack],
-                  s_cpu,
-                  s_mem,
-                  u - 4,
-                  cfg,
-                  logs
-                )
-            end
-        end
+      _ ->
+        uapply(
+          fun_v,
+          v1,
+          [{:arg_term, env, {:var, a2_idx}} | stack],
+          s_cpu,
+          s_mem,
+          u - 4,
+          cfg,
+          logs
+        )
     end
   end
 
   defp ucompute({:apply, {:var, idx1}, {:var, idx2}}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 3 do
-    case lookup_var(idx1, env) do
-      :__open_term__ ->
-        {:error, :open_term}
+    fun_v = lookup_var(idx1, env)
+    arg_v = lookup_var(idx2, env)
 
-      fun_v ->
-        case lookup_var(idx2, env) do
-          :__open_term__ ->
-            {:error, :open_term}
+    case fun_v do
+      {:v_lam, body, lenv} ->
+        ucompute(body, push_env(arg_v, lenv), stack, s_cpu, s_mem, u - 3, cfg, logs)
 
-          arg_v ->
-            case fun_v do
-              {:v_lam, body, lenv} ->
-                ucompute(body, push_env(arg_v, lenv), stack, s_cpu, s_mem, u - 3, cfg, logs)
-
-              _ ->
-                uapply(fun_v, arg_v, stack, s_cpu, s_mem, u - 3, cfg, logs)
-            end
-        end
+      _ ->
+        uapply(fun_v, arg_v, stack, s_cpu, s_mem, u - 3, cfg, logs)
     end
   end
 
@@ -382,9 +436,6 @@ defmodule Plutus.Cek do
        )
        when u > 3 do
     case lookup_var(idx, env) do
-      :__open_term__ ->
-        {:error, :open_term}
-
       {:v_lam, body, lenv} ->
         ucompute(body, push_env(con, lenv), stack, s_cpu, s_mem, u - 3, cfg, logs)
 
@@ -394,21 +445,21 @@ defmodule Plutus.Cek do
   end
 
   defp ucompute({:apply, {:var, idx}, arg}, env, stack, s_cpu, s_mem, u, cfg, logs) when u > 2 do
-    case lookup_var(idx, env) do
-      :__open_term__ -> {:error, :open_term}
-      fun_v -> ucompute(arg, env, [{:fun_val, fun_v} | stack], s_cpu, s_mem, u - 2, cfg, logs)
-    end
+    ucompute(arg, env, [{:fun_val, lookup_var(idx, env)} | stack], s_cpu, s_mem, u - 2, cfg, logs)
   end
 
   defp ucompute({:apply, {:builtin, name}, {:var, idx}}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 3 do
-    case lookup_var(idx, env) do
-      :__open_term__ ->
-        {:error, :open_term}
-
-      arg_v ->
-        uapply(initial_builtin_value(name), arg_v, stack, s_cpu, s_mem, u - 3, cfg, logs)
-    end
+    uapply(
+      initial_builtin_value(name),
+      lookup_var(idx, env),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 3,
+      cfg,
+      logs
+    )
   end
 
   defp ucompute(
@@ -455,10 +506,7 @@ defmodule Plutus.Cek do
         {:error, :non_polymorphic_instantiation}
 
       fb ->
-        case lookup_var(idx, env) do
-          :__open_term__ -> {:error, :open_term}
-          arg_v -> uapply(fb, arg_v, stack, s_cpu, s_mem, u - 4, cfg, logs)
-        end
+        uapply(fb, lookup_var(idx, env), stack, s_cpu, s_mem, u - 4, cfg, logs)
     end
   end
 
@@ -512,10 +560,7 @@ defmodule Plutus.Cek do
         {:error, :non_polymorphic_instantiation}
 
       fb2 ->
-        case lookup_var(idx, env) do
-          :__open_term__ -> {:error, :open_term}
-          arg_v -> uapply(fb2, arg_v, stack, s_cpu, s_mem, u - 5, cfg, logs)
-        end
+        uapply(fb2, lookup_var(idx, env), stack, s_cpu, s_mem, u - 5, cfg, logs)
     end
   end
 
@@ -606,6 +651,113 @@ defmodule Plutus.Cek do
     end
   end
 
+  defp ucompute({:lam, body}, env, [{:arg_val, arg} | stack], s_cpu, s_mem, u, cfg, logs)
+       when u > 1 do
+    ucompute(body, push_env(arg, env), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:lam, body},
+         env,
+         [{:arg_term, aenv, {:var, idx}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 2 do
+    ucompute(body, push_env(lookup_var(idx, aenv), env), stack, s_cpu, s_mem, u - 2, cfg, logs)
+  end
+
+  defp ucompute(
+         {:lam, body},
+         env,
+         [{:arg_term, _aenv, {:con, _, _} = con} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 2 do
+    ucompute(body, push_env(con, env), stack, s_cpu, s_mem, u - 2, cfg, logs)
+  end
+
+  defp ucompute(
+         {:lam, body},
+         env,
+         [{:arg_term, aenv, {:lam, abody}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 2 do
+    ucompute(
+      body,
+      push_env({:v_lam, abody, aenv}, env),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 2,
+      cfg,
+      logs
+    )
+  end
+
+  defp ucompute(
+         {:lam, body},
+         env,
+         [{:arg_term, aenv, {:delay, abody}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 2 do
+    ucompute(
+      body,
+      push_env({:v_delay, abody, aenv}, env),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 2,
+      cfg,
+      logs
+    )
+  end
+
+  defp ucompute(
+         {:lam, body},
+         env,
+         [{:arg_term, _aenv, {:builtin, name}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 2 do
+    ucompute(
+      body,
+      push_env(initial_builtin_value(name), env),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 2,
+      cfg,
+      logs
+    )
+  end
+
+  defp ucompute({:lam, body}, env, [{:arg_term, aenv, arg_t} | stack], s_cpu, s_mem, u, cfg, logs)
+       when u > 1 do
+    ucompute(arg_t, aenv, [{:let_body, body, env} | stack], s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
   defp ucompute({:lam, body}, env, stack, s_cpu, s_mem, u, cfg, logs) do
     ureturn({:v_lam, body, env}, stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
@@ -628,6 +780,34 @@ defmodule Plutus.Cek do
     else
       ureturn(con, stack, next_cpu, next_mem, @slippage, cfg, logs)
     end
+  end
+
+  defp ucompute(
+         {:con, _, _} = con,
+         _env,
+         [{:let_body, body, lenv} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 1 do
+    ucompute(body, push_env(con, lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:con, _, _} = con,
+         _env,
+         [{:fun_val, {:v_lam, body, lenv}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 1 do
+    ucompute(body, push_env(con, lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
 
   defp ucompute({:con, _, _} = con, _env, stack, s_cpu, s_mem, u, cfg, logs) do
@@ -703,9 +883,6 @@ defmodule Plutus.Cek do
 
   defp ucompute({:force, {:var, idx}}, env, stack, s_cpu, s_mem, u, cfg, logs) when u > 2 do
     case lookup_var(idx, env) do
-      :__open_term__ ->
-        {:error, :open_term}
-
       {:v_delay, dbody, denv} ->
         ucompute(dbody, denv, stack, s_cpu, s_mem, u - 2, cfg, logs)
 
@@ -729,6 +906,34 @@ defmodule Plutus.Cek do
       _ ->
         {:error, :non_polymorphic_instantiation}
     end
+  end
+
+  defp ucompute(
+         {:force, {:apply, {:var, idx1}, {:var, idx2}}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 4 do
+    fun_v = lookup_var(idx1, env)
+    arg_v = lookup_var(idx2, env)
+
+    case fun_v do
+      {:v_lam, body, lenv} ->
+        ucompute(body, push_env(arg_v, lenv), [:force | stack], s_cpu, s_mem, u - 4, cfg, logs)
+
+      _ ->
+        uapply(fun_v, arg_v, [:force | stack], s_cpu, s_mem, u - 4, cfg, logs)
+    end
+  end
+
+  defp ucompute({:force, {:apply, fun, arg}}, env, stack, s_cpu, s_mem, u, cfg, logs)
+       when u > 2 do
+    ucompute(fun, env, [{:arg_term, env, arg}, :force | stack], s_cpu, s_mem, u - 2, cfg, logs)
   end
 
   defp ucompute(
@@ -775,6 +980,10 @@ defmodule Plutus.Cek do
     end
   end
 
+  defp ucompute({:delay, body}, env, [:force | stack], s_cpu, s_mem, u, cfg, logs) when u > 1 do
+    ucompute(body, env, stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
   defp ucompute({:delay, body}, env, stack, s_cpu, s_mem, u, cfg, logs) do
     ureturn({:v_delay, body, env}, stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
@@ -805,10 +1014,7 @@ defmodule Plutus.Cek do
 
   defp ucompute({:constr, tag, [{:var, idx}]}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 2 do
-    case lookup_var(idx, env) do
-      :__open_term__ -> {:error, :open_term}
-      v -> ureturn({:v_constr, tag, [v]}, stack, s_cpu, s_mem, u - 2, cfg, logs)
-    end
+    ureturn({:v_constr, tag, [lookup_var(idx, env)]}, stack, s_cpu, s_mem, u - 2, cfg, logs)
   end
 
   defp ucompute({:constr, tag, [{:con, _, _} = con]}, _env, stack, s_cpu, s_mem, u, cfg, logs)
@@ -818,20 +1024,45 @@ defmodule Plutus.Cek do
 
   defp ucompute({:constr, tag, [{:var, i1}, {:var, i2}]}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 3 do
-    case lookup_var(i1, env) do
-      :__open_term__ ->
-        {:error, :open_term}
+    ureturn(
+      {:v_constr, tag, [lookup_var(i1, env), lookup_var(i2, env)]},
+      stack,
+      s_cpu,
+      s_mem,
+      u - 3,
+      cfg,
+      logs
+    )
+  end
 
-      v1 ->
-        case lookup_var(i2, env) do
-          :__open_term__ -> {:error, :open_term}
-          v2 -> ureturn({:v_constr, tag, [v1, v2]}, stack, s_cpu, s_mem, u - 3, cfg, logs)
-        end
-    end
+  defp ucompute(
+         {:constr, tag, [{:var, i1}, {:var, i2}, {:var, i3}]},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 4 do
+    ureturn(
+      {:v_constr, tag, [lookup_var(i1, env), lookup_var(i2, env), lookup_var(i3, env)]},
+      stack,
+      s_cpu,
+      s_mem,
+      u - 4,
+      cfg,
+      logs
+    )
   end
 
   defp ucompute({:constr, tag, [f1]}, env, stack, s_cpu, s_mem, u, cfg, logs) when u > 1 do
     ucompute(f1, env, [{:constr1, tag} | stack], s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute({:constr, tag, [f1, f2]}, env, stack, s_cpu, s_mem, u, cfg, logs) when u > 1 do
+    ucompute(f1, env, [{:constr2_a, env, tag, f2} | stack], s_cpu, s_mem, u - 1, cfg, logs)
   end
 
   defp ucompute(
@@ -861,9 +1092,6 @@ defmodule Plutus.Cek do
   defp ucompute({:case, {:var, idx}, branches}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 2 do
     case lookup_var(idx, env) do
-      :__open_term__ ->
-        {:error, :open_term}
-
       {:v_constr, tag, fields} ->
         if tag < tuple_size(branches) do
           uapply_case_branch(
@@ -1056,18 +1284,14 @@ defmodule Plutus.Cek do
 
   defp ureturn(fun, [{:arg_term, arg_env, {:var, idx}} | stack], s_cpu, s_mem, u, cfg, logs)
        when u > 1 do
-    case lookup_var(idx, arg_env) do
-      :__open_term__ ->
-        {:error, :open_term}
+    arg_val = lookup_var(idx, arg_env)
 
-      arg_val ->
-        case fun do
-          {:v_lam, body, env} ->
-            ucompute(body, push_env(arg_val, env), stack, s_cpu, s_mem, u - 1, cfg, logs)
+    case fun do
+      {:v_lam, body, env} ->
+        ucompute(body, push_env(arg_val, env), stack, s_cpu, s_mem, u - 1, cfg, logs)
 
-          _ ->
-            uapply(fun, arg_val, stack, s_cpu, s_mem, u - 1, cfg, logs)
-        end
+      _ ->
+        uapply(fun, arg_val, stack, s_cpu, s_mem, u - 1, cfg, logs)
     end
   end
 
@@ -1199,6 +1423,14 @@ defmodule Plutus.Cek do
     ureturn({:v_constr, tag, [val]}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
+  defp ureturn(v1, [{:constr2_a, env, tag, f2} | stack], s_cpu, s_mem, u, cfg, logs) do
+    ucompute(f2, env, [{:constr2_b, tag, v1} | stack], s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp ureturn(v2, [{:constr2_b, tag, v1} | stack], s_cpu, s_mem, u, cfg, logs) do
+    ureturn({:v_constr, tag, [v1, v2]}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
   defp ureturn(
          val,
          [{:constr, env, tag, rest_terms, rev_vals} | stack],
@@ -1267,6 +1499,74 @@ defmodule Plutus.Cek do
 
   defp uapply_case_branch(branch, env, [], stack, s_cpu, s_mem, u, cfg, logs) do
     ucompute(branch, env, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply_case_branch(
+         {:lam, {:lam, {:lam, {:lam, body}}}},
+         env,
+         [f1, f2, f3, f4],
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 4 do
+    ucompute(
+      body,
+      push_env(f4, push_env(f3, push_env(f2, push_env(f1, env)))),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 4,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_case_branch(
+         {:lam, {:lam, {:lam, body}}},
+         env,
+         [f1, f2, f3],
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 3 do
+    ucompute(
+      body,
+      push_env(f3, push_env(f2, push_env(f1, env))),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 3,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_case_branch(
+         {:lam, {:lam, body}},
+         env,
+         [f1, f2],
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 2 do
+    ucompute(body, push_env(f2, push_env(f1, env)), stack, s_cpu, s_mem, u - 2, cfg, logs)
+  end
+
+  defp uapply_case_branch({:lam, body}, env, [f1], stack, s_cpu, s_mem, u, cfg, logs)
+       when u > 1 do
+    ucompute(body, push_env(f1, env), stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
 
   defp uapply_case_branch({:lam, body}, env, [f | rest], stack, s_cpu, s_mem, u, cfg, logs)
@@ -2202,22 +2502,34 @@ defmodule Plutus.Cek do
       if next_cpu > lim_cpu or next_mem > lim_mem do
         {:error, :out_of_budget}
       else
-        case lookup_var(idx, env) do
-          :__open_term__ ->
-            {:error, :open_term}
-
-          val ->
-            return_val(val, stack, next_cpu, next_mem, lim_cpu, lim_mem, 0, 0, 0, costs, logs)
-        end
+        return_val(
+          lookup_var(idx, env),
+          stack,
+          next_cpu,
+          next_mem,
+          lim_cpu,
+          lim_mem,
+          0,
+          0,
+          0,
+          costs,
+          logs
+        )
       end
     else
-      case lookup_var(idx, env) do
-        :__open_term__ ->
-          {:error, :open_term}
-
-        val ->
-          return_val(val, stack, s_cpu, s_mem, lim_cpu, lim_mem, u_cnt, u_cpu, u_mem, costs, logs)
-      end
+      return_val(
+        lookup_var(idx, env),
+        stack,
+        s_cpu,
+        s_mem,
+        lim_cpu,
+        lim_mem,
+        u_cnt,
+        u_cpu,
+        u_mem,
+        costs,
+        logs
+      )
     end
   end
 
@@ -3080,12 +3392,12 @@ defmodule Plutus.Cek do
   end
 
   defp arr_lookup(o, chunks) do
-    ci = bsr(o, 4)
+    ci = bsr(o, 3)
 
     if ci < tuple_size(chunks) do
-      elem(elem(chunks, ci), band(o, 15))
+      elem(elem(chunks, ci), band(o, 7))
     else
-      :__open_term__
+      throw(:__open_term__)
     end
   end
 
@@ -3098,68 +3410,60 @@ defmodule Plutus.Cek do
   defp lookup_var(7, [_, _, _, _, _, _, v | _]), do: v
   defp lookup_var(8, [_, _, _, _, _, _, _, v | _]), do: v
 
-  defp lookup_var(idx, {:arr, chunks}) when idx >= 1 do
-    arr_lookup(idx - 1, chunks)
-  end
+  defp lookup_var(idx, {:arr, chunks}) when idx >= 1, do: arr_lookup(idx - 1, chunks)
+  defp lookup_var(idx, [_ | {:arr, chunks}]) when idx > 1, do: arr_lookup(idx - 2, chunks)
+  defp lookup_var(idx, [_, _ | {:arr, chunks}]) when idx > 2, do: arr_lookup(idx - 3, chunks)
+  defp lookup_var(idx, [_, _, _ | {:arr, chunks}]) when idx > 3, do: arr_lookup(idx - 4, chunks)
 
-  defp lookup_var(idx, {:ral, ral}) when idx >= 1 do
-    ral_lookup_chunk(bsr(idx - 1, 4), band(idx - 1, 15), ral)
-  end
-
-  defp lookup_var(idx, [_, _, _, _, _, _, _, _ | rest]) when idx > 8,
-    do: lookup_var_walk(idx - 8, rest)
-
-  defp lookup_var(idx, [_ | rest]) when idx > 1, do: lookup_var_walk(idx - 1, rest)
-  defp lookup_var(_, _), do: :__open_term__
-
-  defp lookup_var_walk(1, [v | _]), do: v
-  defp lookup_var_walk(2, [_, v | _]), do: v
-  defp lookup_var_walk(3, [_, _, v | _]), do: v
-  defp lookup_var_walk(4, [_, _, _, v | _]), do: v
-  defp lookup_var_walk(5, [_, _, _, _, v | _]), do: v
-  defp lookup_var_walk(6, [_, _, _, _, _, v | _]), do: v
-  defp lookup_var_walk(7, [_, _, _, _, _, _, v | _]), do: v
-
-  defp lookup_var_walk(idx, {:arr, chunks}) when idx >= 1, do: arr_lookup(idx - 1, chunks)
-
-  defp lookup_var_walk(idx, [_ | {:arr, chunks}]) when idx > 1,
-    do: arr_lookup(idx - 2, chunks)
-
-  defp lookup_var_walk(idx, [_, _ | {:arr, chunks}]) when idx > 2,
-    do: arr_lookup(idx - 3, chunks)
-
-  defp lookup_var_walk(idx, [_, _, _ | {:arr, chunks}]) when idx > 3,
-    do: arr_lookup(idx - 4, chunks)
-
-  defp lookup_var_walk(idx, [_, _, _, _ | {:arr, chunks}]) when idx > 4,
+  defp lookup_var(idx, [_, _, _, _ | {:arr, chunks}]) when idx > 4,
     do: arr_lookup(idx - 5, chunks)
 
-  defp lookup_var_walk(idx, [_, _, _, _, _ | {:arr, chunks}]) when idx > 5,
+  defp lookup_var(idx, [_, _, _, _, _ | {:arr, chunks}]) when idx > 5,
     do: arr_lookup(idx - 6, chunks)
 
-  defp lookup_var_walk(idx, [_, _, _, _, _, _ | {:arr, chunks}]) when idx > 6,
+  defp lookup_var(idx, [_, _, _, _, _, _ | {:arr, chunks}]) when idx > 6,
     do: arr_lookup(idx - 7, chunks)
 
-  defp lookup_var_walk(idx, [_, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 7,
+  defp lookup_var(idx, [_, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 7,
     do: arr_lookup(idx - 8, chunks)
 
-  defp lookup_var_walk(idx, {:ral, ral}) when idx >= 1 do
-    ral_lookup_chunk(bsr(idx - 1, 4), band(idx - 1, 15), ral)
-  end
+  defp lookup_var(idx, {:ral, ral}) when idx >= 1,
+    do: ral_lookup_chunk(bsr(idx - 1, 3), band(idx - 1, 7), ral)
 
-  defp lookup_var_walk(idx, [_, _, _, _ | rest]) when idx > 4, do: lookup_var_walk(idx - 4, rest)
-  defp lookup_var_walk(idx, [_, _ | rest]) when idx > 2, do: lookup_var_walk(idx - 2, rest)
-  defp lookup_var_walk(idx, [_ | rest]) when idx > 1, do: lookup_var_walk(idx - 1, rest)
-  defp lookup_var_walk(_, _), do: :__open_term__
+  defp lookup_var(idx, [_ | {:ral, ral}]) when idx > 1,
+    do: ral_lookup_chunk(bsr(idx - 2, 3), band(idx - 2, 7), ral)
 
-  defp push_env(arg, [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o | tail]) do
-    chunk = {arg, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o}
+  defp lookup_var(idx, [_, _ | {:ral, ral}]) when idx > 2,
+    do: ral_lookup_chunk(bsr(idx - 3, 3), band(idx - 3, 7), ral)
+
+  defp lookup_var(idx, [_, _, _ | {:ral, ral}]) when idx > 3,
+    do: ral_lookup_chunk(bsr(idx - 4, 3), band(idx - 4, 7), ral)
+
+  defp lookup_var(idx, [_, _, _, _ | {:ral, ral}]) when idx > 4,
+    do: ral_lookup_chunk(bsr(idx - 5, 3), band(idx - 5, 7), ral)
+
+  defp lookup_var(idx, [_, _, _, _, _ | {:ral, ral}]) when idx > 5,
+    do: ral_lookup_chunk(bsr(idx - 6, 3), band(idx - 6, 7), ral)
+
+  defp lookup_var(idx, [_, _, _, _, _, _ | {:ral, ral}]) when idx > 6,
+    do: ral_lookup_chunk(bsr(idx - 7, 3), band(idx - 7, 7), ral)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _ | {:ral, ral}]) when idx > 7,
+    do: ral_lookup_chunk(bsr(idx - 8, 3), band(idx - 8, 7), ral)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _ | rest]) when idx > 8,
+    do: lookup_var(idx - 8, rest)
+
+  defp lookup_var(_, _), do: throw(:__open_term__)
+
+  defp push_env(arg, [a, b, c, d, e, f, g | tail]) do
+    chunk = {arg, a, b, c, d, e, f, g}
 
     case tail do
       [] ->
         {:arr, {chunk}}
 
-      {:arr, chunks} when tuple_size(chunks) < 16 ->
+      {:arr, chunks} when tuple_size(chunks) < 32 ->
         {:arr, :erlang.insert_element(1, chunks, chunk)}
 
       {:arr, chunks} ->
@@ -3194,7 +3498,7 @@ defmodule Plutus.Cek do
     end
   end
 
-  defp ral_lookup_chunk(_, _, _), do: :__open_term__
+  defp ral_lookup_chunk(_, _, _), do: throw(:__open_term__)
 
   defp ral_lookup_tree(1, 0, chunk), do: chunk
   defp ral_lookup_tree(_w, 0, {chunk, _left, _right}), do: chunk
@@ -3258,9 +3562,10 @@ defmodule Plutus.Cek do
     if lam_cnt >= idx do
       {:var, idx}
     else
-      case lookup_var(idx - lam_cnt, env) do
+      try do
+        discharge(lookup_var(idx - lam_cnt, env))
+      catch
         :__open_term__ -> {:var, idx}
-        val -> discharge(val)
       end
     end
   end
