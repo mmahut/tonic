@@ -39,6 +39,11 @@ defmodule Plutus.Data do
   def integer_size({:big, _, _} = b), do: Plutus.BigInt.integer_size(b)
 
   def integer_size(n)
+      when is_integer(n) and n > -576_460_752_303_423_488 and n < 576_460_752_303_423_488 do
+    1
+  end
+
+  def integer_size(n)
       when is_integer(n) and n > -18_446_744_073_709_551_616 and n < 18_446_744_073_709_551_616 do
     1
   end

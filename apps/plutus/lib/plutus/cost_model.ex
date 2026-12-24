@@ -28,7 +28,8 @@ defmodule Plutus.CostModel do
     :constr_mem,
     :case_cpu,
     :case_mem,
-    :builtins
+    :builtins,
+    :builtins_tuple
   ]
 
   def default_budget(protocol_version) when protocol_version >= 11 do
@@ -63,6 +64,15 @@ defmodule Plutus.CostModel do
 
     p = fn key -> Map.get(cost_map, key, @i64_max) end
 
+    builtins_map = build_builtins(p, sem)
+
+    builtins_tuple =
+      for id <- 0..100 do
+        {:ok, atom} = Plutus.BuiltinInfo.from_id(id)
+        Map.fetch!(builtins_map, atom)
+      end
+      |> List.to_tuple()
+
     %__MODULE__{
       semantics: sem,
       case_on_constants: protocol_version >= 11 or plutus_version == :v4,
@@ -88,33 +98,46 @@ defmodule Plutus.CostModel do
       constr_mem: p.(:cek_constr_mem),
       case_cpu: p.(:cek_case_cpu),
       case_mem: p.(:cek_case_mem),
-      builtins: build_builtins(p, sem)
+      builtins: builtins_map,
+      builtins_tuple: builtins_tuple
     }
   end
 
-  def eval_cost(%__MODULE__{builtins: builtins}, builtin, a0) do
-    {cpu_model, mem_model} = Map.fetch!(builtins, builtin)
+  @compile {:inline, builtin_model: 2}
+
+  for id <- 0..100 do
+    {:ok, atom} = Plutus.BuiltinInfo.from_id(id)
+    defp builtin_model(bt, unquote(atom)), do: elem(bt, unquote(id))
+  end
+
+  def eval_cost(%__MODULE__{builtins_tuple: bt}, builtin, a0) do
+    {cpu_model, mem_model} = builtin_model(bt, builtin)
     {eval1(cpu_model, a0), eval1(mem_model, a0)}
   end
 
-  def eval_cost(%__MODULE__{builtins: builtins}, builtin, a0, a1) do
-    {cpu_model, mem_model} = Map.fetch!(builtins, builtin)
+  def eval_cost(%__MODULE__{builtins_tuple: bt}, builtin, a0, a1) do
+    {cpu_model, mem_model} = builtin_model(bt, builtin)
     {eval2(cpu_model, a0, a1), eval2(mem_model, a0, a1)}
   end
 
-  def eval_cost(%__MODULE__{builtins: builtins}, builtin, a0, a1, a2) do
-    {cpu_model, mem_model} = Map.fetch!(builtins, builtin)
+  def eval_cost(%__MODULE__{builtins_tuple: bt}, builtin, a0, a1, a2) do
+    {cpu_model, mem_model} = builtin_model(bt, builtin)
     {eval3(cpu_model, a0, a1, a2), eval3(mem_model, a0, a1, a2)}
   end
 
-  def eval_cost(%__MODULE__{builtins: builtins}, builtin, a0, a1, a2, a3) do
-    {cpu_model, mem_model} = Map.fetch!(builtins, builtin)
+  def eval_cost(%__MODULE__{builtins_tuple: bt}, builtin, a0, a1, a2, a3) do
+    {cpu_model, mem_model} = builtin_model(bt, builtin)
     {eval4(cpu_model, a0, a1, a2, a3), eval4(mem_model, a0, a1, a2, a3)}
   end
 
-  def eval_cost_const(%__MODULE__{builtins: builtins}, builtin) do
-    {{:const, cpu}, {:const, mem}} = Map.fetch!(builtins, builtin)
+  def eval_cost_const(%__MODULE__{builtins_tuple: bt}, builtin) do
+    {{:const, cpu}, {:const, mem}} = builtin_model(bt, builtin)
     {cpu, mem}
+  end
+
+  def put_builtin_cost(%__MODULE__{builtins: builtins, builtins_tuple: bt} = cm, builtin, model) do
+    id = Plutus.BuiltinInfo.to_id(builtin)
+    %{cm | builtins: Map.put(builtins, builtin, model), builtins_tuple: put_elem(bt, id, model)}
   end
 
   defp eval1({:const, c}, _x), do: c

@@ -105,10 +105,11 @@ defmodule Mix.Tasks.Conformance.UpstreamPlutus do
   defp patch_upstream_head_union_value(%CostModel{builtins: builtins} = cm) do
     case Map.get(builtins, :union_value) do
       {_cpu, mem} ->
-        updated =
-          Map.put(builtins, :union_value, {{:with_interaction, 1000, 228_052, 228_052, 3}, mem})
-
-        %{cm | builtins: updated}
+        CostModel.put_builtin_cost(
+          cm,
+          :union_value,
+          {{:with_interaction, 1000, 228_052, 228_052, 3}, mem}
+        )
 
       nil ->
         cm

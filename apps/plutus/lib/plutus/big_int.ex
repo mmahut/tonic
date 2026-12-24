@@ -40,6 +40,11 @@ defmodule Plutus.BigInt do
   def bit_length(n) when is_integer(n), do: Data.bit_length(abs(n))
 
   def integer_size(n)
+      when is_integer(n) and n > -576_460_752_303_423_488 and n < 576_460_752_303_423_488 do
+    1
+  end
+
+  def integer_size(n)
       when is_integer(n) and n > -18_446_744_073_709_551_616 and n < 18_446_744_073_709_551_616 do
     1
   end
@@ -49,6 +54,12 @@ defmodule Plutus.BigInt do
   end
 
   def integer_size(n) when is_integer(n), do: Data.integer_size(n)
+
+  def mul(a, b)
+      when is_integer(a) and is_integer(b) and a > -536_870_912 and a < 536_870_912 and
+             b > -536_870_912 and b < 536_870_912 do
+    a * b
+  end
 
   def mul(a, b)
       when is_integer(a) and is_integer(b) and a > -@fast_int_bound and a < @fast_int_bound and
@@ -73,6 +84,13 @@ defmodule Plutus.BigInt do
   end
 
   def add(a, b)
+      when is_integer(a) and is_integer(b) and a > -288_230_376_151_711_744 and
+             a < 288_230_376_151_711_744 and b > -288_230_376_151_711_744 and
+             b < 288_230_376_151_711_744 do
+    a + b
+  end
+
+  def add(a, b)
       when is_integer(a) and is_integer(b) and a > -@fast_int_bound and a < @fast_int_bound and
              b > -@fast_int_bound and b < @fast_int_bound do
     a + b
@@ -87,6 +105,13 @@ defmodule Plutus.BigInt do
   end
 
   def add(a, b), do: add_big(to_big(a), to_big(b))
+
+  def sub(a, b)
+      when is_integer(a) and is_integer(b) and a > -288_230_376_151_711_744 and
+             a < 288_230_376_151_711_744 and b > -288_230_376_151_711_744 and
+             b < 288_230_376_151_711_744 do
+    a - b
+  end
 
   def sub(a, b)
       when is_integer(a) and is_integer(b) and a > -@fast_int_bound and a < @fast_int_bound and
