@@ -14,9 +14,14 @@ defmodule Plutus.Flat do
                   end)
                  |> List.to_tuple()
 
+  @builtin_all (for id <- 0..100 do
+                  {:builtin, elem(@builtin_atoms, id)}
+                end)
+               |> List.to_tuple()
+
   @builtin_tables Map.merge(
                     %{
-                      all: @builtin_atoms
+                      all: @builtin_all
                     },
                     for pv_ver <- [:v1, :v2, :v3, :v4], pv <- 5..12, into: %{} do
                       tbl =
@@ -24,7 +29,7 @@ defmodule Plutus.Flat do
                           atom = elem(@builtin_atoms, id)
 
                           if BuiltinInfo.available?(atom, pv_ver, pv) do
-                            atom
+                            {:builtin, atom}
                           else
                             {:not_available, atom}
                           end
@@ -35,31 +40,74 @@ defmodule Plutus.Flat do
                     end
                   )
 
+  @var_tuples for(i <- 0..127, do: {:var, i}) |> List.to_tuple()
+
+  @int_u7_cons (for u <- 0..127 do
+                  n =
+                    if band(u, 1) == 0 do
+                      bsr(u, 1)
+                    else
+                      -bsr(u, 1) - 1
+                    end
+
+                  {:con, :integer, n}
+                end)
+               |> List.to_tuple()
+
   @compile {:inline, decode_builtin: 2, unzigzag: 1, read_filler: 1}
 
   defmacrop finish_term(val, rest, btbl, ctx, depth, stack) do
     quote do
-      case reduce_stack(unquote(val), unquote(depth), unquote(stack)) do
-        {:next, d2, s2} ->
-          decode_k(unquote(rest), unquote(btbl), unquote(ctx), d2, s2)
+      v = unquote(val)
 
-        {:constr_next, tag, cnt, rev, d2, s2} ->
-          decode_constr_bit_k(
+      case unquote(stack) do
+        [:app1 | s] ->
+          decode_k(unquote(rest), unquote(btbl), unquote(ctx), unquote(depth), [v | s])
+
+        [fun, :app1 | s]
+        when is_tuple(fun) and elem(fun, 0) != :__constr and elem(fun, 0) != :__case_br ->
+          decode_k(
             unquote(rest),
             unquote(btbl),
             unquote(ctx),
-            d2,
-            tag,
-            cnt,
-            rev,
-            s2
+            unquote(depth),
+            [{:apply, fun, v} | s]
           )
 
-        {:case_next, scrut, rev, d2, s2} ->
-          decode_case_bit_k(unquote(rest), unquote(btbl), unquote(ctx), d2, scrut, rev, s2)
+        _ ->
+          case reduce_stack(v, unquote(depth), false, unquote(stack)) do
+            [_ | _] = s2 ->
+              decode_k(unquote(rest), unquote(btbl), unquote(ctx), unquote(depth), s2)
 
-        {:done, root} ->
-          {root, unquote(rest)}
+            {:dnext, d2, s2} ->
+              decode_k(unquote(rest), unquote(btbl), unquote(ctx), d2, s2)
+
+            {:constr_next, tag, cnt, rev, d2, s2} ->
+              decode_constr_bit_k(
+                unquote(rest),
+                unquote(btbl),
+                unquote(ctx),
+                d2,
+                tag,
+                cnt,
+                rev,
+                s2
+              )
+
+            {:case_next, scrut, rev, d2, s2} ->
+              decode_case_bit_k(
+                unquote(rest),
+                unquote(btbl),
+                unquote(ctx),
+                d2,
+                scrut,
+                rev,
+                s2
+              )
+
+            {:done, root} ->
+              {root, unquote(rest)}
+          end
       end
     end
   end
@@ -106,7 +154,7 @@ defmodule Plutus.Flat do
       atom = elem(@builtin_atoms, id)
 
       if BuiltinInfo.available?(atom, plutus_version, protocol_version) do
-        atom
+        {:builtin, atom}
       else
         {:not_available, atom}
       end
@@ -162,7 +210,7 @@ defmodule Plutus.Flat do
   defp decode_builtin(id, btbl) when id < 101 do
     case elem(btbl, id) do
       {:not_available, builtin} -> throw({:flat_error, {:builtin_not_available, builtin}})
-      builtin -> {:builtin, builtin}
+      term -> term
     end
   end
 
@@ -181,7 +229,7 @@ defmodule Plutus.Flat do
       throw({:flat_error, {:free_variable, idx, depth}})
     end
 
-    finish_term({:var, idx}, rest, btbl, ctx, depth, stack)
+    finish_term(elem(@var_tuples, idx), rest, btbl, ctx, depth, stack)
   end
 
   defp decode_k(
@@ -208,6 +256,10 @@ defmodule Plutus.Flat do
     decode_k(rest, btbl, ctx, depth, [:delay | stack])
   end
 
+  defp decode_k(<<2::4, 2::4, 2::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth + 3, [:lam3 | stack])
+  end
+
   defp decode_k(<<2::4, 2::4, rest::bitstring>>, btbl, ctx, depth, stack) do
     decode_k(rest, btbl, ctx, depth + 2, [:lam2 | stack])
   end
@@ -231,7 +283,14 @@ defmodule Plutus.Flat do
       throw({:flat_error, {:free_variable, idx2, depth}})
     end
 
-    finish_term({:apply, {:var, idx1}, {:var, idx2}}, rest, btbl, ctx, depth, stack)
+    finish_term(
+      {:apply, elem(@var_tuples, idx1), elem(@var_tuples, idx2)},
+      rest,
+      btbl,
+      ctx,
+      depth,
+      stack
+    )
   end
 
   defp decode_k(
@@ -245,7 +304,7 @@ defmodule Plutus.Flat do
       throw({:flat_error, {:free_variable, idx, depth}})
     end
 
-    decode_k(rest, btbl, ctx, depth, [{:app2, {:var, idx}} | stack])
+    decode_k(rest, btbl, ctx, depth, [elem(@var_tuples, idx) | stack])
   end
 
   defp decode_k(
@@ -261,26 +320,30 @@ defmodule Plutus.Flat do
       throw({:flat_error, {:free_variable, idx, depth}})
     end
 
-    finish_term({:apply, b, {:var, idx}}, rest, btbl, ctx, depth, stack)
+    finish_term({:apply, b, elem(@var_tuples, idx)}, rest, btbl, ctx, depth, stack)
   end
 
   defp decode_k(<<3::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
     b = decode_builtin(id, btbl)
-    decode_k(rest, btbl, ctx, depth, [{:app2, b} | stack])
+    decode_k(rest, btbl, ctx, depth, [b | stack])
   end
 
   defp decode_k(<<3::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
     b = decode_builtin(id, btbl)
-    decode_k(rest, btbl, ctx, depth, [{:app2, {:force, b}} | stack])
+    decode_k(rest, btbl, ctx, depth, [{:force, b} | stack])
   end
 
   defp decode_k(<<3::4, 5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
     b = decode_builtin(id, btbl)
-    decode_k(rest, btbl, ctx, depth, [{:app2, {:force, {:force, b}}} | stack])
+    decode_k(rest, btbl, ctx, depth, [{:force, {:force, b}} | stack])
   end
 
   defp decode_k(<<3::4, 2::4, rest::bitstring>>, btbl, ctx, depth, stack) do
     decode_k(rest, btbl, ctx, depth + 1, [:beta_lam | stack])
+  end
+
+  defp decode_k(<<3::4, 3::4, 3::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth, [:app1, :app1, :app1 | stack])
   end
 
   defp decode_k(<<3::4, 3::4, rest::bitstring>>, btbl, ctx, depth, stack) do
@@ -298,7 +361,7 @@ defmodule Plutus.Flat do
          depth,
          stack
        ) do
-    finish_term({:con, :integer, unzigzag(u)}, rest, btbl, ctx, depth, stack)
+    finish_term(elem(@int_u7_cons, u), rest, btbl, ctx, depth, stack)
   end
 
   defp decode_k(
@@ -375,8 +438,27 @@ defmodule Plutus.Flat do
     decode_k(rest, btbl, ctx, depth, [:force | stack])
   end
 
+  defp decode_k(<<6::4, rest::bitstring>>, btbl, ctx, depth, [:app1 | s]) do
+    decode_k(rest, btbl, ctx, depth, [:__app_err | s])
+  end
+
   defp decode_k(<<6::4, rest::bitstring>>, btbl, ctx, depth, stack) do
-    finish_term(:error, rest, btbl, ctx, depth, stack)
+    case reduce_stack(:error, depth, false, stack) do
+      [_ | _] = s2 ->
+        decode_k(rest, btbl, ctx, depth, s2)
+
+      {:dnext, d2, s2} ->
+        decode_k(rest, btbl, ctx, d2, s2)
+
+      {:constr_next, tag, cnt, rev, d2, s2} ->
+        decode_constr_bit_k(rest, btbl, ctx, d2, tag, cnt, rev, s2)
+
+      {:case_next, scrut, rev, d2, s2} ->
+        decode_case_bit_k(rest, btbl, ctx, d2, scrut, rev, s2)
+
+      {:done, root} ->
+        {root, rest}
+    end
   end
 
   defp decode_k(<<7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
@@ -525,7 +607,7 @@ defmodule Plutus.Flat do
          rev,
          stack
        ) do
-    decode_k(rest, btbl, ctx, depth, [{:constr, tag, cnt, rev} | stack])
+    decode_k(rest, btbl, ctx, depth, [{:__constr, tag, cnt, rev} | stack])
   end
 
   defp decode_constr_bit_k(_, _btbl, _ctx, _depth, _tag, _cnt, _rev, _stack) do
@@ -538,34 +620,52 @@ defmodule Plutus.Flat do
   end
 
   defp decode_case_bit_k(<<1::1, rest::bitstring>>, btbl, ctx, depth, scrut, rev, stack) do
-    decode_k(rest, btbl, ctx, depth, [{:case_br, scrut, rev} | stack])
+    decode_k(rest, btbl, ctx, depth, [{:__case_br, scrut, rev} | stack])
   end
 
   defp decode_case_bit_k(_, _btbl, _ctx, _depth, _scrut, _rev, _stack) do
     throw({:flat_error, :unexpected_eof})
   end
 
-  defp reduce_stack(val, _depth, []), do: {:done, val}
-  defp reduce_stack(val, depth, [:lam | s]), do: reduce_stack({:lam, val}, depth - 1, s)
-  defp reduce_stack(val, depth, [:lam2 | s]), do: reduce_stack({:lam, {:lam, val}}, depth - 2, s)
+  defp reduce_stack(val, _depth, _changed, []), do: {:done, val}
 
-  defp reduce_stack(val, depth, [:beta_lam | s]),
-    do: {:next, depth - 1, [{:app2, {:lam, val}} | s]}
+  defp reduce_stack(val, depth, _changed, [:lam | s]),
+    do: reduce_stack({:lam, val}, depth - 1, true, s)
 
-  defp reduce_stack(val, depth, [:delay | s]), do: reduce_stack({:delay, val}, depth, s)
-  defp reduce_stack(val, depth, [:force | s]), do: reduce_stack({:force, val}, depth, s)
-  defp reduce_stack(val, depth, [:app1 | s]), do: {:next, depth, [{:app2, val} | s]}
+  defp reduce_stack(val, depth, _changed, [:lam2 | s]),
+    do: reduce_stack({:lam, {:lam, val}}, depth - 2, true, s)
 
-  defp reduce_stack(val, depth, [{:app2, fun} | s]),
-    do: reduce_stack({:apply, fun, val}, depth, s)
+  defp reduce_stack(val, depth, _changed, [:lam3 | s]),
+    do: reduce_stack({:lam, {:lam, {:lam, val}}}, depth - 3, true, s)
 
-  defp reduce_stack(val, depth, [{:constr, tag, cnt, rev} | s]),
+  defp reduce_stack(val, depth, _changed, [:beta_lam | s]),
+    do: {:dnext, depth - 1, [{:lam, val} | s]}
+
+  defp reduce_stack(val, depth, changed, [:delay | s]),
+    do: reduce_stack({:delay, val}, depth, changed, s)
+
+  defp reduce_stack(val, depth, changed, [:force | s]),
+    do: reduce_stack({:force, val}, depth, changed, s)
+
+  defp reduce_stack(:error, depth, true, [:app1 | s]), do: {:dnext, depth, [:__app_err | s]}
+  defp reduce_stack(:error, _depth, false, [:app1 | s]), do: [:__app_err | s]
+  defp reduce_stack(val, depth, true, [:app1 | s]), do: {:dnext, depth, [val | s]}
+  defp reduce_stack(val, _depth, false, [:app1 | s]), do: [val | s]
+
+  defp reduce_stack(val, depth, changed, [:__app_err | s]),
+    do: reduce_stack({:apply, :error, val}, depth, changed, s)
+
+  defp reduce_stack(val, depth, _changed, [{:__constr, tag, cnt, rev} | s]),
     do: {:constr_next, tag, cnt + 1, [val | rev], depth, s}
 
-  defp reduce_stack(val, depth, [:case_scrut | s]), do: {:case_next, val, [], depth, s}
+  defp reduce_stack(val, depth, _changed, [:case_scrut | s]),
+    do: {:case_next, val, [], depth, s}
 
-  defp reduce_stack(val, depth, [{:case_br, scrut, rev} | s]),
+  defp reduce_stack(val, depth, _changed, [{:__case_br, scrut, rev} | s]),
     do: {:case_next, scrut, [val | rev], depth, s}
+
+  defp reduce_stack(val, depth, changed, [fun | s]) when is_tuple(fun),
+    do: reduce_stack({:apply, fun, val}, depth, changed, s)
 
   defp decode_constant(<<0::1, _rest::bitstring>>, _max_type_tags) do
     throw({:flat_error, :missing_type_tag})
