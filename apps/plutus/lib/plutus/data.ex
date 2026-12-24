@@ -1,4 +1,6 @@
 defmodule Plutus.Data do
+  import Bitwise
+
   @max_uint64 18_446_744_073_709_551_615
   @max_chunk_bytes 64
   @max_depth Cbor.block_max_depth()
@@ -180,8 +182,13 @@ defmodule Plutus.Data do
     {:encode_error, reason} -> {:error, reason}
   end
 
+  def size({:i, n})
+      when is_integer(n) and n > -576_460_752_303_423_488 and n < 576_460_752_303_423_488,
+      do: 5
+
   def size({:i, n}), do: 4 + integer_size(n)
-  def size({:b, bin}), do: 4 + bytestring_size(bin)
+  def size({:b, <<>>}), do: 5
+  def size({:b, bin}), do: 5 + bsr(byte_size(bin) - 1, 3)
   def size({:constr, _tag, fields}), do: size_list(fields, 4)
   def size({:list, items}), do: size_list(items, 4)
   def size({:map, pairs}), do: size_map(pairs, 4)
@@ -211,7 +218,7 @@ defmodule Plutus.Data do
   def bytestring_size(<<>>), do: 1
 
   def bytestring_size(bin) when is_binary(bin) do
-    div(byte_size(bin) - 1, 8) + 1
+    bsr(byte_size(bin) - 1, 3) + 1
   end
 
   def bit_length(0), do: 0

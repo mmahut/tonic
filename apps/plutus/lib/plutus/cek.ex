@@ -12,9 +12,60 @@ defmodule Plutus.Cek do
     :subtract_integer,
     :less_than_integer,
     :less_than_equals_integer,
+    :multiply_integer,
+    :divide_integer,
+    :quotient_integer,
+    :remainder_integer,
+    :mod_integer,
     :equals_byte_string,
-    :multiply_integer
+    :less_than_byte_string,
+    :less_than_equals_byte_string,
+    :append_byte_string,
+    :cons_byte_string,
+    :index_byte_string,
+    :equals_data,
+    :constr_data,
+    :mk_pair_data
   ]
+
+  defmacrop fast_var(idx, env) do
+    quote do
+      __fv_i = unquote(idx)
+      __fv_e = unquote(env)
+
+      case __fv_e do
+        [__fv_v1 | __fv_r1] ->
+          case __fv_i do
+            1 ->
+              __fv_v1
+
+            2 ->
+              case __fv_r1 do
+                [__fv_v2 | _] -> __fv_v2
+                _ -> lookup_var(2, __fv_e)
+              end
+
+            3 ->
+              case __fv_r1 do
+                [_, __fv_v3 | _] -> __fv_v3
+                _ -> lookup_var(3, __fv_e)
+              end
+
+            4 ->
+              case __fv_r1 do
+                [_, _, __fv_v4 | _] -> __fv_v4
+                _ -> lookup_var(4, __fv_e)
+              end
+
+            _ ->
+              lookup_var(__fv_i, __fv_e)
+          end
+
+        _ ->
+          lookup_var(__fv_i, __fv_e)
+      end
+    end
+  end
 
   @compile {:inline,
             initial_builtin_value: 1,
@@ -98,7 +149,7 @@ defmodule Plutus.Cek do
 
             cfg =
               {init_cpu, init_mem, @slippage * sc, @slippage * sm, sc, sm, costs,
-               costs.builtins_tuple}
+               costs.builtins_tuple, costs.int1_costs}
 
             ucompute(term, [], [], s_cpu, s_mem, @slippage, cfg, [])
           else
@@ -139,7 +190,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -148,7 +199,7 @@ defmodule Plutus.Cek do
     if next_cpu > lim_cpu or next_mem > lim_mem do
       {:error, :out_of_budget}
     else
-      ureturn(lookup_var(idx, env), stack, next_cpu, next_mem, @slippage, cfg, logs)
+      ureturn(fast_var(idx, env), stack, next_cpu, next_mem, @slippage, cfg, logs)
     end
   end
 
@@ -198,7 +249,7 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 1 do
-    ucompute(body, push_env(lookup_var(idx, env), lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
+    ucompute(body, push_env(fast_var(idx, env), lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
 
   defp ucompute(
@@ -212,11 +263,11 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 1 do
-    ucompute(body, push_env(lookup_var(idx, env), lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
+    ucompute(body, push_env(fast_var(idx, env), lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
 
   defp ucompute({:var, idx}, env, [:force | stack], s_cpu, s_mem, u, cfg, logs) when u > 1 do
-    case lookup_var(idx, env) do
+    case fast_var(idx, env) do
       {:v_delay, db, de} ->
         ucompute(db, de, stack, s_cpu, s_mem, u - 1, cfg, logs)
 
@@ -236,8 +287,8 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 2 do
-    fun_v = lookup_var(idx, env)
-    arg_v = lookup_var(idx2, aenv)
+    fun_v = fast_var(idx, env)
+    arg_v = fast_var(idx2, aenv)
 
     case fun_v do
       {:v_lam, body, lenv} ->
@@ -249,12 +300,35 @@ defmodule Plutus.Cek do
   end
 
   defp ucompute({:var, idx}, env, stack, s_cpu, s_mem, u, cfg, logs) do
-    ureturn(lookup_var(idx, env), stack, s_cpu, s_mem, u - 1, cfg, logs)
+    ureturn(fast_var(idx, env), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:apply, {:apply, {:lam, {:lam, body}}, {:var, i1}}, {:var, i2}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 6 do
+    ucompute(
+      body,
+      push_env(fast_var(i2, env), push_env(fast_var(i1, env), env)),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 6,
+      cfg,
+      logs
+    )
   end
 
   defp ucompute({:apply, {:lam, body}, {:var, idx}}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 3 do
-    ucompute(body, push_env(lookup_var(idx, env), env), stack, s_cpu, s_mem, u - 3, cfg, logs)
+    ucompute(body, push_env(fast_var(idx, env), env), stack, s_cpu, s_mem, u - 3, cfg, logs)
   end
 
   defp ucompute(
@@ -300,6 +374,38 @@ defmodule Plutus.Cek do
   end
 
   defp ucompute(
+         {:apply, {:apply, {:force, {:builtin, :mk_cons}}, {:var, i1}}, {:var, i2}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 6 do
+    v1 = fast_var(i1, env)
+    v2 = fast_var(i2, env)
+
+    case {v1, v2} do
+      {{:con, item_t, item_v}, {:con, {:list, list_t}, items}} when item_t == list_t ->
+        uapply_spend_const(
+          32,
+          {:con, {:list, list_t}, [item_v | items]},
+          stack,
+          s_cpu,
+          s_mem,
+          u - 6,
+          cfg,
+          logs
+        )
+
+      _ ->
+        uapply_binop(:mk_cons, v1, v2, stack, s_cpu, s_mem, u - 6, cfg, logs)
+    end
+  end
+
+  defp ucompute(
          {:apply, {:apply, {:builtin, op}, {:var, i1}}, {:var, i2}},
          env,
          stack,
@@ -312,8 +418,8 @@ defmodule Plutus.Cek do
        when u > 5 and op in @inline_binops do
     uapply_binop(
       op,
-      lookup_var(i1, env),
-      lookup_var(i2, env),
+      fast_var(i1, env),
+      fast_var(i2, env),
       stack,
       s_cpu,
       s_mem,
@@ -334,7 +440,7 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 5 and op in @inline_binops do
-    uapply_binop(op, lookup_var(i1, env), c2, stack, s_cpu, s_mem, u - 5, cfg, logs)
+    uapply_binop(op, fast_var(i1, env), c2, stack, s_cpu, s_mem, u - 5, cfg, logs)
   end
 
   defp ucompute(
@@ -348,7 +454,7 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 5 and op in @inline_binops do
-    uapply_binop(op, c1, lookup_var(i2, env), stack, s_cpu, s_mem, u - 5, cfg, logs)
+    uapply_binop(op, c1, fast_var(i2, env), stack, s_cpu, s_mem, u - 5, cfg, logs)
   end
 
   defp ucompute(
@@ -376,12 +482,12 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 6 do
-    fun_v = lookup_var(f_idx, env)
-    v1 = lookup_var(a1_idx, env)
+    fun_v = fast_var(f_idx, env)
+    v1 = fast_var(a1_idx, env)
 
     case fun_v do
       {:v_lam, {:lam, body}, lenv} ->
-        v2 = lookup_var(a2_idx, env)
+        v2 = fast_var(a2_idx, env)
         ucompute(body, push_env(v2, push_env(v1, lenv)), stack, s_cpu, s_mem, u - 6, cfg, logs)
 
       {:v_lam, other_body, lenv} ->
@@ -412,8 +518,8 @@ defmodule Plutus.Cek do
 
   defp ucompute({:apply, {:var, idx1}, {:var, idx2}}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 3 do
-    fun_v = lookup_var(idx1, env)
-    arg_v = lookup_var(idx2, env)
+    fun_v = fast_var(idx1, env)
+    arg_v = fast_var(idx2, env)
 
     case fun_v do
       {:v_lam, body, lenv} ->
@@ -435,7 +541,7 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 3 do
-    case lookup_var(idx, env) do
+    case fast_var(idx, env) do
       {:v_lam, body, lenv} ->
         ucompute(body, push_env(con, lenv), stack, s_cpu, s_mem, u - 3, cfg, logs)
 
@@ -445,14 +551,181 @@ defmodule Plutus.Cek do
   end
 
   defp ucompute({:apply, {:var, idx}, arg}, env, stack, s_cpu, s_mem, u, cfg, logs) when u > 2 do
-    ucompute(arg, env, [{:fun_val, lookup_var(idx, env)} | stack], s_cpu, s_mem, u - 2, cfg, logs)
+    ucompute(arg, env, [{:fun_val, fast_var(idx, env)} | stack], s_cpu, s_mem, u - 2, cfg, logs)
+  end
+
+  defp ucompute(
+         {:apply, {:builtin, :un_constr_data}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 3 do
+    case fast_var(idx, env) do
+      {:con, :data, {:constr, tag, fields}} ->
+        uapply_spend_const(
+          42,
+          {:con, {:pair, :integer, {:list, :data}}, {tag, fields}},
+          stack,
+          s_cpu,
+          s_mem,
+          u - 3,
+          cfg,
+          logs
+        )
+
+      val ->
+        uapply(initial_builtin_value(:un_constr_data), val, stack, s_cpu, s_mem, u - 3, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:builtin, :un_list_data}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 3 do
+    case fast_var(idx, env) do
+      {:con, :data, {:list, items}} ->
+        uapply_spend_const(
+          44,
+          {:con, {:list, :data}, items},
+          stack,
+          s_cpu,
+          s_mem,
+          u - 3,
+          cfg,
+          logs
+        )
+
+      val ->
+        uapply(initial_builtin_value(:un_list_data), val, stack, s_cpu, s_mem, u - 3, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:builtin, :un_map_data}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 3 do
+    case fast_var(idx, env) do
+      {:con, :data, {:map, pairs}} ->
+        uapply_spend_const(
+          43,
+          {:con, {:list, {:pair, :data, :data}}, pairs},
+          stack,
+          s_cpu,
+          s_mem,
+          u - 3,
+          cfg,
+          logs
+        )
+
+      val ->
+        uapply(initial_builtin_value(:un_map_data), val, stack, s_cpu, s_mem, u - 3, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:builtin, :un_i_data}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 3 do
+    case fast_var(idx, env) do
+      {:con, :data, {:i, n}} ->
+        uapply_spend_const(45, {:con, :integer, n}, stack, s_cpu, s_mem, u - 3, cfg, logs)
+
+      val ->
+        uapply(initial_builtin_value(:un_i_data), val, stack, s_cpu, s_mem, u - 3, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:builtin, :un_b_data}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 3 do
+    case fast_var(idx, env) do
+      {:con, :data, {:b, bs}} ->
+        uapply_spend_const(46, {:con, :bytestring, bs}, stack, s_cpu, s_mem, u - 3, cfg, logs)
+
+      val ->
+        uapply(initial_builtin_value(:un_b_data), val, stack, s_cpu, s_mem, u - 3, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:builtin, :i_data}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 3 do
+    case fast_var(idx, env) do
+      {:con, :integer, n} ->
+        uapply_spend_const(40, {:con, :data, {:i, n}}, stack, s_cpu, s_mem, u - 3, cfg, logs)
+
+      val ->
+        uapply(initial_builtin_value(:i_data), val, stack, s_cpu, s_mem, u - 3, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:builtin, :b_data}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 3 do
+    case fast_var(idx, env) do
+      {:con, :bytestring, bs} ->
+        uapply_spend_const(41, {:con, :data, {:b, bs}}, stack, s_cpu, s_mem, u - 3, cfg, logs)
+
+      val ->
+        uapply(initial_builtin_value(:b_data), val, stack, s_cpu, s_mem, u - 3, cfg, logs)
+    end
   end
 
   defp ucompute({:apply, {:builtin, name}, {:var, idx}}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 3 do
     uapply(
       initial_builtin_value(name),
-      lookup_var(idx, env),
+      fast_var(idx, env),
       stack,
       s_cpu,
       s_mem,
@@ -491,6 +764,75 @@ defmodule Plutus.Cek do
   end
 
   defp ucompute(
+         {:apply, {:force, {:builtin, :head_list}}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 4 do
+    case fast_var(idx, env) do
+      {:con, {:list, elem_type}, [hd | _]} ->
+        uapply_spend_const(33, {:con, elem_type, hd}, stack, s_cpu, s_mem, u - 4, cfg, logs)
+
+      val ->
+        uapply(forced_builtin_value(:head_list), val, stack, s_cpu, s_mem, u - 4, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:force, {:builtin, :tail_list}}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 4 do
+    case fast_var(idx, env) do
+      {:con, {:list, elem_type}, [_ | tl]} ->
+        uapply_spend_const(
+          34,
+          {:con, {:list, elem_type}, tl},
+          stack,
+          s_cpu,
+          s_mem,
+          u - 4,
+          cfg,
+          logs
+        )
+
+      val ->
+        uapply(forced_builtin_value(:tail_list), val, stack, s_cpu, s_mem, u - 4, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:force, {:builtin, :null_list}}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 4 do
+    case fast_var(idx, env) do
+      {:con, {:list, _t}, items} ->
+        uapply_spend_const(35, {:con, :bool, items == []}, stack, s_cpu, s_mem, u - 4, cfg, logs)
+
+      val ->
+        uapply(forced_builtin_value(:null_list), val, stack, s_cpu, s_mem, u - 4, cfg, logs)
+    end
+  end
+
+  defp ucompute(
          {:apply, {:force, {:builtin, name}}, {:var, idx}},
          env,
          stack,
@@ -506,7 +848,7 @@ defmodule Plutus.Cek do
         {:error, :non_polymorphic_instantiation}
 
       fb ->
-        uapply(fb, lookup_var(idx, env), stack, s_cpu, s_mem, u - 4, cfg, logs)
+        uapply(fb, fast_var(idx, env), stack, s_cpu, s_mem, u - 4, cfg, logs)
     end
   end
 
@@ -545,6 +887,46 @@ defmodule Plutus.Cek do
   end
 
   defp ucompute(
+         {:apply, {:force, {:force, {:builtin, :fst_pair}}}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 5 do
+    case fast_var(idx, env) do
+      {:con, {:pair, t1, _t2}, {v1, _v2}} ->
+        uapply_spend_const(29, {:con, t1, v1}, stack, s_cpu, s_mem, u - 5, cfg, logs)
+
+      val ->
+        uapply(forced2_builtin_value(:fst_pair), val, stack, s_cpu, s_mem, u - 5, cfg, logs)
+    end
+  end
+
+  defp ucompute(
+         {:apply, {:force, {:force, {:builtin, :snd_pair}}}, {:var, idx}},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 5 do
+    case fast_var(idx, env) do
+      {:con, {:pair, _t1, t2}, {_v1, v2}} ->
+        uapply_spend_const(30, {:con, t2, v2}, stack, s_cpu, s_mem, u - 5, cfg, logs)
+
+      val ->
+        uapply(forced2_builtin_value(:snd_pair), val, stack, s_cpu, s_mem, u - 5, cfg, logs)
+    end
+  end
+
+  defp ucompute(
          {:apply, {:force, {:force, {:builtin, name}}}, {:var, idx}},
          env,
          stack,
@@ -560,7 +942,7 @@ defmodule Plutus.Cek do
         {:error, :non_polymorphic_instantiation}
 
       fb2 ->
-        uapply(fb2, lookup_var(idx, env), stack, s_cpu, s_mem, u - 5, cfg, logs)
+        uapply(fb2, fast_var(idx, env), stack, s_cpu, s_mem, u - 5, cfg, logs)
     end
   end
 
@@ -605,7 +987,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -638,7 +1020,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -651,9 +1033,46 @@ defmodule Plutus.Cek do
     end
   end
 
+  defp ucompute(
+         {:lam, {:lam, body}},
+         env,
+         [{:arg_val, a1}, {:arg_val, a2} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 2 do
+    ucompute(body, push_env(a2, push_env(a1, env)), stack, s_cpu, s_mem, u - 2, cfg, logs)
+  end
+
   defp ucompute({:lam, body}, env, [{:arg_val, arg} | stack], s_cpu, s_mem, u, cfg, logs)
        when u > 1 do
     ucompute(body, push_env(arg, env), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:lam, {:lam, body}},
+         env,
+         [{:arg_term, e1, {:var, i1}}, {:arg_term, e2, {:var, i2}} | stack],
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when u > 4 do
+    ucompute(
+      body,
+      push_env(fast_var(i2, e2), push_env(fast_var(i1, e1), env)),
+      stack,
+      s_cpu,
+      s_mem,
+      u - 4,
+      cfg,
+      logs
+    )
   end
 
   defp ucompute(
@@ -667,7 +1086,7 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 2 do
-    ucompute(body, push_env(lookup_var(idx, aenv), env), stack, s_cpu, s_mem, u - 2, cfg, logs)
+    ucompute(body, push_env(fast_var(idx, aenv), env), stack, s_cpu, s_mem, u - 2, cfg, logs)
   end
 
   defp ucompute(
@@ -769,7 +1188,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -882,7 +1301,7 @@ defmodule Plutus.Cek do
   end
 
   defp ucompute({:force, {:var, idx}}, env, stack, s_cpu, s_mem, u, cfg, logs) when u > 2 do
-    case lookup_var(idx, env) do
+    case fast_var(idx, env) do
       {:v_delay, dbody, denv} ->
         ucompute(dbody, denv, stack, s_cpu, s_mem, u - 2, cfg, logs)
 
@@ -919,8 +1338,8 @@ defmodule Plutus.Cek do
          logs
        )
        when u > 4 do
-    fun_v = lookup_var(idx1, env)
-    arg_v = lookup_var(idx2, env)
+    fun_v = fast_var(idx1, env)
+    arg_v = fast_var(idx2, env)
 
     case fun_v do
       {:v_lam, body, lenv} ->
@@ -943,7 +1362,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -967,7 +1386,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -995,7 +1414,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -1014,7 +1433,7 @@ defmodule Plutus.Cek do
 
   defp ucompute({:constr, tag, [{:var, idx}]}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 2 do
-    ureturn({:v_constr, tag, [lookup_var(idx, env)]}, stack, s_cpu, s_mem, u - 2, cfg, logs)
+    ureturn({:v_constr, tag, [fast_var(idx, env)]}, stack, s_cpu, s_mem, u - 2, cfg, logs)
   end
 
   defp ucompute({:constr, tag, [{:con, _, _} = con]}, _env, stack, s_cpu, s_mem, u, cfg, logs)
@@ -1025,7 +1444,7 @@ defmodule Plutus.Cek do
   defp ucompute({:constr, tag, [{:var, i1}, {:var, i2}]}, env, stack, s_cpu, s_mem, u, cfg, logs)
        when u > 3 do
     ureturn(
-      {:v_constr, tag, [lookup_var(i1, env), lookup_var(i2, env)]},
+      {:v_constr, tag, [fast_var(i1, env), fast_var(i2, env)]},
       stack,
       s_cpu,
       s_mem,
@@ -1047,7 +1466,7 @@ defmodule Plutus.Cek do
        )
        when u > 4 do
     ureturn(
-      {:v_constr, tag, [lookup_var(i1, env), lookup_var(i2, env), lookup_var(i3, env)]},
+      {:v_constr, tag, [fast_var(i1, env), fast_var(i2, env), fast_var(i3, env)]},
       stack,
       s_cpu,
       s_mem,
@@ -1072,7 +1491,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -1089,9 +1508,18 @@ defmodule Plutus.Cek do
     ucompute_constr(tag, fields, env, stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
 
-  defp ucompute({:case, {:var, idx}, branches}, env, stack, s_cpu, s_mem, u, cfg, logs)
+  defp ucompute(
+         {:case, {:var, idx}, branches},
+         env,
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, costs, _bt, _i1c} = cfg,
+         logs
+       )
        when u > 2 do
-    case lookup_var(idx, env) do
+    case fast_var(idx, env) do
       {:v_constr, tag, fields} ->
         if tag < tuple_size(branches) do
           uapply_case_branch(
@@ -1109,6 +1537,91 @@ defmodule Plutus.Cek do
           {:error, :missing_case_branch}
         end
 
+      {:con, :bool, false} when costs.case_on_constants ->
+        if tuple_size(branches) in 1..2 do
+          ucompute(elem(branches, 0), env, stack, s_cpu, s_mem, u - 2, cfg, logs)
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, :bool, true} when costs.case_on_constants ->
+        if tuple_size(branches) == 2 do
+          ucompute(elem(branches, 1), env, stack, s_cpu, s_mem, u - 2, cfg, logs)
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, {:list, _}, []} when costs.case_on_constants ->
+        if tuple_size(branches) == 2 do
+          ucompute(elem(branches, 1), env, stack, s_cpu, s_mem, u - 2, cfg, logs)
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, {:list, elem_type}, [hd | tl]} when costs.case_on_constants ->
+        if tuple_size(branches) in 1..2 do
+          case elem(branches, 0) do
+            {:lam, {:lam, body}} when u > 4 ->
+              ucompute(
+                body,
+                push_env({:con, {:list, elem_type}, tl}, push_env({:con, elem_type, hd}, env)),
+                stack,
+                s_cpu,
+                s_mem,
+                u - 4,
+                cfg,
+                logs
+              )
+
+            branch ->
+              uapply_case_branch(
+                branch,
+                env,
+                [{:con, elem_type, hd}, {:con, {:list, elem_type}, tl}],
+                stack,
+                s_cpu,
+                s_mem,
+                u - 2,
+                cfg,
+                logs
+              )
+          end
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, {:pair, t1, t2}, {v1, v2}} when costs.case_on_constants ->
+        if tuple_size(branches) == 1 do
+          case elem(branches, 0) do
+            {:lam, {:lam, body}} when u > 4 ->
+              ucompute(
+                body,
+                push_env({:con, t2, v2}, push_env({:con, t1, v1}, env)),
+                stack,
+                s_cpu,
+                s_mem,
+                u - 4,
+                cfg,
+                logs
+              )
+
+            branch ->
+              uapply_case_branch(
+                branch,
+                env,
+                [{:con, t1, v1}, {:con, t2, v2}],
+                stack,
+                s_cpu,
+                s_mem,
+                u - 2,
+                cfg,
+                logs
+              )
+          end
+        else
+          {:error, :missing_case_branch}
+        end
+
       val ->
         ureturn(val, [{:cases, env, branches} | stack], s_cpu, s_mem, u - 2, cfg, logs)
     end
@@ -1121,7 +1634,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          1,
-         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, slip_cpu, slip_mem, _sc, _sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     next_cpu = s_cpu + slip_cpu
@@ -1165,7 +1678,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, _bt},
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, _bt, _i1c},
          logs
        ) do
     steps = @slippage - u
@@ -1190,7 +1703,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, bt} = cfg,
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, bt, _i1c} = cfg,
          logs
        ) do
     steps = @slippage - u + 2
@@ -1219,7 +1732,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, _bt},
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, _bt, _i1c},
          _logs
        ) do
     steps = @slippage - u + 2
@@ -1237,7 +1750,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, bt} = cfg,
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, bt, _i1c} = cfg,
          logs
        ) do
     steps = @slippage - u + 2
@@ -1266,7 +1779,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, _bt},
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, _bt, _i1c},
          _logs
        ) do
     steps = @slippage - u + 2
@@ -1284,7 +1797,7 @@ defmodule Plutus.Cek do
 
   defp ureturn(fun, [{:arg_term, arg_env, {:var, idx}} | stack], s_cpu, s_mem, u, cfg, logs)
        when u > 1 do
-    arg_val = lookup_var(idx, arg_env)
+    arg_val = fast_var(idx, arg_env)
 
     case fun do
       {:v_lam, body, env} ->
@@ -1466,14 +1979,98 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, costs, _bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, costs, _bt, _i1c} = cfg,
          logs
        ) do
     case val do
       {:v_constr, tag, fields} ->
         if tag < tuple_size(branches) do
-          branch = elem(branches, tag)
-          uapply_case_branch(branch, env, fields, stack, s_cpu, s_mem, u, cfg, logs)
+          uapply_case_branch(elem(branches, tag), env, fields, stack, s_cpu, s_mem, u, cfg, logs)
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, :bool, false} when costs.case_on_constants ->
+        if tuple_size(branches) in 1..2 do
+          ucompute(elem(branches, 0), env, stack, s_cpu, s_mem, u, cfg, logs)
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, :bool, true} when costs.case_on_constants ->
+        if tuple_size(branches) == 2 do
+          ucompute(elem(branches, 1), env, stack, s_cpu, s_mem, u, cfg, logs)
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, {:list, _}, []} when costs.case_on_constants ->
+        if tuple_size(branches) == 2 do
+          ucompute(elem(branches, 1), env, stack, s_cpu, s_mem, u, cfg, logs)
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, {:list, elem_type}, [hd | tl]} when costs.case_on_constants ->
+        if tuple_size(branches) in 1..2 do
+          case elem(branches, 0) do
+            {:lam, {:lam, body}} when u > 2 ->
+              ucompute(
+                body,
+                push_env({:con, {:list, elem_type}, tl}, push_env({:con, elem_type, hd}, env)),
+                stack,
+                s_cpu,
+                s_mem,
+                u - 2,
+                cfg,
+                logs
+              )
+
+            branch ->
+              uapply_case_branch(
+                branch,
+                env,
+                [{:con, elem_type, hd}, {:con, {:list, elem_type}, tl}],
+                stack,
+                s_cpu,
+                s_mem,
+                u,
+                cfg,
+                logs
+              )
+          end
+        else
+          {:error, :missing_case_branch}
+        end
+
+      {:con, {:pair, t1, t2}, {v1, v2}} when costs.case_on_constants ->
+        if tuple_size(branches) == 1 do
+          case elem(branches, 0) do
+            {:lam, {:lam, body}} when u > 2 ->
+              ucompute(
+                body,
+                push_env({:con, t2, v2}, push_env({:con, t1, v1}, env)),
+                stack,
+                s_cpu,
+                s_mem,
+                u - 2,
+                cfg,
+                logs
+              )
+
+            branch ->
+              uapply_case_branch(
+                branch,
+                env,
+                [{:con, t1, v1}, {:con, t2, v2}],
+                stack,
+                s_cpu,
+                s_mem,
+                u,
+                cfg,
+                logs
+              )
+          end
         else
           {:error, :missing_case_branch}
         end
@@ -1585,7 +2182,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, bt} = cfg,
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, bt, _i1c} = cfg,
          logs
        ) do
     steps = @slippage - u
@@ -1615,7 +2212,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, _bt} = cfg,
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, _costs, _bt, _i1c} = cfg,
          logs
        ) do
     steps = @slippage - u
@@ -1644,14 +2241,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -576_460_752_303_423_488 and
               a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
               b < 576_460_752_303_423_488 do
-    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 7)
-    uapply_spend_vals(ci + cs, bm, {:con, :bool, a == b}, stack, s_cpu, s_mem, u, cfg, logs)
+    {bc, bm} = elem(i1c, 7)
+    uapply_spend_vals(bc, bm, {:con, :bool, a == b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply_binop(
@@ -1662,14 +2259,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -576_460_752_303_423_488 and
               a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
               b < 576_460_752_303_423_488 do
-    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 8)
-    uapply_spend_vals(ci + cs, bm, {:con, :bool, a < b}, stack, s_cpu, s_mem, u, cfg, logs)
+    {bc, bm} = elem(i1c, 8)
+    uapply_spend_vals(bc, bm, {:con, :bool, a < b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply_binop(
@@ -1680,14 +2277,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -576_460_752_303_423_488 and
               a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
               b < 576_460_752_303_423_488 do
-    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 9)
-    uapply_spend_vals(ci + cs, bm, {:con, :bool, a <= b}, stack, s_cpu, s_mem, u, cfg, logs)
+    {bc, bm} = elem(i1c, 9)
+    uapply_spend_vals(bc, bm, {:con, :bool, a <= b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply_binop(
@@ -1698,25 +2295,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -288_230_376_151_711_744 and
               a < 288_230_376_151_711_744 and b > -288_230_376_151_711_744 and
               b < 288_230_376_151_711_744 do
-    {{:max_size, ci, cs}, {:max_size, mi, ms}} = elem(bt, 0)
-
-    uapply_spend_vals(
-      ci + cs,
-      mi + ms,
-      {:con, :integer, a + b},
-      stack,
-      s_cpu,
-      s_mem,
-      u,
-      cfg,
-      logs
-    )
+    {bc, bm} = elem(i1c, 0)
+    uapply_spend_vals(bc, bm, {:con, :integer, a + b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply_binop(
@@ -1727,25 +2313,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -288_230_376_151_711_744 and
               a < 288_230_376_151_711_744 and b > -288_230_376_151_711_744 and
               b < 288_230_376_151_711_744 do
-    {{:max_size, ci, cs}, {:max_size, mi, ms}} = elem(bt, 1)
-
-    uapply_spend_vals(
-      ci + cs,
-      mi + ms,
-      {:con, :integer, a - b},
-      stack,
-      s_cpu,
-      s_mem,
-      u,
-      cfg,
-      logs
-    )
+    {bc, bm} = elem(i1c, 1)
+    uapply_spend_vals(bc, bm, {:con, :integer, a - b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply_binop(
@@ -1756,38 +2331,90 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -536_870_912 and a < 536_870_912 and
               b > -536_870_912 and b < 536_870_912 do
-    case elem(bt, 2) do
-      {{:multiplied, ci, cs}, {:added, mi, ms}} ->
-        uapply_spend_vals(
-          ci + cs,
-          mi + 2 * ms,
-          {:con, :integer, a * b},
-          stack,
-          s_cpu,
-          s_mem,
-          u,
-          cfg,
-          logs
-        )
+    {bc, bm} = elem(i1c, 2)
+    uapply_spend_vals(bc, bm, {:con, :integer, a * b}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
 
-      {{:added, ci, cs}, {:added, mi, ms}} ->
-        uapply_spend_vals(
-          ci + 2 * cs,
-          mi + 2 * ms,
-          {:con, :integer, a * b},
-          stack,
-          s_cpu,
-          s_mem,
-          u,
-          cfg,
-          logs
-        )
-    end
+  defp uapply_binop(
+         :divide_integer,
+         {:con, :integer, a},
+         {:con, :integer, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
+         logs
+       )
+       when is_integer(a) and is_integer(b) and b != 0 and a > -576_460_752_303_423_488 and
+              a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
+              b < 576_460_752_303_423_488 do
+    {bc, bm} = elem(i1c, 3)
+    q = div(a, b)
+    r = rem(a, b)
+    res = if r != 0 and bxor(a, b) < 0, do: q - 1, else: q
+    uapply_spend_vals(bc, bm, {:con, :integer, res}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply_binop(
+         :quotient_integer,
+         {:con, :integer, a},
+         {:con, :integer, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
+         logs
+       )
+       when is_integer(a) and is_integer(b) and b != 0 and a > -576_460_752_303_423_488 and
+              a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
+              b < 576_460_752_303_423_488 do
+    {bc, bm} = elem(i1c, 4)
+    uapply_spend_vals(bc, bm, {:con, :integer, div(a, b)}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply_binop(
+         :remainder_integer,
+         {:con, :integer, a},
+         {:con, :integer, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
+         logs
+       )
+       when is_integer(a) and is_integer(b) and b != 0 and a > -576_460_752_303_423_488 and
+              a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
+              b < 576_460_752_303_423_488 do
+    {bc, bm} = elem(i1c, 5)
+    uapply_spend_vals(bc, bm, {:con, :integer, rem(a, b)}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply_binop(
+         :mod_integer,
+         {:con, :integer, a},
+         {:con, :integer, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
+         logs
+       )
+       when is_integer(a) and is_integer(b) and b != 0 and a > -576_460_752_303_423_488 and
+              a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
+              b < 576_460_752_303_423_488 do
+    {bc, bm} = elem(i1c, 6)
+    r = rem(a, b)
+    res = if r != 0 and bxor(a, b) < 0, do: r + b, else: r
+    uapply_spend_vals(bc, bm, {:con, :integer, res}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply_binop(
@@ -1798,7 +2425,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
          logs
        ) do
     {{:lin_diag, cc, ci, cs}, {:const, bm}} = elem(bt, 15)
@@ -1809,6 +2436,208 @@ defmodule Plutus.Cek do
   end
 
   defp uapply_binop(
+         :less_than_byte_string,
+         {:con, :bytestring, a},
+         {:con, :bytestring, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       ) do
+    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 16)
+    sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
+    sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
+
+    uapply_spend_vals(
+      ci + cs * min(sa, sb),
+      bm,
+      {:con, :bool, a < b},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_binop(
+         :less_than_equals_byte_string,
+         {:con, :bytestring, a},
+         {:con, :bytestring, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       ) do
+    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 17)
+    sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
+    sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
+
+    uapply_spend_vals(
+      ci + cs * min(sa, sb),
+      bm,
+      {:con, :bool, a <= b},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_binop(
+         :append_byte_string,
+         {:con, :bytestring, a},
+         {:con, :bytestring, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       ) do
+    {{:added, ci, cs}, {:added, mi, ms}} = elem(bt, 10)
+    sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
+    sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
+    s = sa + sb
+
+    uapply_spend_vals(
+      ci + cs * s,
+      mi + ms * s,
+      {:con, :bytestring, a <> b},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_binop(
+         :cons_byte_string,
+         {:con, :integer, n},
+         {:con, :bytestring, bs},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       )
+       when is_integer(n) and n >= 0 and n <= 255 do
+    {{:lin_y, ci, cs}, {:added, mi, ms}} = elem(bt, 11)
+    sb = if bs == <<>>, do: 1, else: bsr(byte_size(bs) - 1, 3) + 1
+
+    uapply_spend_vals(
+      ci + cs * sb,
+      mi + ms * (1 + sb),
+      {:con, :bytestring, <<n::8, bs::binary>>},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_binop(
+         :index_byte_string,
+         {:con, :bytestring, bs},
+         {:con, :integer, i},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when is_integer(i) and i >= 0 and i < byte_size(bs) do
+    uapply_spend_const(14, {:con, :integer, :binary.at(bs, i)}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply_binop(
+         :equals_data,
+         {:con, :data, d1},
+         {:con, :data, d2},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       ) do
+    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 47)
+    sz = min(Plutus.Data.size(d1), Plutus.Data.size(d2))
+
+    uapply_spend_vals(
+      ci + cs * sz,
+      bm,
+      {:con, :bool, d1 == d2},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_binop(
+         :constr_data,
+         {:con, :integer, tag},
+         {:con, {:list, :data}, fields},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when is_integer(tag) and tag >= 0 and tag < 576_460_752_303_423_488 do
+    uapply_spend_const(
+      37,
+      {:con, :data, {:constr, tag, fields}},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_binop(
+         :mk_pair_data,
+         {:con, :data, d1},
+         {:con, :data, d2},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       ) do
+    uapply_spend_const(
+      48,
+      {:con, {:pair, :data, :data}, {d1, d2}},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply_binop(
          op,
          v1,
          v2,
@@ -1816,7 +2645,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, costs, _bt} = cfg,
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, costs, _bt, _i1c} = cfg,
          logs
        ) do
     steps = @slippage - u
@@ -2249,14 +3078,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -576_460_752_303_423_488 and
               a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
               b < 576_460_752_303_423_488 do
-    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 7)
-    uapply_spend_vals(ci + cs, bm, {:con, :bool, a == b}, stack, s_cpu, s_mem, u, cfg, logs)
+    {bc, bm} = elem(i1c, 7)
+    uapply_spend_vals(bc, bm, {:con, :bool, a == b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply(
@@ -2266,14 +3095,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -576_460_752_303_423_488 and
               a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
               b < 576_460_752_303_423_488 do
-    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 8)
-    uapply_spend_vals(ci + cs, bm, {:con, :bool, a < b}, stack, s_cpu, s_mem, u, cfg, logs)
+    {bc, bm} = elem(i1c, 8)
+    uapply_spend_vals(bc, bm, {:con, :bool, a < b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply(
@@ -2283,14 +3112,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -576_460_752_303_423_488 and
               a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
               b < 576_460_752_303_423_488 do
-    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 9)
-    uapply_spend_vals(ci + cs, bm, {:con, :bool, a <= b}, stack, s_cpu, s_mem, u, cfg, logs)
+    {bc, bm} = elem(i1c, 9)
+    uapply_spend_vals(bc, bm, {:con, :bool, a <= b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply(
@@ -2300,25 +3129,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -288_230_376_151_711_744 and
               a < 288_230_376_151_711_744 and b > -288_230_376_151_711_744 and
               b < 288_230_376_151_711_744 do
-    {{:max_size, ci, cs}, {:max_size, mi, ms}} = elem(bt, 0)
-
-    uapply_spend_vals(
-      ci + cs,
-      mi + ms,
-      {:con, :integer, a + b},
-      stack,
-      s_cpu,
-      s_mem,
-      u,
-      cfg,
-      logs
-    )
+    {bc, bm} = elem(i1c, 0)
+    uapply_spend_vals(bc, bm, {:con, :integer, a + b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply(
@@ -2328,25 +3146,14 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -288_230_376_151_711_744 and
               a < 288_230_376_151_711_744 and b > -288_230_376_151_711_744 and
               b < 288_230_376_151_711_744 do
-    {{:max_size, ci, cs}, {:max_size, mi, ms}} = elem(bt, 1)
-
-    uapply_spend_vals(
-      ci + cs,
-      mi + ms,
-      {:con, :integer, a - b},
-      stack,
-      s_cpu,
-      s_mem,
-      u,
-      cfg,
-      logs
-    )
+    {bc, bm} = elem(i1c, 1)
+    uapply_spend_vals(bc, bm, {:con, :integer, a - b}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply(
@@ -2356,38 +3163,86 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
          logs
        )
        when is_integer(a) and is_integer(b) and a > -536_870_912 and a < 536_870_912 and
               b > -536_870_912 and b < 536_870_912 do
-    case elem(bt, 2) do
-      {{:multiplied, ci, cs}, {:added, mi, ms}} ->
-        uapply_spend_vals(
-          ci + cs,
-          mi + 2 * ms,
-          {:con, :integer, a * b},
-          stack,
-          s_cpu,
-          s_mem,
-          u,
-          cfg,
-          logs
-        )
+    {bc, bm} = elem(i1c, 2)
+    uapply_spend_vals(bc, bm, {:con, :integer, a * b}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
 
-      {{:added, ci, cs}, {:added, mi, ms}} ->
-        uapply_spend_vals(
-          ci + 2 * cs,
-          mi + 2 * ms,
-          {:con, :integer, a * b},
-          stack,
-          s_cpu,
-          s_mem,
-          u,
-          cfg,
-          logs
-        )
-    end
+  defp uapply(
+         {:v_builtin, :divide_integer, _applied, 0, 1, [{:con, :integer, a}]},
+         {:con, :integer, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
+         logs
+       )
+       when is_integer(a) and is_integer(b) and b != 0 and a > -576_460_752_303_423_488 and
+              a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
+              b < 576_460_752_303_423_488 do
+    {bc, bm} = elem(i1c, 3)
+    q = div(a, b)
+    r = rem(a, b)
+    res = if r != 0 and bxor(a, b) < 0, do: q - 1, else: q
+    uapply_spend_vals(bc, bm, {:con, :integer, res}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply(
+         {:v_builtin, :quotient_integer, _applied, 0, 1, [{:con, :integer, a}]},
+         {:con, :integer, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
+         logs
+       )
+       when is_integer(a) and is_integer(b) and b != 0 and a > -576_460_752_303_423_488 and
+              a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
+              b < 576_460_752_303_423_488 do
+    {bc, bm} = elem(i1c, 4)
+    uapply_spend_vals(bc, bm, {:con, :integer, div(a, b)}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply(
+         {:v_builtin, :remainder_integer, _applied, 0, 1, [{:con, :integer, a}]},
+         {:con, :integer, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
+         logs
+       )
+       when is_integer(a) and is_integer(b) and b != 0 and a > -576_460_752_303_423_488 and
+              a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
+              b < 576_460_752_303_423_488 do
+    {bc, bm} = elem(i1c, 5)
+    uapply_spend_vals(bc, bm, {:con, :integer, rem(a, b)}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply(
+         {:v_builtin, :mod_integer, _applied, 0, 1, [{:con, :integer, a}]},
+         {:con, :integer, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, _bt, i1c} = cfg,
+         logs
+       )
+       when is_integer(a) and is_integer(b) and b != 0 and a > -576_460_752_303_423_488 and
+              a < 576_460_752_303_423_488 and b > -576_460_752_303_423_488 and
+              b < 576_460_752_303_423_488 do
+    {bc, bm} = elem(i1c, 6)
+    r = rem(a, b)
+    res = if r != 0 and bxor(a, b) < 0, do: r + b, else: r
+    uapply_spend_vals(bc, bm, {:con, :integer, res}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
   defp uapply(
@@ -2397,7 +3252,7 @@ defmodule Plutus.Cek do
          s_cpu,
          s_mem,
          u,
-         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt} = cfg,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
          logs
        ) do
     {{:lin_diag, cc, ci, cs}, {:const, bm}} = elem(bt, 15)
@@ -2408,13 +3263,162 @@ defmodule Plutus.Cek do
   end
 
   defp uapply(
+         {:v_builtin, :less_than_byte_string, _applied, 0, 1, [{:con, :bytestring, a}]},
+         {:con, :bytestring, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       ) do
+    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 16)
+    sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
+    sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
+
+    uapply_spend_vals(
+      ci + cs * min(sa, sb),
+      bm,
+      {:con, :bool, a < b},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply(
+         {:v_builtin, :less_than_equals_byte_string, _applied, 0, 1, [{:con, :bytestring, a}]},
+         {:con, :bytestring, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       ) do
+    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 17)
+    sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
+    sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
+
+    uapply_spend_vals(
+      ci + cs * min(sa, sb),
+      bm,
+      {:con, :bool, a <= b},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply(
+         {:v_builtin, :append_byte_string, _applied, 0, 1, [{:con, :bytestring, a}]},
+         {:con, :bytestring, b},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       ) do
+    {{:added, ci, cs}, {:added, mi, ms}} = elem(bt, 10)
+    sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
+    sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
+    s = sa + sb
+
+    uapply_spend_vals(
+      ci + cs * s,
+      mi + ms * s,
+      {:con, :bytestring, a <> b},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply(
+         {:v_builtin, :cons_byte_string, _applied, 0, 1, [{:con, :integer, n}]},
+         {:con, :bytestring, bs},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       )
+       when is_integer(n) and n >= 0 and n <= 255 do
+    {{:lin_y, ci, cs}, {:added, mi, ms}} = elem(bt, 11)
+    sb = if bs == <<>>, do: 1, else: bsr(byte_size(bs) - 1, 3) + 1
+
+    uapply_spend_vals(
+      ci + cs * sb,
+      mi + ms * (1 + sb),
+      {:con, :bytestring, <<n::8, bs::binary>>},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply(
+         {:v_builtin, :index_byte_string, _applied, 0, 1, [{:con, :bytestring, bs}]},
+         {:con, :integer, i},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       )
+       when is_integer(i) and i >= 0 and i < byte_size(bs) do
+    uapply_spend_const(14, {:con, :integer, :binary.at(bs, i)}, stack, s_cpu, s_mem, u, cfg, logs)
+  end
+
+  defp uapply(
+         {:v_builtin, :equals_data, _applied, 0, 1, [{:con, :data, d1}]},
+         {:con, :data, d2},
+         stack,
+         s_cpu,
+         s_mem,
+         u,
+         {_lc, _lm, _slc, _slm, _sc, _sm, _costs, bt, _i1c} = cfg,
+         logs
+       ) do
+    {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 47)
+    sz = min(Plutus.Data.size(d1), Plutus.Data.size(d2))
+
+    uapply_spend_vals(
+      ci + cs * sz,
+      bm,
+      {:con, :bool, d1 == d2},
+      stack,
+      s_cpu,
+      s_mem,
+      u,
+      cfg,
+      logs
+    )
+  end
+
+  defp uapply(
          {:v_builtin, name, _applied, 0, 1, rev_args},
          arg,
          stack,
          s_cpu,
          s_mem,
          u,
-         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, costs, _bt} = cfg,
+         {lim_cpu, lim_mem, _slip_cpu, _slip_mem, sc, sm, costs, _bt, _i1c} = cfg,
          logs
        ) do
     steps = @slippage - u
@@ -3392,10 +4396,10 @@ defmodule Plutus.Cek do
   end
 
   defp arr_lookup(o, chunks) do
-    ci = bsr(o, 3)
+    ci = bsr(o, 4)
 
     if ci < tuple_size(chunks) do
-      elem(elem(chunks, ci), band(o, 7))
+      elem(elem(chunks, ci), band(o, 15))
     else
       throw(:__open_term__)
     end
@@ -3409,6 +4413,14 @@ defmodule Plutus.Cek do
   defp lookup_var(6, [_, _, _, _, _, v | _]), do: v
   defp lookup_var(7, [_, _, _, _, _, _, v | _]), do: v
   defp lookup_var(8, [_, _, _, _, _, _, _, v | _]), do: v
+  defp lookup_var(9, [_, _, _, _, _, _, _, _, v | _]), do: v
+  defp lookup_var(10, [_, _, _, _, _, _, _, _, _, v | _]), do: v
+  defp lookup_var(11, [_, _, _, _, _, _, _, _, _, _, v | _]), do: v
+  defp lookup_var(12, [_, _, _, _, _, _, _, _, _, _, _, v | _]), do: v
+  defp lookup_var(13, [_, _, _, _, _, _, _, _, _, _, _, _, v | _]), do: v
+  defp lookup_var(14, [_, _, _, _, _, _, _, _, _, _, _, _, _, v | _]), do: v
+  defp lookup_var(15, [_, _, _, _, _, _, _, _, _, _, _, _, _, _, v | _]), do: v
+  defp lookup_var(16, [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, v | _]), do: v
 
   defp lookup_var(idx, {:arr, chunks}) when idx >= 1, do: arr_lookup(idx - 1, chunks)
   defp lookup_var(idx, [_ | {:arr, chunks}]) when idx > 1, do: arr_lookup(idx - 2, chunks)
@@ -3427,43 +4439,54 @@ defmodule Plutus.Cek do
   defp lookup_var(idx, [_, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 7,
     do: arr_lookup(idx - 8, chunks)
 
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 8,
+    do: arr_lookup(idx - 9, chunks)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 9,
+    do: arr_lookup(idx - 10, chunks)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 10,
+    do: arr_lookup(idx - 11, chunks)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 11,
+    do: arr_lookup(idx - 12, chunks)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 12,
+    do: arr_lookup(idx - 13, chunks)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _, _, _, _, _, _ | {:arr, chunks}]) when idx > 13,
+    do: arr_lookup(idx - 14, chunks)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _, _, _, _, _, _, _ | {:arr, chunks}])
+       when idx > 14,
+       do: arr_lookup(idx - 15, chunks)
+
+  defp lookup_var(idx, [_, _, _, _, _, _, _, _, _, _, _, _, _, _, _ | {:arr, chunks}])
+       when idx > 15,
+       do: arr_lookup(idx - 16, chunks)
+
   defp lookup_var(idx, {:ral, ral}) when idx >= 1,
-    do: ral_lookup_chunk(bsr(idx - 1, 3), band(idx - 1, 7), ral)
+    do: ral_lookup_chunk(bsr(idx - 1, 4), band(idx - 1, 15), ral)
 
-  defp lookup_var(idx, [_ | {:ral, ral}]) when idx > 1,
-    do: ral_lookup_chunk(bsr(idx - 2, 3), band(idx - 2, 7), ral)
-
-  defp lookup_var(idx, [_, _ | {:ral, ral}]) when idx > 2,
-    do: ral_lookup_chunk(bsr(idx - 3, 3), band(idx - 3, 7), ral)
-
-  defp lookup_var(idx, [_, _, _ | {:ral, ral}]) when idx > 3,
-    do: ral_lookup_chunk(bsr(idx - 4, 3), band(idx - 4, 7), ral)
-
-  defp lookup_var(idx, [_, _, _, _ | {:ral, ral}]) when idx > 4,
-    do: ral_lookup_chunk(bsr(idx - 5, 3), band(idx - 5, 7), ral)
-
-  defp lookup_var(idx, [_, _, _, _, _ | {:ral, ral}]) when idx > 5,
-    do: ral_lookup_chunk(bsr(idx - 6, 3), band(idx - 6, 7), ral)
-
-  defp lookup_var(idx, [_, _, _, _, _, _ | {:ral, ral}]) when idx > 6,
-    do: ral_lookup_chunk(bsr(idx - 7, 3), band(idx - 7, 7), ral)
-
-  defp lookup_var(idx, [_, _, _, _, _, _, _ | {:ral, ral}]) when idx > 7,
-    do: ral_lookup_chunk(bsr(idx - 8, 3), band(idx - 8, 7), ral)
-
-  defp lookup_var(idx, [_, _, _, _, _, _, _, _ | rest]) when idx > 8,
-    do: lookup_var(idx - 8, rest)
-
+  defp lookup_var(idx, [_ | rest]) when idx > 1, do: lookup_var_ral(idx - 1, rest)
   defp lookup_var(_, _), do: throw(:__open_term__)
 
-  defp push_env(arg, [a, b, c, d, e, f, g | tail]) do
-    chunk = {arg, a, b, c, d, e, f, g}
+  defp lookup_var_ral(1, [v | _]), do: v
+
+  defp lookup_var_ral(idx, {:ral, ral}) when idx >= 1,
+    do: ral_lookup_chunk(bsr(idx - 1, 4), band(idx - 1, 15), ral)
+
+  defp lookup_var_ral(idx, [_ | rest]) when idx > 1, do: lookup_var_ral(idx - 1, rest)
+  defp lookup_var_ral(_, _), do: throw(:__open_term__)
+
+  defp push_env(arg, [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o | tail]) do
+    chunk = {arg, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o}
 
     case tail do
       [] ->
         {:arr, {chunk}}
 
-      {:arr, chunks} when tuple_size(chunks) < 32 ->
+      {:arr, chunks} when tuple_size(chunks) < 24 ->
         {:arr, :erlang.insert_element(1, chunks, chunk)}
 
       {:arr, chunks} ->
