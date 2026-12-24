@@ -37,6 +37,33 @@ defmodule Plutus.Flat do
 
   @compile {:inline, decode_builtin: 2, unzigzag: 1, read_filler: 1}
 
+  defmacrop finish_term(val, rest, btbl, ctx, depth, stack) do
+    quote do
+      case reduce_stack(unquote(val), unquote(depth), unquote(stack)) do
+        {:next, d2, s2} ->
+          decode_k(unquote(rest), unquote(btbl), unquote(ctx), d2, s2)
+
+        {:constr_next, tag, cnt, rev, d2, s2} ->
+          decode_constr_bit_k(
+            unquote(rest),
+            unquote(btbl),
+            unquote(ctx),
+            d2,
+            tag,
+            cnt,
+            rev,
+            s2
+          )
+
+        {:case_next, scrut, rev, d2, s2} ->
+          decode_case_bit_k(unquote(rest), unquote(btbl), unquote(ctx), d2, scrut, rev, s2)
+
+        {:done, root} ->
+          {root, unquote(rest)}
+      end
+    end
+  end
+
   def decode(binary, opts \\ []) when is_binary(binary) and is_list(opts) do
     plutus_version = Keyword.get(opts, :plutus_version, :v3)
     protocol_version = Keyword.get(opts, :protocol_version, 10)
@@ -62,7 +89,7 @@ defmodule Plutus.Flat do
     max_type_tags = if protocol_version >= 11, do: @max_type_header_tags_pv11, else: :infinity
     ctx = {has_v11, max_constr_fields, max_type_tags, check_scope}
 
-    {term, bits} = decode_term(bits, btbl, ctx, 0)
+    {term, bits} = decode_k(bits, btbl, ctx, 0, [])
     rest = read_filler(bits)
 
     if check_trailing and byte_size(rest) > 0 do
@@ -143,164 +170,220 @@ defmodule Plutus.Flat do
     throw({:flat_error, :unknown_builtin_id})
   end
 
-  defp decode_term(
+  defp decode_k(
          <<0::4, 0::1, idx::7, rest::bitstring>>,
-         _btbl,
-         {_v11, _mc, _mt, check_scope},
-         depth
+         btbl,
+         {_v11, _mc, _mt, check_scope} = ctx,
+         depth,
+         stack
        ) do
     if check_scope and (idx < 1 or idx > depth) do
       throw({:flat_error, {:free_variable, idx, depth}})
-    else
-      {{:var, idx}, rest}
     end
+
+    finish_term({:var, idx}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(
+  defp decode_k(
          <<0::4, 1::1, c0::7, 0::1, c1::7, rest::bitstring>>,
-         _btbl,
-         {_v11, _mc, _mt, check_scope},
-         depth
+         btbl,
+         {_v11, _mc, _mt, check_scope} = ctx,
+         depth,
+         stack
        ) do
     idx = bor(c0, bsl(c1, 7))
 
     if check_scope and (idx < 1 or idx > depth) do
       throw({:flat_error, {:free_variable, idx, depth}})
-    else
-      {{:var, idx}, rest}
     end
+
+    finish_term({:var, idx}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<0::4, rest::bitstring>>, _btbl, {_v11, _mc, _mt, check_scope}, depth) do
-    {idx, rest2} = read_word64(rest, 0, 0)
+  defp decode_k(<<0::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_var_word64_k(rest, 0, 0, btbl, ctx, depth, stack)
+  end
 
-    if check_scope and (idx < 1 or idx > depth) do
-      throw({:flat_error, {:free_variable, idx, depth}})
-    else
-      {{:var, idx}, rest2}
+  defp decode_k(<<1::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth, [:delay | stack])
+  end
+
+  defp decode_k(<<2::4, 2::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth + 2, [:lam2 | stack])
+  end
+
+  defp decode_k(<<2::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth + 1, [:lam | stack])
+  end
+
+  defp decode_k(
+         <<3::4, 0::4, 0::1, idx1::7, 0::4, 0::1, idx2::7, rest::bitstring>>,
+         btbl,
+         {_v11, _mc, _mt, check_scope} = ctx,
+         depth,
+         stack
+       ) do
+    if check_scope and (idx1 < 1 or idx1 > depth) do
+      throw({:flat_error, {:free_variable, idx1, depth}})
     end
+
+    if check_scope and (idx2 < 1 or idx2 > depth) do
+      throw({:flat_error, {:free_variable, idx2, depth}})
+    end
+
+    finish_term({:apply, {:var, idx1}, {:var, idx2}}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<1::4, rest::bitstring>>, btbl, ctx, depth) do
-    {body, rest2} = decode_term(rest, btbl, ctx, depth)
-    {{:delay, body}, rest2}
-  end
-
-  defp decode_term(<<2::4, 2::4, rest::bitstring>>, btbl, ctx, depth) do
-    {body, rest2} = decode_term(rest, btbl, ctx, depth + 2)
-    {{:lam, {:lam, body}}, rest2}
-  end
-
-  defp decode_term(<<2::4, rest::bitstring>>, btbl, ctx, depth) do
-    {body, rest2} = decode_term(rest, btbl, ctx, depth + 1)
-    {{:lam, body}, rest2}
-  end
-
-  defp decode_term(
+  defp decode_k(
          <<3::4, 0::4, 0::1, idx::7, rest::bitstring>>,
          btbl,
          {_v11, _mc, _mt, check_scope} = ctx,
-         depth
+         depth,
+         stack
        ) do
     if check_scope and (idx < 1 or idx > depth) do
       throw({:flat_error, {:free_variable, idx, depth}})
     end
 
-    {arg, rest2} = decode_term(rest, btbl, ctx, depth)
-    {{:apply, {:var, idx}, arg}, rest2}
+    decode_k(rest, btbl, ctx, depth, [{:app2, {:var, idx}} | stack])
   end
 
-  defp decode_term(<<3::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth) do
-    fun = decode_builtin(id, btbl)
-    {arg, rest2} = decode_term(rest, btbl, ctx, depth)
-    {{:apply, fun, arg}, rest2}
+  defp decode_k(
+         <<3::4, 7::4, id::7, 0::4, 0::1, idx::7, rest::bitstring>>,
+         btbl,
+         {_v11, _mc, _mt, check_scope} = ctx,
+         depth,
+         stack
+       ) do
+    b = decode_builtin(id, btbl)
+
+    if check_scope and (idx < 1 or idx > depth) do
+      throw({:flat_error, {:free_variable, idx, depth}})
+    end
+
+    finish_term({:apply, b, {:var, idx}}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<3::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth) do
-    fun = {:force, decode_builtin(id, btbl)}
-    {arg, rest2} = decode_term(rest, btbl, ctx, depth)
-    {{:apply, fun, arg}, rest2}
+  defp decode_k(<<3::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
+    b = decode_builtin(id, btbl)
+    decode_k(rest, btbl, ctx, depth, [{:app2, b} | stack])
   end
 
-  defp decode_term(<<3::4, 5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth) do
-    fun = {:force, {:force, decode_builtin(id, btbl)}}
-    {arg, rest2} = decode_term(rest, btbl, ctx, depth)
-    {{:apply, fun, arg}, rest2}
+  defp decode_k(<<3::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
+    b = decode_builtin(id, btbl)
+    decode_k(rest, btbl, ctx, depth, [{:app2, {:force, b}} | stack])
   end
 
-  defp decode_term(<<3::4, rest::bitstring>>, btbl, ctx, depth) do
-    {fun, rest1} = decode_term(rest, btbl, ctx, depth)
-    {arg, rest2} = decode_term(rest1, btbl, ctx, depth)
-    {{:apply, fun, arg}, rest2}
+  defp decode_k(<<3::4, 5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
+    b = decode_builtin(id, btbl)
+    decode_k(rest, btbl, ctx, depth, [{:app2, {:force, {:force, b}}} | stack])
   end
 
-  defp decode_term(<<4::4, 1::1, 0::4, 0::1, rest::bitstring>>, _btbl, _ctx, _depth) do
+  defp decode_k(<<3::4, 2::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth + 1, [:beta_lam | stack])
+  end
+
+  defp decode_k(<<3::4, 3::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth, [:app1, :app1 | stack])
+  end
+
+  defp decode_k(<<3::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth, [:app1 | stack])
+  end
+
+  defp decode_k(
+         <<4::4, 1::1, 0::4, 0::1, 0::1, u::7, rest::bitstring>>,
+         btbl,
+         ctx,
+         depth,
+         stack
+       ) do
+    finish_term({:con, :integer, unzigzag(u)}, rest, btbl, ctx, depth, stack)
+  end
+
+  defp decode_k(
+         <<4::4, 1::1, 0::4, 0::1, 1::1, c0::7, 0::1, c1::7, rest::bitstring>>,
+         btbl,
+         ctx,
+         depth,
+         stack
+       ) do
+    finish_term({:con, :integer, unzigzag(bor(c0, bsl(c1, 7)))}, rest, btbl, ctx, depth, stack)
+  end
+
+  defp decode_k(<<4::4, 1::1, 0::4, 0::1, rest::bitstring>>, btbl, ctx, depth, stack) do
     {n, rest2} = read_integer(rest)
-    {{:con, :integer, n}, rest2}
+    finish_term({:con, :integer, n}, rest2, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<4::4, 1::1, 1::4, 0::1, rest::bitstring>>, _btbl, _ctx, _depth) do
+  defp decode_k(<<4::4, 1::1, 1::4, 0::1, rest::bitstring>>, btbl, ctx, depth, stack) do
     {bin, rest2} = read_bytes(rest)
-    {{:con, :bytestring, bin}, rest2}
+    finish_term({:con, :bytestring, bin}, rest2, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<4::4, 1::1, 2::4, 0::1, rest::bitstring>>, _btbl, _ctx, _depth) do
+  defp decode_k(<<4::4, 1::1, 2::4, 0::1, rest::bitstring>>, btbl, ctx, depth, stack) do
     {bin, rest2} = read_bytes(rest)
 
     if String.valid?(bin) do
-      {{:con, :string, bin}, rest2}
+      finish_term({:con, :string, bin}, rest2, btbl, ctx, depth, stack)
     else
       throw({:flat_error, :invalid_utf8})
     end
   end
 
-  defp decode_term(<<4::4, 1::1, 3::4, 0::1, rest::bitstring>>, _btbl, _ctx, _depth) do
-    {{:con, :unit, :unit}, rest}
+  defp decode_k(<<4::4, 1::1, 3::4, 0::1, rest::bitstring>>, btbl, ctx, depth, stack) do
+    finish_term({:con, :unit, :unit}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<4::4, 1::1, 4::4, 0::1, 0::1, rest::bitstring>>, _btbl, _ctx, _depth) do
-    {{:con, :bool, false}, rest}
+  defp decode_k(<<4::4, 1::1, 4::4, 0::1, 0::1, rest::bitstring>>, btbl, ctx, depth, stack) do
+    finish_term({:con, :bool, false}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<4::4, 1::1, 4::4, 0::1, 1::1, rest::bitstring>>, _btbl, _ctx, _depth) do
-    {{:con, :bool, true}, rest}
+  defp decode_k(<<4::4, 1::1, 4::4, 0::1, 1::1, rest::bitstring>>, btbl, ctx, depth, stack) do
+    finish_term({:con, :bool, true}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<4::4, 1::1, 8::4, 0::1, rest::bitstring>>, _btbl, _ctx, _depth) do
+  defp decode_k(<<4::4, 1::1, 8::4, 0::1, rest::bitstring>>, btbl, ctx, depth, stack) do
     {cbor_bytes, rest2} = read_bytes(rest)
 
     case Data.from_cbor(cbor_bytes) do
-      {:ok, data} -> {{:con, :data, data}, rest2}
+      {:ok, data} -> finish_term({:con, :data, data}, rest2, btbl, ctx, depth, stack)
       {:error, reason} -> throw({:flat_error, reason})
     end
   end
 
-  defp decode_term(<<4::4, rest::bitstring>>, _btbl, {_v11, _mc, max_type_tags, _cs}, _depth) do
-    decode_constant(rest, max_type_tags)
+  defp decode_k(
+         <<4::4, rest::bitstring>>,
+         btbl,
+         {_v11, _mc, max_type_tags, _cs} = ctx,
+         depth,
+         stack
+       ) do
+    {con, rest2} = decode_constant(rest, max_type_tags)
+    finish_term(con, rest2, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, _ctx, _depth) do
-    {{:force, {:force, decode_builtin(id, btbl)}}, rest}
+  defp decode_k(<<5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
+    finish_term({:force, {:force, decode_builtin(id, btbl)}}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<5::4, 7::4, id::7, rest::bitstring>>, btbl, _ctx, _depth) do
-    {{:force, decode_builtin(id, btbl)}, rest}
+  defp decode_k(<<5::4, 7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
+    finish_term({:force, decode_builtin(id, btbl)}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<5::4, rest::bitstring>>, btbl, ctx, depth) do
-    {body, rest2} = decode_term(rest, btbl, ctx, depth)
-    {{:force, body}, rest2}
+  defp decode_k(<<5::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    decode_k(rest, btbl, ctx, depth, [:force | stack])
   end
 
-  defp decode_term(<<6::4, rest::bitstring>>, _btbl, _ctx, _depth) do
-    {:error, rest}
+  defp decode_k(<<6::4, rest::bitstring>>, btbl, ctx, depth, stack) do
+    finish_term(:error, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<7::4, id::7, rest::bitstring>>, btbl, _ctx, _depth) do
-    {decode_builtin(id, btbl), rest}
+  defp decode_k(<<7::4, id::7, rest::bitstring>>, btbl, ctx, depth, stack) do
+    finish_term(decode_builtin(id, btbl), rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_term(<<8::4, rest::bitstring>>, btbl, {has_v11, max_fields, _mt, _cs} = ctx, depth) do
+  defp decode_k(<<8::4, rest::bitstring>>, btbl, {has_v11, _mc, _mt, _cs} = ctx, depth, stack) do
     unless has_v11 do
       throw({:flat_error, :constr_not_available})
     end
@@ -311,65 +394,178 @@ defmodule Plutus.Flat do
       throw({:flat_error, :invalid_constr_tag})
     end
 
-    {fields, rest2} = decode_constr_fields(rest1, btbl, ctx, depth, 0, max_fields, [])
-    {{:constr, tag, fields}, rest2}
+    decode_constr_bit_k(rest1, btbl, ctx, depth, tag, 0, [], stack)
   end
 
-  defp decode_term(<<9::4, rest::bitstring>>, btbl, {has_v11, _mc, _mt, _cs} = ctx, depth) do
+  defp decode_k(<<9::4, rest::bitstring>>, btbl, {has_v11, _mc, _mt, _cs} = ctx, depth, stack) do
     unless has_v11 do
       throw({:flat_error, :case_not_available})
     end
 
-    {scrut, rest1} = decode_term(rest, btbl, ctx, depth)
-    {branches, rest2} = decode_case_branches(rest1, btbl, ctx, depth, [])
-    {{:case, scrut, List.to_tuple(branches)}, rest2}
+    decode_k(rest, btbl, ctx, depth, [:case_scrut | stack])
   end
 
-  defp decode_term(<<tag::4, _::bitstring>>, _btbl, _ctx, _depth) do
+  defp decode_k(<<tag::4, _::bitstring>>, _btbl, _ctx, _depth, _stack) do
     throw({:flat_error, {:unknown_term_tag, tag}})
   end
 
-  defp decode_term(_, _btbl, _ctx, _depth) do
+  defp decode_k(_, _btbl, _ctx, _depth, _stack) do
     throw({:flat_error, :unexpected_eof})
   end
 
-  defp decode_constr_fields(
-         <<0::1, rest::bitstring>>,
+  defp decode_var_word64_k(
+         <<1::1, _chunk::7, _rest::bitstring>>,
+         _acc,
+         63,
          _btbl,
          _ctx,
          _depth,
-         count,
-         max_fields,
-         acc
+         _stack
        ) do
-    if max_fields != :infinity and count > max_fields do
-      throw({:flat_error, :constructor_too_wide})
-    else
-      {:lists.reverse(acc), rest}
+    throw({:flat_error, :word64_overflow})
+  end
+
+  defp decode_var_word64_k(
+         <<0::1, chunk::7, _rest::bitstring>>,
+         _acc,
+         63,
+         _btbl,
+         _ctx,
+         _depth,
+         _stack
+       )
+       when chunk > 1 do
+    throw({:flat_error, :word64_overflow})
+  end
+
+  defp decode_var_word64_k(
+         <<0::1, chunk::7, rest::bitstring>>,
+         acc,
+         63,
+         btbl,
+         {_v11, _mc, _mt, check_scope} = ctx,
+         depth,
+         stack
+       ) do
+    idx = bor(acc, bsl(chunk, 63))
+
+    if check_scope and (idx < 1 or idx > depth) do
+      throw({:flat_error, {:free_variable, idx, depth}})
     end
+
+    finish_term({:var, idx}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_constr_fields(<<1::1, rest::bitstring>>, btbl, ctx, depth, count, max_fields, acc) do
-    {field, rest1} = decode_term(rest, btbl, ctx, depth)
-    decode_constr_fields(rest1, btbl, ctx, depth, count + 1, max_fields, [field | acc])
+  defp decode_var_word64_k(
+         <<1::1, chunk::7, rest::bitstring>>,
+         acc,
+         shift,
+         btbl,
+         ctx,
+         depth,
+         stack
+       ) do
+    decode_var_word64_k(
+      rest,
+      bor(acc, bsl(chunk, shift)),
+      shift + 7,
+      btbl,
+      ctx,
+      depth,
+      stack
+    )
   end
 
-  defp decode_constr_fields(_, _btbl, _ctx, _depth, _count, _max_fields, _acc) do
+  defp decode_var_word64_k(
+         <<0::1, chunk::7, rest::bitstring>>,
+         acc,
+         shift,
+         btbl,
+         {_v11, _mc, _mt, check_scope} = ctx,
+         depth,
+         stack
+       ) do
+    idx = bor(acc, bsl(chunk, shift))
+
+    if check_scope and (idx < 1 or idx > depth) do
+      throw({:flat_error, {:free_variable, idx, depth}})
+    end
+
+    finish_term({:var, idx}, rest, btbl, ctx, depth, stack)
+  end
+
+  defp decode_var_word64_k(_, _acc, _shift, _btbl, _ctx, _depth, _stack) do
     throw({:flat_error, :unexpected_eof})
   end
 
-  defp decode_case_branches(<<0::1, rest::bitstring>>, _btbl, _ctx, _depth, acc) do
-    {:lists.reverse(acc), rest}
+  defp decode_constr_bit_k(
+         <<0::1, rest::bitstring>>,
+         btbl,
+         {_v11, max_fields, _mt, _cs} = ctx,
+         depth,
+         tag,
+         cnt,
+         rev,
+         stack
+       ) do
+    if max_fields != :infinity and cnt > max_fields do
+      throw({:flat_error, :constructor_too_wide})
+    end
+
+    finish_term({:constr, tag, :lists.reverse(rev)}, rest, btbl, ctx, depth, stack)
   end
 
-  defp decode_case_branches(<<1::1, rest::bitstring>>, btbl, ctx, depth, acc) do
-    {branch, rest1} = decode_term(rest, btbl, ctx, depth)
-    decode_case_branches(rest1, btbl, ctx, depth, [branch | acc])
+  defp decode_constr_bit_k(
+         <<1::1, rest::bitstring>>,
+         btbl,
+         ctx,
+         depth,
+         tag,
+         cnt,
+         rev,
+         stack
+       ) do
+    decode_k(rest, btbl, ctx, depth, [{:constr, tag, cnt, rev} | stack])
   end
 
-  defp decode_case_branches(_, _btbl, _ctx, _depth, _acc) do
+  defp decode_constr_bit_k(_, _btbl, _ctx, _depth, _tag, _cnt, _rev, _stack) do
     throw({:flat_error, :unexpected_eof})
   end
+
+  defp decode_case_bit_k(<<0::1, rest::bitstring>>, btbl, ctx, depth, scrut, rev, stack) do
+    branches = rev |> :lists.reverse() |> List.to_tuple()
+    finish_term({:case, scrut, branches}, rest, btbl, ctx, depth, stack)
+  end
+
+  defp decode_case_bit_k(<<1::1, rest::bitstring>>, btbl, ctx, depth, scrut, rev, stack) do
+    decode_k(rest, btbl, ctx, depth, [{:case_br, scrut, rev} | stack])
+  end
+
+  defp decode_case_bit_k(_, _btbl, _ctx, _depth, _scrut, _rev, _stack) do
+    throw({:flat_error, :unexpected_eof})
+  end
+
+  defp reduce_stack(val, _depth, []), do: {:done, val}
+  defp reduce_stack(val, depth, [:lam | s]), do: reduce_stack({:lam, val}, depth - 1, s)
+  defp reduce_stack(val, depth, [:lam2 | s]), do: reduce_stack({:lam, {:lam, val}}, depth - 2, s)
+
+  defp reduce_stack(val, depth, [:beta_lam | s]),
+    do: {:next, depth - 1, [{:app2, {:lam, val}} | s]}
+
+  defp reduce_stack(val, depth, [:delay | s]), do: reduce_stack({:delay, val}, depth, s)
+  defp reduce_stack(val, depth, [:force | s]), do: reduce_stack({:force, val}, depth, s)
+  defp reduce_stack(val, depth, [:app1 | s]), do: {:next, depth, [{:app2, val} | s]}
+
+  defp reduce_stack(val, depth, [{:app2, fun} | s]),
+    do: reduce_stack({:apply, fun, val}, depth, s)
+
+  defp reduce_stack(val, depth, [{:constr, tag, cnt, rev} | s]),
+    do: {:constr_next, tag, cnt + 1, [val | rev], depth, s}
+
+  defp reduce_stack(val, depth, [:case_scrut | s]), do: {:case_next, val, [], depth, s}
+
+  defp reduce_stack(val, depth, [{:case_br, scrut, rev} | s]),
+    do: {:case_next, scrut, [val | rev], depth, s}
 
   defp decode_constant(<<0::1, _rest::bitstring>>, _max_type_tags) do
     throw({:flat_error, :missing_type_tag})
