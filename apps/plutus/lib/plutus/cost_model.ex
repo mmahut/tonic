@@ -30,7 +30,8 @@ defmodule Plutus.CostModel do
     :case_mem,
     :builtins,
     :builtins_tuple,
-    :int1_costs
+    :int1_costs,
+    :const_costs
   ]
 
   def default_budget(protocol_version) when protocol_version >= 11 do
@@ -101,7 +102,8 @@ defmodule Plutus.CostModel do
       case_mem: p.(:cek_case_mem),
       builtins: builtins_map,
       builtins_tuple: builtins_tuple,
-      int1_costs: build_int1_costs(builtins_tuple)
+      int1_costs: build_int1_costs(builtins_tuple),
+      const_costs: build_const_costs(builtins_tuple)
     }
   end
 
@@ -109,6 +111,16 @@ defmodule Plutus.CostModel do
     for id <- 0..9 do
       {cpu_model, mem_model} = elem(bt, id)
       {eval2(cpu_model, 1, 1), eval2(mem_model, 1, 1)}
+    end
+    |> List.to_tuple()
+  end
+
+  defp build_const_costs(bt) do
+    for id <- 0..100 do
+      case elem(bt, id) do
+        {{:const, cpu}, {:const, mem}} -> {cpu, mem}
+        _ -> nil
+      end
     end
     |> List.to_tuple()
   end
@@ -157,11 +169,25 @@ defmodule Plutus.CostModel do
         cm.int1_costs
       end
 
+    new_const =
+      if is_tuple(cm.const_costs) do
+        val =
+          case model do
+            {{:const, cpu}, {:const, mem}} -> {cpu, mem}
+            _ -> nil
+          end
+
+        put_elem(cm.const_costs, id, val)
+      else
+        cm.const_costs
+      end
+
     %{
       cm
       | builtins: Map.put(builtins, builtin, model),
         builtins_tuple: new_bt,
-        int1_costs: new_int1
+        int1_costs: new_int1,
+        const_costs: new_const
     }
   end
 
