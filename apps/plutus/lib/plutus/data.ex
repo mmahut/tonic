@@ -21,20 +21,6 @@ defmodule Plutus.Data do
         {:next, d2, s2} ->
           decode_cbor_k(unquote(rest), d2, s2)
 
-        {:next_list_check, rem, d2, s2} ->
-          if byte_size(unquote(rest)) < rem do
-            throw({:data_cbor_error, :unexpected_eof})
-          end
-
-          decode_cbor_k(unquote(rest), d2, s2)
-
-        {:next_map_check, rem, d2, s2} ->
-          if byte_size(unquote(rest)) < rem * 2 do
-            throw({:data_cbor_error, :unexpected_eof})
-          end
-
-          decode_cbor_k(unquote(rest), d2, s2)
-
         {:indef_list, rev, d2, s2} ->
           decode_indef_list_k(unquote(rest), d2, rev, s2)
 
@@ -61,7 +47,7 @@ defmodule Plutus.Data do
         [] ->
           {v, unquote(rest)}
 
-        [{:list, 1, rev} | s] ->
+        {:list, 1, rev, s} ->
           finish_cbor_cont(
             {:list, :lists.reverse([v | rev])},
             unquote(rest),
@@ -69,24 +55,20 @@ defmodule Plutus.Data do
             s
           )
 
-        [{:list, rem, rev} | s] ->
-          if byte_size(unquote(rest)) < rem - 1 do
-            throw({:data_cbor_error, :unexpected_eof})
-          end
-
+        {:list, rem, rev, s} ->
           decode_cbor_k(
             unquote(rest),
             unquote(depth),
-            [{:list, rem - 1, [v | rev]} | s]
+            {:list, rem - 1, [v | rev], s}
           )
 
-        [{:indef_list, rev} | s] ->
+        {:indef_list, rev, s} ->
           decode_indef_list_k(unquote(rest), unquote(depth), [v | rev], s)
 
-        [{:map_k, rem, rev} | s] ->
-          decode_cbor_k(unquote(rest), unquote(depth), [{:map_v, rem, v, rev} | s])
+        {:map_k, rem, rev, s} ->
+          decode_cbor_k(unquote(rest), unquote(depth), {:map_v, rem, v, rev, s})
 
-        [{:map_v, 1, k, rev} | s] ->
+        {:map_v, 1, k, rev, s} ->
           finish_cbor_cont(
             {:map, :lists.reverse([{k, v} | rev])},
             unquote(rest),
@@ -94,24 +76,20 @@ defmodule Plutus.Data do
             s
           )
 
-        [{:map_v, rem, k, rev} | s] ->
-          if byte_size(unquote(rest)) < (rem - 1) * 2 do
-            throw({:data_cbor_error, :unexpected_eof})
-          end
-
+        {:map_v, rem, k, rev, s} ->
           decode_cbor_k(
             unquote(rest),
             unquote(depth),
-            [{:map_k, rem - 1, [{k, v} | rev]} | s]
+            {:map_k, rem - 1, [{k, v} | rev], s}
           )
 
-        [{:indef_map_k, rev} | s] ->
-          decode_cbor_k(unquote(rest), unquote(depth), [{:indef_map_v, v, rev} | s])
+        {:indef_map_k, rev, s} ->
+          decode_cbor_k(unquote(rest), unquote(depth), {:indef_map_v, v, rev, s})
 
-        [{:indef_map_v, k, rev} | s] ->
+        {:indef_map_v, k, rev, s} ->
           decode_indef_map_k(unquote(rest), unquote(depth), [{k, v} | rev], s)
 
-        [{:constr, tag, 1, rev} | s] ->
+        {:constr, tag, 1, rev, s} ->
           finish_cbor_cont(
             {:constr, tag, :lists.reverse([v | rev])},
             unquote(rest),
@@ -119,21 +97,17 @@ defmodule Plutus.Data do
             s
           )
 
-        [{:constr, tag, rem, rev} | s] ->
-          if byte_size(unquote(rest)) < rem - 1 do
-            throw({:data_cbor_error, :unexpected_eof})
-          end
-
+        {:constr, tag, rem, rev, s} ->
           decode_cbor_k(
             unquote(rest),
             unquote(depth),
-            [{:constr, tag, rem - 1, [v | rev]} | s]
+            {:constr, tag, rem - 1, [v | rev], s}
           )
 
-        [{:indef_constr, tag, rev} | s] ->
+        {:indef_constr, tag, rev, s} ->
           decode_indef_constr_k(unquote(rest), unquote(depth), tag, [v | rev], s)
 
-        [{:constr3, tag, 1, rev} | s] ->
+        {:constr3, tag, 1, rev, s} ->
           finish_cbor_cont(
             {:constr, tag, :lists.reverse([v | rev])},
             unquote(rest),
@@ -141,18 +115,14 @@ defmodule Plutus.Data do
             s
           )
 
-        [{:constr3, tag, rem, rev} | s] ->
-          if byte_size(unquote(rest)) < rem - 1 do
-            throw({:data_cbor_error, :unexpected_eof})
-          end
-
+        {:constr3, tag, rem, rev, s} ->
           decode_cbor_k(
             unquote(rest),
             unquote(depth),
-            [{:constr3, tag, rem - 1, [v | rev]} | s]
+            {:constr3, tag, rem - 1, [v | rev], s}
           )
 
-        [{:indef_constr3, tag, rev} | s] ->
+        {:indef_constr3, tag, rev, s} ->
           decode_indef_constr3_k(unquote(rest), unquote(depth), tag, [v | rev], s)
 
         [:expect_ff | s] ->
@@ -384,7 +354,7 @@ defmodule Plutus.Data do
       throw({:data_cbor_error, :unexpected_eof})
     end
 
-    decode_cbor_k(rest, depth - 1, [{:indef_list, []} | stack])
+    decode_cbor_k(rest, depth - 1, {:indef_list, [], stack})
   end
 
   defp decode_cbor_k(<<0xA0, rest::binary>>, depth, stack) when depth > 0 do
@@ -424,7 +394,7 @@ defmodule Plutus.Data do
       throw({:data_cbor_error, :unexpected_eof})
     end
 
-    decode_cbor_k(rest, depth - 1, [{:indef_map_k, []} | stack])
+    decode_cbor_k(rest, depth - 1, {:indef_map_k, [], stack})
   end
 
   defp decode_cbor_k(<<0xC2, rest::binary>>, depth, stack) do
@@ -445,6 +415,52 @@ defmodule Plutus.Data do
   defp decode_cbor_k(<<0xD8, t::8, 0x9F, 0xFF, rest::binary>>, depth, stack)
        when t >= 121 and t <= 127 and depth >= 2 do
     finish_cbor(elem(@empty_constrs, t - 121), rest, depth, stack)
+  end
+
+  defp decode_cbor_k(<<0xD8, t::8, 0x9F, 0::3, v::5, 0xFF, rest::binary>>, depth, stack)
+       when t >= 121 and t <= 127 and v < 24 and depth >= 2 do
+    finish_cbor({:constr, t - 121, [elem(@pos_int_data, v)]}, rest, depth, stack)
+  end
+
+  defp decode_cbor_k(<<0xD8, t::8, 0x9F, 2::3, 0::5, 0xFF, rest::binary>>, depth, stack)
+       when t >= 121 and t <= 127 and depth >= 2 do
+    finish_cbor({:constr, t - 121, [@empty_bytes]}, rest, depth, stack)
+  end
+
+  defp decode_cbor_k(
+         <<0xD8, t::8, 0x9F, 2::3, len::5, bytes::binary-size(len), 0xFF, rest::binary>>,
+         depth,
+         stack
+       )
+       when t >= 121 and t <= 127 and len < 24 and depth >= 2 do
+    finish_cbor({:constr, t - 121, [{:b, bytes}]}, rest, depth, stack)
+  end
+
+  defp decode_cbor_k(
+         <<0xD8, t::8, 0x9F, 0x58, len::8, bytes::binary-size(len), 0xFF, rest::binary>>,
+         depth,
+         stack
+       )
+       when t >= 121 and t <= 127 and len <= @max_chunk_bytes and depth >= 2 do
+    finish_cbor({:constr, t - 121, [{:b, bytes}]}, rest, depth, stack)
+  end
+
+  defp decode_cbor_k(<<0xD8, t::8, 0x9F, rest::binary>>, depth, stack)
+       when t >= 121 and t <= 127 and depth >= 2 do
+    if rest == <<>> do
+      throw({:data_cbor_error, :unexpected_eof})
+    end
+
+    decode_cbor_k(rest, depth - 2, {:indef_constr, t - 121, [], stack})
+  end
+
+  defp decode_cbor_k(<<0xD8, t::8, 4::3, len::5, rest::binary>>, depth, stack)
+       when t >= 121 and t <= 127 and len > 0 and len < 24 and depth >= 2 do
+    if byte_size(rest) < len do
+      throw({:data_cbor_error, :unexpected_eof})
+    end
+
+    decode_cbor_k(rest, depth - 2, {:constr, t - 121, len, [], stack})
   end
 
   defp decode_cbor_k(<<0xD8, t::8, rest::binary>>, depth, stack) when t in 121..127 do
@@ -514,7 +530,7 @@ defmodule Plutus.Data do
       throw({:data_cbor_error, :unexpected_eof})
     end
 
-    decode_cbor_k(rest, list_depth, [{:list, len, []} | stack])
+    decode_cbor_k(rest, list_depth, {:list, len, [], stack})
   end
 
   defp start_cbor_map(_rest, _len, map_depth, _stack) when map_depth < 0 do
@@ -530,7 +546,7 @@ defmodule Plutus.Data do
       throw({:data_cbor_error, :unexpected_eof})
     end
 
-    decode_cbor_k(rest, map_depth, [{:map_k, len, []} | stack])
+    decode_cbor_k(rest, map_depth, {:map_k, len, [], stack})
   end
 
   defp decode_indef_list_k(<<0xFF, rest::binary>>, depth, rev, stack) do
@@ -542,7 +558,7 @@ defmodule Plutus.Data do
   end
 
   defp decode_indef_list_k(rest, depth, rev, stack) do
-    decode_cbor_k(rest, depth, [{:indef_list, rev} | stack])
+    decode_cbor_k(rest, depth, {:indef_list, rev, stack})
   end
 
   defp decode_indef_map_k(<<0xFF, rest::binary>>, depth, rev, stack) do
@@ -554,7 +570,7 @@ defmodule Plutus.Data do
   end
 
   defp decode_indef_map_k(rest, depth, rev, stack) do
-    decode_cbor_k(rest, depth, [{:indef_map_k, rev} | stack])
+    decode_cbor_k(rest, depth, {:indef_map_k, rev, stack})
   end
 
   defp decode_indef_constr_k(<<0xFF, rest::binary>>, depth, tag, rev, stack) do
@@ -566,7 +582,7 @@ defmodule Plutus.Data do
   end
 
   defp decode_indef_constr_k(rest, depth, tag, rev, stack) do
-    decode_cbor_k(rest, depth, [{:indef_constr, tag, rev} | stack])
+    decode_cbor_k(rest, depth, {:indef_constr, tag, rev, stack})
   end
 
   defp decode_indef_constr3_k(<<0xFF, rest::binary>>, depth, tag, rev, stack) do
@@ -578,7 +594,7 @@ defmodule Plutus.Data do
   end
 
   defp decode_indef_constr3_k(rest, depth, tag, rev, stack) do
-    decode_cbor_k(rest, depth, [{:indef_constr3, tag, rev} | stack])
+    decode_cbor_k(rest, depth, {:indef_constr3, tag, rev, stack})
   end
 
   defp decode_tag102_ff_k(<<0xFF, rest::binary>>, depth, val, stack) do
@@ -595,46 +611,46 @@ defmodule Plutus.Data do
 
   defp reduce_cbor(val, _depth, []), do: {:done, val}
 
-  defp reduce_cbor(val, depth, [{:list, 1, rev} | s]),
+  defp reduce_cbor(val, depth, {:list, 1, rev, s}),
     do: reduce_cbor({:list, :lists.reverse([val | rev])}, depth + 1, s)
 
-  defp reduce_cbor(val, depth, [{:list, rem, rev} | s]),
-    do: {:next_list_check, rem - 1, depth, [{:list, rem - 1, [val | rev]} | s]}
+  defp reduce_cbor(val, depth, {:list, rem, rev, s}),
+    do: {:next, depth, {:list, rem - 1, [val | rev], s}}
 
-  defp reduce_cbor(val, depth, [{:indef_list, rev} | s]),
+  defp reduce_cbor(val, depth, {:indef_list, rev, s}),
     do: {:indef_list, [val | rev], depth, s}
 
-  defp reduce_cbor(val, depth, [{:map_k, rem, rev} | s]),
-    do: {:next, depth, [{:map_v, rem, val, rev} | s]}
+  defp reduce_cbor(val, depth, {:map_k, rem, rev, s}),
+    do: {:next, depth, {:map_v, rem, val, rev, s}}
 
-  defp reduce_cbor(val, depth, [{:map_v, 1, k, rev} | s]),
+  defp reduce_cbor(val, depth, {:map_v, 1, k, rev, s}),
     do: reduce_cbor({:map, :lists.reverse([{k, val} | rev])}, depth + 1, s)
 
-  defp reduce_cbor(val, depth, [{:map_v, rem, k, rev} | s]),
-    do: {:next_map_check, rem - 1, depth, [{:map_k, rem - 1, [{k, val} | rev]} | s]}
+  defp reduce_cbor(val, depth, {:map_v, rem, k, rev, s}),
+    do: {:next, depth, {:map_k, rem - 1, [{k, val} | rev], s}}
 
-  defp reduce_cbor(val, depth, [{:indef_map_k, rev} | s]),
-    do: {:next, depth, [{:indef_map_v, val, rev} | s]}
+  defp reduce_cbor(val, depth, {:indef_map_k, rev, s}),
+    do: {:next, depth, {:indef_map_v, val, rev, s}}
 
-  defp reduce_cbor(val, depth, [{:indef_map_v, k, rev} | s]),
+  defp reduce_cbor(val, depth, {:indef_map_v, k, rev, s}),
     do: {:indef_map, [{k, val} | rev], depth, s}
 
-  defp reduce_cbor(val, depth, [{:constr, tag, 1, rev} | s]),
+  defp reduce_cbor(val, depth, {:constr, tag, 1, rev, s}),
     do: reduce_cbor({:constr, tag, :lists.reverse([val | rev])}, depth + 2, s)
 
-  defp reduce_cbor(val, depth, [{:constr, tag, rem, rev} | s]),
-    do: {:next_list_check, rem - 1, depth, [{:constr, tag, rem - 1, [val | rev]} | s]}
+  defp reduce_cbor(val, depth, {:constr, tag, rem, rev, s}),
+    do: {:next, depth, {:constr, tag, rem - 1, [val | rev], s}}
 
-  defp reduce_cbor(val, depth, [{:indef_constr, tag, rev} | s]),
+  defp reduce_cbor(val, depth, {:indef_constr, tag, rev, s}),
     do: {:indef_constr, tag, [val | rev], depth, s}
 
-  defp reduce_cbor(val, depth, [{:constr3, tag, 1, rev} | s]),
+  defp reduce_cbor(val, depth, {:constr3, tag, 1, rev, s}),
     do: reduce_cbor({:constr, tag, :lists.reverse([val | rev])}, depth + 3, s)
 
-  defp reduce_cbor(val, depth, [{:constr3, tag, rem, rev} | s]),
-    do: {:next_list_check, rem - 1, depth, [{:constr3, tag, rem - 1, [val | rev]} | s]}
+  defp reduce_cbor(val, depth, {:constr3, tag, rem, rev, s}),
+    do: {:next, depth, {:constr3, tag, rem - 1, [val | rev], s}}
 
-  defp reduce_cbor(val, depth, [{:indef_constr3, tag, rev} | s]),
+  defp reduce_cbor(val, depth, {:indef_constr3, tag, rev, s}),
     do: {:indef_constr3, tag, [val | rev], depth, s}
 
   defp reduce_cbor(val, depth, [:expect_ff | s]),
@@ -695,7 +711,7 @@ defmodule Plutus.Data do
       throw({:data_cbor_error, :unexpected_eof})
     end
 
-    decode_cbor_k(rest, item_depth, [{kind, tag, len, []} | stack])
+    decode_cbor_k(rest, item_depth, {kind, tag, len, [], stack})
   end
 
   defp decode_constr3_arr_k(_rest, depth, _tag, _stack) when depth < 0 do
