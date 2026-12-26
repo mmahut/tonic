@@ -36,7 +36,7 @@ defmodule Ledger.SecurityParityTest do
     )
   end
 
-  test "CRIT-02: canonical_value_size accounts for 3-byte map length headers at >= 256 entries" do
+  test "CRIT-02: canonical_value_size uses 2-byte indefinite map framing at >= 256 entries matching Haskell" do
     pid = :binary.copy(<<0x33>>, 28)
     seed = :binary.copy(<<0x11>>, 32)
     {:ok, pub} = Crypto.ed25519_derive_public(seed)
@@ -59,7 +59,7 @@ defmodule Ledger.SecurityParityTest do
     ma = %{pid => assets}
     out = mk_out(addr, 5_000_000, ma)
     canonical_ma = {:map, [{{:bytes, pid}, {:map, Enum.map(assets, fn {n, q} -> {{:bytes, n}, {:uint, q}} end)}}]}
-    expected_canonical_bytes = byte_size(Cbor.encode({:array, [{:uint, 4_800_000}, canonical_ma]}))
+    expected_haskell_bytes = byte_size(Cbor.encode({:array, [{:uint, 4_800_000}, canonical_ma]})) - 1
 
     tx = %{
       body: %{
@@ -108,12 +108,12 @@ defmodule Ledger.SecurityParityTest do
     st_fail = %State{
       network_id: 0,
       utxo: %{tx_in => mk_out(addr, 5_000_000, ma)},
-      pparams: %PParams{protocol_version: {10, 0}, max_val_size: expected_canonical_bytes - 1, min_fee_a: 0, min_fee_b: 0, coins_per_utxo_byte: 0}
+      pparams: %PParams{protocol_version: {10, 0}, max_val_size: expected_haskell_bytes - 1, min_fee_a: 0, min_fee_b: 0, coins_per_utxo_byte: 0}
     }
 
     assert {:error, "OutputTooBigUTxO"} = Utxo.validate(tx, st_fail, 10)
 
-    st_ok = %{st_fail | pparams: %{st_fail.pparams | max_val_size: expected_canonical_bytes}}
+    st_ok = %{st_fail | pparams: %{st_fail.pparams | max_val_size: expected_haskell_bytes}}
     assert :ok = Utxo.validate(tx, st_ok, 10)
   end
 

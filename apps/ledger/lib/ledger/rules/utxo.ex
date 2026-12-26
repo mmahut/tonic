@@ -433,7 +433,8 @@ defmodule Ledger.Rules.Utxo do
     1 + cbor_uint_size(c) + ma_bytes
   end
 
-  defp cbor_map_len_size(len), do: cbor_uint_size(len)
+  defp cbor_map_len_size(len) when len <= 23, do: 1
+  defp cbor_map_len_size(_len), do: 2
 
   defp cbor_bytes_size(len), do: cbor_uint_size(len) + len
 
