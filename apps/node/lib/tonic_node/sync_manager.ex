@@ -147,6 +147,8 @@ defmodule TonicNode.SyncManager do
       pending_counts: %{},
       pending_oldest_slot: %{},
       fetch_inflight: MapSet.new(),
+      leios_eb_inflight: MapSet.new(),
+      leios_txs_inflight: MapSet.new(),
       fetching_hashes: MapSet.new(),
       fetching_hash_counts: %{},
       fetching_by_peer: %{},
@@ -556,8 +558,16 @@ defmodule TonicNode.SyncManager do
     {:noreply, flush_pending_peer(state, peer_pid)}
   end
 
-  def handle_info({:leios_notify, _ln_pid, event}, state) do
-    {:noreply, handle_leios_notify(event, state)}
+  def handle_info({:leios_notify, peer_pid, event}, state) do
+    {:noreply, handle_leios_notify(peer_pid, event, state)}
+  end
+
+  def handle_info({:leios_eb_fetch_done, :eb, eb_hash}, state) do
+    {:noreply, %{state | leios_eb_inflight: MapSet.delete(state.leios_eb_inflight, eb_hash)}}
+  end
+
+  def handle_info({:leios_eb_fetch_done, :txs, eb_hash}, state) do
+    {:noreply, %{state | leios_txs_inflight: MapSet.delete(state.leios_txs_inflight, eb_hash)}}
   end
 
   def handle_info({:network_peer, _peer_pid, _other}, state) do
@@ -2187,7 +2197,7 @@ defmodule TonicNode.SyncManager do
   defp extract_block_hash(%{header_hash: h}) when is_binary(h), do: h
   defp extract_block_hash(_), do: nil
 
-  defp handle_leios_notify({:block_announcement, hdr}, state) do
+  defp handle_leios_notify(_peer_pid, {:block_announcement, hdr}, state) do
     Metrics.inc_counter(state.metrics, :tonic_leios_announcements_total, 1)
 
     with %{hash: rb_hash, slot: slot} when is_binary(rb_hash) and is_integer(slot) <- hdr,
@@ -2198,48 +2208,56 @@ defmodule TonicNode.SyncManager do
     end
   end
 
-  defp handle_leios_notify({:block_offer, {_slot, eb_hash} = pt, _size}, state) do
-    if not ChainDB.has_leios_eb?(state.chain_db, eb_hash) do
-      case Map.keys(state.peers) do
-        [peer_pid | _] ->
-          chain_db = state.chain_db
-          metrics = state.metrics
+  defp handle_leios_notify(peer_pid, {:block_offer, {_slot, eb_hash} = pt, _size}, state) do
+    if Map.has_key?(state.peers, peer_pid) and
+         not MapSet.member?(state.leios_eb_inflight, eb_hash) and
+         not MapSet.member?(state.leios_txs_inflight, eb_hash) and
+         not ChainDB.has_leios_eb?(state.chain_db, eb_hash) do
+      mgr = self()
+      chain_db = state.chain_db
+      metrics = state.metrics
 
-          spawn(fn ->
-            ensure_eb_stored(peer_pid, pt, eb_hash, chain_db, metrics, false)
-          end)
+      spawn(fn ->
+        try do
+          ensure_eb_stored(peer_pid, pt, eb_hash, chain_db, metrics, false)
+        after
+          send(mgr, {:leios_eb_fetch_done, :eb, eb_hash})
+        end
+      end)
 
-        [] ->
-          :ok
-      end
+      %{state | leios_eb_inflight: MapSet.put(state.leios_eb_inflight, eb_hash)}
+    else
+      state
     end
-
-    state
   end
 
-  defp handle_leios_notify({:block_txs_offer, {_slot, eb_hash} = pt}, state) do
-    case Map.keys(state.peers) do
-      [peer_pid | _] ->
-        chain_db = state.chain_db
-        metrics = state.metrics
-        vote_pool = state.vote_pool
-        rb_hash = Map.get(state.rb_by_eb, eb_hash)
+  defp handle_leios_notify(peer_pid, {:block_txs_offer, {_slot, eb_hash} = pt}, state) do
+    if Map.has_key?(state.peers, peer_pid) and
+         not MapSet.member?(state.leios_txs_inflight, eb_hash) do
+      mgr = self()
+      chain_db = state.chain_db
+      metrics = state.metrics
+      vote_pool = state.vote_pool
+      rb_hash = Map.get(state.rb_by_eb, eb_hash)
 
-        spawn(fn ->
+      spawn(fn ->
+        try do
           if ensure_eb_stored(peer_pid, pt, eb_hash, chain_db, metrics, true) == :ok and
                vote_pool != nil and is_binary(rb_hash) do
             VotePool.maybe_vote(vote_pool, rb_hash)
           end
-        end)
+        after
+          send(mgr, {:leios_eb_fetch_done, :txs, eb_hash})
+        end
+      end)
 
-      [] ->
-        :ok
+      %{state | leios_txs_inflight: MapSet.put(state.leios_txs_inflight, eb_hash)}
+    else
+      state
     end
-
-    state
   end
 
-  defp handle_leios_notify({:votes, votes}, state) when is_list(votes) do
+  defp handle_leios_notify(_peer_pid, {:votes, votes}, state) when is_list(votes) do
     Metrics.inc_counter(state.metrics, :tonic_leios_votes_received_total, length(votes))
 
     if state.vote_pool != nil do
@@ -2250,7 +2268,7 @@ defmodule TonicNode.SyncManager do
     state
   end
 
-  defp handle_leios_notify(_event, state), do: state
+  defp handle_leios_notify(_peer_pid, _event, state), do: state
 
   defp track_rb_by_eb(state, eb_hash, rb_hash) do
     if Map.has_key?(state.rb_by_eb, eb_hash) do

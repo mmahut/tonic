@@ -78,6 +78,7 @@ defmodule Network.Peer do
       points_fn: Keyword.get(opts, :points_fn),
       fetch_blocks: Keyword.get(opts, :fetch_blocks, false),
       subscriber: Keyword.get(opts, :subscriber),
+      leios_subscriber: Keyword.get(opts, :leios_subscriber),
       low_mark: Keyword.get(opts, :low_mark, ChainSync.default_low_mark()),
       high_mark: Keyword.get(opts, :high_mark, ChainSync.default_high_mark()),
       reconnect_min_ms: Keyword.get(opts, :reconnect_min_ms, @default_reconnect_min_ms),
@@ -215,6 +216,11 @@ defmodule Network.Peer do
       state.opts
       |> Keyword.put(:peer_id, make_ref())
       |> Keyword.put(:consumer, peer_pid)
+      |> then(fn opts ->
+        if is_pid(state.leios_subscriber),
+          do: Keyword.put(opts, :leios_subscriber, peer_pid),
+          else: opts
+      end)
 
     start_points =
       cond do
@@ -407,6 +413,14 @@ defmodule Network.Peer do
   end
 
   def handle_info({:fetch_worker_done, _stale_ref, _result}, state) do
+    {:noreply, state}
+  end
+
+  def handle_info({:leios_notify, _ln_pid, event}, state) do
+    if is_pid(state.leios_subscriber) do
+      send(state.leios_subscriber, {:leios_notify, self(), event})
+    end
+
     {:noreply, state}
   end
 

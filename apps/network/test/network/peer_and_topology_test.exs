@@ -378,4 +378,91 @@ defmodule Network.PeerAndTopologyTest do
     assert DynamicSupervisor.count_children(Network.ConnectionDynamicSupervisor).active <=
              before_count
   end
+
+  test "Network.Peer routes LeiosNotify events to leios_subscriber with peer_pid" do
+    vd = Handshake.version_data(network_magic: 1)
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+    parent = self()
+
+    server =
+      Task.async(fn ->
+        {:ok, s} = :gen_tcp.accept(listen, 5_000)
+        {:initiator, 0, _} = recv_one_sdu(s)
+        send_sdu(s, 0, :responder, Handshake.encode_accept_version(17, vd))
+
+        wait_cs = fn loop, seen_fi? ->
+          case recv_one_sdu(s) do
+            {:initiator, 2, _fi} when not seen_fi? ->
+              send_sdu(
+                s,
+                2,
+                :responder,
+                Cbor.encode(
+                  {:array,
+                   [
+                     {:uint, 5},
+                     Point.encode_point(:origin),
+                     Point.encode_tip(%{point: :origin, block_no: 0})
+                   ]}
+                )
+              )
+
+              loop.(loop, true)
+
+            {:initiator, 2, _rn} when seen_fi? ->
+              :ok
+
+            {:initiator, _other_proto, _payload} ->
+              loop.(loop, seen_fi?)
+          end
+        end
+
+        wait_cs.(wait_cs, false)
+        send(parent, :handshake_done)
+
+        res = :gen_tcp.recv(s, 0, 5_000)
+        :gen_tcp.close(s)
+        :gen_tcp.close(listen)
+        res
+      end)
+
+    {:ok, peer} =
+      Network.Peer.start_link(
+        host: "127.0.0.1",
+        port: port,
+        network_magic: 1,
+        start_from: :origin,
+        start_points: [:origin],
+        versions: Handshake.leios_versions(),
+        leios: true,
+        leios_subscriber: self()
+      )
+
+    Process.unlink(peer)
+    assert_receive :handshake_done, 5_000
+
+    wait_ln = fn f ->
+      st = :sys.get_state(peer)
+
+      if is_pid(st.leios_notify) do
+        st.leios_notify
+      else
+        Process.sleep(10)
+        f.(f)
+      end
+    end
+
+    ln_pid = wait_ln.(wait_ln)
+    {_state_name, ln_data} = :sys.get_state(ln_pid)
+    assert ln_data.subscriber == peer
+
+    eb_hash = :binary.copy(<<0xAB>>, 32)
+    event = {:block_offer, {42, eb_hash}, 128}
+    send(peer, {:leios_notify, ln_pid, event})
+    assert_receive {:leios_notify, ^peer, ^event}, 1_000
+
+    Process.exit(peer, :shutdown)
+    assert {:error, :closed} = Task.await(server, 5_000)
+  end
 end

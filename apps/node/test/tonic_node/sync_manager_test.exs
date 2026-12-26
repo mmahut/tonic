@@ -2410,6 +2410,148 @@ defmodule TonicNode.SyncManagerTest do
     GenServer.stop(db)
   end
 
+  test "SyncManager routes LeiosNotify EB/tx offers to the offering peer and deduplicates inflight fetches",
+       %{tmp: tmp} do
+    {:ok, cfg} = Config.load(network: :devnet, data_dir: tmp, validate_headers: false, peers: [])
+
+    {:ok, db} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: %{TonicNode.TestChainHelper.base_ledger_state() | era: :dijkstra}
+      )
+
+    {:ok, metrics} = Metrics.start_link([])
+
+    {:ok, mgr} =
+      SyncManager.start_link(
+        config: cfg,
+        chain_db: db,
+        metrics: metrics,
+        validate_header: false,
+        watchdog_interval_ms: 60_000,
+        stall_threshold_ms: 60_000
+      )
+
+    test_pid = self()
+    raw_tx = <<0x84, 0xA0, 0x80, 0xF5, 0xF6>>
+    {:ok, tx_hash} = Network.Protocol.LeiosFetch.tx_hash(raw_tx)
+    refs = [{tx_hash, byte_size(raw_tx)}]
+    raw_eb = Network.Protocol.LeiosFetch.canonical_eb_encode(refs)
+    eb_hash = Crypto.blake2b_256(raw_eb)
+    pt = {100, eb_hash}
+
+    spawn_mock_leios_peer = fn label ->
+      lf_pid =
+        spawn(fn ->
+          loop = fn f ->
+            receive do
+              {:"$gen_call", from, {:fetch_eb, req_pt}} ->
+                send(test_pid, {:fetch_eb_called, label, req_pt, self()})
+
+                receive do
+                  {:reply_eb, res} -> GenServer.reply(from, res)
+                end
+
+                f.(f)
+
+              {:"$gen_call", from, {:fetch_eb_txs, req_pt, indices, tx_count}} ->
+                send(test_pid, {:fetch_txs_called, label, req_pt, indices, tx_count, self()})
+
+                receive do
+                  {:reply_txs, res} -> GenServer.reply(from, res)
+                end
+
+                f.(f)
+
+              :stop ->
+                :ok
+            end
+          end
+
+          loop.(loop)
+        end)
+
+      peer_pid =
+        spawn(fn ->
+          loop = fn f ->
+            receive do
+              {:"$gen_call", from, :leios_fetch_pid} ->
+                GenServer.reply(from, {:ok, lf_pid})
+                f.(f)
+
+              :stop ->
+                send(lf_pid, :stop)
+                :ok
+            end
+          end
+
+          loop.(loop)
+        end)
+
+      {peer_pid, lf_pid}
+    end
+
+    {p1, lf1} = spawn_mock_leios_peer.(:p1)
+    {p2, lf2} = spawn_mock_leios_peer.(:p2)
+    {unknown_peer, _} = spawn_mock_leios_peer.(:unknown)
+
+    :sys.replace_state(mgr, fn s ->
+      %{
+        s
+        | peers: %{
+            p1 => %{host: "127.0.0.1", port: 3010},
+            p2 => %{host: "127.0.0.1", port: 39_602}
+          }
+      }
+    end)
+
+    send(mgr, {:leios_notify, unknown_peer, {:block_offer, pt, byte_size(raw_eb)}})
+    _ = :sys.get_state(mgr)
+    refute_receive {:fetch_eb_called, _, _, _}, 50
+
+    send(mgr, {:leios_notify, p2, {:block_offer, pt, byte_size(raw_eb)}})
+    assert_receive {:fetch_eb_called, :p2, ^pt, ^lf2}, 1_000
+    refute_receive {:fetch_eb_called, :p1, _, _}, 50
+    assert MapSet.member?(:sys.get_state(mgr).leios_eb_inflight, eb_hash)
+
+    send(mgr, {:leios_notify, p1, {:block_offer, pt, byte_size(raw_eb)}})
+    _ = :sys.get_state(mgr)
+    refute_receive {:fetch_eb_called, _, _, _}, 50
+
+    send(lf2, {:reply_eb, {:ok, %{refs: refs, raw_eb: raw_eb}}})
+
+    wait_until(1_000, fn ->
+      not MapSet.member?(:sys.get_state(mgr).leios_eb_inflight, eb_hash) and
+        ChainDB.has_leios_eb?(db, eb_hash)
+    end)
+
+    send(mgr, {:leios_notify, p2, {:block_txs_offer, pt}})
+    assert_receive {:fetch_txs_called, :p2, ^pt, [0], 1, ^lf2}, 1_000
+    refute_receive {:fetch_txs_called, :p1, _, _, _, _}, 50
+    assert MapSet.member?(:sys.get_state(mgr).leios_txs_inflight, eb_hash)
+
+    send(mgr, {:leios_notify, p1, {:block_txs_offer, pt}})
+    _ = :sys.get_state(mgr)
+    refute_receive {:fetch_txs_called, _, _, _, _, _}, 50
+
+    send(lf2, {:reply_txs, {:ok, [raw_tx]}})
+
+    wait_until(1_000, fn ->
+      not MapSet.member?(:sys.get_state(mgr).leios_txs_inflight, eb_hash) and
+        ChainDB.has_leios_tx?(db, tx_hash)
+    end)
+
+    refute_received {:fetch_eb_called, :p1, _, _}
+    refute_received {:fetch_txs_called, :p1, _, _, _, _}
+    send(lf1, {:reply_eb, {:error, :unexpected}})
+
+    send(p1, :stop)
+    send(p2, :stop)
+    send(unknown_peer, :stop)
+    GenServer.stop(mgr)
+    GenServer.stop(db)
+  end
+
   defp wait_until(timeout_ms, fun) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
     do_wait_until(deadline, fun)
