@@ -128,11 +128,11 @@ defmodule Plutus.Flat do
 
         _ ->
           case reduce_stack(v, unquote(depth), false, unquote(stack)) do
+            [d2 | s2] when is_integer(d2) ->
+              decode_k(unquote(rest), unquote(btbl), unquote(ctx), d2, s2)
+
             [_ | _] = s2 ->
               decode_k(unquote(rest), unquote(btbl), unquote(ctx), unquote(depth), s2)
-
-            {:dnext, d2, s2} ->
-              decode_k(unquote(rest), unquote(btbl), unquote(ctx), d2, s2)
 
             {:constr_next, tag, cnt, rev, d2, s2} ->
               decode_constr_bit_k(
@@ -187,6 +187,14 @@ defmodule Plutus.Flat do
             unquote(btbl),
             unquote(depth),
             [{:apply, fun2, {:apply, fun1, v}} | s]
+          )
+
+        [fun1, fun2, :beta_lam | s] when is_fun_term(fun1) and is_fun_term(fun2) ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth) - 1,
+            [{:lam, {:apply, fun2, {:apply, fun1, v}}} | s]
           )
 
         [fun, :beta_lam | s] when is_fun_term(fun) ->
@@ -249,6 +257,17 @@ defmodule Plutus.Flat do
         [:force, :app1 | s] ->
           decode_f(unquote(rest), unquote(btbl), unquote(depth), [{:force, v} | s])
 
+        [fun, {:__constr, tag, cnt, rev} | s] when is_fun_term(fun) ->
+          decode_constr_bit_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth),
+            tag,
+            cnt + 1,
+            [{:apply, fun, v} | rev],
+            s
+          )
+
         [{:__constr, tag, cnt, rev} | s] ->
           decode_constr_bit_f(
             unquote(rest),
@@ -268,11 +287,11 @@ defmodule Plutus.Flat do
 
         _ ->
           case reduce_stack(v, unquote(depth), false, unquote(stack)) do
+            [d2 | s2] when is_integer(d2) ->
+              decode_f(unquote(rest), unquote(btbl), d2, s2)
+
             [_ | _] = s2 ->
               decode_f(unquote(rest), unquote(btbl), unquote(depth), s2)
-
-            {:dnext, d2, s2} ->
-              decode_f(unquote(rest), unquote(btbl), d2, s2)
 
             {:constr_next, tag, cnt, rev, d2, s2} ->
               decode_constr_bit_f(
@@ -802,11 +821,11 @@ defmodule Plutus.Flat do
 
   defp decode_f(<<6::4, rest::bitstring>>, btbl, depth, stack) do
     case reduce_stack(:error, depth, false, stack) do
+      [d2 | s2] when is_integer(d2) ->
+        decode_f(rest, btbl, d2, s2)
+
       [_ | _] = s2 ->
         decode_f(rest, btbl, depth, s2)
-
-      {:dnext, d2, s2} ->
-        decode_f(rest, btbl, d2, s2)
 
       {:constr_next, tag, cnt, rev, d2, s2} ->
         decode_constr_bit_f(rest, btbl, d2, tag, cnt, rev, s2)
@@ -1183,11 +1202,11 @@ defmodule Plutus.Flat do
 
   defp decode_k(<<6::4, rest::bitstring>>, btbl, ctx, depth, stack) do
     case reduce_stack(:error, depth, false, stack) do
+      [d2 | s2] when is_integer(d2) ->
+        decode_k(rest, btbl, ctx, d2, s2)
+
       [_ | _] = s2 ->
         decode_k(rest, btbl, ctx, depth, s2)
-
-      {:dnext, d2, s2} ->
-        decode_k(rest, btbl, ctx, d2, s2)
 
       {:constr_next, tag, cnt, rev, d2, s2} ->
         decode_constr_bit_k(rest, btbl, ctx, d2, tag, cnt, rev, s2)
@@ -1378,7 +1397,7 @@ defmodule Plutus.Flat do
     do: reduce_stack({:lam, {:lam, {:lam, val}}}, depth - 3, true, s)
 
   defp reduce_stack(val, depth, _changed, [:beta_lam | s]),
-    do: {:dnext, depth - 1, [{:lam, val} | s]}
+    do: [depth - 1, {:lam, val} | s]
 
   defp reduce_stack(val, depth, changed, [:delay | s]),
     do: reduce_stack({:delay, val}, depth, changed, s)
@@ -1386,9 +1405,9 @@ defmodule Plutus.Flat do
   defp reduce_stack(val, depth, changed, [:force | s]),
     do: reduce_stack({:force, val}, depth, changed, s)
 
-  defp reduce_stack(:error, depth, true, [:app1 | s]), do: {:dnext, depth, [:__app_err | s]}
+  defp reduce_stack(:error, depth, true, [:app1 | s]), do: [depth, :__app_err | s]
   defp reduce_stack(:error, _depth, false, [:app1 | s]), do: [:__app_err | s]
-  defp reduce_stack(val, depth, true, [:app1 | s]), do: {:dnext, depth, [val | s]}
+  defp reduce_stack(val, depth, true, [:app1 | s]), do: [depth, val | s]
   defp reduce_stack(val, _depth, false, [:app1 | s]), do: [val | s]
 
   defp reduce_stack(val, depth, changed, [:__app_err | s]),

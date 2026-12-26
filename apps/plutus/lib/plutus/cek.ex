@@ -33,7 +33,7 @@ defmodule Plutus.Cek do
     :mk_pair_data
   ]
 
-  @compile {:inline, arr_lookup: 2, fast_lookup: 2}
+  @compile {:inline, arr_lookup: 2, fast_lookup: 2, uapply_force_var: 9}
 
   for id <- 0..100 do
     {:ok, name} = BuiltinInfo.from_id(id)
@@ -195,8 +195,44 @@ defmodule Plutus.Cek do
     ucompute(body, push_env(v, lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
 
+  defp ucompute({:var, 1}, [v | _], [:force | stack], s_cpu, s_mem, u, cfg, logs) do
+    case v do
+      {:v_delay, db, de} ->
+        ucompute(db, de, stack, s_cpu, s_mem, u - 1, cfg, logs)
+
+      _ ->
+        ureturn(v, [:force | stack], s_cpu, s_mem, u - 1, cfg, logs)
+    end
+  end
+
   defp ucompute({:var, 1}, [v | _], stack, s_cpu, s_mem, u, cfg, logs) do
     ureturn(v, stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:var, 2},
+         [_, v | _],
+         {:let_body, body, lenv, stack},
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       ) do
+    ucompute(body, push_env(v, lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
+  end
+
+  defp ucompute(
+         {:var, 2},
+         [_, v | _],
+         {:fun_val, {:v_lam, body, lenv}, stack},
+         s_cpu,
+         s_mem,
+         u,
+         cfg,
+         logs
+       ) do
+    ucompute(body, push_env(v, lenv), stack, s_cpu, s_mem, u - 1, cfg, logs)
   end
 
   defp ucompute({:var, 2}, [_, v | _], stack, s_cpu, s_mem, u, cfg, logs) do
