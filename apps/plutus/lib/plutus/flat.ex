@@ -16,40 +16,57 @@ defmodule Plutus.Flat do
 
   @builtin_tables Map.merge(
                     %{
-                      all:
-                        for idx <- 0..302 do
-                          cond do
-                            idx < 101 ->
-                              {:builtin, elem(@builtin_atoms, idx)}
+                      {:all, false} =>
+                        (for idx <- 0..302 do
+                           cond do
+                             idx < 101 ->
+                               {:builtin, elem(@builtin_atoms, idx)}
 
-                            idx < 202 ->
-                              {:force, {:builtin, elem(@builtin_atoms, idx - 101)}}
+                             idx < 202 ->
+                               {:force, {:builtin, elem(@builtin_atoms, idx - 101)}}
 
-                            true ->
-                              {:force, {:force, {:builtin, elem(@builtin_atoms, idx - 202)}}}
-                          end
-                        end
+                             true ->
+                               {:force, {:force, {:builtin, elem(@builtin_atoms, idx - 202)}}}
+                           end
+                         end ++ [false])
+                        |> List.to_tuple(),
+                      {:all, true} =>
+                        (for idx <- 0..302 do
+                           cond do
+                             idx < 101 ->
+                               {:builtin, elem(@builtin_atoms, idx)}
+
+                             idx < 202 ->
+                               {:force, {:builtin, elem(@builtin_atoms, idx - 101)}}
+
+                             true ->
+                               {:force, {:force, {:builtin, elem(@builtin_atoms, idx - 202)}}}
+                           end
+                         end ++ [true])
                         |> List.to_tuple()
                     },
-                    for pv_ver <- [:v1, :v2, :v3, :v4], pv <- 5..12, into: %{} do
+                    for pv_ver <- [:v1, :v2, :v3, :v4],
+                        pv <- 5..12,
+                        v11 <- [false, true],
+                        into: %{} do
                       tbl =
-                        for idx <- 0..302 do
-                          id = rem(idx, 101)
-                          atom = elem(@builtin_atoms, id)
+                        (for idx <- 0..302 do
+                           id = rem(idx, 101)
+                           atom = elem(@builtin_atoms, id)
 
-                          if BuiltinInfo.available?(atom, pv_ver, pv) do
-                            cond do
-                              idx < 101 -> {:builtin, atom}
-                              idx < 202 -> {:force, {:builtin, atom}}
-                              true -> {:force, {:force, {:builtin, atom}}}
-                            end
-                          else
-                            {:not_available, atom}
-                          end
-                        end
+                           if BuiltinInfo.available?(atom, pv_ver, pv) do
+                             cond do
+                               idx < 101 -> {:builtin, atom}
+                               idx < 202 -> {:force, {:builtin, atom}}
+                               true -> {:force, {:force, {:builtin, atom}}}
+                             end
+                           else
+                             {:not_available, atom}
+                           end
+                         end ++ [v11])
                         |> List.to_tuple()
 
-                      {{pv_ver, pv}, tbl}
+                      {{pv_ver, pv, v11}, tbl}
                     end
                   )
 
@@ -229,21 +246,22 @@ defmodule Plutus.Flat do
     {minor, bits} = read_big_word(bits, 0, 0)
     {patch, bits} = read_big_word(bits, 0, 0)
 
+    has_v11 = {major, minor} >= {1, 1}
+
     btbl =
       if check_builtins do
-        Map.get_lazy(@builtin_tables, {plutus_version, protocol_version}, fn ->
-          build_builtin_table(plutus_version, protocol_version)
+        Map.get_lazy(@builtin_tables, {plutus_version, protocol_version, has_v11}, fn ->
+          build_builtin_table(plutus_version, protocol_version, has_v11)
         end)
       else
-        Map.fetch!(@builtin_tables, :all)
+        Map.fetch!(@builtin_tables, {:all, has_v11})
       end
 
-    has_v11 = {major, minor} >= {1, 1}
     max_constr_fields = if protocol_version >= 11, do: @max_constr_fields_pv11, else: :infinity
     max_type_tags = if protocol_version >= 11, do: @max_type_header_tags_pv11, else: :infinity
 
     {term, bits} =
-      if has_v11 and check_scope and max_constr_fields == @max_constr_fields_pv11 and
+      if check_scope and max_constr_fields == @max_constr_fields_pv11 and
            max_type_tags == @max_type_header_tags_pv11 do
         decode_f(bits, btbl, 0, [])
       else
@@ -262,21 +280,21 @@ defmodule Plutus.Flat do
     {:flat_error, reason} -> {:error, reason}
   end
 
-  defp build_builtin_table(plutus_version, protocol_version) do
-    for idx <- 0..302 do
-      id = rem(idx, 101)
-      atom = elem(@builtin_atoms, id)
+  defp build_builtin_table(plutus_version, protocol_version, has_v11) do
+    (for idx <- 0..302 do
+       id = rem(idx, 101)
+       atom = elem(@builtin_atoms, id)
 
-      if BuiltinInfo.available?(atom, plutus_version, protocol_version) do
-        cond do
-          idx < 101 -> {:builtin, atom}
-          idx < 202 -> {:force, {:builtin, atom}}
-          true -> {:force, {:force, {:builtin, atom}}}
-        end
-      else
-        {:not_available, atom}
-      end
-    end
+       if BuiltinInfo.available?(atom, plutus_version, protocol_version) do
+         cond do
+           idx < 101 -> {:builtin, atom}
+           idx < 202 -> {:force, {:builtin, atom}}
+           true -> {:force, {:force, {:builtin, atom}}}
+         end
+       else
+         {:not_available, atom}
+       end
+     end ++ [has_v11])
     |> List.to_tuple()
   end
 
@@ -633,14 +651,17 @@ defmodule Plutus.Flat do
   end
 
   defp decode_f(<<8::4, 0::1, tag::7, 0::1, rest::bitstring>>, btbl, depth, stack) do
+    unless elem(btbl, 303), do: throw({:flat_error, :constr_not_available})
     finish_term_f({:constr, tag, []}, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<8::4, 0::1, tag::7, 1::1, rest::bitstring>>, btbl, depth, stack) do
+    unless elem(btbl, 303), do: throw({:flat_error, :constr_not_available})
     decode_f(rest, btbl, depth, [{:__constr, tag, 0, []} | stack])
   end
 
   defp decode_f(<<8::4, rest::bitstring>>, btbl, depth, stack) do
+    unless elem(btbl, 303), do: throw({:flat_error, :constr_not_available})
     {tag, rest1} = read_word64(rest, 0, 0)
 
     if tag > @max_uint64 do
@@ -652,15 +673,18 @@ defmodule Plutus.Flat do
 
   defp decode_f(<<9::4, 0::4, 0::1, idx::7, 0::1, rest::bitstring>>, btbl, depth, stack)
        when idx >= 1 and idx <= depth do
+    unless elem(btbl, 303), do: throw({:flat_error, :case_not_available})
     finish_term_f({:case, elem(@var_tuples, idx), {}}, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<9::4, 0::4, 0::1, idx::7, 1::1, rest::bitstring>>, btbl, depth, stack)
        when idx >= 1 and idx <= depth do
+    unless elem(btbl, 303), do: throw({:flat_error, :case_not_available})
     decode_f(rest, btbl, depth, [{:__case_br, elem(@var_tuples, idx), []} | stack])
   end
 
   defp decode_f(<<9::4, rest::bitstring>>, btbl, depth, stack) do
+    unless elem(btbl, 303), do: throw({:flat_error, :case_not_available})
     decode_f(rest, btbl, depth, [:case_scrut | stack])
   end
 
