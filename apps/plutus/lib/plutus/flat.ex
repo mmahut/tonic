@@ -82,12 +82,31 @@ defmodule Plutus.Flat do
                 {:apply, {:builtin, elem(@builtin_atoms, id)}, elem(@var_tuples, idx)}
               end)
              |> List.to_tuple()
+  @app_fv_v_32 (for i <- 1..32, j <- 1..32 do
+                  {:apply, elem(@force_var_tuples, i), elem(@var_tuples, j)}
+                end)
+               |> List.to_tuple()
+  @app_f1b_v_32 (for id <- 0..100, idx <- 1..32 do
+                   {:apply, {:force, {:builtin, elem(@builtin_atoms, id)}},
+                    elem(@var_tuples, idx)}
+                 end)
+                |> List.to_tuple()
+  @app_f2b_v_32 (for id <- 0..100, idx <- 1..32 do
+                   {:apply, {:force, {:force, {:builtin, elem(@builtin_atoms, id)}}},
+                    elem(@var_tuples, idx)}
+                 end)
+                |> List.to_tuple()
   @constr_empty_tuples for(t <- 0..15, do: {:constr, t, []}) |> List.to_tuple()
   @con_unit {:con, :unit, :unit}
   @con_false {:con, :bool, false}
   @con_true {:con, :bool, true}
+  @con_empty_list_data {:con, {:list, :data}, []}
+  @con_empty_list_pair_data {:con, {:list, {:pair, :data, :data}}, []}
   @delay_error {:delay, :error}
   @lam_error {:lam, :error}
+  @app_v_unit_64 for(i <- 1..64, do: {:apply, elem(@var_tuples, i), @con_unit}) |> List.to_tuple()
+  @app_fv_unit_64 for(i <- 1..64, do: {:apply, elem(@force_var_tuples, i), @con_unit})
+                  |> List.to_tuple()
 
   @int_u7_cons (for u <- 0..127 do
                   n =
@@ -100,6 +119,11 @@ defmodule Plutus.Flat do
                   {:con, :integer, n}
                 end)
                |> List.to_tuple()
+
+  @app_b_int_32 (for id <- 0..100, u <- 0..31 do
+                   {:apply, {:builtin, elem(@builtin_atoms, id)}, elem(@int_u7_cons, u)}
+                 end)
+                |> List.to_tuple()
 
   @compile {:inline,
             decode_builtin: 2,
@@ -256,6 +280,22 @@ defmodule Plutus.Flat do
 
         [:force, :app1 | s] ->
           decode_f(unquote(rest), unquote(btbl), unquote(depth), [{:force, v} | s])
+
+        [:delay_lam, :app1 | s] ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth) - 1,
+            [{:delay, {:lam, v}} | s]
+          )
+
+        [:lam_delay, :app1 | s] ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth) - 1,
+            [{:lam, {:delay, v}} | s]
+          )
 
         [fun, {:__constr, tag, cnt, rev} | s] when is_fun_term(fun) ->
           decode_constr_bit_f(
@@ -504,6 +544,36 @@ defmodule Plutus.Flat do
     finish_term_f(@delay_error, rest, btbl, depth, stack)
   end
 
+  defp decode_f(<<1::4, 2::4, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 1, [:delay_lam | stack])
+  end
+
+  defp decode_f(<<1::4, 3::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
+       when idx >= 1 and idx <= depth do
+    decode_f(rest, btbl, depth, [elem(@var_tuples, idx), :delay | stack])
+  end
+
+  defp decode_f(<<1::4, 3::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [decode_builtin(id, btbl), :delay | stack])
+  end
+
+  defp decode_f(<<1::4, 3::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [decode_f1_builtin(id, btbl), :delay | stack])
+  end
+
+  defp decode_f(<<1::4, 3::4, 5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [decode_f2_builtin(id, btbl), :delay | stack])
+  end
+
+  defp decode_f(<<1::4, 3::4, 5::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
+       when idx >= 1 and idx <= depth do
+    decode_f(rest, btbl, depth, [elem(@force_var_tuples, idx), :delay | stack])
+  end
+
+  defp decode_f(<<1::4, 3::4, 3::4, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [:app1, :app1, :delay | stack])
+  end
+
   defp decode_f(<<1::4, rest::bitstring>>, btbl, depth, stack) do
     decode_f(rest, btbl, depth, [:delay | stack])
   end
@@ -516,9 +586,47 @@ defmodule Plutus.Flat do
     decode_f(rest, btbl, depth + 2, [:lam2 | stack])
   end
 
+  defp decode_f(<<2::4, 1::4, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 1, [:lam_delay | stack])
+  end
+
   defp decode_f(<<2::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
        when idx >= 1 and idx <= depth + 1 do
     finish_term_f(elem(@lam_var_tuples, idx), rest, btbl, depth, stack)
+  end
+
+  defp decode_f(<<2::4, 3::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
+       when idx >= 1 and idx <= depth + 1 do
+    decode_f(rest, btbl, depth + 1, [elem(@var_tuples, idx), :lam | stack])
+  end
+
+  defp decode_f(<<2::4, 3::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 1, [decode_builtin(id, btbl), :lam | stack])
+  end
+
+  defp decode_f(<<2::4, 3::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 1, [decode_f1_builtin(id, btbl), :lam | stack])
+  end
+
+  defp decode_f(<<2::4, 3::4, 5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 1, [decode_f2_builtin(id, btbl), :lam | stack])
+  end
+
+  defp decode_f(<<2::4, 3::4, 5::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
+       when idx >= 1 and idx <= depth + 1 do
+    decode_f(rest, btbl, depth + 1, [elem(@force_var_tuples, idx), :lam | stack])
+  end
+
+  defp decode_f(<<2::4, 3::4, 2::4, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 2, [:beta_lam, :lam | stack])
+  end
+
+  defp decode_f(<<2::4, 3::4, 3::4, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 1, [:app1, :app1, :lam | stack])
+  end
+
+  defp decode_f(<<2::4, 3::4, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 1, [:app1, :lam | stack])
   end
 
   defp decode_f(<<2::4, rest::bitstring>>, btbl, depth, stack) do
@@ -558,6 +666,21 @@ defmodule Plutus.Flat do
     )
   end
 
+  defp decode_f(
+         <<3::4, 0::4, 0::1, idx::7, 4::4, 1::1, 3::4, 0::1, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when idx >= 1 and idx <= depth do
+    term =
+      if idx <= 64,
+        do: elem(@app_v_unit_64, idx - 1),
+        else: {:apply, elem(@var_tuples, idx), @con_unit}
+
+    finish_term_f(term, rest, btbl, depth, stack)
+  end
+
   defp decode_f(<<3::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
        when idx >= 1 and idx <= depth do
     decode_f(rest, btbl, depth, [elem(@var_tuples, idx) | stack])
@@ -580,17 +703,114 @@ defmodule Plutus.Flat do
     finish_term_f(term, rest, btbl, depth, stack)
   end
 
+  defp decode_f(
+         <<3::4, 7::4, id::7, 4::4, 1::1, 0::4, 0::1, 0::1, u::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       ) do
+    b = decode_builtin(id, btbl)
+
+    term =
+      if u < 32,
+        do: elem(@app_b_int_32, bsl(id, 5) + u),
+        else: {:apply, b, elem(@int_u7_cons, u)}
+
+    finish_term_f(term, rest, btbl, depth, stack)
+  end
+
   defp decode_f(<<3::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
     b = decode_builtin(id, btbl)
     decode_f(rest, btbl, depth, [b | stack])
+  end
+
+  defp decode_f(
+         <<3::4, 5::4, 7::4, id::7, 0::4, 0::1, idx::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when idx >= 1 and idx <= depth do
+    f1b = decode_f1_builtin(id, btbl)
+
+    term =
+      if idx <= 32,
+        do: elem(@app_f1b_v_32, bsl(id, 5) + idx - 1),
+        else: {:apply, f1b, elem(@var_tuples, idx)}
+
+    finish_term_f(term, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<3::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
     decode_f(rest, btbl, depth, [decode_f1_builtin(id, btbl) | stack])
   end
 
+  defp decode_f(
+         <<3::4, 5::4, 5::4, 7::4, id::7, 0::4, 0::1, idx::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when idx >= 1 and idx <= depth do
+    f2b = decode_f2_builtin(id, btbl)
+
+    term =
+      if idx <= 32,
+        do: elem(@app_f2b_v_32, bsl(id, 5) + idx - 1),
+        else: {:apply, f2b, elem(@var_tuples, idx)}
+
+    finish_term_f(term, rest, btbl, depth, stack)
+  end
+
   defp decode_f(<<3::4, 5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
     decode_f(rest, btbl, depth, [decode_f2_builtin(id, btbl) | stack])
+  end
+
+  defp decode_f(
+         <<3::4, 5::4, 0::4, 0::1, i1::7, 0::4, 0::1, i2::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when i1 >= 1 and i1 <= 32 and i2 >= 1 and i2 <= 32 and i1 <= depth and i2 <= depth do
+    finish_term_f(
+      elem(@app_fv_v_32, bsl(i1 - 1, 5) + i2 - 1),
+      rest,
+      btbl,
+      depth,
+      stack
+    )
+  end
+
+  defp decode_f(
+         <<3::4, 5::4, 0::4, 0::1, i1::7, 0::4, 0::1, i2::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when i1 >= 1 and i1 <= depth and i2 >= 1 and i2 <= depth do
+    finish_term_f(
+      {:apply, elem(@force_var_tuples, i1), elem(@var_tuples, i2)},
+      rest,
+      btbl,
+      depth,
+      stack
+    )
+  end
+
+  defp decode_f(
+         <<3::4, 5::4, 0::4, 0::1, idx::7, 4::4, 1::1, 3::4, 0::1, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when idx >= 1 and idx <= depth do
+    term =
+      if idx <= 64,
+        do: elem(@app_fv_unit_64, idx - 1),
+        else: {:apply, elem(@force_var_tuples, idx), @con_unit}
+
+    finish_term_f(term, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<3::4, 5::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
@@ -658,6 +878,27 @@ defmodule Plutus.Flat do
         else: {:apply, b, elem(@var_tuples, idx)}
 
     decode_f(rest, btbl, depth, [term | stack])
+  end
+
+  defp decode_f(<<3::4, 3::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
+       when idx >= 1 and idx <= depth do
+    decode_f(rest, btbl, depth, [elem(@var_tuples, idx), :app1 | stack])
+  end
+
+  defp decode_f(<<3::4, 3::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [decode_builtin(id, btbl), :app1 | stack])
+  end
+
+  defp decode_f(<<3::4, 3::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [decode_f1_builtin(id, btbl), :app1 | stack])
+  end
+
+  defp decode_f(<<3::4, 3::4, 5::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [decode_f2_builtin(id, btbl), :app1 | stack])
+  end
+
+  defp decode_f(<<3::4, 3::4, 2::4, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth + 1, [:beta_lam, :app1 | stack])
   end
 
   defp decode_f(<<3::4, 2::4, rest::bitstring>>, btbl, depth, stack) do
@@ -728,6 +969,46 @@ defmodule Plutus.Flat do
       {:ok, data} -> finish_term_f({:con, :data, data}, rest2, btbl, depth, stack)
       {:error, reason} -> throw({:flat_error, reason})
     end
+  end
+
+  defp decode_f(
+         <<4::4, 1::1, 7::4, 1::1, 5::4, 1::1, 8::4, 0::1, 0::1, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       ) do
+    finish_term_f(@con_empty_list_data, rest, btbl, depth, stack)
+  end
+
+  defp decode_f(
+         <<4::4, 1::1, 7::4, 1::1, 5::4, 1::1, 8::4, 0::1, 1::1, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       ) do
+    {items, rest2} = decode_const_data_list(rest, [])
+    finish_term_f({:con, {:list, :data}, items}, rest2, btbl, depth, stack)
+  end
+
+  defp decode_f(
+         <<4::4, 1::1, 7::4, 1::1, 5::4, 1::1, 7::4, 1::1, 7::4, 1::1, 6::4, 1::1, 8::4, 1::1,
+           8::4, 0::1, 0::1, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       ) do
+    finish_term_f(@con_empty_list_pair_data, rest, btbl, depth, stack)
+  end
+
+  defp decode_f(
+         <<4::4, 1::1, 7::4, 1::1, 5::4, 1::1, 7::4, 1::1, 7::4, 1::1, 6::4, 1::1, 8::4, 1::1,
+           8::4, 0::1, 1::1, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       ) do
+    {pairs, rest2} = decode_const_pair_data_list(rest, [])
+    finish_term_f({:con, {:list, {:pair, :data, :data}}, pairs}, rest2, btbl, depth, stack)
   end
 
   defp decode_f(<<4::4, rest::bitstring>>, btbl, depth, stack) do
@@ -933,6 +1214,38 @@ defmodule Plutus.Flat do
     throw({:flat_error, :unexpected_eof})
   end
 
+  defp decode_constr_bit_f(<<0::1, rest::bitstring>>, btbl, depth, tag, _cnt, [a], stack) do
+    finish_term_f({:constr, tag, [a]}, rest, btbl, depth, stack)
+  end
+
+  defp decode_constr_bit_f(<<0::1, rest::bitstring>>, btbl, depth, tag, _cnt, [b, a], stack) do
+    finish_term_f({:constr, tag, [a, b]}, rest, btbl, depth, stack)
+  end
+
+  defp decode_constr_bit_f(
+         <<0::1, rest::bitstring>>,
+         btbl,
+         depth,
+         tag,
+         _cnt,
+         [c, b, a],
+         stack
+       ) do
+    finish_term_f({:constr, tag, [a, b, c]}, rest, btbl, depth, stack)
+  end
+
+  defp decode_constr_bit_f(
+         <<0::1, rest::bitstring>>,
+         btbl,
+         depth,
+         tag,
+         _cnt,
+         [d, c, b, a],
+         stack
+       ) do
+    finish_term_f({:constr, tag, [a, b, c, d]}, rest, btbl, depth, stack)
+  end
+
   defp decode_constr_bit_f(<<0::1, rest::bitstring>>, btbl, depth, tag, cnt, rev, stack) do
     if cnt > @max_constr_fields_pv11 do
       throw({:flat_error, :constructor_too_wide})
@@ -947,6 +1260,29 @@ defmodule Plutus.Flat do
 
   defp decode_constr_bit_f(_, _btbl, _depth, _tag, _cnt, _rev, _stack) do
     throw({:flat_error, :unexpected_eof})
+  end
+
+  defp decode_case_bit_f(<<0::1, rest::bitstring>>, btbl, depth, scrut, [b1], stack) do
+    finish_term_f({:case, scrut, {b1}}, rest, btbl, depth, stack)
+  end
+
+  defp decode_case_bit_f(<<0::1, rest::bitstring>>, btbl, depth, scrut, [b2, b1], stack) do
+    finish_term_f({:case, scrut, {b1, b2}}, rest, btbl, depth, stack)
+  end
+
+  defp decode_case_bit_f(<<0::1, rest::bitstring>>, btbl, depth, scrut, [b3, b2, b1], stack) do
+    finish_term_f({:case, scrut, {b1, b2, b3}}, rest, btbl, depth, stack)
+  end
+
+  defp decode_case_bit_f(
+         <<0::1, rest::bitstring>>,
+         btbl,
+         depth,
+         scrut,
+         [b4, b3, b2, b1],
+         stack
+       ) do
+    finish_term_f({:case, scrut, {b1, b2, b3, b4}}, rest, btbl, depth, stack)
   end
 
   defp decode_case_bit_f(<<0::1, rest::bitstring>>, btbl, depth, scrut, rev, stack) do
@@ -1399,6 +1735,12 @@ defmodule Plutus.Flat do
   defp reduce_stack(val, depth, _changed, [:beta_lam | s]),
     do: [depth - 1, {:lam, val} | s]
 
+  defp reduce_stack(val, depth, _changed, [:delay_lam | s]),
+    do: reduce_stack({:delay, {:lam, val}}, depth - 1, true, s)
+
+  defp reduce_stack(val, depth, _changed, [:lam_delay | s]),
+    do: reduce_stack({:lam, {:delay, val}}, depth - 1, true, s)
+
   defp reduce_stack(val, depth, changed, [:delay | s]),
     do: reduce_stack({:delay, val}, depth, changed, s)
 
@@ -1563,6 +1905,59 @@ defmodule Plutus.Flat do
   defp decode_const_list(_, _inner, _acc) do
     throw({:flat_error, :unexpected_eof})
   end
+
+  defp decode_const_data_list(bits, acc) do
+    {cbor_bytes, rest1} = read_bytes(bits)
+
+    case Data.from_cbor(cbor_bytes) do
+      {:ok, data} -> decode_const_data_list_next(rest1, [data | acc])
+      {:error, reason} -> throw({:flat_error, reason})
+    end
+  end
+
+  defp decode_const_data_list_next(<<0::1, rest::bitstring>>, [a]), do: {[a], rest}
+  defp decode_const_data_list_next(<<0::1, rest::bitstring>>, [b, a]), do: {[a, b], rest}
+
+  defp decode_const_data_list_next(<<0::1, rest::bitstring>>, acc),
+    do: {:lists.reverse(acc), rest}
+
+  defp decode_const_data_list_next(<<1::1, rest::bitstring>>, acc),
+    do: decode_const_data_list(rest, acc)
+
+  defp decode_const_data_list_next(_, _acc),
+    do: throw({:flat_error, :unexpected_eof})
+
+  defp decode_const_pair_data_list(bits, acc) do
+    {b1, r1} = read_bytes(bits)
+
+    k =
+      case Data.from_cbor(b1) do
+        {:ok, d} -> d
+        {:error, reason} -> throw({:flat_error, reason})
+      end
+
+    {b2, r2} = read_bytes(r1)
+
+    v =
+      case Data.from_cbor(b2) do
+        {:ok, d} -> d
+        {:error, reason} -> throw({:flat_error, reason})
+      end
+
+    decode_const_pair_data_list_next(r2, [{k, v} | acc])
+  end
+
+  defp decode_const_pair_data_list_next(<<0::1, rest::bitstring>>, [a]), do: {[a], rest}
+  defp decode_const_pair_data_list_next(<<0::1, rest::bitstring>>, [b, a]), do: {[a, b], rest}
+
+  defp decode_const_pair_data_list_next(<<0::1, rest::bitstring>>, acc),
+    do: {:lists.reverse(acc), rest}
+
+  defp decode_const_pair_data_list_next(<<1::1, rest::bitstring>>, acc),
+    do: decode_const_pair_data_list(rest, acc)
+
+  defp decode_const_pair_data_list_next(_, _acc),
+    do: throw({:flat_error, :unexpected_eof})
 
   defp read_value_entries(<<0::1, rest::bitstring>>, acc), do: {:lists.reverse(acc), rest}
 
