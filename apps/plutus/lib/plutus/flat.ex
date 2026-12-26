@@ -74,8 +74,12 @@ defmodule Plutus.Flat do
   @force_var_tuples for(i <- 0..255, do: {:force, elem(@var_tuples, i)}) |> List.to_tuple()
   @lam_var_tuples for(i <- 0..255, do: {:lam, elem(@var_tuples, i)}) |> List.to_tuple()
   @delay_var_tuples for(i <- 0..255, do: {:delay, elem(@var_tuples, i)}) |> List.to_tuple()
-  @app_vv_32 (for i <- 1..32, j <- 1..32 do
+  @app_vv_64 (for i <- 1..64, j <- 1..64 do
                 {:apply, elem(@var_tuples, i), elem(@var_tuples, j)}
+              end)
+             |> List.to_tuple()
+  @app_bv_32 (for id <- 0..100, idx <- 1..32 do
+                {:apply, {:builtin, elem(@builtin_atoms, id)}, elem(@var_tuples, idx)}
               end)
              |> List.to_tuple()
   @constr_empty_tuples for(t <- 0..15, do: {:constr, t, []}) |> List.to_tuple()
@@ -508,10 +512,10 @@ defmodule Plutus.Flat do
          depth,
          stack
        )
-       when idx1 >= 1 and idx1 <= 32 and idx2 >= 1 and idx2 <= 32 and idx1 <= depth and
+       when idx1 >= 1 and idx1 <= 64 and idx2 >= 1 and idx2 <= 64 and idx1 <= depth and
               idx2 <= depth do
     finish_term_f(
-      elem(@app_vv_32, bsl(idx1 - 1, 5) + idx2 - 1),
+      elem(@app_vv_64, bsl(idx1 - 1, 6) + idx2 - 1),
       rest,
       btbl,
       depth,
@@ -548,7 +552,13 @@ defmodule Plutus.Flat do
        )
        when idx >= 1 and idx <= depth do
     b = decode_builtin(id, btbl)
-    finish_term_f({:apply, b, elem(@var_tuples, idx)}, rest, btbl, depth, stack)
+
+    term =
+      if idx <= 32,
+        do: elem(@app_bv_32, bsl(id, 5) + idx - 1),
+        else: {:apply, b, elem(@var_tuples, idx)}
+
+    finish_term_f(term, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<3::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
@@ -590,12 +600,12 @@ defmodule Plutus.Flat do
          depth,
          stack
        )
-       when i1 >= 1 and i1 <= 32 and i2 >= 1 and i2 <= 32 and i1 <= depth and i2 <= depth do
+       when i1 >= 1 and i1 <= 64 and i2 >= 1 and i2 <= 64 and i1 <= depth and i2 <= depth do
     decode_f(
       rest,
       btbl,
       depth,
-      [elem(@app_vv_32, bsl(i1 - 1, 5) + i2 - 1) | stack]
+      [elem(@app_vv_64, bsl(i1 - 1, 6) + i2 - 1) | stack]
     )
   end
 
@@ -622,7 +632,13 @@ defmodule Plutus.Flat do
        )
        when idx >= 1 and idx <= depth do
     b = decode_builtin(id, btbl)
-    decode_f(rest, btbl, depth, [{:apply, b, elem(@var_tuples, idx)} | stack])
+
+    term =
+      if idx <= 32,
+        do: elem(@app_bv_32, bsl(id, 5) + idx - 1),
+        else: {:apply, b, elem(@var_tuples, idx)}
+
+    decode_f(rest, btbl, depth, [term | stack])
   end
 
   defp decode_f(<<3::4, 2::4, rest::bitstring>>, btbl, depth, stack) do
@@ -726,6 +742,38 @@ defmodule Plutus.Flat do
     end
 
     finish_term_f(elem(@force_var_tuples, idx), rest, btbl, depth, stack)
+  end
+
+  defp decode_f(
+         <<5::4, 3::4, 0::4, 0::1, idx::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when idx >= 1 and idx <= depth do
+    decode_f(rest, btbl, depth, [elem(@var_tuples, idx), :force | stack])
+  end
+
+  defp decode_f(
+         <<5::4, 3::4, 5::4, 0::4, 0::1, idx::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when idx >= 1 and idx <= depth do
+    decode_f(rest, btbl, depth, [elem(@force_var_tuples, idx), :force | stack])
+  end
+
+  defp decode_f(<<5::4, 3::4, 5::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [decode_f1_builtin(id, btbl), :force | stack])
+  end
+
+  defp decode_f(<<5::4, 3::4, 7::4, id::7, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [decode_builtin(id, btbl), :force | stack])
+  end
+
+  defp decode_f(<<5::4, 3::4, 3::4, rest::bitstring>>, btbl, depth, stack) do
+    decode_f(rest, btbl, depth, [:app1, :app1, :force | stack])
   end
 
   defp decode_f(<<5::4, 3::4, rest::bitstring>>, btbl, depth, stack) do
