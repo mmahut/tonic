@@ -71,6 +71,19 @@ defmodule Plutus.Flat do
                   )
 
   @var_tuples for(i <- 0..255, do: {:var, i}) |> List.to_tuple()
+  @force_var_tuples for(i <- 0..255, do: {:force, elem(@var_tuples, i)}) |> List.to_tuple()
+  @lam_var_tuples for(i <- 0..255, do: {:lam, elem(@var_tuples, i)}) |> List.to_tuple()
+  @delay_var_tuples for(i <- 0..255, do: {:delay, elem(@var_tuples, i)}) |> List.to_tuple()
+  @app_vv_32 (for i <- 1..32, j <- 1..32 do
+                {:apply, elem(@var_tuples, i), elem(@var_tuples, j)}
+              end)
+             |> List.to_tuple()
+  @constr_empty_tuples for(t <- 0..15, do: {:constr, t, []}) |> List.to_tuple()
+  @con_unit {:con, :unit, :unit}
+  @con_false {:con, :bool, false}
+  @con_true {:con, :bool, true}
+  @delay_error {:delay, :error}
+  @lam_error {:lam, :error}
 
   @int_u7_cons (for u <- 0..127 do
                   n =
@@ -147,6 +160,9 @@ defmodule Plutus.Flat do
     end
   end
 
+  defguardp is_fun_term(fun)
+            when is_tuple(fun) and elem(fun, 0) != :__constr and elem(fun, 0) != :__case_br
+
   defmacrop finish_term_f(val, rest, btbl, depth, stack) do
     quote do
       v = unquote(val)
@@ -158,9 +174,48 @@ defmodule Plutus.Flat do
         [:app1 | s] ->
           decode_f(unquote(rest), unquote(btbl), unquote(depth), [v | s])
 
-        [fun, :app1 | s]
-        when is_tuple(fun) and elem(fun, 0) != :__constr and elem(fun, 0) != :__case_br ->
+        [fun, :app1 | s] when is_fun_term(fun) ->
           decode_f(unquote(rest), unquote(btbl), unquote(depth), [{:apply, fun, v} | s])
+
+        [fun1, fun2, :app1 | s] when is_fun_term(fun1) and is_fun_term(fun2) ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth),
+            [{:apply, fun2, {:apply, fun1, v}} | s]
+          )
+
+        [fun, :beta_lam | s] when is_fun_term(fun) ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth) - 1,
+            [{:lam, {:apply, fun, v}} | s]
+          )
+
+        [fun, :lam, :app1 | s] when is_fun_term(fun) ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth) - 1,
+            [{:lam, {:apply, fun, v}} | s]
+          )
+
+        [fun, :force, :app1 | s] when is_fun_term(fun) ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth),
+            [{:force, {:apply, fun, v}} | s]
+          )
+
+        [fun, :delay, :app1 | s] when is_fun_term(fun) ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth),
+            [{:delay, {:apply, fun, v}} | s]
+          )
 
         [:beta_lam | s] ->
           decode_f(unquote(rest), unquote(btbl), unquote(depth) - 1, [{:lam, v} | s])
@@ -174,6 +229,14 @@ defmodule Plutus.Flat do
             unquote(btbl),
             unquote(depth) - 2,
             [{:lam, {:lam, v}} | s]
+          )
+
+        [:lam3, :app1 | s] ->
+          decode_f(
+            unquote(rest),
+            unquote(btbl),
+            unquote(depth) - 3,
+            [{:lam, {:lam, {:lam, v}}} | s]
           )
 
         [:delay, :app1 | s] ->
@@ -411,11 +474,11 @@ defmodule Plutus.Flat do
 
   defp decode_f(<<1::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
        when idx >= 1 and idx <= depth do
-    finish_term_f({:delay, elem(@var_tuples, idx)}, rest, btbl, depth, stack)
+    finish_term_f(elem(@delay_var_tuples, idx), rest, btbl, depth, stack)
   end
 
   defp decode_f(<<1::4, 6::4, rest::bitstring>>, btbl, depth, stack) do
-    finish_term_f({:delay, :error}, rest, btbl, depth, stack)
+    finish_term_f(@delay_error, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<1::4, rest::bitstring>>, btbl, depth, stack) do
@@ -432,11 +495,28 @@ defmodule Plutus.Flat do
 
   defp decode_f(<<2::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
        when idx >= 1 and idx <= depth + 1 do
-    finish_term_f({:lam, elem(@var_tuples, idx)}, rest, btbl, depth, stack)
+    finish_term_f(elem(@lam_var_tuples, idx), rest, btbl, depth, stack)
   end
 
   defp decode_f(<<2::4, rest::bitstring>>, btbl, depth, stack) do
     decode_f(rest, btbl, depth + 1, [:lam | stack])
+  end
+
+  defp decode_f(
+         <<3::4, 0::4, 0::1, idx1::7, 0::4, 0::1, idx2::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when idx1 >= 1 and idx1 <= 32 and idx2 >= 1 and idx2 <= 32 and idx1 <= depth and
+              idx2 <= depth do
+    finish_term_f(
+      elem(@app_vv_32, bsl(idx1 - 1, 5) + idx2 - 1),
+      rest,
+      btbl,
+      depth,
+      stack
+    )
   end
 
   defp decode_f(
@@ -486,7 +566,37 @@ defmodule Plutus.Flat do
 
   defp decode_f(<<3::4, 5::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
        when idx >= 1 and idx <= depth do
-    decode_f(rest, btbl, depth, [{:force, elem(@var_tuples, idx)} | stack])
+    decode_f(rest, btbl, depth, [elem(@force_var_tuples, idx) | stack])
+  end
+
+  defp decode_f(
+         <<3::4, 5::4, 0::4, 1::1, c0::7, 0::1, 1::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       ) do
+    idx = bor(c0, 128)
+
+    if idx > depth do
+      throw({:flat_error, {:free_variable, idx, depth}})
+    end
+
+    decode_f(rest, btbl, depth, [elem(@force_var_tuples, idx) | stack])
+  end
+
+  defp decode_f(
+         <<3::4, 3::4, 0::4, 0::1, i1::7, 0::4, 0::1, i2::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       )
+       when i1 >= 1 and i1 <= 32 and i2 >= 1 and i2 <= 32 and i1 <= depth and i2 <= depth do
+    decode_f(
+      rest,
+      btbl,
+      depth,
+      [elem(@app_vv_32, bsl(i1 - 1, 5) + i2 - 1) | stack]
+    )
   end
 
   defp decode_f(
@@ -565,15 +675,15 @@ defmodule Plutus.Flat do
   end
 
   defp decode_f(<<4::4, 1::1, 3::4, 0::1, rest::bitstring>>, btbl, depth, stack) do
-    finish_term_f({:con, :unit, :unit}, rest, btbl, depth, stack)
+    finish_term_f(@con_unit, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<4::4, 1::1, 4::4, 0::1, 0::1, rest::bitstring>>, btbl, depth, stack) do
-    finish_term_f({:con, :bool, false}, rest, btbl, depth, stack)
+    finish_term_f(@con_false, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<4::4, 1::1, 4::4, 0::1, 1::1, rest::bitstring>>, btbl, depth, stack) do
-    finish_term_f({:con, :bool, true}, rest, btbl, depth, stack)
+    finish_term_f(@con_true, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<4::4, 1::1, 8::4, 0::1, rest::bitstring>>, btbl, depth, stack) do
@@ -600,7 +710,22 @@ defmodule Plutus.Flat do
 
   defp decode_f(<<5::4, 0::4, 0::1, idx::7, rest::bitstring>>, btbl, depth, stack)
        when idx >= 1 and idx <= depth do
-    finish_term_f({:force, elem(@var_tuples, idx)}, rest, btbl, depth, stack)
+    finish_term_f(elem(@force_var_tuples, idx), rest, btbl, depth, stack)
+  end
+
+  defp decode_f(
+         <<5::4, 0::4, 1::1, c0::7, 0::1, 1::7, rest::bitstring>>,
+         btbl,
+         depth,
+         stack
+       ) do
+    idx = bor(c0, 128)
+
+    if idx > depth do
+      throw({:flat_error, {:free_variable, idx, depth}})
+    end
+
+    finish_term_f(elem(@force_var_tuples, idx), rest, btbl, depth, stack)
   end
 
   defp decode_f(<<5::4, 3::4, rest::bitstring>>, btbl, depth, stack) do
@@ -620,11 +745,11 @@ defmodule Plutus.Flat do
   end
 
   defp decode_f(<<6::4, rest::bitstring>>, btbl, depth, [:beta_lam | s]) do
-    decode_f(rest, btbl, depth - 1, [{:lam, :error} | s])
+    decode_f(rest, btbl, depth - 1, [@lam_error | s])
   end
 
   defp decode_f(<<6::4, rest::bitstring>>, btbl, depth, [:lam, :app1 | s]) do
-    decode_f(rest, btbl, depth - 1, [{:lam, :error} | s])
+    decode_f(rest, btbl, depth - 1, [@lam_error | s])
   end
 
   defp decode_f(<<6::4, rest::bitstring>>, btbl, depth, stack) do
@@ -652,7 +777,8 @@ defmodule Plutus.Flat do
 
   defp decode_f(<<8::4, 0::1, tag::7, 0::1, rest::bitstring>>, btbl, depth, stack) do
     unless elem(btbl, 303), do: throw({:flat_error, :constr_not_available})
-    finish_term_f({:constr, tag, []}, rest, btbl, depth, stack)
+    val = if tag <= 15, do: elem(@constr_empty_tuples, tag), else: {:constr, tag, []}
+    finish_term_f(val, rest, btbl, depth, stack)
   end
 
   defp decode_f(<<8::4, 0::1, tag::7, 1::1, rest::bitstring>>, btbl, depth, stack) do
