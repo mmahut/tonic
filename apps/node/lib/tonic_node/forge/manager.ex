@@ -1,7 +1,7 @@
 defmodule TonicNode.Forge.Manager do
   use GenServer
 
-  alias TonicNode.Forge.{DoubleSignGuard, PoolDiscovery, Scheduler}
+  alias TonicNode.Forge.{Cip0203, DoubleSignGuard, PoolDiscovery, Scheduler}
   alias TonicNode.Leios.VotePool
   alias TonicNode.Log
 
@@ -53,7 +53,7 @@ defmodule TonicNode.Forge.Manager do
     clock = Keyword.fetch!(scheduler_base_opts, :clock)
     guard = Keyword.fetch!(scheduler_base_opts, :guard)
     vote_pool = Keyword.get(scheduler_base_opts, :vote_pool)
-    default_producer_id = Keyword.get(scheduler_base_opts, :producer_id, 0)
+    default_producer_id = Keyword.get(scheduler_base_opts, :producer_id, Cip0203.tonic_id())
     default_cip0203 = Keyword.get(scheduler_base_opts, :cip0203_payload, false)
 
     state = %{

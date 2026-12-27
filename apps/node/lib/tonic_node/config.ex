@@ -62,7 +62,7 @@ defmodule TonicNode.Config do
     genesis_dir = Keyword.get(opts, :genesis_dir)
     pools_dir = Keyword.get(opts, :pools_dir)
     forge = resolve_forge(opts)
-    producer_id = Keyword.get(opts, :producer_id, 0)
+    producer_id = Keyword.get(opts, :producer_id, Cip0203.tonic_id())
     cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
     allow_preprod_forging = Keyword.get(opts, :allow_preprod_forging, false) == true
     allow_preview_forging = Keyword.get(opts, :allow_preview_forging, false) == true
@@ -266,7 +266,7 @@ defmodule TonicNode.Config do
            ),
          {:ok, _minor} <-
            Cip0203.resolve_header_minor(
-             producer_id: cfg.producer_id || 0,
+             producer_id: cfg.producer_id || Cip0203.tonic_id(),
              cip0203_payload: cfg.cip0203_payload || false
            ),
          :ok <- validate_pools_dir_credentials(cfg, opts) do
@@ -293,7 +293,7 @@ defmodule TonicNode.Config do
     else
       with {:ok, _loaded} <-
              PoolDiscovery.load_all(pools_dir, cfg.clock,
-               producer_id: cfg.producer_id || 0,
+               producer_id: cfg.producer_id || Cip0203.tonic_id(),
                cip0203_payload: cfg.cip0203_payload == true
              ),
            do: :ok

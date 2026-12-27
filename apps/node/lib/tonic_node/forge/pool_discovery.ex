@@ -1,5 +1,5 @@
 defmodule TonicNode.Forge.PoolDiscovery do
-  alias TonicNode.Forge.Credentials
+  alias TonicNode.Forge.{Cip0203, Credentials}
 
   @required_files ["kes.skey", "vrf.skey", "opcert.cert"]
 
@@ -22,7 +22,7 @@ defmodule TonicNode.Forge.PoolDiscovery do
 
   @spec load_all(String.t(), map(), keyword()) :: {:ok, [map()]} | {:error, term()}
   def load_all(pools_dir, clock, defaults \\ []) when is_binary(pools_dir) and is_list(defaults) do
-    default_producer_id = Keyword.get(defaults, :producer_id, 0)
+    default_producer_id = Keyword.get(defaults, :producer_id, Cip0203.tonic_id())
     default_cip0203 = Keyword.get(defaults, :cip0203_payload, false)
 
     with {:ok, entries} <- discover(pools_dir) do

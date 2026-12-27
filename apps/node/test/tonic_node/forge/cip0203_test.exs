@@ -57,6 +57,9 @@ defmodule TonicNode.Forge.Cip0203Test do
     assert {:error, {:invalid_cip0203_minor, -1}} = Cip0203.decode_minor(-1)
     assert {:error, {:invalid_cip0203_minor, 4_294_967_296}} = Cip0203.decode_minor(4_294_967_296)
 
+    assert {:ok, 66} = Cip0203.resolve_header_minor([])
+    assert {:ok, 0} = Cip0203.resolve_header_minor(producer_id: 0)
+
     assert {:error, {:payload_requires_tonic_id, 0}} =
              Cip0203.resolve_header_minor(producer_id: 0, cip0203_payload: true)
 

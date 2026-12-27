@@ -48,7 +48,7 @@ defmodule TonicNode.Forge.Scheduler do
     clock = Keyword.fetch!(opts, :clock)
     network = Keyword.get(opts, :network, :devnet)
     network_id = Keyword.get(opts, :network_id, 0)
-    producer_id = Keyword.get(opts, :producer_id, 0)
+    producer_id = Keyword.get(opts, :producer_id, Cip0203.tonic_id())
     cip0203_payload = Keyword.get(opts, :cip0203_payload, false)
     allow_preprod? = Keyword.get(opts, :allow_preprod_forging, false) == true
     allow_preview? = Keyword.get(opts, :allow_preview_forging, false) == true

@@ -1,6 +1,7 @@
 defmodule TonicNode.Forge.SchedulePrinter do
   alias Consensus.Praos.LeaderSchedule
   alias Consensus.SlotClock
+  alias TonicNode.Forge.Cip0203
   alias TonicNode.Log
 
   @spec compute_epoch_schedule(map(), map(), non_neg_integer(), keyword()) :: map()
@@ -120,7 +121,7 @@ defmodule TonicNode.Forge.SchedulePrinter do
 
   @spec print_epoch_schedule(map(), keyword()) :: :ok
   def print_epoch_schedule(schedule, opts \\ []) do
-    producer_id = Keyword.get(opts, :producer_id, 0)
+    producer_id = Keyword.get(opts, :producer_id, Cip0203.tonic_id())
     network = Keyword.get(opts, :network, :devnet)
     tip = Keyword.get(opts, :tip, :origin)
     tip_str = format_tip(tip)

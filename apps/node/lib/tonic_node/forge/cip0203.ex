@@ -167,7 +167,7 @@ defmodule TonicNode.Forge.Cip0203 do
   @spec resolve_header_minor(keyword() | map()) :: {:ok, non_neg_integer()} | {:error, term()}
   def resolve_header_minor(opts \\ []) do
     with {:ok, opt_map} <- normalize_opts(opts) do
-      producer_id = Map.get(opt_map, :producer_id, 0)
+      producer_id = Map.get(opt_map, :producer_id, @tonic_id)
       payload_opt = Map.get(opt_map, :cip0203_payload, false)
 
       cond do

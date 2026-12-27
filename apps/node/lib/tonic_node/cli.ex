@@ -1,7 +1,7 @@
 defmodule TonicNode.CLI do
   alias Consensus.SlotClock
   alias TonicNode.{ChainDB, Config, Log}
-  alias TonicNode.Forge.{Credentials, Manager, PoolDiscovery, SchedulePrinter}
+  alias TonicNode.Forge.{Cip0203, Credentials, Manager, PoolDiscovery, SchedulePrinter}
 
   def main(["run" | rest]), do: run_node(rest, on_error: &halt_error/1)
   def main(["leader-schedule" | rest]), do: leader_schedule(rest, on_error: &halt_error/1)
@@ -347,7 +347,7 @@ defmodule TonicNode.CLI do
       --pools-dir <dir>
       --start-as-non-producing-node
       --non-producing-node
-      --producer-id <int>
+      --producer-id <int> (default: 66, 0 to disable)
       --cip0203-payload / --no-cip0203-payload
       --peer-sharing / --no-peer-sharing
       --target-dynamic-peers <int>
@@ -375,7 +375,7 @@ defmodule TonicNode.CLI do
       --shelley-operational-certificate <path>
       --shelley-bls-key <path>
       --pools-dir <dir>
-      --producer-id <int>
+      --producer-id <int> (default: 66, 0 to disable)
       --allow-mainnet-forging
       --allow-preview-forging
       --allow-musashi-forging
@@ -387,7 +387,7 @@ defmodule TonicNode.CLI do
   defp resolve_schedule_entries(%Config{pools_dir: dir} = config) when is_binary(dir) do
     with {:ok, loaded} <-
            PoolDiscovery.load_all(dir, config.clock,
-             producer_id: config.producer_id || 0,
+             producer_id: config.producer_id || Cip0203.tonic_id(),
              cip0203_payload: config.cip0203_payload == true
            ) do
       {:ok, {:multi, loaded}}

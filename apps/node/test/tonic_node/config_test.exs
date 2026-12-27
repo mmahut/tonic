@@ -138,6 +138,14 @@ defmodule TonicNode.ConfigTest do
     assert {:error, :mainnet_forging_forbidden} =
              Config.validate_forge_allowed(:mainnet, 1, 1, true, allow_mainnet_forging: true)
 
+    assert {:ok, default_cfg} = Config.load([])
+    assert default_cfg.producer_id == 66
+    assert default_cfg.header_minor_version == 66
+
+    assert {:ok, disabled_cfg} = Config.load(producer_id: 0)
+    assert disabled_cfg.producer_id == 0
+    assert disabled_cfg.header_minor_version == 0
+
     assert {:ok, cfg} =
              Config.load(
                network: :mainnet,

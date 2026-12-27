@@ -23,7 +23,7 @@ defmodule TonicNode.Forge.BlockBuilder do
     network_id = Map.fetch!(params, :network_id)
     utxo_lookup = Map.fetch!(params, :utxo_lookup)
     entries = Map.get(params, :mempool_entries, [])
-    producer_id = Map.get(params, :producer_id, 0)
+    producer_id = Map.get(params, :producer_id, Cip0203.tonic_id())
     cip0203_payload = Map.get(params, :cip0203_payload, false)
     verify_bbody? = Map.get(params, :verify_bbody, true)
     deadline_ms = Map.get(params, :deadline_ms)
