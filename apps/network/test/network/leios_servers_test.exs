@@ -444,4 +444,61 @@ defmodule Network.LeiosServersTest do
     Mux.close(srv_mux)
     assert_receive {:DOWN, ^ref, :process, ^lf_srv, :normal}, 2_000
   end
+
+  test "LeiosNotify defaults to infinite busy timeout" do
+    {cli_mux, srv_mux} = open_v17_duplex_pair()
+
+    on_exit(fn ->
+      Enum.each([cli_mux, srv_mux], &safe_close_mux/1)
+    end)
+
+    {:ok, notify_provider} = MockNotifyProvider.start_link()
+
+    {:ok, _ln_srv} =
+      LeiosNotifyServer.start_link(
+        mux: srv_mux,
+        provider: {MockNotifyProvider, notify_provider}
+      )
+
+    {:ok, ln} = LeiosNotify.start_link(mux: cli_mux, subscriber: self(), auto_request: true)
+
+    Process.sleep(50)
+    assert Process.alive?(ln)
+    assert {:ln_busy, %{busy_timeout_ms: :infinity}} = :sys.get_state(ln)
+
+    {raw_hdr, expected_hash} = sample_dijkstra_wrapped_header(103, 7)
+
+    :ok =
+      MockNotifyProvider.push(notify_provider, {:block_announcement, %{era_tag: 7, raw: raw_hdr}})
+
+    assert_receive {:leios_notify, ^ln, {:block_announcement, %{hash: ^expected_hash}}}, 2_000
+  end
+
+  test "LeiosNotify honors explicit finite busy_timeout_ms override" do
+    {cli_mux, srv_mux} = open_v17_duplex_pair()
+
+    on_exit(fn ->
+      Enum.each([cli_mux, srv_mux], &safe_close_mux/1)
+    end)
+
+    {:ok, notify_provider} = MockNotifyProvider.start_link()
+
+    {:ok, _ln_srv} =
+      LeiosNotifyServer.start_link(
+        mux: srv_mux,
+        provider: {MockNotifyProvider, notify_provider}
+      )
+
+    Process.flag(:trap_exit, true)
+
+    {:ok, ln} =
+      LeiosNotify.start_link(
+        mux: cli_mux,
+        subscriber: self(),
+        auto_request: true,
+        busy_timeout_ms: 40
+      )
+
+    assert_receive {:EXIT, ^ln, {:shutdown, :leios_notify_busy_timeout}}, 1_000
+  end
 end

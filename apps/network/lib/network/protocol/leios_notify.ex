@@ -8,7 +8,7 @@ defmodule Network.Protocol.LeiosNotify do
 
   @protocol_id 18
   @max_msg_size 2_097_152
-  @busy_timeout_ms 600_000
+  @busy_timeout_ms :infinity
   @quit_timeout_ms 10_000
 
   def protocol_id, do: @protocol_id

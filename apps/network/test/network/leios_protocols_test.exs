@@ -42,6 +42,7 @@ defmodule Network.LeiosProtocolsTest do
   end
 
   test "LeiosNotify state transitions" do
+    assert LeiosNotify.busy_timeout_ms() == :infinity
     assert {:ok, :ln_busy} = LeiosNotify.transition(:ln_idle, {:send, :request_next})
     assert {:ok, :ln_idle} = LeiosNotify.transition(:ln_busy, {:recv, :block_announcement})
     assert {:ok, :ln_idle} = LeiosNotify.transition(:ln_busy, {:recv, :block_offer})

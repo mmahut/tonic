@@ -279,7 +279,8 @@ defmodule Network.Peer.Connection do
         ln_opts = [
           mux: mux_name,
           subscriber: Keyword.get(opts, :leios_subscriber),
-          auto_request: true
+          auto_request: true,
+          busy_timeout_ms: Keyword.get(opts, :leios_notify_busy_timeout_ms, :infinity)
         ]
 
         lf_opts = [mux: mux_name]
