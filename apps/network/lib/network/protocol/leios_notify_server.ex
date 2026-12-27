@@ -162,6 +162,39 @@ defmodule Network.Protocol.LeiosNotifyServer do
     {:keep_state, data}
   end
 
+  def ln_done(:info, {:DOWN, ref, :process, _pid, _reason}, %{provider_ref: ref} = data) do
+    {:keep_state, %{data | provider_ref: nil}}
+  end
+
+  def ln_done(:info, {:mux_raw, @protocol_id, raw}, data) do
+    handle_done_wire(raw, data)
+  end
+
+  def ln_done(:info, {:mux_msg, @protocol_id, ann}, data) do
+    handle_done_wire(ann.raw, data)
+  end
+
+  defp handle_done_wire(raw, data) do
+    raw_size = byte_size(raw)
+
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: 4_096),
+         {:ok, msg} <- LeiosNotify.decode_message(ann) do
+      case msg do
+        :request_next ->
+          {:next_state, :ln_idle, reset_session(data),
+           [{:next_event, :info, {:mux_raw, @protocol_id, raw}}]}
+
+        _ ->
+          ack_wire(data, raw_size)
+          {:stop, {:shutdown, {:agency_violation, :ln_done, raw}}, data}
+      end
+    else
+      _ ->
+        ack_wire(data, raw_size)
+        {:stop, {:shutdown, {:agency_violation, :ln_done, raw}}, data}
+    end
+  end
+
   defp handle_idle_wire(raw, data) do
     raw_size = byte_size(raw)
 
@@ -174,7 +207,7 @@ defmodule Network.Protocol.LeiosNotifyServer do
         :quit ->
           ack_wire(data, raw_size)
           _ = safe_send(data.mux, LeiosNotify.encode_done())
-          {:stop, :normal, data}
+          {:next_state, :ln_done, reset_session(data)}
 
         other ->
           ack_wire(data, raw_size)
@@ -462,4 +495,23 @@ defmodule Network.Protocol.LeiosNotifyServer do
   end
 
   defp monitor_provider(_), do: nil
+
+  defp reset_session(data) do
+    %{
+      data
+      | awaiting_ack_bytes: nil,
+        announced_rbs: MapSet.new(),
+        announced_rb_order: :queue.new(),
+        announced_ebs: MapSet.new(),
+        announced_eb_order: :queue.new(),
+        sent_votes: MapSet.new(),
+        sent_vote_order: :queue.new(),
+        sent_block_offers: MapSet.new(),
+        sent_block_offer_order: :queue.new(),
+        sent_txs_offers: MapSet.new(),
+        sent_txs_offer_order: :queue.new(),
+        queue: :queue.new(),
+        queue_len: 0
+    }
+  end
 end

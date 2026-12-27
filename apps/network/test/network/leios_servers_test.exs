@@ -335,4 +335,113 @@ defmodule Network.LeiosServersTest do
     :ok = MockNotifyProvider.push(notify_provider, {:votes, [vote_1, vote_2]})
     assert_receive {:leios_notify, _, {:votes, [^vote_2]}}, 2_000
   end
+
+  test "LeiosNotifyServer transitions to ln_done on quit and restarts on re-promotion" do
+    {cli_mux, srv_mux} = open_v17_duplex_pair()
+
+    on_exit(fn ->
+      Enum.each([cli_mux, srv_mux], &safe_close_mux/1)
+    end)
+
+    {:ok, notify_provider} = MockNotifyProvider.start_link()
+
+    {:ok, ln_srv} =
+      LeiosNotifyServer.start_link(
+        mux: srv_mux,
+        provider: {MockNotifyProvider, notify_provider}
+      )
+
+    ref = Process.monitor(ln_srv)
+    :ok = Mux.register(cli_mux, LeiosNotify.protocol_id(), self(), raw: true)
+
+    :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), LeiosNotify.encode_quit())
+    assert_receive {:mux_raw, 18, raw_done}, 2_000
+    Mux.ack(cli_mux, LeiosNotify.protocol_id(), byte_size(raw_done))
+    assert {:ok, done_ann} = Cbor.decode(raw_done, max_depth: Cbor.block_max_depth())
+    assert {:ok, :done} = LeiosNotify.decode_message(done_ann)
+    assert Process.alive?(ln_srv)
+
+    {raw_hdr_ignored, _ignored_hash} = sample_dijkstra_wrapped_header(99, 4)
+
+    :ok =
+      MockNotifyProvider.push(
+        notify_provider,
+        {:block_announcement, %{era_tag: 7, raw: raw_hdr_ignored}}
+      )
+
+    refute_receive {:mux_raw, 18, _}, 50
+
+    :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), LeiosNotify.encode_request_next())
+    Process.sleep(20)
+    {raw_hdr, expected_hash} = sample_dijkstra_wrapped_header(101, 6)
+
+    :ok =
+      MockNotifyProvider.push(notify_provider, {:block_announcement, %{era_tag: 7, raw: raw_hdr}})
+
+    assert_receive {:mux_raw, 18, raw_ann}, 2_000
+    Mux.ack(cli_mux, LeiosNotify.protocol_id(), byte_size(raw_ann))
+    assert {:ok, ann_cbor} = Cbor.decode(raw_ann, max_depth: Cbor.block_max_depth())
+
+    assert {:ok, {:block_announcement, %{hash: ^expected_hash}}} =
+             LeiosNotify.decode_message(ann_cbor)
+
+    :ok = Mux.send_payload(cli_mux, LeiosNotify.protocol_id(), LeiosNotify.encode_quit())
+    assert_receive {:mux_raw, 18, raw_done2}, 2_000
+    Mux.ack(cli_mux, LeiosNotify.protocol_id(), byte_size(raw_done2))
+    assert Process.alive?(ln_srv)
+
+    Process.unlink(cli_mux)
+    Process.unlink(srv_mux)
+    Mux.close(srv_mux)
+    assert_receive {:DOWN, ^ref, :process, ^ln_srv, :normal}, 2_000
+  end
+
+  test "LeiosFetchServer transitions to lf_done on done and restarts on re-promotion" do
+    {cli_mux, srv_mux} = open_v17_duplex_pair()
+
+    on_exit(fn ->
+      Enum.each([cli_mux, srv_mux], &safe_close_mux/1)
+    end)
+
+    tx1 = Cbor.encode({:array, [{:map, []}, {:map, []}, {:simple, 22}, true]})
+    h1 = Crypto.blake2b_256(tx1)
+    refs = [{h1, byte_size(tx1)}]
+    raw_eb = LeiosFetch.canonical_eb_encode(refs)
+    eb_hash = Crypto.blake2b_256(raw_eb)
+    pt = {100, eb_hash}
+
+    {:ok, fetch_provider} =
+      MockLeiosProvider.start_link(
+        %{eb_hash => {:ok, %{slot: 100, eb_hash: eb_hash, refs: refs, raw_eb: raw_eb}}},
+        %{h1 => {:ok, tx1}}
+      )
+
+    {:ok, lf_srv} =
+      LeiosFetchServer.start_link(
+        mux: srv_mux,
+        provider: {MockLeiosProvider, fetch_provider}
+      )
+
+    ref = Process.monitor(lf_srv)
+    :ok = Mux.register(cli_mux, LeiosFetch.protocol_id(), self(), raw: true)
+
+    :ok = Mux.send_payload(cli_mux, LeiosFetch.protocol_id(), LeiosFetch.encode_done())
+    Process.sleep(30)
+    assert Process.alive?(lf_srv)
+
+    :ok = Mux.send_payload(cli_mux, LeiosFetch.protocol_id(), LeiosFetch.encode_block_request(pt))
+    assert_receive {:mux_raw, 19, raw_blk}, 2_000
+    Mux.ack(cli_mux, LeiosFetch.protocol_id(), byte_size(raw_blk))
+    assert {:ok, blk_ann} = Cbor.decode(raw_blk, max_depth: Cbor.block_max_depth())
+    assert {:ok, {:block, ^refs, ^raw_eb}} = LeiosFetch.decode_message(blk_ann)
+
+    :ok = Mux.send_payload(cli_mux, LeiosFetch.protocol_id(), LeiosFetch.encode_done())
+    Process.sleep(30)
+    assert Process.alive?(lf_srv)
+
+    Process.unlink(cli_mux)
+    Process.unlink(srv_mux)
+    Mux.close(srv_mux)
+    assert_receive {:DOWN, ^ref, :process, ^lf_srv, :normal}, 2_000
+  end
 end

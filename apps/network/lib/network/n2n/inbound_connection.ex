@@ -224,7 +224,7 @@ defmodule Network.N2N.InboundConnection do
       end
 
     leios_children =
-      if Keyword.get(opts, :leios, false) == true and handshake_ver >= 17 do
+      if Keyword.get(opts, :leios, false) == true and handshake_ver >= 16 do
         [
           %{
             id: LeiosNotifyServer,

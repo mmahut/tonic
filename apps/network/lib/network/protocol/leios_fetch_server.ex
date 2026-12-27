@@ -76,6 +76,41 @@ defmodule Network.Protocol.LeiosFetchServer do
     {:stop, {:shutdown, {:mux_closed, reason}}, data}
   end
 
+  def lf_done(:info, {:mux_closed, @protocol_id, _reason}, data) do
+    {:stop, :normal, data}
+  end
+
+  def lf_done(:info, {:mux_raw, @protocol_id, raw}, data) do
+    handle_done_wire(raw, data)
+  end
+
+  def lf_done(:info, {:mux_msg, @protocol_id, ann}, data) do
+    handle_done_wire(ann.raw, data)
+  end
+
+  defp handle_done_wire(raw, data) do
+    raw_size = byte_size(raw)
+
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: 4_096),
+         {:ok, msg} <- LeiosFetch.decode_message(ann) do
+      case msg do
+        {:block_request, _} ->
+          {:next_state, :lf_idle, data, [{:next_event, :info, {:mux_raw, @protocol_id, raw}}]}
+
+        {:block_txs_request, _, _} ->
+          {:next_state, :lf_idle, data, [{:next_event, :info, {:mux_raw, @protocol_id, raw}}]}
+
+        _ ->
+          ack_wire(data, raw_size)
+          {:stop, {:shutdown, {:agency_violation, :lf_done, raw}}, data}
+      end
+    else
+      _ ->
+        ack_wire(data, raw_size)
+        {:stop, {:shutdown, {:agency_violation, :lf_done, raw}}, data}
+    end
+  end
+
   defp handle_client_wire(raw, data) do
     raw_size = byte_size(raw)
 
@@ -84,7 +119,7 @@ defmodule Network.Protocol.LeiosFetchServer do
       case msg do
         :done ->
           ack_wire(data, raw_size)
-          {:stop, :normal, data}
+          {:next_state, :lf_done, data}
 
         {:block_request, {_slot, eb_hash}} ->
           res = serve_eb(eb_hash, data)

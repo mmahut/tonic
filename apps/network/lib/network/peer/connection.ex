@@ -275,7 +275,7 @@ defmodule Network.Peer.Connection do
       end
 
     leios_children =
-      if Keyword.get(opts, :leios, false) == true and handshake_ver >= 17 do
+      if Keyword.get(opts, :leios, false) == true and handshake_ver >= 16 do
         ln_opts = [
           mux: mux_name,
           subscriber: Keyword.get(opts, :leios_subscriber),
