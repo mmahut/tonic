@@ -3339,4 +3339,47 @@ defmodule TonicNode.ChainDBReadViewTest do
     Process.exit(sub, :kill)
     GenServer.stop(db)
   end
+
+  test "strips persisted legacy leios_seen_txs on bootstrap when leios_store is enabled" do
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic-cdb-leios-strip-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    {:ok, base_cfg} = Config.load(network: :devnet, data_dir: tmp, k: 2, validate_headers: false)
+    cfg = %{base_cfg | leios_params: %{}}
+
+    {:ok, db1} =
+      ChainDB.start_link(
+        config: cfg,
+        initial_ledger_state: TestChainHelper.base_ledger_state(),
+        initial_utxos: %{}
+      )
+
+    assert :ok = GenServer.stop(db1)
+
+    {:ok, store} = Storage.LedgerStore.open(Path.join(tmp, "ledger"))
+    {:ok, ls_bin} = TonicNode.StoreAccess.get_extra(store, "node:ledger_state")
+    ls = :erlang.binary_to_term(ls_bin)
+
+    bloated_ls = %{
+      ls
+      | leios_seen_txs: MapSet.new([:crypto.strong_rand_bytes(32), :crypto.strong_rand_bytes(32)])
+    }
+
+    :ok =
+      TonicNode.StoreAccess.put_extra(
+        store,
+        "node:ledger_state",
+        :erlang.term_to_binary(bloated_ls)
+      )
+
+    :ok = Storage.LedgerStore.close(store)
+
+    {:ok, db2} = ChainDB.start_link(config: cfg)
+    restored = ChainDB.ledger_state(db2)
+    assert restored.leios_seen_txs == MapSet.new()
+    assert :ok = GenServer.stop(db2)
+  end
 end

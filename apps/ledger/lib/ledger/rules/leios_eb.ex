@@ -43,29 +43,41 @@ defmodule Ledger.Rules.LeiosEb do
           {:ok, State.t(), [binary()]} | {:error, term()}
   def apply_eb(txs, %State{} = state, ctx, opts \\ []) when is_list(txs) do
     seen_fn = Keyword.get(opts, :seen_fn, fn _ -> false end)
+    track_in_state? = Keyword.get(opts, :track_in_state, true)
     leios_pp = state.pparams.leios || %{}
     init_totals = %{txs_size: 0, ex_units: %{mem: 0, steps: 0}, ref_scripts_size: 0}
 
-    Enum.reduce_while(txs, {:ok, state, [], init_totals}, fn item,
-                                                             {:ok, cur_st, applied_rev, totals} ->
+    Enum.reduce_while(txs, {:ok, state, [], init_totals, MapSet.new()}, fn item,
+                                                                           {:ok, cur_st,
+                                                                            applied_rev, totals,
+                                                                            eb_seen} ->
       with {:ok, tx} <- ensure_decoded_tx(item) do
-        seen? = MapSet.member?(cur_st.leios_seen_txs, tx.tx_id) or seen_fn.(tx.tx_id)
+        seen? =
+          MapSet.member?(eb_seen, tx.tx_id) or
+            MapSet.member?(cur_st.leios_seen_txs, tx.tx_id) or
+            seen_fn.(tx.tx_id)
 
         cond do
           not tx.is_valid ->
             {:halt, {:error, {:invalid_eb_tx_flag, tx.tx_id}}}
 
           seen? ->
-            {:cont, {:ok, cur_st, applied_rev, totals}}
+            {:cont, {:ok, cur_st, applied_rev, totals, eb_seen}}
 
           true ->
             with {:ok, next_totals} <- accumulate_and_check_eb_limits(totals, tx, cur_st, leios_pp),
                  {:ok, next_st} <- apply_single_eb_tx(tx, cur_st, ctx) do
-              updated_seen = MapSet.put(next_st.leios_seen_txs, tx.tx_id)
+              next_eb_seen = MapSet.put(eb_seen, tx.tx_id)
+
+              next_state =
+                if track_in_state? do
+                  %{next_st | leios_seen_txs: MapSet.put(next_st.leios_seen_txs, tx.tx_id)}
+                else
+                  next_st
+                end
 
               {:cont,
-               {:ok, %{next_st | leios_seen_txs: updated_seen}, [tx.tx_id | applied_rev],
-                next_totals}}
+               {:ok, next_state, [tx.tx_id | applied_rev], next_totals, next_eb_seen}}
             else
               {:error, _} = err -> {:halt, err}
             end
@@ -75,8 +87,11 @@ defmodule Ledger.Rules.LeiosEb do
       end
     end)
     |> case do
-      {:ok, final_st, applied_rev, _totals} -> {:ok, final_st, Enum.reverse(applied_rev)}
-      {:error, _} = err -> err
+      {:ok, final_st, applied_rev, _totals, _eb_seen} ->
+        {:ok, final_st, Enum.reverse(applied_rev)}
+
+      {:error, _} = err ->
+        err
     end
   end
 

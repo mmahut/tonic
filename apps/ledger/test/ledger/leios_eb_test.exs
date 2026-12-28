@@ -359,4 +359,46 @@ defmodule Ledger.LeiosEbTest do
     assert {:error, "MissingVerificationKeyWitnessesUTXOW"} =
              Utxow.validate_and_apply(tx, modern_st, ctx, %{initial_state: modern_st})
   end
+
+  test "apply_eb with track_in_state: false deduplicates intra-EB and via seen_fn without growing state" do
+    {pk, sk} = :crypto.generate_key(:eddsa, :ed25519)
+    kh = Crypto.blake2b_224(pk)
+    addr = <<0x60>> <> kh
+
+    tx_in1 = {:crypto.strong_rand_bytes(32), 0}
+    tx_in2 = {:crypto.strong_rand_bytes(32), 0}
+    out1 = make_utxo_out(addr, 10_000_000)
+    out2 = make_utxo_out(addr, 10_000_000)
+
+    build_tx = fn {h, ix} ->
+      encode_dijkstra_tx(
+        [
+          {{:uint, 0}, {:array, [{:array, [{:bytes, h}, {:uint, ix}]}]}},
+          {{:uint, 1}, {:array, [{:array, [{:bytes, addr}, {:uint, 9_800_000}]}]}},
+          {{:uint, 2}, {:uint, 200_000}}
+        ],
+        [{sk, pk}],
+        true
+      )
+    end
+
+    tx1 = build_tx.(tx_in1)
+    tx2 = build_tx.(tx_in2)
+
+    st = %{base_state() | utxo: %{tx_in1 => out1, tx_in2 => out2}}
+    ctx = %{slot: 1_084_400, epoch: 50, network_id: 0, era_history: nil}
+    seen_set = MapSet.new([tx2.tx_id])
+
+    assert {:ok, next_st, applied_ids} =
+             LeiosEb.apply_eb([tx2, tx1, tx1], st, ctx,
+               seen_fn: &MapSet.member?(seen_set, &1),
+               track_in_state: false
+             )
+
+    assert applied_ids == [tx1.tx_id]
+    assert next_st.leios_seen_txs == MapSet.new()
+    assert not Map.has_key?(next_st.utxo, tx_in1)
+    assert Map.has_key?(next_st.utxo, tx_in2)
+    assert Map.has_key?(next_st.utxo, {tx1.tx_id, 0})
+  end
 end

@@ -125,6 +125,15 @@ defmodule Storage.LeiosStore do
     end
   end
 
+  @spec seen_before_slot?(t(), binary(), non_neg_integer()) :: boolean()
+  def seen_before_slot?(%__MODULE__{engine: engine, db: db}, tx_hash, slot)
+      when is_binary(tx_hash) and byte_size(tx_hash) == 32 and is_integer(slot) and slot >= 0 do
+    case engine.get(db, @seen_prefix <> tx_hash) do
+      {:ok, <<seen_slot::64-big>>} -> seen_slot < slot
+      _ -> false
+    end
+  end
+
   @spec rollback_seen(t(), non_neg_integer()) :: :ok | {:error, term()}
   def rollback_seen(%__MODULE__{engine: engine, db: db}, rollback_slot)
       when is_integer(rollback_slot) and rollback_slot >= 0 do

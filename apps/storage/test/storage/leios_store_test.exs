@@ -42,11 +42,17 @@ defmodule Storage.LeiosStoreTest do
     assert true == LeiosStore.seen_tx?(store, tx1)
     assert true == LeiosStore.seen_tx?(store, tx2)
     assert true == LeiosStore.seen_tx?(store, tx3)
+    assert false == LeiosStore.seen_before_slot?(store, tx1, 100)
+    assert true == LeiosStore.seen_before_slot?(store, tx1, 101)
+    assert false == LeiosStore.seen_before_slot?(store, tx2, 105)
+    assert true == LeiosStore.seen_before_slot?(store, tx2, 106)
+    assert false == LeiosStore.seen_before_slot?(store, :crypto.strong_rand_bytes(32), 200)
 
     assert :ok = LeiosStore.rollback_seen(store, 100)
     assert true == LeiosStore.seen_tx?(store, tx1)
     assert false == LeiosStore.seen_tx?(store, tx2)
     assert false == LeiosStore.seen_tx?(store, tx3)
+    assert false == LeiosStore.seen_before_slot?(store, tx2, 200)
 
     assert :ok = LeiosStore.close(store)
   end

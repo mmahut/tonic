@@ -649,7 +649,10 @@ defmodule TonicNode.ChainDB do
           acquired_by_ref: Map.put(ctx_state.acquired_by_ref, mref, handle)
       }
 
-      trimmed_ctx = %{ctx | ledger_state: %{ctx.ledger_state | snapshots: %{}}}
+      trimmed_ctx = %{
+        ctx
+        | ledger_state: %{ctx.ledger_state | snapshots: %{}, leios_seen_txs: MapSet.new()}
+      }
       {:reply, {:ok, trimmed_ctx, handle, utxo_lookup}, next_state}
     else
       {:error, reason} ->
@@ -1300,7 +1303,12 @@ defmodule TonicNode.ChainDB do
           end
 
         raw_ledger_state = attach_snapshots(safe_binary_to_term(ls_bin), store)
-        ledger_state = sync_network_state_params(raw_ledger_state, config, clock, true)
+
+        ledger_state =
+          raw_ledger_state
+          |> sync_network_state_params(config, clock, true)
+          |> strip_in_memory_leios_seen(leios_store)
+
         praos_state = safe_binary_to_term(ps_bin)
         byron_state = get_optional_extra_term(store, @extra_byron_state)
         byron_pbft = get_optional_extra_term(store, @extra_byron_pbft)
@@ -1326,7 +1334,9 @@ defmodule TonicNode.ChainDB do
         imm_tip_entry = %{
           raw_imm_tip_entry
           | ledger_state:
-              sync_network_state_params(raw_imm_tip_entry.ledger_state, config, clock, false)
+              raw_imm_tip_entry.ledger_state
+              |> sync_network_state_params(config, clock, false)
+              |> strip_in_memory_leios_seen(leios_store)
         }
 
         with :ok <- load_and_reconcile_imm_index(store, imm, imm_by_slot, imm_by_hash),
@@ -3708,8 +3718,11 @@ defmodule TonicNode.ChainDB do
         {utxo_deletes, utxo_inserts} = compute_utxo_delta(initial_fetched, final_utxo)
         undo = compute_utxo_undo(initial_fetched, final_utxo, hdr_hash)
 
-        {:ok, %{next_ledger | utxo: %{}, snapshots: st2.snapshots}, utxo_deletes, utxo_inserts,
-         undo, [], false}
+        clean_pre =
+          %{next_ledger | utxo: %{}, snapshots: st2.snapshots}
+          |> strip_in_memory_leios_seen(state.leios_store)
+
+        {:ok, clean_pre, utxo_deletes, utxo_inserts, undo, [], false}
 
       _ ->
         ann_hash =
@@ -3745,14 +3758,15 @@ defmodule TonicNode.ChainDB do
                    eb_txs,
                    %{st2 | utxo: fetched_utxos},
                    eb_block_ctx(ctx, eb_slot),
-                   seen_fn
+                   seen_fn,
+                   state.leios_store == nil
                  ),
                {:ok, next_ledger} <- Bbody.apply_block(bbody_decoded, st_after_eb, ctx) do
             {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
             undo = compute_utxo_undo(fetched_utxos, next_ledger.utxo, bbody_decoded.header_hash)
+            clean_next = strip_in_memory_leios_seen(%{next_ledger | utxo: %{}}, state.leios_store)
 
-            {:ok, %{next_ledger | utxo: %{}}, utxo_deletes, utxo_inserts, undo, eb_applied_ids,
-             eb_present?}
+            {:ok, clean_next, utxo_deletes, utxo_inserts, undo, eb_applied_ids, eb_present?}
           end
         end
     end
@@ -3789,12 +3803,24 @@ defmodule TonicNode.ChainDB do
          ctx,
          leios_store,
          fetch_fn,
-         seen_fn \\ fn _ -> false end
+         seen_fn \\ nil
        ) do
     ann_hash =
       case resolve_eb_announcement(st2, leios_store, dw.prev_hash, :origin) do
         %{block_header_hash: h} when is_binary(h) -> h
         _ -> dw.prev_hash
+      end
+
+    effective_seen_fn =
+      cond do
+        is_function(seen_fn, 1) ->
+          seen_fn
+
+        leios_store != nil ->
+          fn tx_id -> LeiosStore.seen_before_slot?(leios_store, tx_id, dw.slot) end
+
+        true ->
+          fn _ -> false end
       end
 
     with {:ok, eb_txs, _eb_present?, eb_slot} <-
@@ -3805,10 +3831,11 @@ defmodule TonicNode.ChainDB do
              eb_txs,
              %{st2 | utxo: fetched},
              eb_block_ctx(ctx, eb_slot),
-             seen_fn
+             effective_seen_fn,
+             leios_store == nil
            ),
          {:ok, next_ls} <- Bbody.apply_block(bbody, st_after_eb, ctx) do
-      {:ok, next_ls, fetched, eb_ids}
+      {:ok, strip_in_memory_leios_seen(next_ls, leios_store), fetched, eb_ids}
     end
   end
 
@@ -4016,10 +4043,19 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp apply_loaded_eb_txs([], state, _ctx, _seen_fn), do: {:ok, state, []}
+  defp strip_in_memory_leios_seen(ledger_state, nil), do: ledger_state
 
-  defp apply_loaded_eb_txs(eb_txs, state, ctx, seen_fn) do
-    LeiosEb.apply_eb(eb_txs, state, ctx, seen_fn: seen_fn)
+  defp strip_in_memory_leios_seen(ledger_state, _leios_store) do
+    %{ledger_state | leios_seen_txs: MapSet.new()}
+  end
+
+  defp apply_loaded_eb_txs([], state, _ctx, _seen_fn, _track_in_state?), do: {:ok, state, []}
+
+  defp apply_loaded_eb_txs(eb_txs, state, ctx, seen_fn, track_in_state?) do
+    LeiosEb.apply_eb(eb_txs, state, ctx,
+      seen_fn: seen_fn,
+      track_in_state: track_in_state?
+    )
   end
 
   defp persist_leios_block_effects(nil, _slot, _hash, _bbody, _eb_applied_ids), do: :ok
@@ -5440,7 +5476,7 @@ defmodule TonicNode.ChainDB do
     entry_res =
       case Map.get(vol_ledgers, last_promoted.hash) do
         %{tip: t, ledger_state: ls, praos_state: ps, pool_distrs: pds} ->
-          stripped = %{ls | utxo: %{}, snapshots: %{}}
+          stripped = %{ls | utxo: %{}, snapshots: %{}} |> strip_in_memory_leios_seen(leios_store)
           pruned_pds = prune_pool_distrs(pds, ls.epoch)
 
           {:ok,
@@ -7221,7 +7257,8 @@ defmodule TonicNode.ChainDB do
         reward_update: nil,
         drep_pulser_ratify: nil,
         blocks_prev: %{},
-        blocks_cur: %{}
+        blocks_cur: %{},
+        leios_seen_txs: MapSet.new()
     }
 
     try do
