@@ -1115,10 +1115,16 @@ defmodule Ledger.Rules.Utxow do
               margin: ^margin,
               owners: ex_owners
             } ->
+              relays_match? =
+                not Map.has_key?(existing, :relays) or Map.get(existing, :relays) == relays
+
+              meta_match? =
+                not Map.has_key?(existing, :metadata) or Map.get(existing, :metadata) == meta
+
               existing_reward_cred(existing) == reward_cred and
                 MapSet.new(ex_owners) == MapSet.new(owners_list) and
-                Map.get(existing, :relays, []) == relays and
-                Map.get(existing, :metadata) == meta
+                relays_match? and
+                meta_match?
 
             _ ->
               false

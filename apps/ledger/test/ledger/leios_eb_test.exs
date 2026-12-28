@@ -288,4 +288,75 @@ defmodule Ledger.LeiosEbTest do
              %{bls_vkey: nil, weight: {0, 1}}
            ]
   end
+
+  test "pool_reg_dijkstra exempts owners for legacy pool maps missing relays/metadata but enforces when present" do
+    {pool_pk, pool_sk} = :crypto.generate_key(:eddsa, :ed25519)
+    {owner_pk, _owner_sk} = :crypto.generate_key(:eddsa, :ed25519)
+    pool_id = Crypto.blake2b_224(pool_pk)
+    owner_kh = Crypto.blake2b_224(owner_pk)
+    vrf = :crypto.strong_rand_bytes(32)
+    sk_bls = 42_424_243
+    {:ok, bls_key} = Consensus.Leios.BlsCert.derive_vkey(sk_bls)
+    {:ok, bls_pop} = Consensus.Leios.BlsCert.sign_pop(sk_bls)
+    leios_key = {bls_key, bls_pop}
+    reward_acct = <<0xE0>> <> owner_kh
+    tx_in = {:crypto.strong_rand_bytes(32), 0}
+
+    {sp_pk, sp_sk} = :crypto.generate_key(:eddsa, :ed25519)
+    sp_kh = Crypto.blake2b_224(sp_pk)
+    sp_addr = <<0x60>> <> sp_kh
+    sp_out = make_utxo_out(sp_addr, 10_000_000)
+
+    relays = [{:single_host_name, 4000, "relay.example.net"}]
+    metadata = {"https://example.net/md.json", :crypto.strong_rand_bytes(32)}
+
+    legacy_pool = %{
+      id: pool_id,
+      vrf: vrf,
+      pledge: 1_000_000,
+      cost: 340_000_000,
+      margin: {1, 20},
+      reward_cred: {0, owner_kh},
+      owners: [owner_kh],
+      deposit: 500_000_000
+    }
+
+    legacy_st = %{
+      base_state()
+      | pools: %{pool_id => legacy_pool},
+        vrf_key_hashes: %{vrf => 1},
+        utxo: %{tx_in => sp_out}
+    }
+
+    cert =
+      {:pool_reg_dijkstra, pool_id, vrf, leios_key, 1_000_000, 340_000_000, {1, 20}, reward_acct,
+       {true, [owner_kh]}, relays, metadata}
+
+    dijkstra_cert_cbor = Codec.Conway.Certificates.encode_certificate(cert)
+
+    tx =
+      encode_dijkstra_tx(
+        [
+          {{:uint, 0}, {:array, [{:array, [{:bytes, elem(tx_in, 0)}, {:uint, 0}]}]}},
+          {{:uint, 1}, {:array, [{:array, [{:bytes, sp_addr}, {:uint, 9_800_000}]}]}},
+          {{:uint, 2}, {:uint, 200_000}},
+          {{:uint, 4}, {:array, [dijkstra_cert_cbor]}}
+        ],
+        [{sp_sk, sp_pk}, {pool_sk, pool_pk}],
+        true
+      )
+
+    ctx = %{slot: 1_084_400, epoch: 50, network_id: 0, era_history: nil}
+    assert {:ok, _} = Utxow.validate_and_apply(tx, legacy_st, ctx, %{initial_state: legacy_st})
+
+    modern_pool = Map.merge(legacy_pool, %{relays: [], metadata: nil})
+
+    modern_st = %{
+      legacy_st
+      | pools: %{pool_id => modern_pool}
+    }
+
+    assert {:error, "MissingVerificationKeyWitnessesUTXOW"} =
+             Utxow.validate_and_apply(tx, modern_st, ctx, %{initial_state: modern_st})
+  end
 end
