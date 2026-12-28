@@ -3759,7 +3759,7 @@ defmodule TonicNode.ChainDB do
   end
 
   defp maybe_open_leios_store_early(leios_dir, config) do
-    if config.network == :musashi or File.dir?(leios_dir) do
+    if TonicNode.Config.dijkstra_enabled?(config) or File.dir?(leios_dir) do
       LeiosStore.open(leios_dir)
     else
       {:ok, nil}
@@ -3775,7 +3775,7 @@ defmodule TonicNode.ChainDB do
   end
 
   defp maybe_open_leios_store(leios_dir, config, ledger_state) do
-    if config.network == :musashi or ledger_state.era == :dijkstra do
+    if TonicNode.Config.dijkstra_enabled?(config) or ledger_state.era == :dijkstra do
       LeiosStore.open(leios_dir)
     else
       {:ok, nil}
@@ -5227,6 +5227,7 @@ defmodule TonicNode.ChainDB do
           raw_next_st
           |> ensure_dijkstra_v4_cost_model(dijkstra_gen)
           |> ensure_dijkstra_min_pool_margin(dijkstra_gen)
+          |> ensure_dijkstra_leios_params(dijkstra_gen)
         else
           raw_next_st
         end
@@ -7727,6 +7728,8 @@ defmodule TonicNode.ChainDB do
           max_lovelace_supply: params.max_lovelace_supply
       }
       |> ensure_dijkstra_v4_cost_model(config.dijkstra_genesis)
+      |> ensure_dijkstra_min_pool_margin(config.dijkstra_genesis)
+      |> ensure_dijkstra_leios_params(config.dijkstra_genesis)
 
     if recompute_rupd? and changed? and next_ls.reward_update != nil do
       %{next_ls | reward_update: EpochBoundary.compute_reward_update(next_ls)}
@@ -7770,6 +7773,90 @@ defmodule TonicNode.ChainDB do
   end
 
   defp ensure_dijkstra_min_pool_margin(%State{} = st, _dijkstra_gen), do: st
+
+  defp ensure_dijkstra_leios_params(%State{era: :dijkstra} = st, dijkstra_gen)
+       when is_map(dijkstra_gen) and map_size(dijkstra_gen) > 0 do
+    eu = Map.get(dijkstra_gen, "maxEndorserBlockExecutionUnits", %{})
+
+    leios_map = %{
+      announcement_period_ms: Map.get(dijkstra_gen, "leiosAnnouncementPeriodLength", 1_000),
+      vote_period_ms: Map.get(dijkstra_gen, "leiosVotePeriodLength", 4_000),
+      diffusion_period_ms: Map.get(dijkstra_gen, "leiosDiffusionPeriodLength", 7_000),
+      committee_size: Map.get(dijkstra_gen, "leiosCommitteeSize", 900),
+      quorum_threshold:
+        dijkstra_genesis_rat(Map.get(dijkstra_gen, "leiosQuorumStakeThreshold"), {3, 4}),
+      max_eb_refs_size: Map.get(dijkstra_gen, "maxEndorserBlockReferencesSize", 40_000),
+      max_eb_txs_size: Map.get(dijkstra_gen, "maxEndorserBlockTxsSize", 260_000),
+      max_eb_ex_units: %{
+        mem: Map.get(eu, "memory", 720_000_000),
+        steps: Map.get(eu, "steps", 200_000_000_000)
+      },
+      max_ref_script_size_per_eb: Map.get(dijkstra_gen, "maxRefScriptSizePerEndorserBlock", 4_000_000)
+    }
+
+    update_dijkstra_pparams(st, fn pp ->
+      if pp.leios != nil do
+        pp
+      else
+        next_pp = %{pp | leios: leios_map}
+
+        next_pp =
+          case Map.get(dijkstra_gen, "maxRefScriptSizePerBlock") do
+            v when is_integer(v) -> %{next_pp | max_ref_scripts_size_per_block: v}
+            _ -> next_pp
+          end
+
+        next_pp =
+          case Map.get(dijkstra_gen, "maxRefScriptSizePerTx") do
+            v when is_integer(v) -> %{next_pp | max_ref_scripts_size_per_tx: v}
+            _ -> next_pp
+          end
+
+        next_pp =
+          case Map.get(dijkstra_gen, "refScriptCostStride") do
+            v when is_integer(v) -> %{next_pp | ref_script_range: v}
+            _ -> next_pp
+          end
+
+        case Map.get(dijkstra_gen, "refScriptCostMultiplier") do
+          nil ->
+            next_pp
+
+          mult ->
+            %{
+              next_pp
+              | ref_script_multiplier:
+                  dijkstra_genesis_rat(mult, next_pp.ref_script_multiplier)
+            }
+        end
+      end
+    end)
+  end
+
+  defp ensure_dijkstra_leios_params(%State{} = st, _dijkstra_gen), do: st
+
+  defp dijkstra_genesis_rat({n, d}, _default)
+       when is_integer(n) and is_integer(d) and d > 0 do
+    g = Integer.gcd(abs(n), d)
+    {div(n, g), div(d, g)}
+  end
+
+  defp dijkstra_genesis_rat(n, _default) when is_integer(n), do: {n, 1}
+
+  defp dijkstra_genesis_rat(%{"numerator" => n, "denominator" => d}, _default)
+       when is_integer(n) and is_integer(d) and d > 0 do
+    g = Integer.gcd(abs(n), d)
+    {div(n, g), div(d, g)}
+  end
+
+  defp dijkstra_genesis_rat(f, _default) when is_float(f) do
+    n = round(f * 1_000_000)
+    d = 1_000_000
+    g = Integer.gcd(abs(n), d)
+    {div(n, g), div(d, g)}
+  end
+
+  defp dijkstra_genesis_rat(_val, default), do: default
 
   defp update_dijkstra_pparams(%State{} = st, fun) do
     st_pp = %{st | pparams: fun.(st.pparams)}

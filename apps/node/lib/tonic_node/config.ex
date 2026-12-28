@@ -434,7 +434,8 @@ defmodule TonicNode.Config do
     end
   end
 
-  defp unwrap_v2_config(%{"Version" => 2, "Configuration" => %{} = inner} = raw_cfg) do
+  defp unwrap_v2_config(%{"Version" => v, "Configuration" => %{} = inner} = raw_cfg)
+       when is_integer(v) and v >= 2 do
     inner
     |> Enum.sort_by(fn {k, _v} -> k end)
     |> Enum.reduce(raw_cfg, fn
@@ -672,6 +673,11 @@ defmodule TonicNode.Config do
 
   def default_rupd_offset(:devnet, clock) do
     SlotClock.randomness_stabilisation_window(clock, 0)
+  end
+
+  @spec dijkstra_enabled?(t()) :: boolean()
+  def dijkstra_enabled?(%__MODULE__{network: network, leios_params: leios_params}) do
+    network in [:musashi, :dijkstra] or leios_params != nil
   end
 
   defp extract_leios_params(dj, network) when map_size(dj) == 0 do

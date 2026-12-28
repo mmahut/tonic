@@ -184,7 +184,7 @@ defmodule TonicNode.Supervisor do
     }
 
     {vote_pool_children, vote_pool_name} =
-      if config.network == :musashi do
+      if Config.dijkstra_enabled?(config) do
         vp_name = {:via, Registry, {TonicNode.Registry, {node_id, :vote_pool}}}
 
         vp_child =
@@ -255,7 +255,7 @@ defmodule TonicNode.Supervisor do
       end
 
     extra_n2n_opts =
-      if config.network == :musashi do
+      if Config.dijkstra_enabled?(config) do
         [
           versions: Network.Protocol.Handshake.leios_versions(),
           leios: true,
@@ -331,7 +331,7 @@ defmodule TonicNode.Supervisor do
     n2c_children =
       if config.socket_path do
         extra_n2c_opts =
-          if config.network == :musashi do
+          if Config.dijkstra_enabled?(config) do
             [versions: Network.Protocol.HandshakeN2C.dijkstra_versions()]
           else
             []

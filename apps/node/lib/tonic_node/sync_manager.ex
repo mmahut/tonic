@@ -849,7 +849,7 @@ defmodule TonicNode.SyncManager do
       end
 
     extra_leios_opts =
-      if state.config.network == :musashi do
+      if TonicNode.Config.dijkstra_enabled?(state.config) do
         base = [versions: Handshake.leios_versions(), leios: true, leios_subscriber: self()]
 
         if state.vote_pool != nil do
@@ -1229,7 +1229,7 @@ defmodule TonicNode.SyncManager do
     if ref = Map.get(state.timer_refs, peer_pid), do: Process.cancel_timer(ref)
 
     mgr = self()
-    musashi? = state.config.network == :musashi
+    leios_enabled? = TonicNode.Config.dijkstra_enabled?(state.config)
     chain_db = state.chain_db
     validate_opts = state.validate_opts
     metrics = state.metrics
@@ -1243,7 +1243,7 @@ defmodule TonicNode.SyncManager do
           :exit, reason -> {:error, {:exit, reason}}
         end
 
-      res = maybe_prefetch_batch_ebs(musashi?, res, peer_pid, chain_db, metrics)
+      res = maybe_prefetch_batch_ebs(leios_enabled?, res, peer_pid, chain_db, metrics)
 
       case res do
         {:ok, blocks} when is_list(blocks) ->

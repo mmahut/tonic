@@ -47,6 +47,23 @@ defmodule Consensus.SlotClockTest do
     assert SlotClock.vrf_tiebreaker_slots(clock, 51_896_400) == :unrestricted
     assert SlotClock.randomness_stabilisation_window(clock, 55_814_400) == 34_560
     assert SlotClock.vrf_tiebreaker_slots(clock, 55_814_400) == 5
+
+    assert clock.max_major_pv == 12
+    assert length(clock.eras) == 8
+
+    clock2 = SlotClock.transition_era(clock, :dijkstra, 1525)
+    assert SlotClock.era_for_slot(clock2, 131_759_999).name == :conway
+    assert SlotClock.era_for_slot(clock2, 131_760_000).name == :dijkstra
+
+    seven_era_bounds = Enum.take(SlotClock.era_bounds(clock), 7)
+    assert {:ok, restored} = SlotClock.with_era_bounds(clock, seven_era_bounds)
+    assert length(restored.eras) == 8
+    assert List.last(restored.eras).name == :dijkstra
+    assert List.last(restored.eras).start_epoch == nil
+    assert {:error, :era_bounds_length_mismatch} = SlotClock.with_era_bounds(clock, [])
+
+    too_many_bounds = SlotClock.era_bounds(clock) ++ [hd(SlotClock.era_bounds(clock))]
+    assert {:error, :era_bounds_length_mismatch} = SlotClock.with_era_bounds(clock, too_many_bounds)
   end
 
   test "slot <-> unix_ms round-trips across Byron and Shelley+ eras" do

@@ -297,7 +297,7 @@ defmodule Consensus.SlotClock do
       active_slot_coeff: {1, 20},
       slots_per_kes_period: 129_600,
       max_kes_evolutions: 62,
-      max_major_pv: 11,
+      max_major_pv: 12,
       max_header_size: 1_100,
       max_body_size: 90_112,
       clock_skew_ms: 2_000,
@@ -392,6 +392,20 @@ defmodule Consensus.SlotClock do
           start_epoch: 646,
           start_slot: 55_814_400,
           start_time_ms: 55_814_400_000,
+          end_epoch: nil,
+          end_slot: nil,
+          end_time_ms: nil,
+          epoch_size: 86_400,
+          slot_length_ms: 1_000,
+          randomness_stabilisation_window: 34_560,
+          vrf_tiebreaker_slots: 5
+        },
+        %{
+          index: 7,
+          name: :dijkstra,
+          start_epoch: nil,
+          start_slot: nil,
+          start_time_ms: nil,
           end_epoch: nil,
           end_slot: nil,
           end_time_ms: nil,
@@ -719,9 +733,13 @@ defmodule Consensus.SlotClock do
 
   @spec with_era_bounds(t(), [map()]) :: {:ok, t()} | {:error, term()}
   def with_era_bounds(%__MODULE__{eras: base_eras} = clock, bounds)
-      when is_list(bounds) and length(bounds) == length(base_eras) do
-    updated =
-      Enum.zip(base_eras, bounds)
+      when is_list(bounds) and bounds != [] and length(bounds) <= length(base_eras) do
+    bound_count = length(bounds)
+
+    updated_prefix =
+      base_eras
+      |> Enum.take(bound_count)
+      |> Enum.zip(bounds)
       |> Enum.map(fn {era, b} ->
         %{
           era
@@ -733,6 +751,8 @@ defmodule Consensus.SlotClock do
             end_time_ms: b.end_time_ms
         }
       end)
+
+    updated = updated_prefix ++ Enum.drop(base_eras, bound_count)
 
     {:ok, %{clock | eras: updated}}
   end

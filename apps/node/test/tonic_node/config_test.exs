@@ -487,6 +487,60 @@ defmodule TonicNode.ConfigTest do
              )
   end
 
+  test "loads Format v5 preview config and enables dijkstra/leios from DijkstraGenesisFile" do
+    tmp = Path.join(System.tmp_dir!(), "tonic-preview-v5-cfg-#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    shelley_path = Path.join(tmp, "shelley-genesis.json")
+    dijkstra_path = Path.join(tmp, "dijkstra-genesis.json")
+    config_path = Path.join(tmp, "config.json")
+
+    File.write!(
+      shelley_path,
+      JSON.encode!(%{
+        "networkMagic" => 2,
+        "networkId" => "Testnet",
+        "systemStart" => "2022-10-25T00:00:00Z",
+        "securityParam" => 432,
+        "epochLength" => 86_400,
+        "slotsPerKESPeriod" => 129_600,
+        "maxKESEvolutions" => 62
+      })
+    )
+
+    File.write!(
+      dijkstra_path,
+      JSON.encode!(%{
+        "leiosCommitteeSize" => 600,
+        "leiosQuorumStakeThreshold" => 0.75
+      })
+    )
+
+    File.write!(
+      config_path,
+      JSON.encode!(%{
+        "Version" => 5,
+        "Configuration" => %{
+          "Protocol" => %{
+            "ShelleyGenesisFile" => "shelley-genesis.json",
+            "DijkstraGenesisFile" => "dijkstra-genesis.json"
+          }
+        }
+      })
+    )
+
+    assert {:ok, cfg} = Config.load(config_path: config_path, data_dir: Path.join(tmp, "db"))
+    assert cfg.network == :preview
+    assert cfg.network_magic == 2
+    assert cfg.clock.max_major_pv == 12
+    assert cfg.leios_params.committee_size == 600
+    assert cfg.leios_params.quorum_threshold == 0.75
+    assert Config.dijkstra_enabled?(cfg) == true
+    assert length(cfg.era_history.eras) == 7
+    assert Enum.all?(cfg.era_history.eras, &(&1.start_slot != nil))
+  end
+
   test "Config.load treats missing DijkstraGenesisFile referenced by config as empty map" do
     tmp = Path.join(System.tmp_dir!(), "tonic_opt_dijk_#{System.unique_integer([:positive])}")
     File.mkdir_p!(tmp)
