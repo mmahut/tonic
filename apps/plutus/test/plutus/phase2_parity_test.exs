@@ -49,7 +49,7 @@ defmodule Plutus.Phase2ParityTest do
     costs = CostModel.default_for(:v3, 10)
     budget = 100_000_000_000_000_000_000_000
 
-    assert {:ok, {:con, :bytestring, "abcd"}, _, _, _} =
+    assert {:error, :integer_out_of_bounds} =
              Builtins.apply_builtin(
                :slice_byte_string,
                [
@@ -202,5 +202,265 @@ defmodule Plutus.Phase2ParityTest do
     }
 
     assert {:ok, _} = ScriptContext.build_tx_info(:v4, v4_tx)
+  end
+
+  test "sliceByteString enforces signed 64-bit bounds across all semantics" do
+    min_i64 = -9_223_372_036_854_775_808
+    max_i64 = 9_223_372_036_854_775_807
+    budget = 100_000_000_000_000
+
+    for costs <- [CostModel.default_for(:v3, 10), CostModel.default_for(:v3, 11)] do
+      assert {:ok, {:con, :bytestring, "abcd"}, _, _, _} =
+               Builtins.apply_builtin(
+                 :slice_byte_string,
+                 [
+                   {:con, :integer, min_i64},
+                   {:con, :integer, max_i64},
+                   {:con, :bytestring, "abcd"}
+                 ],
+                 budget,
+                 budget,
+                 costs,
+                 []
+               )
+
+      assert {:error, :integer_out_of_bounds} =
+               Builtins.apply_builtin(
+                 :slice_byte_string,
+                 [
+                   {:con, :integer, max_i64 + 1},
+                   {:con, :integer, 1},
+                   {:con, :bytestring, "abcd"}
+                 ],
+                 budget,
+                 budget,
+                 costs,
+                 []
+               )
+
+      assert {:error, :integer_out_of_bounds} =
+               Builtins.apply_builtin(
+                 :slice_byte_string,
+                 [
+                   {:con, :integer, 0},
+                   {:con, :integer, min_i64 - 1},
+                   {:con, :bytestring, "abcd"}
+                 ],
+                 budget,
+                 budget,
+                 costs,
+                 []
+               )
+    end
+  end
+
+  test "PV11 enforces 65536-byte CByteString bound across builtins and CEK fast paths" do
+    ok_bs = :binary.copy(<<0x41>>, 65_536)
+    big_bs = :binary.copy(<<0x41>>, 65_537)
+    pv10 = CostModel.default_for(:v3, 10)
+    pv11 = CostModel.default_for(:v3, 11)
+    budget = 1_000_000_000_000
+
+    eq_term_ok =
+      {:apply, {:apply, {:builtin, :equals_byte_string}, {:con, :bytestring, ok_bs}},
+       {:con, :bytestring, ok_bs}}
+
+    eq_term_big =
+      {:apply, {:apply, {:builtin, :equals_byte_string}, {:con, :bytestring, big_bs}},
+       {:con, :bytestring, big_bs}}
+
+    assert {:ok, {:con, :bool, true}, _, _} =
+             Cek.evaluate_value(eq_term_ok, pv11, {budget, budget})
+
+    assert {:error, :bytestring_overflow} =
+             Cek.evaluate_value(eq_term_big, pv11, {budget, budget})
+
+    assert {:ok, {:con, :bool, true}, _, _} =
+             Cek.evaluate_value(eq_term_big, pv10, {budget, budget})
+
+    for b <- [
+          {:sha2_256, [{:con, :bytestring, big_bs}]},
+          {:slice_byte_string,
+           [{:con, :integer, 0}, {:con, :integer, 4}, {:con, :bytestring, big_bs}]},
+          {:decode_utf8, [{:con, :bytestring, big_bs}]},
+          {:and_byte_string,
+           [{:con, :bool, false}, {:con, :bytestring, big_bs}, {:con, :bytestring, "a"}]},
+          {:verify_ed25519_signature,
+           [
+             {:con, :bytestring, :binary.copy(<<1>>, 32)},
+             {:con, :bytestring, big_bs},
+             {:con, :bytestring, :binary.copy(<<2>>, 64)}
+           ]}
+        ] do
+      {name, args} = b
+
+      assert {:error, :bytestring_overflow} =
+               Builtins.apply_builtin(name, args, budget, budget, pv11, [])
+
+      assert match?(
+               {:ok, _, _, _, _},
+               Builtins.apply_builtin(name, args, budget, budget, pv10, [])
+             )
+    end
+
+    assert {:ok, {:con, :integer, 65_537}, _, _, _} =
+             Builtins.apply_builtin(
+               :length_of_byte_string,
+               [{:con, :bytestring, big_bs}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+
+    assert {:ok, {:con, :data, {:b, ^big_bs}}, _, _, _} =
+             Builtins.apply_builtin(
+               :b_data,
+               [{:con, :bytestring, big_bs}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+  end
+
+  test "PV11 enforces BLS scalarMul 4096-bit bounds and checks all MSM scalars" do
+    pv10 = CostModel.default_for(:v3, 10)
+    pv11 = CostModel.default_for(:v3, 11)
+    budget = 10_000_000_000_000
+
+    {:ok, {:con, :bls12_381_g1_element, g1}, _, _, _} =
+      Builtins.apply_builtin(
+        :bls12_381_g1_hash_to_group,
+        [{:con, :bytestring, "g1"}, {:con, :bytestring, ""}],
+        budget,
+        budget,
+        pv11,
+        []
+      )
+
+    {:ok, {:con, :bls12_381_g2_element, g2}, _, _, _} =
+      Builtins.apply_builtin(
+        :bls12_381_g2_hash_to_group,
+        [{:con, :bytestring, "g2"}, {:con, :bytestring, ""}],
+        budget,
+        budget,
+        pv11,
+        []
+      )
+
+    oob_scalar = Bitwise.bsl(1, 4095)
+
+    assert {:error, :msm_scalar_out_of_bounds} =
+             Builtins.apply_builtin(
+               :bls12_381_g1_scalar_mul,
+               [{:con, :integer, oob_scalar}, {:con, :bls12_381_g1_element, g1}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+
+    assert {:error, :msm_scalar_out_of_bounds} =
+             Builtins.apply_builtin(
+               :bls12_381_g2_scalar_mul,
+               [{:con, :integer, -oob_scalar - 1}, {:con, :bls12_381_g2_element, g2}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+
+    assert {:ok, {:con, :bls12_381_g1_element, _}, _, _, _} =
+             Builtins.apply_builtin(
+               :bls12_381_g1_scalar_mul,
+               [{:con, :integer, oob_scalar}, {:con, :bls12_381_g1_element, g1}],
+               budget,
+               budget,
+               pv10,
+               []
+             )
+
+    assert {:error, :msm_scalar_out_of_bounds} =
+             Builtins.apply_builtin(
+               :bls12_381_g1_multi_scalar_mul,
+               [
+                 {:con, {:list, :integer}, [1, oob_scalar]},
+                 {:con, {:list, :bls12_381_g1_element}, [g1]}
+               ],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+
+    assert {:error, :msm_scalar_out_of_bounds} =
+             Builtins.apply_builtin(
+               :bls12_381_g2_multi_scalar_mul,
+               [
+                 {:con, {:list, :integer}, [1, oob_scalar]},
+                 {:con, {:list, :bls12_381_g2_element}, [g2]}
+               ],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+  end
+
+  test "expModInteger enforces 8191-bit bounds with mod == 1 short-circuit" do
+    pv11 = CostModel.default_for(:v3, 11)
+    budget = 10_000_000_000_000
+    oob = Bitwise.bsl(1, 8191)
+
+    assert {:ok, {:con, :integer, 0}, _, _, _} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, oob}, {:con, :integer, -1}, {:con, :integer, 1}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+
+    assert {:error, :exp_mod_out_of_bounds} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 2}, {:con, :integer, 1}, {:con, :integer, oob}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+
+    assert {:error, :exp_mod_out_of_bounds} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, oob}, {:con, :integer, 1}, {:con, :integer, 3}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+
+    assert {:error, :exp_mod_out_of_bounds} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 2}, {:con, :integer, -oob - 1}, {:con, :integer, 3}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
+
+    assert {:error, :not_invertible} =
+             Builtins.apply_builtin(
+               :exp_mod_integer,
+               [{:con, :integer, 0}, {:con, :integer, -1}, {:con, :integer, 3}],
+               budget,
+               budget,
+               pv11,
+               []
+             )
   end
 end

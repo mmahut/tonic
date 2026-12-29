@@ -5,11 +5,14 @@ defmodule Plutus.Builtins do
 
   @max_bytestring_output_length 8192
   @max_write_bits_input_length 4096
+  @max_cbytestring_bytes 65_536
   @max_uint64 18_446_744_073_709_551_615
   @min_int64 -9_223_372_036_854_775_808
   @max_int64 9_223_372_036_854_775_807
   @cardano_max_bits 262_143
   @msm_max_bits 4095
+  @exp_mod_max_bits 8191
+  @bls12_381_scalar_order 0x73EDA753299D7D483339D80809A1D80553BDA402FFFE5BFEFFFFFFFF00000001
 
   @popcount_table List.to_tuple(
                     for i <- 0..255 do
@@ -293,7 +296,9 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(a, costs),
+         :ok <- check_cbytestring(b, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -321,6 +326,7 @@ defmodule Plutus.Builtins do
          logs
        ) do
     with :ok <- check_bounded_int(n, costs),
+         :ok <- check_cbytestring(bs, costs),
          {:ok, cpu, mem} <-
            spend(
              s_cpu,
@@ -357,7 +363,10 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_int64(start),
+         :ok <- check_int64(len),
+         :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -411,7 +420,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -419,7 +429,7 @@ defmodule Plutus.Builtins do
              lim_mem,
              CostModel.eval_cost_const(costs, :index_byte_string)
            ) do
-      if idx >= 0 and idx < byte_size(bs) do
+      if is_integer(idx) and idx >= 0 and idx < byte_size(bs) do
         {:ok, {:con, :integer, :binary.at(bs, idx)}, cpu, mem, logs}
       else
         {:error, :index_byte_string_out_of_bounds}
@@ -437,7 +447,9 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(a, costs),
+         :ok <- check_cbytestring(b, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -464,7 +476,9 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(a, costs),
+         :ok <- check_cbytestring(b, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -491,7 +505,9 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(a, costs),
+         :ok <- check_cbytestring(b, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -509,7 +525,8 @@ defmodule Plutus.Builtins do
   end
 
   defp dispatch(:sha2_256, [{:con, :bytestring, bs}], s_cpu, s_mem, lim_cpu, lim_mem, costs, logs) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -522,7 +539,8 @@ defmodule Plutus.Builtins do
   end
 
   defp dispatch(:sha3_256, [{:con, :bytestring, bs}], s_cpu, s_mem, lim_cpu, lim_mem, costs, logs) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -544,7 +562,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -566,7 +585,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -588,7 +608,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -610,7 +631,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -632,7 +654,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(msg, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -689,7 +712,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(msg, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -787,7 +811,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -1289,7 +1314,9 @@ defmodule Plutus.Builtins do
              lim_mem,
              CostModel.eval_cost(costs, :bls12_381_g1_scalar_mul, Data.integer_size(scalar), 18)
            ),
-         {:ok, out} <- Crypto.bls12_381_g1_scalar_mul_point(scalar, point) do
+         :ok <- check_scalar_mul_bound(scalar, costs),
+         {:ok, scalar_int} <- normalize_bls_scalar(scalar),
+         {:ok, out} <- Crypto.bls12_381_g1_scalar_mul_point(scalar_int, point) do
       {:ok, {:con, :bls12_381_g1_element, out}, cpu, mem, logs}
     end
   end
@@ -1373,7 +1400,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(msg, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -1455,7 +1483,9 @@ defmodule Plutus.Builtins do
              lim_mem,
              CostModel.eval_cost(costs, :bls12_381_g2_scalar_mul, Data.integer_size(scalar), 36)
            ),
-         {:ok, out} <- Crypto.bls12_381_g2_scalar_mul_point(scalar, point) do
+         :ok <- check_scalar_mul_bound(scalar, costs),
+         {:ok, scalar_int} <- normalize_bls_scalar(scalar),
+         {:ok, out} <- Crypto.bls12_381_g2_scalar_mul_point(scalar_int, point) do
       {:ok, {:con, :bls12_381_g2_element, out}, cpu, mem, logs}
     end
   end
@@ -1539,7 +1569,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(msg, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -1649,17 +1680,16 @@ defmodule Plutus.Builtins do
                length(points)
              )
            ) do
-      n = min(length(scalars), length(points))
-
       cond do
         s_type != :integer or p_type != :bls12_381_g1_element ->
           {:error, :type_mismatch}
 
         true ->
+          n = min(length(scalars), length(points))
           taken_s = Enum.take(scalars, n)
           taken_p = Enum.take(points, n)
 
-          with :ok <- check_msm_scalars(taken_s),
+          with :ok <- check_msm_scalars(scalars),
                {:ok, out} <- Crypto.bls12_381_g1_multi_scalar_mul_points(taken_s, taken_p) do
             {:ok, {:con, :bls12_381_g1_element, out}, cpu, mem, logs}
           end
@@ -1690,17 +1720,16 @@ defmodule Plutus.Builtins do
                length(points)
              )
            ) do
-      n = min(length(scalars), length(points))
-
       cond do
         s_type != :integer or p_type != :bls12_381_g2_element ->
           {:error, :type_mismatch}
 
         true ->
+          n = min(length(scalars), length(points))
           taken_s = Enum.take(scalars, n)
           taken_p = Enum.take(points, n)
 
-          with :ok <- check_msm_scalars(taken_s),
+          with :ok <- check_msm_scalars(scalars),
                {:ok, out} <- Crypto.bls12_381_g2_multi_scalar_mul_points(taken_s, taken_p) do
             {:ok, {:con, :bls12_381_g2_element, out}, cpu, mem, logs}
           end
@@ -1783,7 +1812,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -1806,7 +1836,9 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(a, costs),
+         :ok <- check_cbytestring(b, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -1834,7 +1866,9 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(a, costs),
+         :ok <- check_cbytestring(b, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -1862,7 +1896,9 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(a, costs),
+         :ok <- check_cbytestring(b, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -1890,7 +1926,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -1913,7 +1950,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(s_cpu, s_mem, lim_cpu, lim_mem, CostModel.eval_cost_const(costs, :read_bit)) do
       len = byte_size(bs)
       total_bits = len * 8
@@ -2104,7 +2142,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -2126,7 +2165,8 @@ defmodule Plutus.Builtins do
          costs,
          logs
        ) do
-    with {:ok, cpu, mem} <-
+    with :ok <- check_cbytestring(bs, costs),
+         {:ok, cpu, mem} <-
            spend(
              s_cpu,
              s_mem,
@@ -2162,28 +2202,40 @@ defmodule Plutus.Builtins do
                Data.integer_size(exp),
                Data.integer_size(mod)
              )
-           ),
-         {:ok, base} <- BigInt.to_integer(base),
-         {:ok, exp} <- BigInt.to_integer(exp),
-         {:ok, mod} <- BigInt.to_integer(mod) do
-      if mod <= 0 do
-        {:error, :non_positive_modulus}
-      else
-        norm_base = Integer.mod(base, mod)
+           ) do
+      cond do
+        BigInt.lte?(mod, 0) ->
+          {:error, :non_positive_modulus}
 
-        if exp < 0 do
-          {g, inv, _} = extended_gcd(norm_base, mod)
+        not fits_signed_bits?(mod, @exp_mod_max_bits) ->
+          {:error, :exp_mod_out_of_bounds}
 
-          if g != 1 do
-            {:error, :not_invertible}
+        mod == 1 ->
+          {:ok, {:con, :integer, 0}, cpu, mem, logs}
+
+        base == 0 and BigInt.negative?(exp) ->
+          {:error, :not_invertible}
+
+        not fits_signed_bits?(base, @exp_mod_max_bits) or
+            not fits_signed_bits?(exp, @exp_mod_max_bits) ->
+          {:error, :exp_mod_out_of_bounds}
+
+        true ->
+          norm_base = Integer.mod(base, mod)
+
+          if exp < 0 do
+            {g, inv, _} = extended_gcd(norm_base, mod)
+
+            if g != 1 do
+              {:error, :not_invertible}
+            else
+              res = mod_pow(Integer.mod(inv, mod), -exp, mod)
+              {:ok, {:con, :integer, res}, cpu, mem, logs}
+            end
           else
-            res = mod_pow(Integer.mod(inv, mod), -exp, mod)
+            res = mod_pow(norm_base, exp, mod)
             {:ok, {:con, :integer, res}, cpu, mem, logs}
           end
-        else
-          res = mod_pow(norm_base, exp, mod)
-          {:ok, {:con, :integer, res}, cpu, mem, logs}
-        end
       end
     end
   end
@@ -2463,6 +2515,37 @@ defmodule Plutus.Builtins do
   end
 
   defp check_bounded_int(_n, _costs), do: :ok
+
+  defp check_int64(n) when is_integer(n) and n >= @min_int64 and n <= @max_int64, do: :ok
+  defp check_int64(_n), do: {:error, :integer_out_of_bounds}
+
+  defp check_cbytestring(bs, %CostModel{semantics: sem}) when sem in [:d, :e] do
+    if byte_size(bs) <= @max_cbytestring_bytes do
+      :ok
+    else
+      {:error, :bytestring_overflow}
+    end
+  end
+
+  defp check_cbytestring(_bs, _costs), do: :ok
+
+  defp check_scalar_mul_bound(scalar, %CostModel{semantics: sem}) when sem in [:d, :e] do
+    check_msm_scalars([scalar])
+  end
+
+  defp check_scalar_mul_bound(_scalar, _costs), do: :ok
+
+  defp normalize_bls_scalar(scalar) when is_integer(scalar), do: {:ok, scalar}
+  defp normalize_bls_scalar({:big, 0, []}), do: {:ok, 0}
+
+  defp normalize_bls_scalar({:big, sign, limbs}) when sign in [-1, 1] and is_list(limbs) do
+    rem_val =
+      Enum.reduce(Enum.reverse(limbs), 0, fn limb, acc ->
+        rem(bsl(acc, 1_900_000) + limb, @bls12_381_scalar_order)
+      end)
+
+    {:ok, sign * rem_val}
+  end
 
   defp check_msm_scalars([]), do: :ok
 

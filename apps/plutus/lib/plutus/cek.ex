@@ -6,6 +6,7 @@ defmodule Plutus.Cek do
   @slippage 200
   @max_usize 18_446_744_073_709_551_615
   @max_fixnum_safe 288_230_376_151_711_743
+  @max_cbytestring_bytes 65_536
   @con_true {:con, :bool, true}
   @con_false {:con, :bool, false}
   @con_nil_data {:con, {:list, :data}, []}
@@ -2612,7 +2613,8 @@ defmodule Plutus.Cek do
          u,
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
-       ) do
+       )
+       when byte_size(a) <= @max_cbytestring_bytes and byte_size(b) <= @max_cbytestring_bytes do
     {{:lin_diag, cc, ci, cs}, {:const, bm}} = elem(bt, 15)
     sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
     sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
@@ -2641,7 +2643,8 @@ defmodule Plutus.Cek do
          u,
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
-       ) do
+       )
+       when byte_size(a) <= @max_cbytestring_bytes and byte_size(b) <= @max_cbytestring_bytes do
     {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 16)
     sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
     sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
@@ -2669,7 +2672,8 @@ defmodule Plutus.Cek do
          u,
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
-       ) do
+       )
+       when byte_size(a) <= @max_cbytestring_bytes and byte_size(b) <= @max_cbytestring_bytes do
     {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 17)
     sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
     sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
@@ -2697,7 +2701,8 @@ defmodule Plutus.Cek do
          u,
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
-       ) do
+       )
+       when byte_size(a) <= @max_cbytestring_bytes and byte_size(b) <= @max_cbytestring_bytes do
     {{:added, ci, cs}, {:added, mi, ms}} = elem(bt, 10)
     sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
     sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
@@ -2727,7 +2732,7 @@ defmodule Plutus.Cek do
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
        )
-       when is_integer(n) and n >= 0 and n <= 255 do
+       when is_integer(n) and n >= 0 and n <= 255 and byte_size(bs) <= @max_cbytestring_bytes do
     {{:lin_y, ci, cs}, {:added, mi, ms}} = elem(bt, 11)
     sb = if bs == <<>>, do: 1, else: bsr(byte_size(bs) - 1, 3) + 1
 
@@ -2755,7 +2760,8 @@ defmodule Plutus.Cek do
          cfg,
          logs
        )
-       when is_integer(i) and i >= 0 and i < byte_size(bs) do
+       when is_integer(i) and i >= 0 and i < byte_size(bs) and
+              byte_size(bs) <= @max_cbytestring_bytes do
     uapply_spend_const(14, {:con, :integer, :binary.at(bs, i)}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
@@ -3483,7 +3489,8 @@ defmodule Plutus.Cek do
          u,
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
-       ) do
+       )
+       when byte_size(a) <= @max_cbytestring_bytes and byte_size(b) <= @max_cbytestring_bytes do
     {{:lin_diag, cc, ci, cs}, {:const, bm}} = elem(bt, 15)
     sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
     sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
@@ -3511,7 +3518,8 @@ defmodule Plutus.Cek do
          u,
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
-       ) do
+       )
+       when byte_size(a) <= @max_cbytestring_bytes and byte_size(b) <= @max_cbytestring_bytes do
     {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 16)
     sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
     sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
@@ -3538,7 +3546,8 @@ defmodule Plutus.Cek do
          u,
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
-       ) do
+       )
+       when byte_size(a) <= @max_cbytestring_bytes and byte_size(b) <= @max_cbytestring_bytes do
     {{:min_size, ci, cs}, {:const, bm}} = elem(bt, 17)
     sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
     sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
@@ -3565,7 +3574,8 @@ defmodule Plutus.Cek do
          u,
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
-       ) do
+       )
+       when byte_size(a) <= @max_cbytestring_bytes and byte_size(b) <= @max_cbytestring_bytes do
     {{:added, ci, cs}, {:added, mi, ms}} = elem(bt, 10)
     sa = if a == <<>>, do: 1, else: bsr(byte_size(a) - 1, 3) + 1
     sb = if b == <<>>, do: 1, else: bsr(byte_size(b) - 1, 3) + 1
@@ -3594,7 +3604,7 @@ defmodule Plutus.Cek do
          {_lc, _lm, _sac, _sam, _slc, _slm, _sc, _sm, _costs, bt, _i1c, _cbt, _coc} = cfg,
          logs
        )
-       when is_integer(n) and n >= 0 and n <= 255 do
+       when is_integer(n) and n >= 0 and n <= 255 and byte_size(bs) <= @max_cbytestring_bytes do
     {{:lin_y, ci, cs}, {:added, mi, ms}} = elem(bt, 11)
     sb = if bs == <<>>, do: 1, else: bsr(byte_size(bs) - 1, 3) + 1
 
@@ -3621,7 +3631,8 @@ defmodule Plutus.Cek do
          cfg,
          logs
        )
-       when is_integer(i) and i >= 0 and i < byte_size(bs) do
+       when is_integer(i) and i >= 0 and i < byte_size(bs) and
+              byte_size(bs) <= @max_cbytestring_bytes do
     uapply_spend_const(14, {:con, :integer, :binary.at(bs, i)}, stack, s_cpu, s_mem, u, cfg, logs)
   end
 
