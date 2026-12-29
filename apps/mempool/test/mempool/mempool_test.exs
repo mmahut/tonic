@@ -1479,4 +1479,340 @@ defmodule Mempool.MempoolTest do
 
     GenServer.stop(mp)
   end
+
+  test "Dijkstra mempool exposes era 7, admits both Dijkstra mempool shapes with Dijkstra body fields, and rejects block-only or Conway era" do
+    seed = :binary.copy(<<0xE1>>, 32)
+    {pub, pkh, addr} = key_addr(seed)
+    in0 = {:binary.copy(<<0xE2>>, 32), 0}
+    in1 = {:binary.copy(<<0xE3>>, 32), 0}
+
+    utxos = %{
+      in0 => make_utxo_out(addr, 10_000_000),
+      in1 => make_utxo_out(addr, 10_000_000)
+    }
+
+    build_dijkstra_body = fn tx_in ->
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, elem(tx_in, 0)}, {:uint, elem(tx_in, 1)}]}]}}},
+           {{:uint, 1}, {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 9_800_000}}]}]}},
+           {{:uint, 2}, {:uint, 200_000}},
+           {{:uint, 14}, {:tag, 258, {:array, [{:array, [{:uint, 0}, {:bytes, pkh}]}]}}}
+         ]}
+      )
+    end
+
+    sign_wits = fn body_raw ->
+      tx_id = Crypto.blake2b_256(body_raw)
+      {:ok, sig} = Crypto.ed25519_sign(seed, tx_id)
+
+      Cbor.encode(
+        {:map, [{{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}}]}
+      )
+    end
+
+    body0_raw = build_dijkstra_body.(in0)
+    wits0_raw = sign_wits.(body0_raw)
+    tx0_3elem = Cbor.encode({:array, [{:raw, body0_raw}, {:raw, wits0_raw}, {:simple, 22}]})
+    tx0_block_only = Cbor.encode({:array, [{:raw, body0_raw}, {:raw, wits0_raw}, {:simple, 22}, true]})
+
+    body1_raw = build_dijkstra_body.(in1)
+    wits1_raw = sign_wits.(body1_raw)
+    tx1_legacy = Cbor.encode({:array, [{:raw, body1_raw}, {:raw, wits1_raw}, true, {:simple, 22}]})
+
+    {:ok, agent} = Agent.start_link(fn -> utxos end)
+
+    base_state =
+      State.new(
+        epoch: 10,
+        era: :dijkstra,
+        network_id: 0,
+        pparams: %PParams{protocol_version: {12, 0}}
+      )
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: SlotClock.preprod(),
+        network_id: 0,
+        tip: %{slot: 100, block_no: 5, hash: :binary.copy(<<9>>, 32)},
+        base_state: base_state,
+        utxo_lookup: fn tx_in -> Agent.get(agent, &Map.fetch(&1, tx_in)) end
+      )
+
+    assert Mempool.current_era_idx(mp) == 7
+    assert {:error, {:unsupported_era, 6}} = Mempool.add_tx(mp, tx0_3elem, era_idx: 6)
+    assert {:error, "DecodingFailure"} = Mempool.add_tx(mp, tx0_block_only, era_idx: 7)
+    assert {:ok, e0} = Mempool.add_tx(mp, tx0_3elem, era_idx: 7)
+    assert e0.era_idx == 7
+    assert {:ok, e1} = Mempool.add_tx(mp, tx1_legacy, era_idx: 7)
+    assert e1.era_idx == 7
+
+    GenServer.stop(mp)
+    Agent.stop(agent)
+  end
+
+  test "remote peer phase-2 flag rectification tries valid first then retries invalid on ValidationTagMismatch" do
+    seed = :binary.copy(<<0xC1>>, 32)
+    {_, _, addr} = key_addr(seed)
+    plain_in = {:binary.copy(<<0xC2>>, 32), 0}
+
+    coll_seed = :binary.copy(<<0xC3>>, 32)
+    {_, _, coll_addr} = key_addr(coll_seed)
+
+    {:ok, prog} =
+      Plutus.Syntax.parse("(program 1.1.0 (lam _ (error)))",
+        plutus_version: :v3,
+        protocol_version: 10
+      )
+
+    {:ok, flat} = Plutus.Flat.encode(prog)
+    cbor_script = Cbor.encode({:bytes, flat})
+    script_hash = Crypto.blake2b_224(<<3>> <> cbor_script)
+    script_addr = <<7::4, 0::4, script_hash::binary-size(28)>>
+
+    script_in = {:binary.copy(<<0xC4>>, 32), 0}
+    coll_in = {:binary.copy(<<0xC5>>, 32), 0}
+
+    utxos = %{
+      plain_in => make_utxo_out(addr, 10_000_000),
+      script_in => make_utxo_out(script_addr, 10_000_000),
+      coll_in => make_utxo_out(coll_addr, 10_000_000)
+    }
+
+    pp = base_pparams(%{cost_models: %{v3: List.duplicate(0, 297)}})
+    {mp, _, _, _} = start_mempool(utxos, pparams: pp)
+
+    {plain_id, valid_plain_raw} = build_signed_tx([plain_in], [{addr, 9_800_000}], 200_000, [seed])
+
+    {:ok, %Cbor.Annotated{term: {:array, [p_body_a, p_wits_a, _, p_aux_a]}}} =
+      Cbor.decode(valid_plain_raw)
+
+    false_flag_plain =
+      Cbor.encode({:array, [{:raw, p_body_a.raw}, {:raw, p_wits_a.raw}, false, {:raw, p_aux_a.raw}]})
+
+    assert {:error, "ValidationTagMismatch"} =
+             Mempool.add_tx(mp, false_flag_plain, source: :local)
+
+    assert {:ok, plain_entry} = Mempool.add_tx(mp, false_flag_plain, source: :remote)
+    assert plain_entry.tx_id == plain_id
+    assert plain_entry.decoded_tx.is_valid == true
+    assert {:ok, %{is_valid: true}} = TxDecoder.decode_tx(plain_entry.raw_tx)
+
+    fee = 250_000
+
+    redeemers_map_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:array, [{:uint, 0}, {:uint, 0}]},
+            {:array, [{:uint, 0}, {:array, [{:uint, 200_000}, {:uint, 50_000_000}]}]}}
+         ]}
+      )
+
+    {:ok, script_data_hash} = Ledger.ScriptIntegrity.compute(redeemers_map_raw, nil, [:v3], pp)
+
+    s_body_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0},
+            {:tag, 258, {:array, [{:array, [{:bytes, elem(script_in, 0)}, {:uint, 0}]}]}}},
+           {{:uint, 1},
+            {:array,
+             [
+               {:map, [{{:uint, 0}, {:bytes, coll_addr}}, {{:uint, 1}, {:uint, 10_000_000 - fee}}]}
+             ]}},
+           {{:uint, 2}, {:uint, fee}},
+           {{:uint, 11}, {:bytes, script_data_hash}},
+           {{:uint, 13},
+            {:tag, 258, {:array, [{:array, [{:bytes, elem(coll_in, 0)}, {:uint, 0}]}]}}},
+           {{:uint, 16},
+            {:map, [{{:uint, 0}, {:bytes, coll_addr}}, {{:uint, 1}, {:uint, 9_500_000}}]}},
+           {{:uint, 17}, {:uint, 500_000}}
+         ]}
+      )
+
+    s_tx_id = Crypto.blake2b_256(s_body_raw)
+    {:ok, coll_pub} = Crypto.ed25519_derive_public(coll_seed)
+    {:ok, coll_sig} = Crypto.ed25519_sign(coll_seed, s_tx_id)
+
+    s_wits_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0}, {:array, [{:array, [{:bytes, coll_pub}, {:bytes, coll_sig}]}]}},
+           {{:uint, 5}, {:raw, redeemers_map_raw}},
+           {{:uint, 7}, {:tag, 258, {:array, [{:bytes, cbor_script}]}}}
+         ]}
+      )
+
+    true_flag_failing_plutus =
+      Cbor.encode({:array, [{:raw, s_body_raw}, {:raw, s_wits_raw}, true, nil]})
+
+    assert {:error, "ValidationTagMismatch"} =
+             Mempool.add_tx(mp, true_flag_failing_plutus, source: :local)
+
+    assert {:ok, plutus_entry} = Mempool.add_tx(mp, true_flag_failing_plutus, source: :remote)
+    assert plutus_entry.tx_id == s_tx_id
+    assert plutus_entry.decoded_tx.is_valid == false
+    assert {:ok, %{is_valid: false}} = TxDecoder.decode_tx(plutus_entry.raw_tx)
+
+    snap = Mempool.snapshot(mp)
+    assert MapSet.member?(snap.tx_ids, plain_id)
+    assert MapSet.member?(snap.tx_ids, s_tx_id)
+
+    GenServer.stop(mp)
+  end
+
+  test "PV10 mempool rejects unelected proposed committee votes and drops them on revalidation while PV10 block rules stay intact" do
+    fee_seed = :binary.copy(<<0xC6>>, 32)
+    {fee_pub, _, fee_addr} = key_addr(fee_seed)
+
+    proposed_cold_seed = :binary.copy(<<0xC7>>, 32)
+    {:ok, proposed_cold_vk} = Crypto.ed25519_derive_public(proposed_cold_seed)
+    proposed_cold = {0, Crypto.blake2b_224(proposed_cold_vk)}
+
+    proposed_hot_seed = :binary.copy(<<0xC8>>, 32)
+    {:ok, proposed_hot_vk} = Crypto.ed25519_derive_public(proposed_hot_seed)
+    proposed_hot_kh = Crypto.blake2b_224(proposed_hot_vk)
+    proposed_hot = {0, proposed_hot_kh}
+
+    elected_cold = {0, :binary.copy(<<0xC9>>, 28)}
+    elected_hot_seed = :binary.copy(<<0xCA>>, 32)
+    {:ok, elected_hot_vk} = Crypto.ed25519_derive_public(elected_hot_seed)
+    elected_hot_kh = Crypto.blake2b_224(elected_hot_vk)
+    elected_hot = {0, elected_hot_kh}
+
+    in_proposed = {:binary.copy(<<0xCB>>, 32), 0}
+    in_elected = {:binary.copy(<<0xCC>>, 32), 0}
+
+    utxos = %{
+      in_proposed => make_utxo_out(fee_addr, 10_000_000),
+      in_elected => make_utxo_out(fee_addr, 10_000_000)
+    }
+
+    gaid = {:binary.copy(<<0xCD>>, 32), 0}
+
+    proposal = %{
+      id: gaid,
+      action: :info,
+      expires_after: 20,
+      committee_votes: %{},
+      drep_votes: %{},
+      pool_votes: %{}
+    }
+
+    base_state = %State{
+      epoch: 10,
+      network_id: 0,
+      pparams: base_pparams(),
+      committee_present: true,
+      committee_members: %{elected_cold => 20},
+      committee_state: %{
+        elected_cold => {:authorized, elected_hot},
+        proposed_cold => {:authorized, proposed_hot}
+      },
+      proposals: [proposal]
+    }
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: SlotClock.preprod(),
+        network_id: 0,
+        tip: %{slot: 100, block_no: 5, hash: :binary.copy(<<9>>, 32)},
+        base_state: base_state,
+        utxo_lookup: fn k -> Map.fetch(utxos, k) end
+      )
+
+    build_vote_tx = fn tx_in, hot_kh, signer_seed ->
+      body_raw =
+        Cbor.encode(
+          {:map,
+           [
+             {{:uint, 0},
+              {:tag, 258, {:array, [{:array, [{:bytes, elem(tx_in, 0)}, {:uint, 0}]}]}}},
+             {{:uint, 1},
+              {:array, [{:map, [{{:uint, 0}, {:bytes, fee_addr}}, {{:uint, 1}, {:uint, 9_800_000}}]}]}},
+             {{:uint, 2}, {:uint, 200_000}},
+             {{:uint, 19},
+              {:map,
+               [
+                 {{:array, [{:uint, 0}, {:bytes, hot_kh}]},
+                  {:map,
+                   [
+                     {{:array, [{:bytes, elem(gaid, 0)}, {:uint, elem(gaid, 1)}]},
+                      {:array, [{:uint, 1}, {:simple, 22}]}}
+                   ]}}
+               ]}}
+           ]}
+        )
+
+      tx_id = Crypto.blake2b_256(body_raw)
+      {:ok, sig_fee} = Crypto.ed25519_sign(fee_seed, tx_id)
+      {:ok, sig_hot} = Crypto.ed25519_sign(signer_seed, tx_id)
+
+      wits_raw =
+        Cbor.encode(
+          {:map,
+           [
+             {{:uint, 0},
+              {:array,
+               [{:array, [{:bytes, fee_pub}, {:bytes, sig_fee}]}, {:array, [{:bytes, elem(Crypto.ed25519_derive_public(signer_seed), 1)}, {:bytes, sig_hot}]}]}}
+           ]}
+        )
+
+      {tx_id, Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, true, nil]})}
+    end
+
+    {_prop_id, prop_vote_raw} = build_vote_tx.(in_proposed, proposed_hot_kh, proposed_hot_seed)
+    {elec_id, elec_vote_raw} = build_vote_tx.(in_elected, elected_hot_kh, elected_hot_seed)
+
+    assert {:error, "UnelectedCommitteeVoters"} = Mempool.add_tx(mp, prop_vote_raw)
+
+    assert {:ok, decoded_prop} = TxDecoder.decode_tx(prop_vote_raw)
+
+    assert {:ok, _} =
+             Ledger.apply_tx(decoded_prop, %{base_state | utxo: utxos}, %{
+               slot: 101,
+               epoch: 10,
+               network_id: 0
+             })
+
+    assert {:ok, _} = Mempool.add_tx(mp, elec_vote_raw)
+    assert Mempool.has_tx?(mp, elec_id)
+
+    demoted_state = %{base_state | committee_members: %{}}
+    assert {:ok, %{dropped: 1, kept: 0}} =
+             Mempool.sync_with_tip(mp, %{slot: 101, block_no: 6, hash: <<6::256>>}, demoted_state)
+
+    refute Mempool.has_tx?(mp, elec_id)
+
+    pv11_state = %{base_state | pparams: base_pparams(%{protocol_version: {11, 0}})}
+
+    assert {:error, "UnelectedCommitteeVoters"} =
+             Ledger.apply_tx(decoded_prop, %{pv11_state | utxo: utxos}, %{
+               slot: 101,
+               epoch: 10,
+               network_id: 0
+             })
+
+    GenServer.stop(mp)
+  end
+
+  test "rejection cache ignores unsupported-era mismatches and separates local vs remote rejections" do
+    seed = :binary.copy(<<0xCE>>, 32)
+    {_, _, addr} = key_addr(seed)
+    in0 = {:binary.copy(<<0xCF>>, 32), 0}
+    utxos = %{in0 => make_utxo_out(addr, 10_000_000)}
+    {mp, _, _, _} = start_mempool(utxos)
+
+    {tx_id, tx_raw} = build_signed_tx([in0], [{addr, 9_800_000}], 200_000, [seed])
+
+    assert {:error, {:unsupported_era, 7}} = Mempool.add_tx(mp, tx_raw, era_idx: 7)
+    assert {:ok, entry} = Mempool.add_tx(mp, tx_raw, era_idx: 6)
+    assert entry.tx_id == tx_id
+
+    GenServer.stop(mp)
+  end
 end

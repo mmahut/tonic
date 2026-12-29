@@ -18,6 +18,7 @@ defmodule Mempool do
   defdelegate has_tx?(server, tx_id), to: Server
   defdelegate sizes(server), to: Server
   defdelegate measures(server), to: Server
+  defdelegate current_era_idx(server), to: Server
   defdelegate subscribe(server, pid \\ self()), to: Server
   defdelegate unsubscribe(server, pid \\ self()), to: Server
 end

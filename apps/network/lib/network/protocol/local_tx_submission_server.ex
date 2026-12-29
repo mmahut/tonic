@@ -36,6 +36,10 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
   def encode_accept_tx, do: Cbor.encode({:array, [{:uint, 1}]})
 
   def encode_reject_conway(reason_text) when is_binary(reason_text) do
+    encode_reject_era(@conway_era_idx, reason_text)
+  end
+
+  def encode_reject_era(era_idx, reason_text) when is_integer(era_idx) and is_binary(reason_text) do
     Cbor.encode(
       {:array,
        [
@@ -44,7 +48,7 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
           [
             {:array,
              [
-               {:uint, @conway_era_idx},
+               {:uint, era_idx},
                {:array, [encode_conway_predicate_failure(reason_text)]}
              ]}
           ]}
@@ -146,33 +150,37 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
     with {:ok, msg} <- decode_message(ann),
          {:ok, next_state} <- transition(:st_idle, {:recv, msg}) do
       case {msg, next_state} do
-        {{:submit_tx, era_idx, _raw_tx}, :st_busy} when era_idx != @conway_era_idx ->
-          with {:ok, :st_idle} <- transition(:st_busy, {:send, :reject_tx}),
-               :ok <- safe_send(data.mux, encode_reject_era_mismatch(era_idx, @conway_era_idx)) do
-            {:keep_state, data}
+        {{:submit_tx, era_idx, raw_tx}, :st_busy} ->
+          active_era_idx = provider_era_idx(data)
+
+          if era_idx != active_era_idx do
+            with {:ok, :st_idle} <- transition(:st_busy, {:send, :reject_tx}),
+                 :ok <- safe_send(data.mux, encode_reject_era_mismatch(era_idx, active_era_idx)) do
+              {:keep_state, data}
+            else
+              {:error, reason} -> {:stop, {:shutdown, reason}, data}
+            end
           else
-            {:error, reason} -> {:stop, {:shutdown, reason}, data}
+            parent = self()
+            req_ref = make_ref()
+            provider_mod = data.provider_mod
+            provider_arg = data.provider_arg
+
+            {worker_pid, mref} =
+              spawn_monitor(fn ->
+                res =
+                  provider_mod.add_tx(provider_arg, raw_tx,
+                    era_idx: era_idx,
+                    source: :local,
+                    call_timeout: :infinity
+                  )
+
+                send(parent, {:local_submit_result, req_ref, res})
+              end)
+
+            {:next_state, :st_busy,
+             %{data | pending_worker: {worker_pid, mref, req_ref, era_idx}}}
           end
-
-        {{:submit_tx, @conway_era_idx, raw_tx}, :st_busy} ->
-          parent = self()
-          req_ref = make_ref()
-          provider_mod = data.provider_mod
-          provider_arg = data.provider_arg
-
-          {worker_pid, mref} =
-            spawn_monitor(fn ->
-              res =
-                provider_mod.add_tx(provider_arg, raw_tx,
-                  era_idx: @conway_era_idx,
-                  source: :local,
-                  call_timeout: :infinity
-                )
-
-              send(parent, {:local_submit_result, req_ref, res})
-            end)
-
-          {:next_state, :st_busy, %{data | pending_worker: {worker_pid, mref, req_ref}}}
 
         {:done, :st_done} ->
           {:next_state, :st_done, data}
@@ -190,11 +198,11 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
   def st_busy(
         :info,
         {:local_submit_result, req_ref, res},
-        %{pending_worker: {_pid, mref, req_ref}} = data
+        %{pending_worker: {_pid, mref, req_ref, era_idx}} = data
       ) do
     Process.demonitor(mref, [:flush])
 
-    case send_submit_reply(res, data) do
+    case send_submit_reply(res, era_idx, data) do
       :ok ->
         {:next_state, :st_idle, %{data | pending_worker: nil}}
 
@@ -206,9 +214,9 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
   def st_busy(
         :info,
         {:DOWN, mref, :process, pid, reason},
-        %{pending_worker: {pid, mref, _}} = data
+        %{pending_worker: {pid, mref, _, era_idx}} = data
       ) do
-    case send_submit_reply({:error, {:worker_crashed, reason}}, data) do
+    case send_submit_reply({:error, {:worker_crashed, reason}}, era_idx, data) do
       :ok ->
         {:next_state, :st_idle, %{data | pending_worker: nil}}
 
@@ -237,27 +245,51 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
     {:stop, {:shutdown, {:agency_violation, :st_done, ann.raw}}, data}
   end
 
-  defp send_submit_reply({:ok, _entry}, data) do
+  defp send_submit_reply({:ok, _entry}, _era_idx, data) do
     with {:ok, :st_idle} <- transition(:st_busy, {:send, :accept_tx}) do
       safe_send(data.mux, encode_accept_tx())
     end
   end
 
-  defp send_submit_reply(:ok, data) do
+  defp send_submit_reply(:ok, _era_idx, data) do
     with {:ok, :st_idle} <- transition(:st_busy, {:send, :accept_tx}) do
       safe_send(data.mux, encode_accept_tx())
     end
   end
 
-  defp send_submit_reply({:error, reason}, data) do
+  defp send_submit_reply({:error, {:unsupported_era, bad_era}}, _era_idx, data) do
+    with {:ok, :st_idle} <- transition(:st_busy, {:send, :reject_tx}) do
+      safe_send(data.mux, encode_reject_era_mismatch(bad_era, provider_era_idx(data)))
+    end
+  end
+
+  defp send_submit_reply({:error, reason}, era_idx, data) do
     msg = format_reason(reason)
 
     with {:ok, :st_idle} <- transition(:st_busy, {:send, :reject_tx}) do
-      safe_send(data.mux, encode_reject_conway(msg))
+      safe_send(data.mux, encode_reject_era(era_idx, msg))
     end
   end
 
+  defp provider_era_idx(%{provider_mod: mod, provider_arg: arg}) do
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :current_era_idx, 1) do
+      mod.current_era_idx(arg)
+    else
+      @conway_era_idx
+    end
+  rescue
+    _ -> @conway_era_idx
+  catch
+    :exit, _ -> @conway_era_idx
+  end
+
   defp kill_worker(nil), do: :ok
+
+  defp kill_worker({pid, mref, _req_ref, _era_idx}) do
+    Process.demonitor(mref, [:flush])
+    if Process.alive?(pid), do: Process.exit(pid, :kill)
+    :ok
+  end
 
   defp kill_worker({pid, mref, _req_ref}) do
     Process.demonitor(mref, [:flush])

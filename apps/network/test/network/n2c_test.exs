@@ -1667,4 +1667,115 @@ defmodule Network.N2CTest do
     GenServer.stop(mp)
     File.rm(sock_path)
   end
+
+  test "LocalTxSubmissionServer uses active Dijkstra era 7 for admission, rejections, and era mismatch" do
+    seed = :binary.copy(<<0xE4>>, 32)
+    {:ok, pub} = Crypto.ed25519_derive_public(seed)
+    pkh = Crypto.blake2b_224(pub)
+    addr = <<6::4, 0::4, pkh::binary-size(28)>>
+    in0 = {:binary.copy(<<0xE5>>, 32), 0}
+
+    utxos = %{
+      in0 => %{
+        address: addr,
+        address_info: Ledger.TxDecoder.parse_address(addr),
+        value: %{coin: 10_000_000, multiasset: %{}},
+        value_raw: Cbor.encode({:uint, 10_000_000}),
+        datum: nil,
+        script_ref: nil,
+        raw: Cbor.encode({:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 10_000_000}}]})
+      }
+    }
+
+    body_raw =
+      Cbor.encode(
+        {:map,
+         [
+           {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, elem(in0, 0)}, {:uint, 0}]}]}}},
+           {{:uint, 1}, {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 9_800_000}}]}]}},
+           {{:uint, 2}, {:uint, 200_000}},
+           {{:uint, 14}, {:tag, 258, {:array, [{:array, [{:uint, 0}, {:bytes, pkh}]}]}}}
+         ]}
+      )
+
+    tx_id = Crypto.blake2b_256(body_raw)
+    {:ok, sig} = Crypto.ed25519_sign(seed, tx_id)
+
+    wits_raw =
+      Cbor.encode(
+        {:map, [{{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}}]}
+      )
+
+    dijkstra_raw_tx = Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, {:simple, 22}]})
+
+    st =
+      Ledger.State.new(
+        era: :dijkstra,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {12, 0}}
+      )
+
+    {:ok, mp} =
+      Mempool.start_link(
+        base_state: st,
+        utxo_lookup: fn k -> Map.fetch(utxos, k) end
+      )
+
+    sock_path =
+      Path.join(System.tmp_dir!(), "n2c_dijkstra_lts_#{System.unique_integer([:positive])}.sock")
+
+    File.rm(sock_path)
+
+    {:ok, server} =
+      Network.N2C.Server.start_link(
+        socket_path: sock_path,
+        network_magic: 1,
+        chain_provider: {MockN2CChainProvider, %{}},
+        state_provider: {MockN2CStateProvider, %{}},
+        mempool_provider: {Mempool, mp}
+      )
+
+    {:ok, c} = unix_connect(sock_path)
+
+    hs_payload =
+      HandshakeN2C.encode_propose_versions(%{32791 => %{network_magic: 1, query: false}})
+
+    :ok = send_msg(c, 0, hs_payload)
+    {:ok, _, <<>>} = recv_msg(c, 0)
+
+    :ok = send_msg(c, 6, LocalTxSubmissionServer.encode_submit_tx(6, dijkstra_raw_tx))
+    {:ok, mismatch_ann, <<>>} = recv_msg(c, 6)
+
+    assert {:array,
+            [
+              %{term: {:uint, 2}},
+              %{
+                term:
+                  {:array,
+                   [
+                     %{term: {:array, [%{term: {:uint, 6}}, %{term: {:text, "Conway"}}]}},
+                     %{term: {:array, [%{term: {:uint, 7}}, %{term: {:text, "Dijkstra"}}]}}
+                   ]}
+              }
+            ]} = mismatch_ann.term
+
+    :ok = send_msg(c, 6, LocalTxSubmissionServer.encode_submit_tx(7, <<1, 2>>))
+    {:ok, rej_ann, <<>>} = recv_msg(c, 6)
+
+    assert {:array,
+            [
+              %{term: {:uint, 2}},
+              %{term: {:array, [%{term: {:array, [%{term: {:uint, 7}}, _]}}]}}
+            ]} = rej_ann.term
+
+    :ok = send_msg(c, 6, LocalTxSubmissionServer.encode_submit_tx(7, dijkstra_raw_tx))
+    {:ok, acc_ann, <<>>} = recv_msg(c, 6)
+    assert {:array, [%{term: {:uint, 1}}]} = acc_ann.term
+    assert Mempool.has_tx?(mp, tx_id)
+
+    :gen_tcp.close(c)
+    GenServer.stop(server)
+    GenServer.stop(mp)
+    File.rm(sock_path)
+  end
 end

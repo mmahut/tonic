@@ -62,6 +62,23 @@ defmodule Ledger.TxDecoderTest do
     assert {:error, :invalid_transaction} = TxDecoder.decode_tx(dijkstra_raw)
     assert {:ok, _tx} = TxDecoder.decode_tx(dijkstra_raw, era: :dijkstra)
 
+    three_elem_raw = Cbor.encode({:array, [body_term, {:map, []}, {:simple, 22}]})
+    legacy_valid_raw = Cbor.encode({:array, [body_term, {:map, []}, true, {:simple, 22}]})
+    legacy_invalid_raw = Cbor.encode({:array, [body_term, {:map, []}, false, {:simple, 22}]})
+    block_invalid_raw = Cbor.encode({:array, [body_term, {:map, []}, {:simple, 22}, false]})
+
+    assert {:ok, tx_3} = TxDecoder.decode_tx(three_elem_raw, era: :dijkstra, mode: :mempool)
+    assert tx_3.is_valid == true
+
+    assert {:ok, tx_legacy} =
+             TxDecoder.decode_tx(legacy_valid_raw, era: :dijkstra, mode: :mempool)
+
+    assert tx_legacy.is_valid == true
+    assert {:error, :invalid_transaction} = TxDecoder.decode_tx(legacy_invalid_raw, era: :dijkstra, mode: :mempool)
+    assert {:error, :invalid_transaction} = TxDecoder.decode_tx(dijkstra_raw, era: :dijkstra, mode: :mempool)
+    assert {:error, :invalid_transaction} = TxDecoder.decode_tx(block_invalid_raw, era: :dijkstra, mode: :mempool)
+    assert {:ok, %{is_valid: false}} = TxDecoder.decode_tx(block_invalid_raw, era: :dijkstra)
+
     vkey = :binary.copy(<<0xAA>>, 32)
     attrs_raw = <<0xA0>>
 

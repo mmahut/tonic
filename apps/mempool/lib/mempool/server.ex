@@ -151,6 +151,13 @@ defmodule Mempool.Server do
     end
   end
 
+  def current_era_idx(server) do
+    case lookup_meta(server) do
+      {:ok, %{era_idx: era_idx}} when is_integer(era_idx) -> era_idx
+      _ -> GenServer.call(server, :current_era_idx)
+    end
+  end
+
   def subscribe(server, pid \\ self()) do
     GenServer.cast(server, {:subscribe, pid})
     :ok
@@ -292,65 +299,76 @@ defmodule Mempool.Server do
   def handle_call({:add_tx, raw_tx, opts}, from, state) do
     source = normalize_source(Keyword.get(opts, :source, :local))
     block? = Keyword.get(opts, :block, true)
-    raw_hash = Crypto.blake2b_256(raw_tx)
+    active_idx = active_era_idx(state)
+    era_idx = Keyword.get(opts, :era_idx, active_idx)
 
-    case lookup_rejected_tx(state, raw_hash) do
-      {:hit, reason, tx_id} ->
-        notify_reject(state, source, reason, tx_id)
-        {:reply, {:error, reason}, state}
+    if era_idx != active_idx do
+      notify_reject(state, source, {:unsupported_era, era_idx}, nil)
+      {:reply, {:error, {:unsupported_era, era_idx}}, state}
+    else
+      raw_hash = Crypto.blake2b_256(raw_tx)
+      cache_entry_key = {era_idx, source, raw_hash}
 
-      :miss ->
-        case precheck_tx(raw_tx, opts, state) do
-          {:error, reason, tx_id} ->
-            next_state = maybe_cache_rejected_tx(state, raw_hash, reason, tx_id)
-            notify_reject(next_state, source, reason, tx_id)
-            {:reply, {:error, reason}, next_state}
+      case lookup_rejected_tx(state, cache_entry_key) do
+        {:hit, reason, tx_id} ->
+          notify_reject(state, source, reason, tx_id)
+          {:reply, {:error, reason}, state}
 
-          {:ok, prepared} ->
-            queue_non_empty? = queue_has_items?(state, source)
-            fits_used? = Measure.fits?(state.used, prepared.base_measure, state.capacity)
+        :miss ->
+          case precheck_tx(raw_tx, source, opts, state) do
+            {:error, reason, tx_id} ->
+              next_state = maybe_cache_rejected_tx(state, cache_entry_key, reason, tx_id)
+              notify_reject(next_state, source, reason, tx_id)
+              {:reply, {:error, reason}, next_state}
 
-            if queue_non_empty? or not fits_used? do
-              if block? do
-                maybe_park_waiter(prepared, from, source, opts, state)
-              else
-                notify_reject(state, source, :mempool_full, prepared.tx_id)
-                {:reply, {:error, :mempool_full}, state}
-              end
-            else
-              case complete_add_tx(prepared, state) do
-                {:ok, entry, next_state} ->
-                  next_state = publish_read_view(next_state)
-                  notify_subscribers(next_state)
+            {:ok, prepared} ->
+              queue_non_empty? = queue_has_items?(state, source)
+              fits_used? = Measure.fits?(state.used, prepared.base_measure, state.capacity)
 
-                  drained =
-                    if(next_state.waiter_count > 0,
-                      do: drain_waiters(next_state),
-                      else: next_state
-                    )
-
-                  {:reply, {:ok, entry}, drained}
-
-                {:error, {:mempool_full, full_measure}} when block? ->
-                  maybe_park_waiter(
-                    %{prepared | base_measure: full_measure},
-                    from,
-                    source,
-                    opts,
-                    state
-                  )
-
-                {:error, {:mempool_full, _full_measure}} ->
+              if queue_non_empty? or not fits_used? do
+                if block? do
+                  maybe_park_waiter(prepared, from, source, opts, state)
+                else
                   notify_reject(state, source, :mempool_full, prepared.tx_id)
                   {:reply, {:error, :mempool_full}, state}
+                end
+              else
+                case complete_add_tx(prepared, state) do
+                  {:ok, entry, next_state} ->
+                    next_state = publish_read_view(next_state)
+                    notify_subscribers(next_state)
 
-                {:error, reason} ->
-                  next_state = maybe_cache_rejected_tx(state, raw_hash, reason, prepared.tx_id)
-                  notify_reject(next_state, source, reason, prepared.tx_id)
-                  {:reply, {:error, reason}, next_state}
+                    drained =
+                      if(next_state.waiter_count > 0,
+                        do: drain_waiters(next_state),
+                        else: next_state
+                      )
+
+                    {:reply, {:ok, entry}, drained}
+
+                  {:error, {:mempool_full, full_measure}} when block? ->
+                    maybe_park_waiter(
+                      %{prepared | base_measure: full_measure},
+                      from,
+                      source,
+                      opts,
+                      state
+                    )
+
+                  {:error, {:mempool_full, _full_measure}} ->
+                    notify_reject(state, source, :mempool_full, prepared.tx_id)
+                    {:reply, {:error, :mempool_full}, state}
+
+                  {:error, reason} ->
+                    next_state =
+                      maybe_cache_rejected_tx(state, cache_entry_key, reason, prepared.tx_id)
+
+                    notify_reject(next_state, source, reason, prepared.tx_id)
+                    {:reply, {:error, reason}, next_state}
+                end
               end
-            end
-        end
+          end
+      end
     end
   end
 
@@ -451,6 +469,10 @@ defmodule Mempool.Server do
            {state.used.ref_scripts_bytes, state.capacity.ref_scripts_bytes}
        }
      }, state}
+  end
+
+  def handle_call(:current_era_idx, _from, state) do
+    {:reply, active_era_idx(state), state}
   end
 
   def handle_call({:subscribe, pid}, _from, state) do
@@ -590,13 +612,12 @@ defmodule Mempool.Server do
   defp normalize_source(:remote), do: :remote
   defp normalize_source(_), do: :local
 
-  defp precheck_tx(raw_tx, opts, state) do
-    era_idx = Keyword.get(opts, :era_idx, @conway_era_idx)
+  defp precheck_tx(raw_tx, source, opts, state) do
+    active_era = active_era(state)
+    active_idx = era_to_idx(active_era)
+    era_idx = Keyword.get(opts, :era_idx, active_idx)
 
-    valid_era? =
-      era_idx == @conway_era_idx or (era_idx == 7 and state.base_state.era == :dijkstra)
-
-    if not valid_era? do
+    if era_idx != active_idx do
       {:error, {:unsupported_era, era_idx}, nil}
     else
       raw_tx = :binary.copy(raw_tx)
@@ -606,7 +627,7 @@ defmodule Mempool.Server do
       if wire_size > Measure.max_wire_tx_size() do
         {:error, {:tx_wire_size_too_large, wire_size, Measure.max_wire_tx_size()}, nil}
       else
-        case decode_tx(raw_tx) do
+        case decode_tx(raw_tx, active_era) do
           {:error, reason} ->
             {:error, reason, nil}
 
@@ -638,6 +659,7 @@ defmodule Mempool.Server do
                    tx_id: tx_id,
                    wire_size: wire_size,
                    era_idx: era_idx,
+                   source: source,
                    base_measure: base_measure
                  }}
             end
@@ -658,6 +680,7 @@ defmodule Mempool.Server do
       end
 
     pp = state.base_state.pparams
+    source = Map.get(prepared, :source, :local)
 
     try do
       with :ok <- check_not_duplicate(prepared.tx_id, state),
@@ -668,23 +691,14 @@ defmodule Mempool.Server do
              ),
            :ok <- check_phase1_ex_units(prepared.decoded, pp),
            {:ok, fetched} <- fetch_tx_utxos(prepared.decoded, state),
-           ref_bytes = compute_ref_scripts_bytes(prepared.decoded, fetched),
-           :ok <-
-             if(prepared.decoded.is_valid,
-               do: check_ref_scripts_cap(ref_bytes, pp),
-               else: :ok
-             ),
-           measure = Measure.tx_measure(prepared.raw_tx, prepared.decoded, ref_bytes),
-           :ok <-
-             check_fits_mempool_and_block(measure, state.capacity, Measure.block_capacity(pp)),
-           :ok <- check_capacity_measure(state.used, measure, state.capacity),
-           {:ok, next_ledger, next_spent, next_created} <-
-             validate_against_ledger(prepared.decoded, fetched, state) do
+           {:ok, final_raw, final_wire_size, final_decoded, final_measure, next_ledger,
+            next_spent, next_created} <-
+             admit_for_source(prepared, source, fetched, state, pp) do
         ticket_no = state.last_ticket_no + 1
 
         phase2_key =
           compute_phase2_key(
-            prepared.decoded,
+            final_decoded,
             fetched,
             pp,
             state.era_history,
@@ -694,10 +708,10 @@ defmodule Mempool.Server do
         entry = %Entry{
           tx_id: prepared.tx_id,
           ticket_no: ticket_no,
-          raw_tx: prepared.raw_tx,
-          wire_size: prepared.wire_size,
-          decoded_tx: prepared.decoded,
-          measure: measure,
+          raw_tx: final_raw,
+          wire_size: final_wire_size,
+          decoded_tx: final_decoded,
+          measure: final_measure,
           era_idx: prepared.era_idx,
           inserted_at_ms: System.monotonic_time(:millisecond),
           phase2_key: phase2_key
@@ -705,7 +719,7 @@ defmodule Mempool.Server do
 
         next_state =
           state
-          |> apply_entry_state(entry, next_ledger, next_spent, next_created, measure)
+          |> apply_entry_state(entry, next_ledger, next_spent, next_created, final_measure)
           |> Map.put(:last_ticket_no, ticket_no)
 
         {:ok, entry, next_state}
@@ -715,6 +729,80 @@ defmodule Mempool.Server do
     catch
       :exit, reason -> {:error, {:validation_exception, reason}}
     end
+  end
+
+  defp admit_for_source(prepared, :remote, fetched, state, pp) do
+    {valid_raw, valid_decoded} =
+      rectify_tx_validity(prepared.raw_tx, prepared.decoded, prepared.era_idx, true)
+
+    case try_admit_candidate(valid_raw, valid_decoded, prepared.era_idx, fetched, state, pp) do
+      {:error, "ValidationTagMismatch"} ->
+        {invalid_raw, invalid_decoded} =
+          rectify_tx_validity(prepared.raw_tx, prepared.decoded, prepared.era_idx, false)
+
+        try_admit_candidate(invalid_raw, invalid_decoded, prepared.era_idx, fetched, state, pp)
+
+      other ->
+        other
+    end
+  end
+
+  defp admit_for_source(prepared, _local, fetched, state, pp) do
+    try_admit_candidate(
+      prepared.raw_tx,
+      prepared.decoded,
+      prepared.era_idx,
+      fetched,
+      state,
+      pp
+    )
+  end
+
+  defp try_admit_candidate(cand_raw, cand_decoded, era_idx, fetched, state, pp) do
+    ref_bytes = compute_ref_scripts_bytes(cand_decoded, fetched)
+    wire_size = Measure.tx_wire_size(cand_raw, era_idx)
+
+    with :ok <-
+           if(cand_decoded.is_valid,
+             do: check_ref_scripts_cap(ref_bytes, pp),
+             else: :ok
+           ),
+         measure = Measure.tx_measure(cand_raw, cand_decoded, ref_bytes),
+         :ok <-
+           check_fits_mempool_and_block(measure, state.capacity, Measure.block_capacity(pp)),
+         :ok <- check_capacity_measure(state.used, measure, state.capacity),
+         {:ok, next_ledger, next_spent, next_created} <-
+           validate_against_ledger(cand_decoded, fetched, state) do
+      {:ok, cand_raw, wire_size, cand_decoded, measure, next_ledger, next_spent, next_created}
+    end
+  end
+
+  defp rectify_tx_validity(raw_tx, %{is_valid: cur} = decoded, _era_idx, new_is_valid)
+       when cur == new_is_valid do
+    {raw_tx, decoded}
+  end
+
+  defp rectify_tx_validity(raw_tx, decoded, 6, new_is_valid) do
+    aux_term = if decoded.aux_raw == nil, do: {:simple, 22}, else: {:raw, decoded.aux_raw}
+
+    {body_raw, wits_raw} =
+      case Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth(), max_nodes: Cbor.tx_max_nodes()) do
+        {:ok, %Cbor.Annotated{term: {k, [body_a, wits_a | _]}}}
+        when k in [:array, :array_indef] ->
+          {body_a.raw, wits_a.raw}
+
+        _ ->
+          {decoded.body.raw, Map.get(decoded.witness_set, :raw, <<0xA0>>)}
+      end
+
+    next_raw =
+      Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, new_is_valid, aux_term]})
+
+    {next_raw, %{decoded | is_valid: new_is_valid, raw: next_raw}}
+  end
+
+  defp rectify_tx_validity(raw_tx, decoded, _era_idx, new_is_valid) do
+    {raw_tx, %{decoded | is_valid: new_is_valid}}
   end
 
   defp check_capacity_measure(used, add, cap) do
@@ -1125,12 +1213,25 @@ defmodule Mempool.Server do
     end
   end
 
-  defp decode_tx(raw_tx) do
-    case Ledger.decode_tx(raw_tx) do
+  defp decode_tx(raw_tx, era) do
+    case Ledger.decode_tx(raw_tx, era: era, mode: :mempool) do
       {:ok, decoded} -> {:ok, decoded}
       {:error, _} -> {:error, "DecodingFailure"}
     end
   end
+
+  defp active_era(state), do: State.effective_era(state.base_state)
+  defp active_era_idx(state), do: era_to_idx(active_era(state))
+
+  defp era_to_idx(:byron), do: 0
+  defp era_to_idx(:shelley), do: 1
+  defp era_to_idx(:allegra), do: 2
+  defp era_to_idx(:mary), do: 3
+  defp era_to_idx(:alonzo), do: 4
+  defp era_to_idx(:babbage), do: 5
+  defp era_to_idx(:conway), do: 6
+  defp era_to_idx(:dijkstra), do: 7
+  defp era_to_idx(_), do: @conway_era_idx
 
   defp check_not_duplicate(tx_id, state) do
     if Map.has_key?(state.by_tx_id, tx_id) do
@@ -1211,6 +1312,7 @@ defmodule Mempool.Server do
     ledger_input = %{state.working_state | utxo: fetched_utxos}
 
     with :ok <- maybe_precheck_utxo(decoded, ledger_input, state.slot),
+         :ok <- check_pv10_unelected_committee_voters(decoded, fetched_utxos, state.working_state),
          {:ok, next_ledger} <- bounded_apply_tx(decoded, ledger_input, ctx, state.eval_timeout_ms) do
       fetched_keys = Map.keys(fetched_utxos)
 
@@ -1228,6 +1330,42 @@ defmodule Mempool.Server do
         |> Map.merge(created_now)
 
       {:ok, next_ledger, next_spent, next_created}
+    end
+  end
+
+  defp check_pv10_unelected_committee_voters(decoded, fetched_utxos, %State{} = working_state) do
+    pv_major = PParams.major_version(working_state.pparams)
+    voting_procedures = Map.get(decoded.body, :voting_procedures)
+    not_all_spent? = Enum.any?(TxDecoder.unwrap_set(decoded.body.inputs), &Map.has_key?(fetched_utxos, &1))
+
+    if pv_major >= 11 or voting_procedures in [nil, [], %{}] or not not_all_spent? do
+      :ok
+    else
+      authorized_elected_hots =
+        if working_state.committee_present do
+          for {cold, {:authorized, hot_cred}} <- working_state.committee_state,
+              Map.has_key?(working_state.committee_members, cold),
+              into: MapSet.new() do
+            hot_cred
+          end
+        else
+          MapSet.new()
+        end
+
+      unelected? =
+        Enum.any?(voting_procedures, fn
+          {{tag, _hash} = hot_cred, _votes} when tag in [0, 1] ->
+            not MapSet.member?(authorized_elected_hots, hot_cred)
+
+          _ ->
+            false
+        end)
+
+      if unelected? do
+        {:error, "UnelectedCommitteeVoters"}
+      else
+        :ok
+      end
     end
   end
 
@@ -1439,6 +1577,7 @@ defmodule Mempool.Server do
     meta = %{
       tip: state.tip,
       slot: state.slot,
+      era_idx: active_era_idx(state),
       capacity: state.capacity,
       used: state.used,
       last_ticket_no: state.last_ticket_no,

@@ -7,6 +7,7 @@ defmodule Ledger.TxDecoder do
   @spec decode_tx(binary(), keyword()) :: {:ok, map()} | {:error, term()}
   def decode_tx(raw, opts \\ []) when is_binary(raw) do
     era = Keyword.get(opts, :era, :conway)
+    mode = Keyword.get(opts, :mode, :any)
     body_opts = if era == :dijkstra, do: [era: :dijkstra, allow_indefinite: true], else: []
 
     case Cbor.decode(raw, max_depth: Cbor.block_max_depth(), max_nodes: Cbor.tx_max_nodes()) do
@@ -36,7 +37,7 @@ defmodule Ledger.TxDecoder do
                )}
             end
 
-          era == :dijkstra and fourth_a.term in [{:simple, 20}, {:simple, 21}] ->
+          era == :dijkstra and mode != :mempool and fourth_a.term in [{:simple, 20}, {:simple, 21}] ->
             with {:ok, tx} <- DijkstraBlock.decode_tx(ann) do
               {:ok,
                build_tx_from_parts(
