@@ -138,6 +138,35 @@ defmodule TonicNode.Phase3SecurityTest do
     GenServer.stop(g_preview_2)
   end
 
+  test "DoubleSignGuard persists last reserved slot and OCert seq across directory handover", %{
+    tmp: tmp
+  } do
+    lock_dir = Path.join(tmp, "pool_locks_handover")
+    dir1 = Path.join(tmp, "handover_node1")
+    dir2 = Path.join(tmp, "handover_node2")
+    pool_id = :binary.copy(<<0x44>>, 28)
+
+    {:ok, g1} = DoubleSignGuard.start_link(data_dir: dir1, pool_lock_dir: lock_dir)
+    assert :ok = DoubleSignGuard.reserve_slot(g1, pool_id, 100, 1, 2)
+    GenServer.stop(g1)
+
+    {:ok, g2} = DoubleSignGuard.start_link(data_dir: dir2, pool_lock_dir: lock_dir)
+    assert {:ok, %{last_slot: 100, last_block_no: 1, last_ocert_seq_no: 2}} =
+             DoubleSignGuard.last_forged(g2, pool_id)
+
+    assert {:error, {:double_sign_prevented, :slot_not_strictly_increasing, 100, 100}} =
+             DoubleSignGuard.reserve_slot(g2, pool_id, 100, 2, 2)
+
+    assert {:error, {:double_sign_prevented, :slot_not_strictly_increasing, 99, 100}} =
+             DoubleSignGuard.reserve_slot(g2, pool_id, 99, 2, 2)
+
+    assert {:error, {:double_sign_prevented, :ocert_seq_regressed, 1, 2}} =
+             DoubleSignGuard.reserve_slot(g2, pool_id, 101, 2, 1)
+
+    assert :ok = DoubleSignGuard.reserve_slot(g2, pool_id, 101, 2, 2)
+    GenServer.stop(g2)
+  end
+
   test "MED-17: BlockBuilder drops single tx exceeding capacity when selected_count == 0" do
     cold_seed = :binary.copy(<<11>>, 32)
     vrf_seed = :binary.copy(<<12>>, 32)

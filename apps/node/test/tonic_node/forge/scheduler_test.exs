@@ -908,7 +908,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       )
 
     guard_dir = Path.join(tmp, "guard")
-    {:ok, guard} = TonicNode.Forge.DoubleSignGuard.start_link(data_dir: guard_dir)
+    {:ok, guard} = TonicNode.Forge.DoubleSignGuard.start_link(data_dir: guard_dir, pool_lock_dir: Path.join(tmp, "pool_locks"))
 
     {:ok, creds} =
       Credentials.load(
@@ -1040,6 +1040,7 @@ defmodule TonicNode.Forge.SchedulerTest do
     {:ok, guard} =
       TonicNode.Forge.DoubleSignGuard.start_link(
         data_dir: Path.join(tmp, "guard"),
+        pool_lock_dir: Path.join(tmp, "pool_locks"),
         sync_bin: nil
       )
 
@@ -1117,7 +1118,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       )
 
     {:ok, guard} =
-      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard"))
+      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard"), pool_lock_dir: Path.join(tmp, "pool_locks"))
 
     {:ok, creds} =
       Credentials.load(
@@ -1264,7 +1265,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       )
 
     {:ok, guard} =
-      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard"))
+      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard"), pool_lock_dir: Path.join(tmp, "pool_locks"))
 
     {:ok, creds} =
       Credentials.load(
@@ -1384,7 +1385,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       )
 
     {:ok, guard} =
-      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard_pre"))
+      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard_pre"), pool_lock_dir: Path.join(tmp, "pool_locks"))
 
     {:ok, creds} =
       Credentials.load(
@@ -1529,7 +1530,7 @@ defmodule TonicNode.Forge.SchedulerTest do
     {:ok, metrics} = Metrics.start_link([])
 
     {:ok, guard} =
-      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard"))
+      TonicNode.Forge.DoubleSignGuard.start_link(data_dir: Path.join(tmp, "guard"), pool_lock_dir: Path.join(tmp, "pool_locks"))
 
     {:ok, creds} =
       Credentials.load(

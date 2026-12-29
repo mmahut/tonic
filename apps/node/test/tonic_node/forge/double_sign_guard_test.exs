@@ -5,12 +5,13 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
 
   test "enforces strict slot and OCert monotonicity across restarts" do
     tmp = Path.join(System.tmp_dir!(), "tonic_dsg_#{System.unique_integer([:positive])}")
+    lock_dir = Path.join(tmp, "pool_locks")
     on_exit(fn -> File.rm_rf!(tmp) end)
 
     pool_a = :binary.copy(<<1>>, 28)
     pool_b = :binary.copy(<<2>>, 28)
 
-    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp)
+    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp, pool_lock_dir: lock_dir)
     assert :none == DoubleSignGuard.last_forged(pid, pool_a)
 
     assert :ok == DoubleSignGuard.reserve_slot(pid, pool_a, 10, 0, 0)
@@ -30,7 +31,7 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
 
     assert File.exists?(Path.join(tmp, "forged_slots.dat"))
 
-    {:ok, pid2} = DoubleSignGuard.start_link(data_dir: tmp)
+    {:ok, pid2} = DoubleSignGuard.start_link(data_dir: tmp, pool_lock_dir: lock_dir)
 
     assert {:ok, %{last_slot: 15, last_block_no: 1, last_ocert_seq_no: 1}} =
              DoubleSignGuard.last_forged(pid2, pool_a)
@@ -41,15 +42,15 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
     assert :ok == DoubleSignGuard.reserve_slot(pid2, pool_a, 20, 2, 1)
 
     Process.flag(:trap_exit, true)
-    assert {:error, {:double_sign_guard_locked, _}} = DoubleSignGuard.start_link(data_dir: tmp)
+    assert {:error, {:double_sign_guard_locked, _}} = DoubleSignGuard.start_link(data_dir: tmp, pool_lock_dir: lock_dir)
 
     assert {:error, {:public_network_forging_forbidden, 1}} =
-             DoubleSignGuard.start_link(data_dir: tmp <> "_pub", network_magic: 1)
+             DoubleSignGuard.start_link(data_dir: tmp <> "_pub", pool_lock_dir: lock_dir, network_magic: 1)
 
     GenServer.stop(pid2)
 
     File.write!(Path.join(tmp, "forged_slots.lock"), "999999999")
-    {:ok, pid3} = DoubleSignGuard.start_link(data_dir: tmp)
+    {:ok, pid3} = DoubleSignGuard.start_link(data_dir: tmp, pool_lock_dir: lock_dir)
     assert {:ok, %{last_slot: 20}} = DoubleSignGuard.last_forged(pid3, pool_a)
     GenServer.stop(pid3)
   end
@@ -61,7 +62,7 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
     children = [
       %{
         id: DoubleSignGuard,
-        start: {DoubleSignGuard, :start_link, [[data_dir: tmp]]}
+        start: {DoubleSignGuard, :start_link, [[data_dir: tmp, pool_lock_dir: Path.join(tmp, "pool_locks")]]}
       }
     ]
 
@@ -84,7 +85,7 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
     tmp = Path.join(System.tmp_dir!(), "tonic_dsg_exit_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(tmp) end)
 
-    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp)
+    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp, pool_lock_dir: Path.join(tmp, "pool_locks"))
     ref = Process.monitor(pid)
 
     send(pid, {:EXIT, spawn(fn -> :ok end), :normal})
@@ -103,7 +104,8 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
     on_exit(fn -> File.rm_rf!(tmp) end)
 
     pool = :binary.copy(<<7>>, 28)
-    {:ok, pid_no_sync} = DoubleSignGuard.start_link(data_dir: tmp, sync_bin: nil)
+    lock_dir = Path.join(tmp, "pool_locks")
+    {:ok, pid_no_sync} = DoubleSignGuard.start_link(data_dir: tmp, pool_lock_dir: lock_dir, sync_bin: nil)
 
     assert {:error, {:forged_slots_write_error, :sync_binary_not_found}} =
              DoubleSignGuard.reserve_slot(pid_no_sync, pool, 10, 0, 0)
@@ -118,7 +120,7 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
     File.chmod!(fail_sync, 0o755)
     dir2 = Path.join(tmp, "d2")
 
-    {:ok, pid_fail} = DoubleSignGuard.start_link(data_dir: dir2, sync_bin: fail_sync)
+    {:ok, pid_fail} = DoubleSignGuard.start_link(data_dir: dir2, pool_lock_dir: lock_dir, sync_bin: fail_sync)
 
     assert {:error, {:forged_slots_write_error, {:dir_sync_failed, 1, "sync_err"}}} =
              DoubleSignGuard.reserve_slot(pid_fail, pool, 20, 0, 0)
@@ -136,7 +138,7 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
 
     on_exit(fn -> File.rm_rf!(tmp) end)
 
-    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp)
+    {:ok, pid} = DoubleSignGuard.start_link(data_dir: tmp, pool_lock_dir: Path.join(tmp, "pool_locks"))
     Process.flag(:trap_exit, true)
     ref = Process.monitor(pid)
     %{lock_port: port} = :sys.get_state(pid)

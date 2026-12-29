@@ -953,7 +953,7 @@ defmodule TonicNode.DijkstraForgeTest do
 
     {:ok, vp} = VotePool.start_link(chain_db: db, leios_params: leios_params)
     guard_dir = Path.join(tmp, "guard")
-    {:ok, guard} = DoubleSignGuard.start_link(data_dir: guard_dir)
+    {:ok, guard} = DoubleSignGuard.start_link(data_dir: guard_dir, pool_lock_dir: Path.join(tmp, "pool_locks"))
 
     {:ok, sched} =
       Scheduler.start_link(

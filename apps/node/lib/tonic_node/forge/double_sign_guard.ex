@@ -155,10 +155,24 @@ defmodule TonicNode.Forge.DoubleSignGuard do
               }
 
               next_records = Map.put(state.records, pool_id, next_rec)
+              pool_path = pool_record_path(state, pool_id)
 
-              case write_atomic(state.path, next_records, state.sync_bin) do
+              case write_atomic_term(pool_path, {:forged_slot_pool_v1, next_rec}, state.sync_bin) do
                 :ok ->
-                  {:reply, :ok, %{state | records: next_records}}
+                  case write_atomic_term(state.path, {:forged_slots_v1, next_records}, state.sync_bin) do
+                    :ok ->
+                      {:reply, :ok, %{state | records: next_records}}
+
+                    {:error, :pre_rename, reason} ->
+                      {:reply, {:error, {:forged_slots_write_error, reason}},
+                       %{state | records: next_records}}
+
+                    {:error, :ambiguous_post_rename, reason} ->
+                      halted = {:ambiguous_write, reason}
+
+                      {:reply, {:error, {:forged_slots_write_error, reason}},
+                       %{state | records: next_records, halted_reason: halted}}
+                  end
 
                 {:error, :pre_rename, reason} ->
                   {:reply, {:error, {:forged_slots_write_error, reason}}, state}
@@ -181,7 +195,15 @@ defmodule TonicNode.Forge.DoubleSignGuard do
   end
 
   def handle_call({:last_forged, pool_id}, _from, state) do
-    case Map.get(state.records, pool_id) do
+    local_rec = Map.get(state.records, pool_id)
+
+    shared_rec =
+      case load_pool_record(pool_record_path(state, pool_id)) do
+        {:ok, rec} -> rec
+        {:error, _} -> nil
+      end
+
+    case merge_records(local_rec, shared_rec) do
       nil -> {:reply, :none, state}
       rec -> {:reply, {:ok, rec}, state}
     end
@@ -285,9 +307,52 @@ defmodule TonicNode.Forge.DoubleSignGuard do
     e -> {:error, {:corrupt_forged_slots, Exception.message(e)}}
   end
 
-  defp write_atomic(path, records, sync_bin) do
+  defp pool_record_path(state, pool_id) do
+    pool_hex = Base.encode16(pool_id, case: :lower)
+    Path.join(state.pool_lock_dir, "pool-#{state.network_magic}-#{pool_hex}.dat")
+  end
+
+  defp load_pool_record(path) do
+    case File.read(path) do
+      {:ok, raw} ->
+        decode_pool_record(raw)
+
+      {:error, :enoent} ->
+        {:ok, nil}
+
+      {:error, reason} ->
+        {:error, {:forged_slots_read_error, reason}}
+    end
+  end
+
+  defp decode_pool_record(raw) do
+    case :erlang.binary_to_term(raw, [:safe]) do
+      {:forged_slot_pool_v1,
+       %{last_slot: slot, last_block_no: bno, last_ocert_seq_no: seq} = rec}
+      when is_integer(slot) and is_integer(bno) and is_integer(seq) ->
+        {:ok, rec}
+
+      other ->
+        {:error, {:invalid_forged_slots_format, other}}
+    end
+  rescue
+    e -> {:error, {:corrupt_forged_slots, Exception.message(e)}}
+  end
+
+  defp merge_records(nil, other), do: other
+  defp merge_records(other, nil), do: other
+
+  defp merge_records(a, b) do
+    %{
+      last_slot: max(a.last_slot, b.last_slot),
+      last_block_no: max(a.last_block_no, b.last_block_no),
+      last_ocert_seq_no: max(a.last_ocert_seq_no, b.last_ocert_seq_no)
+    }
+  end
+
+  defp write_atomic_term(path, term, sync_bin) do
     tmp = path <> ".tmp"
-    payload = :erlang.term_to_binary({:forged_slots_v1, records})
+    payload = :erlang.term_to_binary(term)
 
     pre_rename_res =
       with {:ok, fd} <- :file.open(tmp, [:write, :binary, :raw]),
@@ -369,7 +434,29 @@ defmodule TonicNode.Forge.DoubleSignGuard do
           with :ok <- File.mkdir_p(state.pool_lock_dir),
                _ = File.chmod(state.pool_lock_dir, 0o700),
                {:ok, port} <- FileLock.acquire(lock_path) do
-            {:ok, %{state | pool_locks: Map.put(state.pool_locks, pool_id, port)}}
+            case load_pool_record(pool_record_path(state, pool_id)) do
+              {:ok, shared_rec} ->
+                merged = merge_records(Map.get(state.records, pool_id), shared_rec)
+
+                next_records =
+                  if merged == nil do
+                    state.records
+                  else
+                    Map.put(state.records, pool_id, merged)
+                  end
+
+                {:ok,
+                 %{
+                   state
+                   | pool_locks: Map.put(state.pool_locks, pool_id, port),
+                     records: next_records
+                 }}
+
+              {:error, reason} ->
+                FileLock.release(port)
+                Registry.unregister(TonicNode.Registry, reg_key)
+                {:error, reason}
+            end
           else
             {:error, {:locked, _}} ->
               Registry.unregister(TonicNode.Registry, reg_key)
