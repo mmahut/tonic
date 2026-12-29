@@ -507,18 +507,17 @@ defmodule Ledger.EpochBoundary do
     st5 = apply_hardfork(st4)
     st6 = take_snapshot(st5, Map.get(opts, :stake_distr))
     pulser = compute_drep_pulser(st6, new_epoch, opts)
-    st7 = pool_update_dijkstra(st6)
 
-    st8 = %{
-      st7
+    st7 = %{
+      st6
       | epoch: new_epoch,
-        blocks_prev: st7.blocks_cur,
+        blocks_prev: st6.blocks_cur,
         blocks_cur: %{},
         reward_update: nil,
         drep_pulser_ratify: pulser
     }
 
-    maybe_rotate_leios_seats(st8)
+    maybe_rotate_leios_seats(st7)
   end
 
   defp dijkstra_epoch_transition?(%State{era: :dijkstra}), do: true
@@ -534,7 +533,6 @@ defmodule Ledger.EpochBoundary do
     delegs = Map.get(set_snap, :delegations, %{})
     set_pools = Map.get(set_snap, :pools, %{})
     check_pool_membership? = map_size(set_pools) > 0
-    bls_keys = state.pool_bls_keys || %{}
 
     pool_stakes =
       Enum.reduce(delegs, %{}, fn {cred, pool_id}, acc ->
@@ -550,15 +548,16 @@ defmodule Ledger.EpochBoundary do
     pool_ids =
       if check_pool_membership?, do: Map.keys(set_pools), else: Map.keys(pool_stakes)
 
-    target_epoch = state.epoch + 1
+    target_epoch = state.epoch
     max_key_age = leios_max_key_age_epochs(state)
+    max_seats = get_in(state.pparams.leios || %{}, [:committee_size]) || 900
 
     eligible =
       Enum.map(pool_ids, fn pool_id ->
         stake = Map.get(pool_stakes, pool_id, 0)
 
         vkey =
-          case Map.get(bls_keys, pool_id) do
+          case get_in(set_pools, [pool_id, :bls]) do
             %{vkey: vkey, registered_epoch: reg_epoch}
             when is_binary(vkey) and is_integer(reg_epoch) ->
               if target_epoch < reg_epoch + max_key_age, do: vkey, else: nil
@@ -578,11 +577,9 @@ defmodule Ledger.EpochBoundary do
 
     total_stake = Enum.reduce(eligible, 0, fn {_pid, stk, _vkey}, acc -> acc + stk end)
 
-    if eligible == [] or total_stake <= 0 do
-      state
+    if eligible == [] or total_stake <= 0 or max_seats <= 0 do
+      %{state | leios_set_seats: []}
     else
-      max_seats = get_in(state.pparams.leios || %{}, [:committee_size]) || 900
-
       sorted =
         eligible
         |> Enum.sort(fn {id_a, stk_a, _}, {id_b, stk_b, _} ->
@@ -681,10 +678,18 @@ defmodule Ledger.EpochBoundary do
           |> Map.get(:owners, [])
           |> Enum.filter(&MapSet.member?(delegs, {0, &1}))
 
-        {pid,
-         pool
-         |> Map.put(:owners, self_owners)
-         |> Map.put(:num_delegators, MapSet.size(delegs))}
+        pool_entry =
+          pool
+          |> Map.put(:owners, self_owners)
+          |> Map.put(:num_delegators, MapSet.size(delegs))
+
+        pool_entry =
+          case Map.get(state.pool_bls_keys || %{}, pid) do
+            nil -> pool_entry
+            bls -> Map.put(pool_entry, :bls, bls)
+          end
+
+        {pid, pool_entry}
       end)
 
     new_mark = %{
@@ -757,11 +762,23 @@ defmodule Ledger.EpochBoundary do
   end
 
   defp pool_reap_dijkstra(%State{} = state, new_epoch) do
+    promoted_pools =
+      Enum.reduce(state.future_pools, state.pools, fn {pid, fparams}, acc_pools ->
+        case Map.fetch(acc_pools, pid) do
+          :error ->
+            acc_pools
+
+          {:ok, existing} ->
+            existing_dep = Map.get(existing, :deposit, state.pparams.pool_deposit)
+            Map.put(acc_pools, pid, Map.put(fparams, :deposit, existing_dep))
+        end
+      end)
+
     {remaining_pools, remaining_retiring, cleaned_accounts, treasury, refunded_total,
      _retired_vrfs,
      retiring_now} =
       reap_retiring_pools(
-        state.pools,
+        promoted_pools,
         state.retiring,
         state.accounts,
         state.treasury,
@@ -797,6 +814,7 @@ defmodule Ledger.EpochBoundary do
     %{
       state
       | pools: remaining_pools,
+        future_pools: %{},
         retiring: remaining_retiring,
         vrf_key_hashes: next_vrf_hashes,
         pool_bls_keys: remaining_bls,
@@ -804,22 +822,6 @@ defmodule Ledger.EpochBoundary do
         treasury: treasury,
         deposited: state.deposited - refunded_total
     }
-  end
-
-  defp pool_update_dijkstra(%State{} = state) do
-    updated_pools =
-      Enum.reduce(state.future_pools, state.pools, fn {pid, fparams}, acc_pools ->
-        case Map.fetch(acc_pools, pid) do
-          :error ->
-            acc_pools
-
-          {:ok, existing} ->
-            existing_dep = Map.get(existing, :deposit, state.pparams.pool_deposit)
-            Map.put(acc_pools, pid, Map.put(fparams, :deposit, existing_dep))
-        end
-      end)
-
-    %{state | pools: updated_pools, future_pools: %{}}
   end
 
   defp reap_retiring_pools(pools, retiring, accounts, treasury, new_epoch, default_deposit) do

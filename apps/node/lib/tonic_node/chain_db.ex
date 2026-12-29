@@ -3748,14 +3748,17 @@ defmodule TonicNode.ChainDB do
         {:ok, clean_pre, utxo_deletes, utxo_inserts, undo, [], false}
 
       _ ->
-        ann_hash =
-          case resolve_eb_announcement(st2, state.leios_store, decoded_wrap.prev_hash, state.tip) do
-            %{block_header_hash: h} when is_binary(h) -> h
-            _ -> decoded_wrap.prev_hash
-          end
+        resolved_ann =
+          resolve_eb_announcement(st2, state.leios_store, decoded_wrap.prev_hash, state.tip)
 
         with {:ok, eb_txs, eb_present?, eb_slot} <-
-               load_certified_eb_txs(state.leios_store, ann_hash, bbody_decoded) do
+               load_certified_eb_txs(
+                 state.leios_store,
+                 resolved_ann,
+                 st2.last_eb_announcement,
+                 bbody_decoded,
+                 st2.pparams.leios
+               ) do
           all_txs = eb_txs ++ bbody_decoded.txs
           fetched_utxos = fetch_needed_utxos(state.store, all_txs)
 
@@ -3782,7 +3785,8 @@ defmodule TonicNode.ChainDB do
                    %{st2 | utxo: fetched_utxos},
                    eb_block_ctx(ctx, eb_slot),
                    seen_fn,
-                   state.leios_store == nil
+                   state.leios_store == nil,
+                   eb_present?
                  ),
                {:ok, next_ledger} <- Bbody.apply_block(bbody_decoded, st_after_eb, ctx) do
             {utxo_deletes, utxo_inserts} = compute_utxo_delta(fetched_utxos, next_ledger.utxo)
@@ -3828,11 +3832,7 @@ defmodule TonicNode.ChainDB do
          fetch_fn,
          seen_fn \\ nil
        ) do
-    ann_hash =
-      case resolve_eb_announcement(st2, leios_store, dw.prev_hash, :origin) do
-        %{block_header_hash: h} when is_binary(h) -> h
-        _ -> dw.prev_hash
-      end
+    resolved_ann = resolve_eb_announcement(st2, leios_store, dw.prev_hash, :origin)
 
     effective_seen_fn =
       cond do
@@ -3846,8 +3846,14 @@ defmodule TonicNode.ChainDB do
           fn _ -> false end
       end
 
-    with {:ok, eb_txs, _eb_present?, eb_slot} <-
-           load_certified_eb_txs(leios_store, ann_hash, bbody),
+    with {:ok, eb_txs, eb_present?, eb_slot} <-
+           load_certified_eb_txs(
+             leios_store,
+             resolved_ann,
+             st2.last_eb_announcement,
+             bbody,
+             st2.pparams.leios
+           ),
          fetched = fetch_fn.(eb_txs ++ bbody.txs),
          {:ok, st_after_eb, eb_ids} <-
            apply_loaded_eb_txs(
@@ -3855,7 +3861,8 @@ defmodule TonicNode.ChainDB do
              %{st2 | utxo: fetched},
              eb_block_ctx(ctx, eb_slot),
              effective_seen_fn,
-             leios_store == nil
+             leios_store == nil,
+             eb_present?
            ),
          {:ok, next_ls} <- Bbody.apply_block(bbody, st_after_eb, ctx) do
       {:ok, strip_in_memory_leios_seen(next_ls, leios_store), fetched, eb_ids}
@@ -4019,29 +4026,113 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp load_certified_eb_txs(_leios_store, _prev_hash, %{leios_cert: nil}),
-    do: {:ok, [], false, nil}
+  defp load_certified_eb_txs(
+         _leios_store,
+         _resolved_ann,
+         _last_eb_ann,
+         %{leios_cert: nil},
+         _pp_leios
+       ),
+       do: {:ok, [], false, nil}
 
-  defp load_certified_eb_txs(nil, _prev_hash, %{leios_cert: cert}) when not is_nil(cert) do
+  defp load_certified_eb_txs(nil, _resolved_ann, _last_eb_ann, %{leios_cert: cert}, _pp_leios)
+       when not is_nil(cert) do
     {:error, :certified_eb_missing}
   end
 
-  defp load_certified_eb_txs(leios_store, prev_hash, %{leios_cert: cert}) when not is_nil(cert) do
-    case LeiosStore.get_announcement(leios_store, prev_hash) do
-      :not_found ->
+  defp load_certified_eb_txs(
+         leios_store,
+         resolved_ann,
+         last_eb_ann,
+         %{leios_cert: cert},
+         pp_leios
+       )
+       when not is_nil(cert) do
+    cond do
+      is_map(last_eb_ann) and Map.get(last_eb_ann, :eb_is_applied) == true ->
+        {:error, {:eb_already_applied, Map.get(last_eb_ann, :eb_hash)}}
+
+      not is_binary(Map.get(resolved_ann || %{}, :block_header_hash)) ->
         {:error, :leios_cert_without_eb_announcement}
 
-      {:ok, %{eb_hash: eb_hash} = ann} ->
-        with {:ok, %{refs: refs} = eb_meta} <- fetch_eb_from_store(leios_store, eb_hash),
-             {:ok, raw_txs} <- fetch_eb_raw_txs(leios_store, eb_hash, refs),
-             {:ok, decoded_txs} <- LeiosEb.decode_eb_txs(raw_txs) do
-          eb_slot = Map.get(ann, :slot) || Map.get(eb_meta, :slot)
-          {:ok, decoded_txs, true, eb_slot}
+      true ->
+        ann_hash = resolved_ann.block_header_hash
+
+        case LeiosStore.get_announcement(leios_store, ann_hash) do
+          :not_found ->
+            {:error, :leios_cert_without_eb_announcement}
+
+          {:ok, %{eb_hash: eb_hash} = store_ann} ->
+            with :ok <- check_announced_eb_hash_match(last_eb_ann, eb_hash),
+                 {:ok, %{refs: refs} = eb_meta} <- fetch_eb_from_store(leios_store, eb_hash),
+                 :ok <-
+                   validate_eb_meta(
+                     eb_meta,
+                     eb_hash,
+                     Map.get(last_eb_ann || %{}, :eb_size) || Map.get(store_ann, :size),
+                     pp_leios
+                   ),
+                 :ok <- check_unique_eb_refs(refs),
+                 {:ok, raw_txs} <- fetch_eb_raw_txs(leios_store, eb_hash, refs),
+                 {:ok, decoded_txs} <- LeiosEb.decode_eb_txs(raw_txs) do
+              eb_slot = Map.get(store_ann, :slot) || Map.get(eb_meta, :slot)
+              {:ok, decoded_txs, true, eb_slot}
+            end
         end
     end
   end
 
-  defp load_certified_eb_txs(_leios_store, _prev_hash, _bbody), do: {:ok, [], false, nil}
+  defp load_certified_eb_txs(_leios_store, _resolved_ann, _last_eb_ann, _bbody, _pp_leios),
+    do: {:ok, [], false, nil}
+
+  defp check_announced_eb_hash_match(%{eb_hash: ledger_eb_hash}, store_eb_hash)
+       when is_binary(ledger_eb_hash) and ledger_eb_hash != store_eb_hash do
+    {:error, {:eb_announcement_hash_mismatch, store_eb_hash, ledger_eb_hash}}
+  end
+
+  defp check_announced_eb_hash_match(_last_eb_ann, _store_eb_hash), do: :ok
+
+  defp validate_eb_meta(eb_meta, eb_hash, announced_size, pp_leios) do
+    max_eb_refs_size = get_in(pp_leios || %{}, [:max_eb_refs_size])
+
+    case Map.get(eb_meta, :raw_eb) do
+      raw_eb when is_binary(raw_eb) ->
+        actual_hash = Crypto.blake2b_256(raw_eb)
+        actual_size = byte_size(raw_eb)
+
+        cond do
+          is_integer(max_eb_refs_size) and actual_size > max_eb_refs_size ->
+            {:error, {:eb_references_size_too_big, actual_size, max_eb_refs_size}}
+
+          actual_hash != eb_hash ->
+            {:error, {:eb_announcement_hash_mismatch, actual_hash, eb_hash}}
+
+          is_integer(announced_size) and announced_size > 0 and actual_size != announced_size ->
+            {:error, {:eb_announcement_size_mismatch, actual_size, announced_size}}
+
+          true ->
+            :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp check_unique_eb_refs(refs) do
+    refs
+    |> Enum.reduce_while(MapSet.new(), fn {tx_hash, _sz}, acc ->
+      if MapSet.member?(acc, tx_hash) do
+        {:halt, {:error, {:duplicate_eb_tx, tx_hash}}}
+      else
+        {:cont, MapSet.put(acc, tx_hash)}
+      end
+    end)
+    |> case do
+      {:error, _} = err -> err
+      _ -> :ok
+    end
+  end
 
   defp fetch_eb_from_store(leios_store, eb_hash) do
     case LeiosStore.get_eb(leios_store, eb_hash) do
@@ -4053,11 +4144,28 @@ defmodule TonicNode.ChainDB do
 
   defp fetch_eb_raw_txs(leios_store, eb_hash, refs) do
     refs
-    |> Enum.reduce_while({:ok, []}, fn {tx_hash, _sz}, {:ok, acc} ->
+    |> Enum.reduce_while({:ok, []}, fn {tx_hash, ref_size}, {:ok, acc} ->
       case LeiosStore.get_tx(leios_store, tx_hash) do
-        {:ok, raw_tx} -> {:cont, {:ok, [raw_tx | acc]}}
-        :not_found -> {:halt, {:error, {:missing_leios_eb_tx, eb_hash, tx_hash}}}
-        {:error, _} = err -> {:halt, err}
+        {:ok, raw_tx} ->
+          actual_hash = Crypto.blake2b_256(raw_tx)
+          actual_size = byte_size(raw_tx)
+
+          cond do
+            actual_hash != tx_hash ->
+              {:halt, {:error, {:eb_tx_hash_mismatch, actual_hash, tx_hash}}}
+
+            is_integer(ref_size) and ref_size > 0 and actual_size != ref_size ->
+              {:halt, {:error, {:eb_tx_size_mismatch, actual_size, ref_size}}}
+
+            true ->
+              {:cont, {:ok, [raw_tx | acc]}}
+          end
+
+        :not_found ->
+          {:halt, {:error, {:missing_leios_eb_tx, eb_hash, tx_hash}}}
+
+        {:error, _} = err ->
+          {:halt, err}
       end
     end)
     |> case do
@@ -4072,14 +4180,25 @@ defmodule TonicNode.ChainDB do
     %{ledger_state | leios_seen_txs: MapSet.new()}
   end
 
-  defp apply_loaded_eb_txs([], state, _ctx, _seen_fn, _track_in_state?), do: {:ok, state, []}
-
-  defp apply_loaded_eb_txs(eb_txs, state, ctx, seen_fn, track_in_state?) do
-    LeiosEb.apply_eb(eb_txs, state, ctx,
-      seen_fn: seen_fn,
-      track_in_state: track_in_state?
-    )
+  defp apply_loaded_eb_txs([], state, _ctx, _seen_fn, _track_in_state?, eb_present?) do
+    {:ok, mark_eb_applied(state, eb_present?), []}
   end
+
+  defp apply_loaded_eb_txs(eb_txs, state, ctx, seen_fn, track_in_state?, eb_present?) do
+    with {:ok, next_st, applied_ids} <-
+           LeiosEb.apply_eb(eb_txs, state, ctx,
+             seen_fn: seen_fn,
+             track_in_state: track_in_state?
+           ) do
+      {:ok, mark_eb_applied(next_st, eb_present?), applied_ids}
+    end
+  end
+
+  defp mark_eb_applied(%{last_eb_announcement: %{} = ann} = state, true) do
+    %{state | last_eb_announcement: Map.put(ann, :eb_is_applied, true)}
+  end
+
+  defp mark_eb_applied(state, _eb_present?), do: state
 
   defp persist_leios_block_effects(nil, _slot, _hash, _bbody, _eb_applied_ids), do: :ok
 
@@ -7214,6 +7333,7 @@ defmodule TonicNode.ChainDB do
     %{
       max_header_size: pp.max_block_header_size,
       max_body_size: pp.max_block_body_size,
+      max_eb_size: get_in(pp.leios || %{}, [:max_eb_refs_size]),
       protocol_version_major: PParams.major_version(pp)
     }
   end

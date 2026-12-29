@@ -713,6 +713,7 @@ defmodule TonicNode.Forge.Scheduler do
       end
 
     leios_cert = resolve_forged_leios_cert(state, ctx, slot)
+    eb_announcement = resolve_forged_eb_announcement(state, ctx, slot)
 
     build_params = %{
       credentials: state.creds,
@@ -730,6 +731,7 @@ defmodule TonicNode.Forge.Scheduler do
       producer_id: state.producer_id,
       cip0203_payload: state.cip0203_payload,
       leios_cert: leios_cert,
+      eb_announcement: eb_announcement,
       verify_bbody: false,
       deadline_ms: build_deadline_ms
     }
@@ -946,6 +948,29 @@ defmodule TonicNode.Forge.Scheduler do
   end
 
   defp resolve_forged_leios_cert(_state, _ctx, _slot), do: nil
+
+  defp resolve_forged_eb_announcement(state, %{ledger_state: %{era: :dijkstra}}, slot)
+       when is_integer(slot) do
+    eb_raw = Network.Protocol.LeiosFetch.canonical_eb_encode([])
+    eb_hash = Crypto.blake2b_256(eb_raw)
+
+    if state.chain_db != nil do
+      try do
+        ChainDB.put_leios_eb(state.chain_db, eb_hash, %{
+          slot: slot,
+          eb_hash: eb_hash,
+          refs: [],
+          raw_eb: eb_raw
+        })
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
+    {eb_hash, byte_size(eb_raw)}
+  end
+
+  defp resolve_forged_eb_announcement(_state, _ctx, _slot), do: nil
 
   defp eb_ready_for_certification?(chain_db, eb_hash) do
     case ChainDB.get_leios_eb(chain_db, eb_hash) do

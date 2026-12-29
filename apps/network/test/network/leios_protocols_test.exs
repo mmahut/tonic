@@ -39,6 +39,19 @@ defmodule Network.LeiosProtocolsTest do
     votes_raw = LeiosNotify.encode_votes([%{rb_hash: rb_hash, voter_id: 1, signature: bad_sig}])
     {:ok, votes_ann} = Cbor.decode(votes_raw)
     assert {:error, :uncompressed_leios_vote_signature} = LeiosNotify.decode_message(votes_ann)
+
+    sig = <<0x80>> <> :binary.copy(<<1>>, 47)
+
+    seventeen_votes =
+      for i <- 0..16 do
+        %{rb_hash: rb_hash, voter_id: i, signature: sig}
+      end
+
+    {:ok, too_many_ann} = LeiosNotify.encode_votes(seventeen_votes) |> Cbor.decode()
+    assert {:error, :invalid_leios_notify_message} = LeiosNotify.decode_message(too_many_ann)
+
+    {:ok, empty_ann} = Cbor.encode({:array, [{:uint, 7}, {:array, []}]}) |> Cbor.decode()
+    assert {:error, :invalid_leios_notify_message} = LeiosNotify.decode_message(empty_ann)
   end
 
   test "LeiosNotify state transitions" do

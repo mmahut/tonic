@@ -52,17 +52,21 @@ defmodule Ledger.Rules.LeiosEb do
                                                                             applied_rev, totals,
                                                                             eb_seen} ->
       with {:ok, tx} <- ensure_decoded_tx(item) do
-        seen? =
-          MapSet.member?(eb_seen, tx.tx_id) or
-            MapSet.member?(cur_st.leios_seen_txs, tx.tx_id) or
+        duplicate_in_eb? = MapSet.member?(eb_seen, tx.tx_id)
+
+        already_applied? =
+          MapSet.member?(cur_st.leios_seen_txs, tx.tx_id) or
             seen_fn.(tx.tx_id)
 
         cond do
           not tx.is_valid ->
             {:halt, {:error, {:invalid_eb_tx_flag, tx.tx_id}}}
 
-          seen? ->
-            {:cont, {:ok, cur_st, applied_rev, totals, eb_seen}}
+          duplicate_in_eb? ->
+            {:halt, {:error, {:duplicate_eb_tx, tx.tx_id}}}
+
+          already_applied? ->
+            {:cont, {:ok, cur_st, applied_rev, totals, MapSet.put(eb_seen, tx.tx_id)}}
 
           true ->
             with {:ok, next_totals} <- accumulate_and_check_eb_limits(totals, tx, cur_st, leios_pp),

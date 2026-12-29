@@ -15,6 +15,9 @@ defmodule TonicNode.Leios.VotePool do
   end
 
   @max_tracked_rbs 64
+  @max_invalid_votes 4_096
+  @max_verify_workers 4
+  @max_pending_batches 64
 
   def start_link(opts) do
     {gen_opts, server_opts} = Keyword.split(opts, [:name])
@@ -55,6 +58,13 @@ defmodule TonicNode.Leios.VotePool do
     GenServer.cast(server, {:broadcast_event, event})
   end
 
+  def enqueue_votes(nil, _votes), do: :ok
+  def enqueue_votes(_server, []), do: :ok
+
+  def enqueue_votes(server, votes) when is_list(votes) do
+    GenServer.cast(server, {:enqueue_votes, votes})
+  end
+
   def record_votes(server, votes) when is_list(votes) do
     GenServer.call(server, {:record_votes, votes}, 30_000)
   end
@@ -91,6 +101,15 @@ defmodule TonicNode.Leios.VotePool do
        cast_rbs: MapSet.new(),
        rb_order: :queue.new(),
        rb_count: 0,
+       invalid_votes: MapSet.new(),
+       invalid_order: :queue.new(),
+       invalid_count: 0,
+       active_workers: 0,
+       pending_batches: :queue.new(),
+       pending_count: 0,
+       in_flight_jobs: %{},
+       worker_refs: %{},
+       next_job_id: 1,
        subscribers: %{}
      }}
   end
@@ -165,31 +184,8 @@ defmodule TonicNode.Leios.VotePool do
 
   def handle_call({:record_votes, []}, _from, state), do: {:reply, :ok, state}
 
-  def handle_call({:record_votes, votes}, _from, state) do
-    case ChainDB.leios_committee(state.chain_db) do
-      {:ok, %Committee{} = committee, _seats} ->
-        {next_state, accepted_rev, touched} =
-          Enum.reduce(votes, {state, [], MapSet.new()}, fn vote, {st, acc, rb_set} ->
-            case validate_and_insert_vote(vote, committee, st) do
-              {:ok, accepted_vote, st2} ->
-                {st2, [accepted_vote | acc], MapSet.put(rb_set, accepted_vote.rb_hash)}
-
-              :ignore ->
-                {st, acc, rb_set}
-            end
-          end)
-
-        next_state = maybe_aggregate_touched(next_state, touched, committee)
-
-        if accepted_rev != [] do
-          notify_subscribers(next_state.subscribers, {:votes, Enum.reverse(accepted_rev)})
-        end
-
-        {:reply, :ok, next_state}
-
-      _ ->
-        {:reply, :ok, state}
-    end
+  def handle_call({:record_votes, votes}, from, state) do
+    enqueue_vote_batch(votes, from, state)
   end
 
   def handle_call({:maybe_vote, _rb_hash}, _from, %{bls_keys: []} = state) do
@@ -250,36 +246,197 @@ defmodule TonicNode.Leios.VotePool do
     {:noreply, state}
   end
 
-  @impl true
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
-    {:noreply, %{state | subscribers: Map.delete(state.subscribers, ref)}}
+  def handle_cast({:enqueue_votes, votes}, state) do
+    case enqueue_vote_batch(votes, nil, state) do
+      {:noreply, next_state} -> {:noreply, next_state}
+      {:reply, :ok, next_state} -> {:noreply, next_state}
+    end
   end
 
-  defp validate_and_insert_vote(
-         %{rb_hash: rb_hash, voter_id: voter_id, signature: sig},
-         committee,
-         state
-       )
-       when is_binary(rb_hash) and byte_size(rb_hash) == 32 and is_integer(voter_id) and
-              voter_id >= 0 and is_binary(sig) and byte_size(sig) == 48 do
-    existing = Map.get(state.votes_by_rb, rb_hash, %{})
+  @impl true
+  def handle_info({:verify_batch_done, job_id, results}, state) do
+    case Map.pop(state.in_flight_jobs, job_id) do
+      {nil, _jobs} ->
+        {:noreply, state}
 
-    if Map.has_key?(existing, voter_id) do
-      :ignore
+      {%{from: from, ref: ref, committee: committee}, next_jobs} ->
+        Process.demonitor(ref, [:flush])
+
+        next_state =
+          %{
+            state
+            | in_flight_jobs: next_jobs,
+              worker_refs: Map.delete(state.worker_refs, ref),
+              active_workers: max(state.active_workers - 1, 0)
+          }
+
+        {next_state, accepted_rev, touched} =
+          Enum.reduce(results, {next_state, [], MapSet.new()}, fn
+            {:valid, vote}, {st, acc, rb_set} ->
+              {st2, inserted?} = insert_verified_vote(vote, st)
+
+              if inserted? do
+                {st2, [vote | acc], MapSet.put(rb_set, vote.rb_hash)}
+              else
+                {st2, acc, rb_set}
+              end
+
+            {:invalid, invalid_key}, {st, acc, rb_set} ->
+              {record_invalid_vote(st, invalid_key), acc, rb_set}
+          end)
+
+        next_state = maybe_aggregate_touched(next_state, touched, committee)
+
+        if accepted_rev != [] do
+          notify_subscribers(next_state.subscribers, {:votes, Enum.reverse(accepted_rev)})
+        end
+
+        if from != nil, do: GenServer.reply(from, :ok)
+        {:noreply, pump_verify_queue(next_state)}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    case Map.pop(state.worker_refs, ref) do
+      {nil, _refs} ->
+        {:noreply, %{state | subscribers: Map.delete(state.subscribers, ref)}}
+
+      {job_id, next_worker_refs} ->
+        {job, next_jobs} = Map.pop(state.in_flight_jobs, job_id)
+        if job != nil and job.from != nil, do: GenServer.reply(job.from, :ok)
+
+        next_state = %{
+          state
+          | worker_refs: next_worker_refs,
+            in_flight_jobs: next_jobs,
+            active_workers: max(state.active_workers - 1, 0)
+        }
+
+        {:noreply, pump_verify_queue(next_state)}
+    end
+  end
+
+  defp enqueue_vote_batch(votes, from, state) do
+    if from == nil and state.pending_count >= @max_pending_batches do
+      {:noreply, state}
     else
-      case BlsCert.verify_single_vote(rb_hash, voter_id, sig, committee) do
-        :ok ->
-          vote = %{rb_hash: rb_hash, voter_id: voter_id, signature: sig}
-          {next_state, true} = insert_verified_vote(vote, state)
-          {:ok, vote, next_state}
+      case ChainDB.leios_committee(state.chain_db) do
+        {:ok, %Committee{size: size} = committee, _seats} when size > 0 ->
+          filtered = filter_candidate_votes(votes, committee, state)
 
-        {:error, _} ->
-          :ignore
+          if filtered == [] do
+            if from != nil, do: {:reply, :ok, state}, else: {:noreply, state}
+          else
+            job = %{from: from, votes: filtered, committee: committee}
+
+            queued = %{
+              state
+              | pending_batches: :queue.in(job, state.pending_batches),
+                pending_count: state.pending_count + 1
+            }
+
+            {:noreply, pump_verify_queue(queued)}
+          end
+
+        _ ->
+          if from != nil, do: {:reply, :ok, state}, else: {:noreply, state}
       end
     end
   end
 
-  defp validate_and_insert_vote(_vote, _committee, _state), do: :ignore
+  defp filter_candidate_votes(votes, %Committee{size: size} = committee, state) do
+    {rev, _seen_batch} =
+      Enum.reduce(votes, {[], MapSet.new()}, fn
+        %{rb_hash: rb_hash, voter_id: voter_id, signature: sig}, {acc, seen_batch}
+        when is_binary(rb_hash) and byte_size(rb_hash) == 32 and is_integer(voter_id) and
+               voter_id >= 0 and voter_id < size and is_binary(sig) and byte_size(sig) == 48 ->
+          dedup_key = {rb_hash, voter_id, sig}
+          existing = Map.get(state.votes_by_rb, rb_hash, %{})
+          seat = Committee.seat_for(committee, voter_id)
+
+          cond do
+            seat == nil or seat.bls_vkey == nil ->
+              {acc, seen_batch}
+
+            Map.has_key?(existing, voter_id) ->
+              {acc, seen_batch}
+
+            MapSet.member?(state.invalid_votes, dedup_key) ->
+              {acc, seen_batch}
+
+            MapSet.member?(seen_batch, dedup_key) ->
+              {acc, seen_batch}
+
+            true ->
+              vote = %{rb_hash: rb_hash, voter_id: voter_id, signature: sig}
+              {[vote | acc], MapSet.put(seen_batch, dedup_key)}
+          end
+
+        _vote, acc ->
+          acc
+      end)
+
+    Enum.reverse(rev)
+  end
+
+  defp pump_verify_queue(%{active_workers: active, pending_count: count} = state)
+       when active >= @max_verify_workers or count == 0 do
+    state
+  end
+
+  defp pump_verify_queue(state) do
+    {{:value, job}, next_q} = :queue.out(state.pending_batches)
+    job_id = state.next_job_id
+    pool = self()
+
+    {_pid, ref} =
+      spawn_monitor(fn ->
+        results =
+          Enum.map(job.votes, fn %{rb_hash: rb_hash, voter_id: voter_id, signature: sig} = vote ->
+            case BlsCert.verify_single_vote(rb_hash, voter_id, sig, job.committee) do
+              :ok -> {:valid, vote}
+              {:error, _} -> {:invalid, {rb_hash, voter_id, sig}}
+            end
+          end)
+
+        send(pool, {:verify_batch_done, job_id, results})
+      end)
+
+    next_state = %{
+      state
+      | active_workers: state.active_workers + 1,
+        pending_batches: next_q,
+        pending_count: state.pending_count - 1,
+        next_job_id: job_id + 1,
+        in_flight_jobs: Map.put(state.in_flight_jobs, job_id, %{from: job.from, ref: ref, committee: job.committee}),
+        worker_refs: Map.put(state.worker_refs, ref, job_id)
+    }
+
+    pump_verify_queue(next_state)
+  end
+
+  defp record_invalid_vote(state, invalid_key) do
+    if MapSet.member?(state.invalid_votes, invalid_key) do
+      state
+    else
+      inv_set = MapSet.put(state.invalid_votes, invalid_key)
+      inv_q = :queue.in(invalid_key, state.invalid_order)
+      inv_count = state.invalid_count + 1
+
+      if inv_count > @max_invalid_votes do
+        {{:value, oldest}, inv_q2} = :queue.out(inv_q)
+
+        %{
+          state
+          | invalid_votes: MapSet.delete(inv_set, oldest),
+            invalid_order: inv_q2,
+            invalid_count: inv_count - 1
+        }
+      else
+        %{state | invalid_votes: inv_set, invalid_order: inv_q, invalid_count: inv_count}
+      end
+    end
+  end
 
   defp insert_verified_vote(%{rb_hash: rb_hash, voter_id: voter_id, signature: sig}, state) do
     state = track_rb(state, rb_hash)

@@ -971,7 +971,11 @@ defmodule TonicNode.DijkstraForgeTest do
       )
 
     slot1 = 10
+    :ok = VotePool.subscribe(vp, self())
     assert {:ok, {:forged, f1}} = Scheduler.check_slot(sched, slot1)
+    assert {_eb_h, _eb_sz} = f1.eb_announcement
+    f1_hash = f1.header_hash
+    assert_receive {:leios_event, {:block_announcement, %{hash: ^f1_hash}}}, 1_000
 
     eb_raw = Network.Protocol.LeiosFetch.canonical_eb_encode([])
     eb_hash = Crypto.blake2b_256(eb_raw)
@@ -1219,6 +1223,7 @@ defmodule TonicNode.DijkstraForgeTest do
       })
 
     assert built1.tx_count == 1
+    assert built1.eb_announcement == {eb_hash, 42}
     assert Map.has_key?(built1.prevalidated.initial_fetched, sub_in)
     assert Map.has_key?(built1.prevalidated.initial_fetched, sub_ref_in)
     refute Map.has_key?(built1.prevalidated.final_utxo, sub_in)
@@ -1275,5 +1280,62 @@ defmodule TonicNode.DijkstraForgeTest do
 
     _ = ConwayBlock
     GenServer.stop(db)
+  end
+
+  test "DIJ-10 & SEC-05: Scheduler broadcasts forged eb_announcement and VotePool enqueue_votes caches bad votes" do
+    sk0 = 515
+    {:ok, pk0} = BlsCert.derive_vkey(sk0)
+    {:ok, comm} = Committee.from_seats([%{bls_vkey: pk0, weight: {1, 1}}])
+    {:ok, mock_db} = MockVoteChainDB.start_link(comm)
+    {:ok, vp} = VotePool.start_link(chain_db: mock_db)
+    :ok = VotePool.subscribe(vp, self())
+
+    rb_hash = Crypto.blake2b_256("sec05-vote-pool-test")
+    bad_sig = <<0x80>> <> :binary.copy(<<0>>, 47)
+    {:ok, good_sig} = BlsCert.sign_vote(rb_hash, sk0)
+
+    VotePool.enqueue_votes(vp, [
+      %{rb_hash: rb_hash, voter_id: 99, signature: bad_sig},
+      %{rb_hash: rb_hash, voter_id: 0, signature: bad_sig}
+    ])
+
+    :ok = VotePool.record_votes(vp, [])
+    assert :not_found = VotePool.cert_for(vp, rb_hash)
+
+    inv_key = {rb_hash, 0, bad_sig}
+    assert wait_until_vp(vp, fn st -> MapSet.member?(st.invalid_votes, inv_key) end)
+
+    VotePool.enqueue_votes(vp, [
+      %{rb_hash: rb_hash, voter_id: 0, signature: bad_sig},
+      %{rb_hash: rb_hash, voter_id: 0, signature: good_sig}
+    ])
+
+    assert_receive {:leios_event, {:votes, [%{rb_hash: ^rb_hash, voter_id: 0, signature: ^good_sig}]}},
+                   1_000
+
+    assert {:ok, _cert} = VotePool.cert_for(vp, rb_hash)
+
+    VotePool.broadcast_event(
+      vp,
+      {:block_announcement, %{era_tag: 7, raw: <<1, 2>>, hash: rb_hash, eb_hash: rb_hash}}
+    )
+
+    assert_receive {:leios_event, {:block_announcement, %{eb_hash: ^rb_hash}}}, 1_000
+    GenServer.stop(vp)
+  end
+
+  defp wait_until_vp(vp, pred, attempts \\ 40) do
+    st = :sys.get_state(vp)
+
+    if pred.(st) do
+      true
+    else
+      if attempts <= 1 do
+        false
+      else
+        Process.sleep(20)
+        wait_until_vp(vp, pred, attempts - 1)
+      end
+    end
   end
 end

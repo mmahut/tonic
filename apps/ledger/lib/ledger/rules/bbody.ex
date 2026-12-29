@@ -160,8 +160,9 @@ defmodule Ledger.Rules.Bbody do
     with :ok <- check_block_era(decoded_block, state),
          :ok <- check_header_prot_ver_too_high(hb, state, pv_major),
          :ok <- check_header_prot_ver_too_low(hb, decoded_block, pv_major),
+         :ok <- check_eb_announcement_size(decoded_block, pp),
          :ok <- check_peras_cert(decoded_block),
-         :ok <- check_leios_cert_consistency(hb, decoded_block),
+         :ok <- check_leios_cert_consistency(hb, decoded_block, state),
          :ok <- check_body_size(decoded_block, hb, pp),
          :ok <- check_body_hash(decoded_block, hb),
          :ok <- check_block_ex_units(decoded_block.txs, pp, pv_major),
@@ -241,16 +242,46 @@ defmodule Ledger.Rules.Bbody do
 
   defp check_header_prot_ver_too_low(_hb, _decoded_block, _pv_major), do: :ok
 
+  defp check_eb_announcement_size(%{eb_announcement: {_eb_hash, eb_size}}, %PParams{
+         leios: %{max_eb_refs_size: max_eb_size}
+       })
+       when is_integer(eb_size) and is_integer(max_eb_size) and eb_size > max_eb_size do
+    {:error, {:leios_eb_too_big, eb_size, max_eb_size}}
+  end
+
+  defp check_eb_announcement_size(_decoded_block, _pp), do: :ok
+
   defp check_peras_cert(%{era: :dijkstra, peras_cert: cert}) when not is_nil(cert) do
     {:error, :peras_cert_validation_failed}
   end
 
   defp check_peras_cert(_decoded_block), do: :ok
 
-  defp check_leios_cert_consistency(%{has_leios_cert: has_cert?}, %{
-         leios_cert: cert,
-         txs: txs
-       }) do
+  defp check_leios_cert_consistency(
+         %{has_leios_cert: has_cert?},
+         %{era: block_era, leios_cert: cert, txs: txs},
+         state
+       ) do
+    cond do
+      has_cert? != (cert != nil) ->
+        {:error, {:inconsistent_leios_cert_flag, has_cert?, cert != nil}}
+
+      cert != nil and txs != [] ->
+        {:error, :leios_cert_block_body_has_txs}
+
+      block_era == :dijkstra and cert != nil ->
+        case state.last_eb_announcement do
+          nil -> {:error, :leios_cert_without_eb_announcement}
+          %{eb_is_applied: true} -> :ok
+          _ -> {:error, :leios_cert_eb_not_applied}
+        end
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_leios_cert_consistency(%{has_leios_cert: has_cert?}, %{leios_cert: cert, txs: txs}, _st) do
     cond do
       has_cert? != (cert != nil) ->
         {:error, {:inconsistent_leios_cert_flag, has_cert?, cert != nil}}
@@ -263,11 +294,11 @@ defmodule Ledger.Rules.Bbody do
     end
   end
 
-  defp check_leios_cert_consistency(%{has_leios_cert: _}, _decoded_block) do
+  defp check_leios_cert_consistency(%{has_leios_cert: _}, _decoded_block, _state) do
     {:error, {:inconsistent_leios_cert_flag, :missing_fields, false}}
   end
 
-  defp check_leios_cert_consistency(_hb, %{era: :dijkstra, leios_cert: nil} = decoded_block) do
+  defp check_leios_cert_consistency(_hb, %{era: :dijkstra, leios_cert: nil} = decoded_block, _st) do
     if Map.get(decoded_block, :has_leios_cert, false) do
       {:error, {:inconsistent_leios_cert_flag, false, true}}
     else
@@ -275,14 +306,14 @@ defmodule Ledger.Rules.Bbody do
     end
   end
 
-  defp check_leios_cert_consistency(_hb, %{era: :dijkstra}),
+  defp check_leios_cert_consistency(_hb, %{era: :dijkstra}, _st),
     do: {:error, {:inconsistent_leios_cert_flag, false, true}}
 
-  defp check_leios_cert_consistency(_hb, %{leios_cert: cert}) when not is_nil(cert) do
+  defp check_leios_cert_consistency(_hb, %{leios_cert: cert}, _st) when not is_nil(cert) do
     {:error, :unexpected_leios_cert}
   end
 
-  defp check_leios_cert_consistency(_hb, _decoded_block), do: :ok
+  defp check_leios_cert_consistency(_hb, _decoded_block, _st), do: :ok
 
   defp check_body_size(block, hb, %PParams{max_block_body_size: max_size}) do
     cond do

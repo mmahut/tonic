@@ -173,12 +173,15 @@ defmodule Ledger.LeiosEbTest do
 
     st = %{
       base_state()
-      | pool_bls_keys: %{p1 => %{vkey: k1, registered_epoch: 48}, p2 => k2, p3 => k3},
+      | pool_bls_keys: %{p1 => %{vkey: k3, registered_epoch: 50}},
         snapshots: %{
           mark: %{
             stake: %{c1 => 300, c2 => 200, c3 => 100},
             delegations: %{c1 => p1, c2 => p2, c3 => p3},
-            pools: %{p1 => %{id: p1}, p2 => %{id: p2}}
+            pools: %{
+              p1 => %{id: p1, bls: %{vkey: k1, registered_epoch: 48}},
+              p2 => %{id: p2, bls: k2}
+            }
           },
           set: %{stake: %{}, delegations: %{}, pools: %{}},
           go: %{stake: %{}, delegations: %{}, pools: %{}},
@@ -267,12 +270,16 @@ defmodule Ledger.LeiosEbTest do
 
     st = %{
       base_state()
-      | pool_bls_keys: %{p1 => %{vkey: k1, registered_epoch: 48}, p2 => k2},
+      | pool_bls_keys: %{p_zero => %{vkey: :crypto.strong_rand_bytes(96), registered_epoch: 50}},
         snapshots: %{
           mark: %{
             stake: %{c1 => 300, c2 => 200},
             delegations: %{c1 => p1, c2 => p2},
-            pools: %{p1 => %{id: p1}, p2 => %{id: p2}, p_zero => %{id: p_zero}}
+            pools: %{
+              p1 => %{id: p1, bls: %{vkey: k1, registered_epoch: 48}},
+              p2 => %{id: p2, bls: k2},
+              p_zero => %{id: p_zero}
+            }
           },
           set: %{stake: %{}, delegations: %{}, pools: %{}},
           go: %{stake: %{}, delegations: %{}, pools: %{}},
@@ -390,7 +397,7 @@ defmodule Ledger.LeiosEbTest do
     seen_set = MapSet.new([tx2.tx_id])
 
     assert {:ok, next_st, applied_ids} =
-             LeiosEb.apply_eb([tx2, tx1, tx1], st, ctx,
+             LeiosEb.apply_eb([tx2, tx1], st, ctx,
                seen_fn: &MapSet.member?(seen_set, &1),
                track_in_state: false
              )
@@ -400,6 +407,83 @@ defmodule Ledger.LeiosEbTest do
     assert not Map.has_key?(next_st.utxo, tx_in1)
     assert Map.has_key?(next_st.utxo, tx_in2)
     assert Map.has_key?(next_st.utxo, {tx1.tx_id, 0})
+
+    assert {:error, {:duplicate_eb_tx, dup_id}} =
+             LeiosEb.apply_eb([tx1, tx1], st, ctx, track_in_state: false)
+
+    assert dup_id == tx1.tx_id
+  end
+
+  test "DIJ-05: snapshot isolation, target_epoch key-age boundary, empty seats, and future_pools promotion" do
+    p1 = <<1::224>>
+    p2 = <<2::224>>
+    k1 = :crypto.strong_rand_bytes(96)
+    k1_live = :crypto.strong_rand_bytes(96)
+    k2 = :crypto.strong_rand_bytes(96)
+    c1 = {0, <<11::224>>}
+    c2 = {0, <<12::224>>}
+
+    base = %{
+      base_state()
+      | epoch: 50,
+        slots_per_epoch: 100,
+        max_kes_evolutions: 2,
+        slots_per_kes_period: 100,
+        pool_bls_keys: %{p1 => %{vkey: k1_live, registered_epoch: 50}},
+        snapshots: %{
+          mark: %{
+            stake: %{c1 => 300, c2 => 200},
+            delegations: %{c1 => p1, c2 => p2},
+            pools: %{
+              p1 => %{id: p1, bls: %{vkey: k1, registered_epoch: 47}},
+              p2 => %{id: p2, bls: %{vkey: k2, registered_epoch: 48}}
+            }
+          },
+          set: %{stake: %{}, delegations: %{}, pools: %{}},
+          go: %{stake: %{}, delegations: %{}, pools: %{}},
+          fee: 0
+        }
+    }
+
+    st51 = Ledger.EpochBoundary.apply_new_epoch(base, 51)
+    assert st51.epoch == 51
+
+    assert st51.leios_set_seats == [
+             %{bls_vkey: nil, weight: {3, 5}},
+             %{bls_vkey: k2, weight: {2, 5}}
+           ]
+
+    st_no_stake = %{
+      base_state()
+      | epoch: 50,
+        leios_set_seats: [%{bls_vkey: k1, weight: {1, 1}}],
+        snapshots: %{
+          mark: %{stake: %{}, delegations: %{}, pools: %{}},
+          set: %{stake: %{}, delegations: %{}, pools: %{}},
+          go: %{stake: %{}, delegations: %{}, pools: %{}},
+          fee: 0
+        }
+    }
+
+    st_empty = Ledger.EpochBoundary.apply_new_epoch(st_no_stake, 51)
+    assert st_empty.leios_set_seats == []
+
+    vrf_old = :binary.copy(<<7>>, 32)
+    vrf_new = :binary.copy(<<8>>, 32)
+
+    st_future = %{
+      base_state()
+      | epoch: 50,
+        pools: %{p1 => %{id: p1, vrf: vrf_old, deposit: 500_000_000}},
+        future_pools: %{p1 => %{id: p1, vrf: vrf_new}},
+        pool_bls_keys: %{p1 => %{vkey: k1, registered_epoch: 50}}
+    }
+
+    st_promoted = Ledger.EpochBoundary.apply_new_epoch(st_future, 51)
+    assert st_promoted.future_pools == %{}
+    assert st_promoted.pools[p1].vrf == vrf_new
+    assert st_promoted.snapshots.mark.pools[p1].vrf == vrf_new
+    assert st_promoted.snapshots.mark.pools[p1].bls == %{vkey: k1, registered_epoch: 50}
   end
 
   test "PParams.apply_update handles Dijkstra keys 38 and 49..56" do

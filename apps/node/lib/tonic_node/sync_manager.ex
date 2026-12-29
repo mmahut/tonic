@@ -2257,12 +2257,13 @@ defmodule TonicNode.SyncManager do
     end
   end
 
-  defp handle_leios_notify(_peer_pid, {:votes, votes}, state) when is_list(votes) do
-    Metrics.inc_counter(state.metrics, :tonic_leios_votes_received_total, length(votes))
+  defp handle_leios_notify(peer_pid, {:votes, votes}, state) when is_list(votes) do
+    if Map.has_key?(state.peers, peer_pid) do
+      Metrics.inc_counter(state.metrics, :tonic_leios_votes_received_total, length(votes))
 
-    if state.vote_pool != nil do
-      vote_pool = state.vote_pool
-      spawn(fn -> VotePool.record_votes(vote_pool, votes) end)
+      if state.vote_pool != nil do
+        VotePool.enqueue_votes(state.vote_pool, votes)
+      end
     end
 
     state

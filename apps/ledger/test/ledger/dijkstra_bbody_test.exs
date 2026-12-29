@@ -86,5 +86,51 @@ defmodule Ledger.DijkstraBbodyTest do
 
     assert {:error, :peras_cert_validation_failed} =
              Bbody.apply_block(peras_blk, st, %{is_overlay: false})
+
+    eb_ann = {:binary.copy(<<9>>, 32), 500_000}
+
+    big_eb_blk =
+      blk
+      |> Map.put(:leios_cert, nil)
+      |> put_in([:header, :body, :has_leios_cert], false)
+      |> Map.put(:has_leios_cert, false)
+      |> Map.put(:eb_announcement, eb_ann)
+      |> put_in([:header, :body, :eb_announcement], eb_ann)
+
+    st_small_eb = %{st | pparams: %Ledger.PParams{protocol_version: {12, 0}, leios: %{max_eb_refs_size: 308_000}}}
+
+    assert {:error, {:leios_eb_too_big, 500_000, 308_000}} =
+             Bbody.apply_block(big_eb_blk, st_small_eb, %{is_overlay: false})
+
+    assert {:error, {:leios_eb_too_big, 500_000, 308_000}} =
+             HeaderValidator.check_envelope(
+               big_eb_blk.header,
+               %{
+                 max_header_size: 2_000,
+                 max_body_size: 200_000,
+                 max_eb_size: 308_000,
+                 protocol_version_major: 12
+               },
+               12
+             )
+
+    empty_cert_blk = Map.put(blk, :txs, [])
+
+    assert {:error, :leios_cert_without_eb_announcement} =
+             Bbody.apply_block(empty_cert_blk, st, %{is_overlay: false})
+
+    unapplied_st = %{
+      st
+      | last_eb_announcement: %{
+          eb_hash: :binary.copy(<<9>>, 32),
+          eb_size: 128,
+          slot: 1_000,
+          block_header_hash: :binary.copy(<<8>>, 32),
+          eb_is_applied: false
+        }
+    }
+
+    assert {:error, :leios_cert_eb_not_applied} =
+             Bbody.apply_block(empty_cert_blk, unapplied_st, %{is_overlay: false})
   end
 end

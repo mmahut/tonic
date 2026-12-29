@@ -412,11 +412,13 @@ defmodule Consensus.Praos.HeaderValidator do
           max_header_size: max_header_size,
           max_body_size: max_body_size,
           protocol_version_major: ledger_pv_major
-        },
+        } = ledger_view,
         max_major_pv
       ) do
     hdr_size = header_size(header)
     body_size = header.body.block_body_size
+    max_eb_size = Map.get(ledger_view, :max_eb_size)
+    eb_ann = Map.get(header.body, :eb_announcement)
 
     cond do
       ledger_pv_major > max_major_pv ->
@@ -427,6 +429,11 @@ defmodule Consensus.Praos.HeaderValidator do
 
       body_size > max_body_size ->
         {:error, {:body_too_large, body_size, max_body_size}}
+
+      is_integer(max_eb_size) and
+          match?({_h, sz} when is_integer(sz) and sz > max_eb_size, eb_ann) ->
+        {_h, eb_sz} = eb_ann
+        {:error, {:leios_eb_too_big, eb_sz, max_eb_size}}
 
       true ->
         :ok

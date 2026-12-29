@@ -194,6 +194,7 @@ defmodule TonicNode.Forge.BlockBuilder do
            raw_header: built_wire.raw_header,
            era_tag: built_wire.era_tag,
            has_leios_cert: dijkstra? and leios_cert != nil,
+           eb_announcement: if(dijkstra?, do: eb_announcement, else: nil),
            header_hash: built_wire.header_hash,
            slot: slot,
            block_no: block_no,

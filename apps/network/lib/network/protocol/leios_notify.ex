@@ -104,7 +104,7 @@ defmodule Network.Protocol.LeiosNotify do
   def decode_message(%Annotated{
         term: {:array, [%Annotated{term: {:uint, 7}}, %Annotated{term: {k, vote_anns}}]}
       })
-      when k in [:array, :array_indef] and vote_anns != [] do
+      when k in [:array, :array_indef] and length(vote_anns) in 1..16 do
     decode_votes(vote_anns)
   end
 
