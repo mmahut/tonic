@@ -2639,36 +2639,39 @@ defmodule TonicNode.ChainDB do
     {:error, :unexpected_byron_block}
   end
 
-  defp apply_byron_block(raw_wrapped, decoded_wrap, _validate_hdr?, opts, state) do
-    expected_prev =
-      if state.tip == :origin, do: state.byron_pbft.last_hash, else: state.tip.hash
+  defp apply_byron_block(raw_wrapped, decoded_wrap, validate_hdr?, opts, state) do
+    with :ok <- check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts) do
+      expected_prev =
+        if state.tip == :origin, do: state.byron_pbft.last_hash, else: state.tip.hash
 
-    vol_prev = if state.tip == :origin, do: <<0::256>>, else: decoded_wrap.prev_hash || <<0::256>>
+      vol_prev =
+        if state.tip == :origin, do: <<0::256>>, else: decoded_wrap.prev_hash || <<0::256>>
 
-    vol_meta = %{
-      slot: decoded_wrap.slot,
-      block_no: decoded_wrap.block_no,
-      hash: decoded_wrap.hash,
-      prev_hash: vol_prev,
-      bytes: raw_wrapped
-    }
+      vol_meta = %{
+        slot: decoded_wrap.slot,
+        block_no: decoded_wrap.block_no,
+        hash: decoded_wrap.hash,
+        prev_hash: vol_prev,
+        bytes: raw_wrapped
+      }
 
-    if decoded_wrap.prev_hash == expected_prev do
-      forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
+      if decoded_wrap.prev_hash == expected_prev do
+        forward_opts = Keyword.put(opts, :vol_meta, vol_meta)
 
-      with {:ok, :adopted, next_state} <-
-             apply_byron_forward(raw_wrapped, decoded_wrap, forward_opts, state),
-           {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
-        {:ok, :adopted, final_state}
-      end
-    else
-      orphan_vol_meta = %{vol_meta | prev_hash: decoded_wrap.prev_hash || <<0::256>>}
+        with {:ok, :adopted, next_state} <-
+               apply_byron_forward(raw_wrapped, decoded_wrap, forward_opts, state),
+             {:ok, final_state} <- adopt_stored_successors(next_state, opts) do
+          {:ok, :adopted, final_state}
+        end
+      else
+        orphan_vol_meta = %{vol_meta | prev_hash: decoded_wrap.prev_hash || <<0::256>>}
 
-      with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
-           {:ok, vol2, _info} <-
-             Volatile.put_block(state.vol, orphan_vol_meta, sync: false)
-             |> check_storage_write(:volatile_put_block, state.vol.dir) do
-        {:ok, :stored_non_extending, %{state | vol: vol2}}
+        with :ok <- check_volatile_capacity(state, decoded_wrap.prev_hash),
+             {:ok, vol2, _info} <-
+               Volatile.put_block(state.vol, orphan_vol_meta, sync: false)
+               |> check_storage_write(:volatile_put_block, state.vol.dir) do
+          {:ok, :stored_non_extending, %{state | vol: vol2}}
+        end
       end
     end
   end
@@ -2680,7 +2683,8 @@ defmodule TonicNode.ChainDB do
   defp apply_byron_forward(raw_wrapped, decoded_wrap, opts, state) do
     validate_hdr? = Keyword.get(opts, :validate_header, state.config.validate_headers)
 
-    with {:ok, byron_blk} <-
+    with :ok <- check_forward_slot_bound(validate_hdr?, state.clock, decoded_wrap.slot, opts),
+         {:ok, byron_blk} <-
            Codec.Byron.decode_wrapped_block(raw_wrapped,
              epoch_slots: state.byron_state.epoch_slots
            ),

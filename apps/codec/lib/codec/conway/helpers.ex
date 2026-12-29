@@ -166,7 +166,14 @@ defmodule Codec.Conway.Helpers do
   end
 
   def decode_set(%Annotated{term: {:tag, 258, inner}}, elem_decoder, opts) do
-    decode_set_items(inner, elem_decoder, Keyword.put(opts, :tagged, true))
+    era = Keyword.get(opts, :era, :conway)
+    allow_tag_258? = Keyword.get(opts, :allow_tag_258, era in [:conway, :dijkstra, :dijkstra_sub])
+
+    if allow_tag_258? do
+      decode_set_items(inner, elem_decoder, Keyword.put(opts, :tagged, true))
+    else
+      {:error, :tag_258_not_allowed}
+    end
   end
 
   def decode_set(%Annotated{} = ann, elem_decoder, opts) do

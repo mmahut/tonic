@@ -17,6 +17,9 @@ defmodule Codec.Conway.Certificates do
   end
 
   def decode_relay(%Annotated{} = ann, opts \\ []) do
+    era = Keyword.get(Helpers.normalize_opts(opts), :era, :conway)
+    max_dns_len = if era in [:conway, :dijkstra, :dijkstra_sub], do: 128, else: 64
+
     with {:ok, [tag_ann | rest]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint(tag_ann) do
       case {tag, rest} do
@@ -39,12 +42,12 @@ defmodule Codec.Conway.Certificates do
                    port_ann,
                    &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16())
                  ),
-               {:ok, dns} <- Helpers.decode_bounded_text(dns_ann, 128, opts) do
+               {:ok, dns} <- Helpers.decode_bounded_text(dns_ann, max_dns_len, opts) do
             {:ok, {:single_host_name, port, dns}}
           end
 
         {2, [dns_ann]} ->
-          with {:ok, dns} <- Helpers.decode_bounded_text(dns_ann, 128, opts) do
+          with {:ok, dns} <- Helpers.decode_bounded_text(dns_ann, max_dns_len, opts) do
             {:ok, {:multi_host_name, dns}}
           end
 
@@ -75,8 +78,11 @@ defmodule Codec.Conway.Certificates do
   end
 
   def decode_pool_metadata(%Annotated{} = ann, opts \\ []) do
+    era = Keyword.get(Helpers.normalize_opts(opts), :era, :conway)
+    max_url_len = if era in [:conway, :dijkstra, :dijkstra_sub], do: 128, else: 64
+
     with {:ok, [url_ann, hash_ann]} <- Helpers.decode_array(ann),
-         {:ok, url} <- Helpers.decode_bounded_text(url_ann, 128, opts),
+         {:ok, url} <- Helpers.decode_bounded_text(url_ann, max_url_len, opts),
          {:ok, hash} <- Helpers.decode_bytes(hash_ann, opts) do
       {:ok, {url, hash}}
     else
@@ -103,6 +109,9 @@ defmodule Codec.Conway.Certificates do
     era = Keyword.get(opts, :era, :conway)
 
     cond do
+      tag in 7..18 and era not in [:conway, :dijkstra, :dijkstra_sub] ->
+        {:error, :invalid_certificate_variant}
+
       tag in [5, 6] and era in [:conway, :dijkstra, :dijkstra_sub] ->
         {:error, :invalid_certificate_variant}
 
@@ -138,6 +147,7 @@ defmodule Codec.Conway.Certificates do
          {:ok, reward} <- Address.decode_reward_account(reward_a, opts),
          {:ok, owners} <-
            Helpers.decode_set(owners_a, &Helpers.decode_fixed_bytes(&1, 28, opts),
+             era: era,
              nonempty: false,
              unique: era in [:conway, :dijkstra, :dijkstra_sub]
            ),

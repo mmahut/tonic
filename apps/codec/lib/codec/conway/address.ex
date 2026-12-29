@@ -4,7 +4,7 @@ defmodule Codec.Conway.Address do
 
   def decode_address(%Annotated{} = ann, opts \\ []) do
     with {:ok, bytes} <- Helpers.decode_bytes(ann, opts) do
-      decode_payment_address(bytes)
+      decode_payment_address(bytes, opts)
     end
   end
 
@@ -25,10 +25,20 @@ defmodule Codec.Conway.Address do
 
   def encode_reward_account(bytes) when is_binary(bytes), do: {:bytes, bytes}
 
-  def decode_payment_address(<<header::4, network::4, rest::binary>> = bytes) do
+  def decode_payment_address(bytes, opts_or_era \\ [])
+
+  def decode_payment_address(<<header::4, network::4, rest::binary>> = bytes, opts_or_era) do
+    opts = Helpers.normalize_opts(opts_or_era)
+    era = Keyword.get(opts, :era, :conway)
+    trailing_allowed? = era in [:shelley, :allegra, :mary, :alonzo]
+    lenient_ptr? = era in [:shelley, :allegra, :mary, :alonzo, :babbage]
+
     cond do
       header in 0..3 ->
-        if network in [0, 1] and byte_size(rest) == 56 do
+        valid_len? =
+          if trailing_allowed?, do: byte_size(rest) >= 56, else: byte_size(rest) == 56
+
+        if network in [0, 1] and valid_len? do
           {:ok, bytes}
         else
           {:error, :invalid_base_address}
@@ -37,14 +47,17 @@ defmodule Codec.Conway.Address do
       header in 4..5 ->
         with true <- network in [0, 1],
              <<_pay::binary-size(28), ptr::binary>> <- rest,
-             :ok <- validate_pointer(ptr) do
+             :ok <- validate_pointer(ptr, lenient_ptr?, trailing_allowed?) do
           {:ok, bytes}
         else
           _ -> {:error, :invalid_pointer_address}
         end
 
       header in 6..7 ->
-        if network in [0, 1] and byte_size(rest) == 28 do
+        valid_len? =
+          if trailing_allowed?, do: byte_size(rest) >= 28, else: byte_size(rest) == 28
+
+        if network in [0, 1] and valid_len? do
           {:ok, bytes}
         else
           {:error, :invalid_enterprise_address}
@@ -58,7 +71,7 @@ defmodule Codec.Conway.Address do
     end
   end
 
-  def decode_payment_address(_), do: {:error, :empty_address}
+  def decode_payment_address(_, _opts_or_era), do: {:error, :empty_address}
 
   def validate_reward_account(<<header::4, network::4, rest::binary>>)
       when header in [14, 15] and network in [0, 1] and byte_size(rest) == 28 do
@@ -67,10 +80,23 @@ defmodule Codec.Conway.Address do
 
   def validate_reward_account(_), do: {:error, :invalid_reward_account}
 
-  defp validate_pointer(bin) do
+  defp validate_pointer(bin, false, _trailing_allowed?) do
     with {:ok, _slot, r1} <- decode_vlq(bin, 5, Helpers.max_uint32()),
          {:ok, _tx, r2} <- decode_vlq(r1, 3, Helpers.max_uint16()),
          {:ok, _cert, <<>>} <- decode_vlq(r2, 3, Helpers.max_uint16()) do
+      :ok
+    else
+      _ -> {:error, :invalid_pointer_vlq}
+    end
+  end
+
+  defp validate_pointer(bin, true, trailing_allowed?) do
+    max_w64 = Helpers.max_uint64()
+
+    with {:ok, _slot, r1} <- decode_vlq(bin, 10, max_w64),
+         {:ok, _tx, r2} <- decode_vlq(r1, 10, max_w64),
+         {:ok, _cert, rem_bin} <- decode_vlq(r2, 10, max_w64),
+         true <- trailing_allowed? or rem_bin == <<>> do
       :ok
     else
       _ -> {:error, :invalid_pointer_vlq}

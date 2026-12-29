@@ -168,6 +168,34 @@ defmodule Consensus.ByronPbftTest do
              Pbft.verify_block_signature(state.protocol_magic_raw, light_blk.header)
   end
 
+  test "accepts Byron block where headerGenesisKey differs from cert issuer_pk and rejects EBB over 2MB" do
+    {state, build_block} = make_signed_test_env(k: 5)
+    blk0 = build_block.(state.genesis_hash, 0, 1, 0)
+    other_cert_issuer = :crypto.strong_rand_bytes(64)
+    {:heavy, cert, sig} = blk0.header.block_signature
+    mismatched_cert_blk = put_in(blk0.header.block_signature, {:heavy, %{cert | issuer_pk: other_cert_issuer}, sig})
+    assert {:ok, _st1} = Pbft.validate_block(mismatched_cert_blk, state)
+
+    ebb_header = %{
+      protocol_magic: state.protocol_magic,
+      prev_hash: state.last_hash,
+      slot: 0,
+      block_no: 0,
+      body_proof: Crypto.blake2b_256(<<>>)
+    }
+
+    oversized_ebb = %{
+      is_ebb: true,
+      header: ebb_header,
+      header_hash: :crypto.strong_rand_bytes(32),
+      body_raw: <<>>,
+      raw_block: :binary.copy(<<0>>, 2_000_001)
+    }
+
+    assert {:error, {:byron_ebb_too_large, 2_000_001, 2_000_000}} =
+             Pbft.validate_block(oversized_ebb, state)
+  end
+
   test "validates all 46 real Preprod Byron blocks across chunks 0..3 from genesis" do
     imm_dir = "/home/spark/code/tonic/oracle/data/preprod/db/immutable"
 

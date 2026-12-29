@@ -231,7 +231,7 @@ defmodule Ledger.TxDecoder do
   def parse_address(<<header::4, net::4, rest::binary>> = raw) do
     cond do
       header in 0..3 ->
-        <<pay::binary-size(28), stake::binary-size(28)>> = rest
+        <<pay::binary-size(28), stake::binary-size(28), _::binary>> = rest
         pay_tag = if Bitwise.band(header, 1) == 0, do: 0, else: 1
         stake_tag = if Bitwise.band(header, 2) == 0, do: 0, else: 1
 
@@ -260,7 +260,7 @@ defmodule Ledger.TxDecoder do
         }
 
       header in 6..7 ->
-        <<pay::binary-size(28)>> = rest
+        <<pay::binary-size(28), _::binary>> = rest
         pay_tag = if header == 6, do: 0, else: 1
 
         %{

@@ -9,41 +9,34 @@ defmodule Ledger.Byron.Update do
     div(min_thd * num_gen_keys, @lovelace_portion_denom)
   end
 
-  def register_endorsement(block_version, issuer_genesis_hash, slot, %State{} = state) do
-    if not MapSet.member?(state.boot_stakeholders, issuer_genesis_hash) do
-      {:ok, state}
+  def register_endorsement(block_version, delegate_kh, slot, %State{} = state) do
+    with {:ok, issuer_genesis_hash} <- Map.fetch(state.delegate_to_genesis, delegate_kh),
+         true <- MapSet.member?(state.boot_stakeholders, issuer_genesis_hash),
+         {:ok, prop_id, confirmed} <- find_confirmed_by_version(state, block_version),
+         true <- confirmed.confirmed_slot + 2 * state.k <= slot do
+      endorsers =
+        state.endorsements
+        |> Map.get(block_version, MapSet.new())
+        |> MapSet.put(issuer_genesis_hash)
+
+      endorsements = Map.put(state.endorsements, block_version, endorsers)
+      threshold = adoption_threshold(state)
+
+      candidates =
+        if MapSet.size(endorsers) >= threshold do
+          add_candidate_if_newer(state.candidates, %{
+            protocol_version: block_version,
+            proposal_id: prop_id,
+            slot: slot,
+            bvd_mod: confirmed.bvd_mod
+          })
+        else
+          state.candidates
+        end
+
+      {:ok, %State{state | endorsements: endorsements, candidates: candidates}}
     else
-      case find_confirmed_by_version(state, block_version) do
-        {:ok, prop_id, confirmed} ->
-          if confirmed.confirmed_slot + 2 * state.k <= slot do
-            endorsers =
-              state.endorsements
-              |> Map.get(block_version, MapSet.new())
-              |> MapSet.put(issuer_genesis_hash)
-
-            endorsements = Map.put(state.endorsements, block_version, endorsers)
-            threshold = adoption_threshold(state)
-
-            candidates =
-              if MapSet.size(endorsers) >= threshold do
-                add_candidate_if_newer(state.candidates, %{
-                  protocol_version: block_version,
-                  proposal_id: prop_id,
-                  slot: slot,
-                  bvd_mod: confirmed.bvd_mod
-                })
-              else
-                state.candidates
-              end
-
-            {:ok, %State{state | endorsements: endorsements, candidates: candidates}}
-          else
-            {:ok, state}
-          end
-
-        :not_found ->
-          {:ok, state}
-      end
+      _ -> {:ok, state}
     end
   end
 
@@ -86,14 +79,12 @@ defmodule Ledger.Byron.Update do
   def apply_vote(vote, slot, %State{} = state) do
     with {:ok, prop} <- fetch_proposal(state.proposals, vote.proposal_id),
          {:ok, voter_gen_kh} <- State.resolve_genesis_issuer(state, vote.voter_pk),
+         existing_voters = Map.get(state.votes, vote.proposal_id, MapSet.new()),
+         false <- MapSet.member?(existing_voters, voter_gen_kh),
          msg = <<0x06>> <> state.protocol_magic_raw <> vote.signed_raw,
          true <- Crypto.ed25519_verify_byron(vote.voter_pk, msg, vote.signature) do
       if vote.decision do
-        voters =
-          state.votes
-          |> Map.get(vote.proposal_id, MapSet.new())
-          |> MapSet.put(voter_gen_kh)
-
+        voters = MapSet.put(existing_voters, voter_gen_kh)
         votes = Map.put(state.votes, vote.proposal_id, voters)
         threshold = adoption_threshold(state)
 
@@ -115,6 +106,7 @@ defmodule Ledger.Byron.Update do
         {:ok, state}
       end
     else
+      true -> {:error, {:voting_vote_already_cast, vote.proposal_id}}
       false -> {:error, :invalid_byron_vote_signature}
       {:error, _} = err -> err
     end

@@ -2,6 +2,8 @@ defmodule Consensus.Byron.Pbft do
   alias Codec.Byron.{Address, Block}
   alias Consensus.Byron.State
 
+  @max_ebb_bytes 2_000_000
+
   def verify_delegation_cert(pm_raw, cert) when is_binary(pm_raw) and is_map(cert) do
     payload = "00" <> cert.delegate_pk <> cert.omega_raw
     msg = <<0x0A>> <> pm_raw <> Cbor.encode({:bytes, payload})
@@ -19,20 +21,18 @@ defmodule Consensus.Byron.Pbft do
         {:error, :light_delegation_unsupported}
 
       {:heavy, cert, sig} ->
-        with :ok <- verify_delegation_cert(pm_raw, cert),
-             true <- header.pubkey == cert.issuer_pk,
-             to_sign = Block.to_sign_bytes(header),
-             msg = "01" <> cert.issuer_pk <> <<0x09>> <> pm_raw <> to_sign,
-             true <- Crypto.ed25519_verify_byron(cert.delegate_pk, msg, sig) do
+        to_sign = Block.to_sign_bytes(header)
+        msg = "01" <> header.pubkey <> <<0x09>> <> pm_raw <> to_sign
+
+        if Crypto.ed25519_verify_byron(cert.delegate_pk, msg, sig) do
           {:ok,
            %{
-             issuer_hash: Address.key_hash(cert.issuer_pk),
+             header_genesis_hash: Address.key_hash(header.pubkey),
              delegate_hash: Address.key_hash(cert.delegate_pk),
              omega: cert.omega
            }}
         else
-          false -> {:error, :invalid_byron_block_signature}
-          {:error, _} = err -> err
+          {:error, :invalid_byron_block_signature}
         end
 
       {:direct, _sig} ->
@@ -45,7 +45,8 @@ defmodule Consensus.Byron.Pbft do
   def validate_block(%{is_ebb: true} = block, %State{} = state, _opts) do
     hdr = block.header
 
-    with :ok <- check_protocol_magic(hdr.protocol_magic, state.protocol_magic),
+    with :ok <- check_ebb_size(block),
+         :ok <- check_protocol_magic(hdr.protocol_magic, state.protocol_magic),
          :ok <- check_prev_hash(hdr.prev_hash, state.last_hash),
          :ok <- check_ebb_slot(hdr.slot, state),
          :ok <- check_block_no(hdr.block_no, true, state),
@@ -70,10 +71,10 @@ defmodule Consensus.Byron.Pbft do
          :ok <- check_sizes(block, state, opts),
          :ok <- check_body_proofs(block),
          state1 = activate_scheduled_delegations(state, hdr.slot),
-         {:ok, %{issuer_hash: issuer_hash, delegate_hash: delegate_hash}} <-
+         {:ok, %{delegate_hash: delegate_hash}} <-
            verify_block_signature(state1.protocol_magic_raw, hdr),
-         :ok <- check_active_delegation(state1, issuer_hash, delegate_hash),
-         {:ok, state2} <- check_and_record_pbft_window(state1, issuer_hash),
+         {:ok, active_gen_hash} <- check_active_delegate(state1, delegate_hash),
+         {:ok, state2} <- check_and_record_pbft_window(state1, active_gen_hash),
          {:ok, state3} <-
            schedule_delegations(state2, block.body.delegations, hdr.epoch, hdr.slot) do
       {:ok,
@@ -85,6 +86,18 @@ defmodule Consensus.Byron.Pbft do
        }}
     end
   end
+
+  defp check_ebb_size(%{raw_block: raw_block}) when is_binary(raw_block) do
+    size = byte_size(raw_block)
+
+    if size <= @max_ebb_bytes do
+      :ok
+    else
+      {:error, {:byron_ebb_too_large, size, @max_ebb_bytes}}
+    end
+  end
+
+  defp check_ebb_size(_block), do: :ok
 
   defp check_protocol_magic(pm, pm), do: :ok
   defp check_protocol_magic(got, expected), do: {:error, {:protocol_magic_mismatch, got, expected}}
@@ -224,12 +237,17 @@ defmodule Consensus.Byron.Pbft do
     }
   end
 
-  defp check_active_delegation(%State{} = state, issuer_hash, delegate_hash) do
-    if MapSet.member?(state.boot_stakeholders, issuer_hash) and
-         Map.get(state.delegations, issuer_hash) == delegate_hash do
-      :ok
-    else
-      {:error, {:unauthorized_byron_signer, issuer_hash, delegate_hash}}
+  defp check_active_delegate(%State{} = state, delegate_hash) do
+    case Map.fetch(state.delegate_to_genesis, delegate_hash) do
+      {:ok, issuer_hash} ->
+        if MapSet.member?(state.boot_stakeholders, issuer_hash) do
+          {:ok, issuer_hash}
+        else
+          {:error, {:unauthorized_byron_signer, issuer_hash, delegate_hash}}
+        end
+
+      :error ->
+        {:error, {:unauthorized_byron_signer, nil, delegate_hash}}
     end
   end
 

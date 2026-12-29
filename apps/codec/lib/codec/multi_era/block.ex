@@ -208,7 +208,7 @@ defmodule Codec.MultiEra.Block do
            Helpers.decode_map_unique(
              aux_a,
              &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16()),
-             &Metadata.decode_auxiliary_data(&1, :conway_strict)
+             &Metadata.decode_auxiliary_data(&1, era: era)
            ),
          tx_count = length(bodies),
          true <- Enum.all?(aux, fn {idx, _} -> idx < tx_count end) do
@@ -244,7 +244,7 @@ defmodule Codec.MultiEra.Block do
            Helpers.decode_map_unique(
              aux_a,
              &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16()),
-             &Metadata.decode_auxiliary_data(&1, :conway_strict)
+             &Metadata.decode_auxiliary_data(&1, era: era)
            ),
          {:ok, invalid} <-
            Helpers.decode_list(invalid_a, &Helpers.decode_uint_range(&1, 0, Helpers.max_uint16())),

@@ -300,4 +300,107 @@ defmodule Ledger.ByronPreprodTest do
     overflow_tx = build_tx.([30_000_000_000_000_000, 30_000_000_000_000_000])
     assert {:error, :byron_lovelace_overflow} = Rules.validate_tx(overflow_tx, state)
   end
+
+  test "Byron governance rejects boot-key signers and duplicate votes, endorses by delegate, and advances far epochs in O(1)" do
+    pm = 42
+    pm_raw = Cbor.encode({:uint, pm})
+    boot_seed = :crypto.strong_rand_bytes(32)
+    del_seed = :crypto.strong_rand_bytes(32)
+    {:ok, boot_pk32} = Crypto.ed25519_derive_public(boot_seed)
+    {:ok, del_pk32} = Crypto.ed25519_derive_public(del_seed)
+    boot_xpub = boot_pk32 <> :crypto.strong_rand_bytes(32)
+    del_xpub = del_pk32 <> :crypto.strong_rand_bytes(32)
+    boot_kh = Address.key_hash(boot_xpub)
+    del_kh = Address.key_hash(del_xpub)
+
+    state = %{
+      make_test_state(%{})
+      | boot_stakeholders: MapSet.new([boot_kh]),
+        delegations: %{boot_kh => del_kh},
+        delegate_to_genesis: %{del_kh => boot_kh}
+    }
+
+    prop_id = :crypto.strong_rand_bytes(32)
+    prop_body_raw = Cbor.encode({:array, [{:uint, 1}]})
+    {:ok, boot_prop_sig} = Crypto.ed25519_sign(boot_seed, <<0x04>> <> pm_raw <> prop_body_raw)
+
+    boot_proposal = %{
+      proposal_id: prop_id,
+      size: 64,
+      issuer_pk: boot_xpub,
+      signature: boot_prop_sig,
+      body_signed_raw: prop_body_raw,
+      block_version: {2, 0, 0},
+      bvd_mod: %{}
+    }
+
+    assert {:error, {:unknown_byron_governance_signer, ^boot_kh}} =
+             Ledger.Byron.Update.apply_proposal(boot_proposal, 1, state)
+
+    {:ok, del_prop_sig} = Crypto.ed25519_sign(del_seed, <<0x04>> <> pm_raw <> prop_body_raw)
+    del_proposal = %{boot_proposal | issuer_pk: del_xpub, signature: del_prop_sig}
+
+    assert {:ok, st_with_prop} = Ledger.Byron.Update.apply_proposal(del_proposal, 1, state)
+
+    vote_signed_raw = Cbor.encode({:array, [{:bytes, prop_id}, true]})
+    {:ok, boot_vote_sig} = Crypto.ed25519_sign(boot_seed, <<0x06>> <> pm_raw <> vote_signed_raw)
+
+    boot_vote = %{
+      proposal_id: prop_id,
+      voter_pk: boot_xpub,
+      decision: true,
+      signature: boot_vote_sig,
+      signed_raw: vote_signed_raw
+    }
+
+    assert {:error, {:unknown_byron_governance_signer, ^boot_kh}} =
+             Ledger.Byron.Update.apply_vote(boot_vote, 2, st_with_prop)
+
+    {:ok, del_vote_sig} = Crypto.ed25519_sign(del_seed, <<0x06>> <> pm_raw <> vote_signed_raw)
+    del_vote = %{boot_vote | voter_pk: del_xpub, signature: del_vote_sig}
+
+    assert {:ok, st_voted} = Ledger.Byron.Update.apply_vote(del_vote, 2, st_with_prop)
+
+    assert {:error, {:voting_vote_already_cast, ^prop_id}} =
+             Ledger.Byron.Update.apply_vote(del_vote, 3, st_voted)
+
+    far_ebb = %{
+      is_ebb: true,
+      epoch: 100_000,
+      slot: 100_000 * state.epoch_slots,
+      header_hash: :crypto.strong_rand_bytes(32)
+    }
+
+    assert {:ok, st_far} = Rules.apply_block(far_ebb, st_voted)
+    assert st_far.epoch == 100_000
+
+    unmapped_xpub = :crypto.strong_rand_bytes(64)
+    endorse_slot = 2 + 2 * state.k + 1
+
+    fake_header_block = %{
+      is_ebb: false,
+      header_hash: :crypto.strong_rand_bytes(32),
+      header: %{
+        epoch: 1,
+        slot: endorse_slot,
+        pubkey: :crypto.strong_rand_bytes(64),
+        block_version: {2, 0, 0},
+        block_signature: {:heavy, %{delegate_pk: unmapped_xpub}, <<0::512>>}
+      },
+      body: %{
+        tx_payload: %{txs: []},
+        delegations: [],
+        update: %{proposal: nil, votes: []}
+      }
+    }
+
+    assert {:ok, st_unendorsed} = Rules.apply_block(fake_header_block, st_voted)
+    assert st_unendorsed.endorsements == %{}
+
+    valid_delegate_block =
+      put_in(fake_header_block.header.block_signature, {:heavy, %{delegate_pk: del_xpub}, <<0::512>>})
+
+    assert {:ok, st_endorsed} = Rules.apply_block(valid_delegate_block, st_voted)
+    assert MapSet.member?(Map.get(st_endorsed.endorsements, {2, 0, 0}, MapSet.new()), boot_kh)
+  end
 end

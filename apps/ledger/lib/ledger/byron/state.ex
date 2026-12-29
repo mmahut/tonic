@@ -119,15 +119,9 @@ defmodule Ledger.Byron.State do
   def resolve_genesis_issuer(%__MODULE__{} = state, pk_64) when byte_size(pk_64) == 64 do
     kh = Address.key_hash(pk_64)
 
-    cond do
-      MapSet.member?(state.boot_stakeholders, kh) ->
-        {:ok, kh}
-
-      Map.has_key?(state.delegate_to_genesis, kh) ->
-        {:ok, Map.fetch!(state.delegate_to_genesis, kh)}
-
-      true ->
-        {:error, {:unknown_byron_governance_signer, kh}}
+    case Map.fetch(state.delegate_to_genesis, kh) do
+      {:ok, gen_kh} -> {:ok, gen_kh}
+      :error -> {:error, {:unknown_byron_governance_signer, kh}}
     end
   end
 end

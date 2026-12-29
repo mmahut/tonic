@@ -180,12 +180,12 @@ defmodule Codec.Conway.Plutus do
             {:ok, {:n_of_k, n, scripts}}
           end
 
-        {4, [slot_ann]} ->
+        {4, [slot_ann]} when era != :shelley ->
           with {:ok, slot} <- Helpers.decode_uint(slot_ann) do
             {:ok, {:invalid_before, slot}}
           end
 
-        {5, [slot_ann]} ->
+        {5, [slot_ann]} when era != :shelley ->
           with {:ok, slot} <- Helpers.decode_uint(slot_ann) do
             {:ok, {:invalid_hereafter, slot}}
           end
@@ -216,13 +216,13 @@ defmodule Codec.Conway.Plutus do
         0 ->
           with {:ok, s} <- decode_native_script(body_ann, opts), do: {:ok, {:native, s}}
 
-        1 ->
+        1 when era not in [:shelley, :allegra, :mary] ->
           with {:ok, b} <- decode_plutus_script(body_ann, opts), do: {:ok, {:plutus_v1, b}}
 
-        2 ->
+        2 when era in [:babbage, :conway, :dijkstra, :dijkstra_sub] ->
           with {:ok, b} <- decode_plutus_script(body_ann, opts), do: {:ok, {:plutus_v2, b}}
 
-        3 ->
+        3 when era in [:conway, :dijkstra, :dijkstra_sub] ->
           with {:ok, b} <- decode_plutus_script(body_ann, opts), do: {:ok, {:plutus_v3, b}}
 
         4 when era in [:dijkstra, :dijkstra_sub] ->
@@ -267,7 +267,7 @@ defmodule Codec.Conway.Plutus do
   def decode_redeemer(%Annotated{} = ann, opts_or_era \\ []) do
     opts = Helpers.normalize_opts(opts_or_era)
     era = Keyword.get(opts, :era, :conway)
-    max_tag = if era in [:dijkstra, :dijkstra_sub], do: 6, else: 5
+    max_tag = max_redeemer_tag(era)
 
     with {:ok, [tag_ann, idx_ann, data_ann, eu_ann]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint_range(tag_ann, 0, max_tag),
@@ -292,17 +292,22 @@ defmodule Codec.Conway.Plutus do
     nonempty = Keyword.get(opts, :nonempty, true)
     era = Keyword.get(opts, :era, :conway)
 
-    if era in [:dijkstra, :dijkstra_sub] do
-      {:error, :legacy_array_redeemers_removed_in_dijkstra}
-    else
-      res =
-        if nonempty,
-          do: Helpers.decode_nonempty_list(ann, &decode_redeemer(&1, opts)),
-          else: Helpers.decode_list(ann, &decode_redeemer(&1, opts))
+    cond do
+      era in [:dijkstra, :dijkstra_sub] ->
+        {:error, :legacy_array_redeemers_removed_in_dijkstra}
 
-      with {:ok, list} <- res do
-        {:ok, %{format: :array, entries: deduplicate_redeemers_last_wins(list), raw: raw}}
-      end
+      era in [:shelley, :allegra, :mary] ->
+        {:error, :invalid_redeemers}
+
+      true ->
+        res =
+          if nonempty,
+            do: Helpers.decode_nonempty_list(ann, &decode_redeemer(&1, opts)),
+            else: Helpers.decode_list(ann, &decode_redeemer(&1, opts))
+
+        with {:ok, list} <- res do
+          {:ok, %{format: :array, entries: deduplicate_redeemers_last_wins(list), raw: raw}}
+        end
     end
   end
 
@@ -315,29 +320,34 @@ defmodule Codec.Conway.Plutus do
     nonempty = Keyword.get(opts, :nonempty, true)
     era = Keyword.get(opts, :era, :conway)
 
-    if era in [:dijkstra, :dijkstra_sub] do
-      with {:ok, pairs} <-
-             Helpers.decode_map_unique(
-               ann,
-               &decode_redeemer_key(&1, era),
-               &decode_redeemer_val(&1, opts),
-               nonempty: nonempty,
-               unique: true
-             ) do
-        {:ok, %{format: :map, entries: pairs, raw: raw}}
-      end
-    else
-      with {:ok, entries} <- Helpers.decode_map(ann),
-           :ok <- Helpers.check_nonempty(entries, nonempty),
-           {:ok, pairs} <-
-             Helpers.map_ok(entries, fn {ka, va} ->
-               with {:ok, k_val} <- decode_redeemer_key(ka, era),
-                    {:ok, v_val} <- decode_redeemer_val(va, opts) do
-                 {:ok, {k_val, v_val}}
-               end
-             end) do
-        {:ok, %{format: :map, entries: deduplicate_map_redeemers_last_wins(pairs), raw: raw}}
-      end
+    cond do
+      era in [:dijkstra, :dijkstra_sub] ->
+        with {:ok, pairs} <-
+               Helpers.decode_map_unique(
+                 ann,
+                 &decode_redeemer_key(&1, era),
+                 &decode_redeemer_val(&1, opts),
+                 nonempty: nonempty,
+                 unique: true
+               ) do
+          {:ok, %{format: :map, entries: pairs, raw: raw}}
+        end
+
+      era == :conway ->
+        with {:ok, entries} <- Helpers.decode_map(ann),
+             :ok <- Helpers.check_nonempty(entries, nonempty),
+             {:ok, pairs} <-
+               Helpers.map_ok(entries, fn {ka, va} ->
+                 with {:ok, k_val} <- decode_redeemer_key(ka, era),
+                      {:ok, v_val} <- decode_redeemer_val(va, opts) do
+                   {:ok, {k_val, v_val}}
+                 end
+               end) do
+          {:ok, %{format: :map, entries: deduplicate_map_redeemers_last_wins(pairs), raw: raw}}
+        end
+
+      true ->
+        {:error, :invalid_redeemers}
     end
   end
 
@@ -346,7 +356,7 @@ defmodule Codec.Conway.Plutus do
   def encode_redeemers(%{raw: raw}) when is_binary(raw), do: {:raw, raw}
 
   defp decode_redeemer_key(%Annotated{} = ann, era) do
-    max_tag = if era in [:dijkstra, :dijkstra_sub], do: 6, else: 5
+    max_tag = max_redeemer_tag(era)
 
     with {:ok, [tag_ann, idx_ann]} <- Helpers.decode_array(ann),
          {:ok, tag} <- Helpers.decode_uint_range(tag_ann, 0, max_tag),
@@ -356,6 +366,10 @@ defmodule Codec.Conway.Plutus do
       _ -> {:error, :invalid_redeemer_key}
     end
   end
+
+  defp max_redeemer_tag(era) when era in [:dijkstra, :dijkstra_sub], do: 6
+  defp max_redeemer_tag(:conway), do: 5
+  defp max_redeemer_tag(_pre_conway), do: 3
 
   defp decode_redeemer_val(%Annotated{} = ann, opts) do
     with {:ok, [data_ann, eu_ann]} <- Helpers.decode_definite_array(ann, opts),

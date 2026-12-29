@@ -21,13 +21,13 @@ defmodule Ledger.Byron.Rules do
     hdr = block.header
     state1 = state |> advance_epochs(hdr.epoch) |> activate_scheduled_delegations(hdr.slot)
 
-    issuer_genesis_hash = Address.key_hash(hdr.pubkey)
+    endorser_delegate_kh = block_issuer_hash(hdr)
 
     with {:ok, state2} <- apply_txs(block.body.tx_payload.txs, state1),
          {:ok, state3} <-
            schedule_delegations(state2, block.body.delegations, hdr.epoch, hdr.slot),
          {:ok, state4} <-
-           Update.register_endorsement(hdr.block_version, issuer_genesis_hash, hdr.slot, state3),
+           Update.register_endorsement(hdr.block_version, endorser_delegate_kh, hdr.slot, state3),
          {:ok, state5} <- Update.apply_proposal(block.body.update.proposal, hdr.slot, state4),
          {:ok, state6} <- Update.apply_votes(block.body.update.votes, hdr.slot, state5) do
       {:ok,
@@ -287,11 +287,15 @@ defmodule Ledger.Byron.Rules do
     state
   end
 
-  defp advance_epochs(%State{epoch: cur_epoch} = state, target_epoch) do
-    Enum.reduce((cur_epoch + 1)..target_epoch, state, fn ep, acc ->
-      Update.apply_epoch_boundary(acc, ep)
-    end)
+  defp advance_epochs(%State{} = state, target_epoch) do
+    Update.apply_epoch_boundary(state, target_epoch)
   end
+
+  defp block_issuer_hash(%{block_signature: {:heavy, cert, _sig}}) do
+    Address.key_hash(cert.delegate_pk)
+  end
+
+  defp block_issuer_hash(%{pubkey: pubkey}), do: Address.key_hash(pubkey)
 
   defp activate_scheduled_delegations(%State{scheduled_delegations: []} = state, _slot), do: state
 

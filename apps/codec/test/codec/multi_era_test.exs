@@ -140,4 +140,76 @@ defmodule Codec.MultiEraTest do
                unique: true
              )
   end
+
+  test "Shelley exempts 64-byte metadatum cap while Allegra+ enforces it, and pre-Conway disallows later-era constructs" do
+    long_text = String.duplicate("a", 80)
+    {:ok, meta_ann} = Cbor.decode(Cbor.encode({:map, [{{:uint, 0}, {:text, long_text}}]}))
+
+    assert {:ok, %{format: :metadata}} =
+             Codec.Conway.Metadata.decode_auxiliary_data(meta_ann, era: :shelley)
+
+    assert {:error, :metadatum_text_too_long} =
+             Codec.Conway.Metadata.decode_auxiliary_data(meta_ann, era: :allegra)
+
+    cred = {:array, [{:uint, 0}, {:bytes, :binary.copy(<<0xAA>>, 28)}]}
+
+    {:ok, drep_cert_ann} =
+      Cbor.decode(Cbor.encode({:array, [{:uint, 16}, cred, {:uint, 0}, nil]}))
+
+    assert {:error, :invalid_certificate_variant} =
+             Codec.Conway.Certificates.decode_certificate(drep_cert_ann, era: :babbage)
+
+    {:ok, tag258_ann} = Cbor.decode(Cbor.encode({:tag, 258, {:array, [{:uint, 1}]}}))
+
+    assert {:error, :tag_258_not_allowed} =
+             Codec.Conway.Helpers.decode_set(tag258_ann, &Codec.Conway.Helpers.decode_uint/1,
+               era: :babbage
+             )
+
+    addr = <<0x60>> <> :binary.copy(<<0x11>>, 28)
+
+    {:ok, map_out_ann} =
+      Cbor.decode(
+        Cbor.encode({:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 1_000_000}}]})
+      )
+
+    assert {:error, :invalid_transaction_output} =
+             Codec.Conway.Transaction.decode_transaction_output(map_out_ann, era: :alonzo)
+
+    assert {:ok, {:babbage, _}} =
+             Codec.Conway.Transaction.decode_transaction_output(map_out_ann, era: :babbage)
+
+    {:ok, dns_ann} =
+      Cbor.decode(Cbor.encode({:array, [{:uint, 2}, {:text, String.duplicate("a", 80)}]}))
+
+    assert {:error, {:text_too_long, 64}} =
+             Codec.Conway.Certificates.decode_relay(dns_ann, era: :babbage)
+
+    assert {:ok, _} = Codec.Conway.Certificates.decode_relay(dns_ann, era: :conway)
+  end
+
+  test "address decoder enforces era-aware pointer bounds and trailing bytes" do
+    ent_with_trailing = <<0x60>> <> :binary.copy(<<0x22>>, 28) <> <<0xDE, 0xAD>>
+
+    assert {:ok, ^ent_with_trailing} =
+             Codec.Conway.Address.decode_payment_address(ent_with_trailing, era: :alonzo)
+
+    assert {:error, :invalid_enterprise_address} =
+             Codec.Conway.Address.decode_payment_address(ent_with_trailing, era: :babbage)
+
+    assert {:error, :invalid_enterprise_address} =
+             Codec.Conway.Address.decode_payment_address(ent_with_trailing, era: :conway)
+
+    word64_ptr =
+      <<0x40>> <> :binary.copy(<<0x33>>, 28) <> <<0x90, 0x80, 0x80, 0x80, 0x80, 0x01, 0x00, 0x00>>
+
+    assert {:ok, ^word64_ptr} =
+             Codec.Conway.Address.decode_payment_address(word64_ptr, era: :shelley)
+
+    assert {:ok, ^word64_ptr} =
+             Codec.Conway.Address.decode_payment_address(word64_ptr, era: :babbage)
+
+    assert {:error, :invalid_pointer_address} =
+             Codec.Conway.Address.decode_payment_address(word64_ptr, era: :conway)
+  end
 end
