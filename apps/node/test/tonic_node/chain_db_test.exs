@@ -3382,4 +3382,349 @@ defmodule TonicNode.ChainDBReadViewTest do
     assert restored.leios_seen_txs == MapSet.new()
     assert :ok = GenServer.stop(db2)
   end
+
+  test "candidate sorting uses unrestricted VRF tiebreaker beyond 5 slots while incumbent switch keeps 5-slot rule" do
+    alias Consensus.Praos.HeaderValidator
+    alias Consensus.SlotClock
+    alias TonicNode.Forge.{BlockBuilder, Credentials}
+
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic-cdb-vrf-sort-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    cold_seed = :binary.copy(<<41>>, 32)
+    vrf_seed = :binary.copy(<<42>>, 32)
+    kes_seed = :binary.copy(<<43>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, 0, 0))
+
+    ocert = {hot_vk, 0, 0, ocert_sig}
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: ocert,
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: 1_700_000_000_000,
+        security_param: 6,
+        active_slot_coeff: {1, 1},
+        epoch_size: 20,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    forge_block = fn slot, base_tip, base_ps, base_creds ->
+      {:ok, :leader, vrf_res} =
+        Consensus.check_leader(base_creds.vrf_skey, slot, base_ps.epoch_nonce, {1, 1}, {1, 1})
+
+      {:ok, built, next_creds} =
+        BlockBuilder.build_block(%{
+          credentials: base_creds,
+          slot: slot,
+          tip: base_tip,
+          vrf_result: vrf_res,
+          raw_praos_state: base_ps,
+          ledger_state: ls,
+          pool_distrs: pds,
+          clock: clock,
+          era_history: era_history,
+          network_id: 0,
+          utxo_lookup: fn _ -> :not_found end,
+          mempool_entries: []
+        })
+
+      {:ok, hdr, _} = Consensus.decode_block_header(built.raw_wrapped)
+
+      {:ok, next_ps, _} =
+        Consensus.validate_header(hdr, base_ps, pds, clock: clock, expected_prev: base_tip, now_ms: nil)
+
+      next_tip = %{slot: slot, block_no: built.block_no, hash: built.header_hash}
+      {built, next_tip, next_ps, next_creds}
+    end
+
+    cfg_seed = Path.join(tmp, "seed")
+    File.mkdir_p!(cfg_seed)
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 6, validate_headers: true)
+    cfg_seed = %{base_cfg | data_dir: cfg_seed, clock: clock, era_history: era_history}
+
+    {:ok, seed_db} =
+      ChainDB.start_link(config: cfg_seed, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+    init_ps = :sys.get_state(seed_db).chain.praos_state
+    GenServer.stop(seed_db)
+
+    {b1, t1, ps1, c1} = forge_block.(1, :origin, init_ps, creds)
+    {b2, t2, ps2, c2} = forge_block.(2, t1, ps1, c1)
+    {b3, t3, _ps3, _c3} = forge_block.(3, t2, ps2, c2)
+    {b14, t14, _ps14, _c14} = forge_block.(14, t2, ps2, c2)
+
+    {:ok, hdr3, _} = Consensus.decode_block_header(b3.raw_wrapped)
+    {:ok, hdr14, _} = Consensus.decode_block_header(b14.raw_wrapped)
+    assert elem(hdr14.body.vrf_result, 0) < elem(hdr3.body.vrf_result, 0)
+
+    now_ms = SlotClock.slot_to_unix_ms(clock, 20)
+
+    for {label, first_child, second_child} <- [{"14_then_3", b14, b3}, {"3_then_14", b3, b14}] do
+      dir = Path.join(tmp, label)
+      File.mkdir_p!(dir)
+      cfg = %{base_cfg | data_dir: dir, clock: clock, era_history: era_history}
+
+      {:ok, db} =
+        ChainDB.start_link(config: cfg, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+      assert {:ok, :adopted, ^t1} =
+               ChainDB.add_block(db, b1.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+      assert {:ok, :stored_non_extending, ^t1} =
+               ChainDB.add_block(db, first_child.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+      assert {:ok, :stored_non_extending, ^t1} =
+               ChainDB.add_block(db, second_child.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+      assert {:ok, :adopted, ^t14} =
+               ChainDB.add_block(db, b2.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+      assert {:ok, %{block_no: 2, point: {14, t14.hash}}} == ChainDB.tip(db)
+      GenServer.stop(db)
+
+      {:ok, reopened} = ChainDB.start_link(config: cfg)
+      assert {:ok, %{block_no: 2, point: {14, t14.hash}}} == ChainDB.tip(reopened)
+      GenServer.stop(reopened)
+    end
+
+    dir_ctrl = Path.join(tmp, "control")
+    File.mkdir_p!(dir_ctrl)
+    cfg_ctrl = %{base_cfg | data_dir: dir_ctrl, clock: clock, era_history: era_history}
+
+    {:ok, db_ctrl} =
+      ChainDB.start_link(config: cfg_ctrl, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+    assert {:ok, :adopted, ^t1} =
+             ChainDB.add_block(db_ctrl, b1.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, :adopted, ^t2} =
+             ChainDB.add_block(db_ctrl, b2.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, :adopted, ^t3} =
+             ChainDB.add_block(db_ctrl, b3.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, :kept_fork, ^t3} =
+             ChainDB.add_block(db_ctrl, b14.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, %{block_no: 2, point: {3, t3.hash}}} == ChainDB.tip(db_ctrl)
+    GenServer.stop(db_ctrl)
+  end
+
+  test "rejects wrong-era wrapped block in Conway PV10 without blacklisting its header hash" do
+    alias Consensus.Praos.HeaderValidator
+    alias Consensus.SlotClock
+    alias TonicNode.Forge.{BlockBuilder, Credentials}
+
+    tmp =
+      Path.join(System.tmp_dir!(), "tonic-cdb-era-check-#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    cold_seed = :binary.copy(<<51>>, 32)
+    vrf_seed = :binary.copy(<<52>>, 32)
+    kes_seed = :binary.copy(<<53>>, 32)
+    {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)
+    pool_id = Crypto.blake2b_224(cold_vk)
+    {:ok, {vrf_vk, vrf_sk}} = Crypto.vrf_keypair_from_seed(vrf_seed)
+    vrf_hash = Crypto.blake2b_256(vrf_vk)
+    {:ok, {kes_sk_612, hot_vk}} = Crypto.kes_keygen(kes_seed)
+    <<kes_sk_608::binary-size(608), _::binary-size(4)>> = kes_sk_612
+
+    {:ok, ocert_sig} =
+      Crypto.ed25519_sign(cold_seed, HeaderValidator.ocert_signable(hot_vk, 0, 0))
+
+    ocert = {hot_vk, 0, 0, ocert_sig}
+
+    {:ok, creds} =
+      Credentials.from_raw(
+        %{
+          kes_skey: kes_sk_608,
+          vrf_skey: vrf_sk,
+          operational_cert: ocert,
+          cold_vkey: cold_vk
+        },
+        max_kes_evolutions: 62
+      )
+
+    clock =
+      SlotClock.devnet(
+        network_magic: 42,
+        system_start_ms: 1_700_000_000_000,
+        security_param: 6,
+        active_slot_coeff: {1, 1},
+        epoch_size: 20,
+        slot_length_ms: 1_000,
+        slots_per_kes_period: 100,
+        max_kes_evolutions: 62
+      )
+
+    era_history = Config.build_era_history(clock)
+
+    ls =
+      Ledger.State.new(
+        epoch: 0,
+        network_id: 0,
+        pparams: %Ledger.PParams{protocol_version: {10, 0}},
+        pools: %{pool_id => %{id: pool_id, vrf: vrf_hash}},
+        vrf_key_hashes: %{vrf_hash => 1}
+      )
+
+    pds = %{0 => %{pool_id => %{stake: 1_000_000, total_stake: 1_000_000, vrf_hash: vrf_hash}}}
+
+    dir_db = Path.join(tmp, "db")
+    File.mkdir_p!(dir_db)
+    {:ok, base_cfg} = Config.load(network: :devnet, k: 6, validate_headers: true)
+    cfg = %{base_cfg | data_dir: dir_db, clock: clock, era_history: era_history}
+
+    {:ok, db} =
+      ChainDB.start_link(config: cfg, initial_ledger_state: ls, initial_pool_distrs: pds)
+
+    init_ps = :sys.get_state(db).chain.praos_state
+    {:ok, :leader, vrf_res1} = Consensus.check_leader(creds.vrf_skey, 1, init_ps.epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, built1, creds1} =
+      BlockBuilder.build_block(%{
+        credentials: creds,
+        slot: 1,
+        tip: :origin,
+        vrf_result: vrf_res1,
+        raw_praos_state: init_ps,
+        ledger_state: ls,
+        pool_distrs: pds,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: fn _ -> :not_found end,
+        mempool_entries: []
+      })
+
+    {:ok, hdr1, _} = Consensus.decode_block_header(built1.raw_wrapped)
+    {:ok, ps1, _} = Consensus.validate_header(hdr1, init_ps, pds, clock: clock, expected_prev: :origin, now_ms: nil)
+    tip1 = %{slot: 1, block_no: built1.block_no, hash: built1.header_hash}
+
+    {:ok, :leader, vrf_res2} = Consensus.check_leader(creds1.vrf_skey, 2, ps1.epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, built2, _creds2} =
+      BlockBuilder.build_block(%{
+        credentials: creds1,
+        slot: 2,
+        tip: tip1,
+        vrf_result: vrf_res2,
+        raw_praos_state: ps1,
+        ledger_state: ls,
+        pool_distrs: pds,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: fn _ -> :not_found end,
+        mempool_entries: []
+      })
+
+    {:ok, %Cbor.Annotated{term: {:array, [_era_a, inner_a]}}} = Cbor.decode(built1.raw_wrapped)
+    babbage_wrapped1 = Cbor.encode({:array, [{:uint, 6}, {:raw, inner_a.raw}]})
+    now_ms = SlotClock.slot_to_unix_ms(clock, 10)
+
+    assert {:error, {:wrong_block_era, :babbage, :conway}} =
+             ChainDB.add_block(db, babbage_wrapped1, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, :adopted, ^tip1} =
+             ChainDB.add_block(db, built1.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+    {:ok, %Cbor.Annotated{term: {:array, [_era_a2, inner_a2]}}} = Cbor.decode(built2.raw_wrapped)
+    babbage_wrapped2 = Cbor.encode({:array, [{:uint, 6}, {:raw, inner_a2.raw}]})
+
+    {:ok, :leader, vrf_res3} = Consensus.check_leader(creds1.vrf_skey, 3, ps1.epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, built3, _creds3} =
+      BlockBuilder.build_block(%{
+        credentials: creds1,
+        slot: 3,
+        tip: tip1,
+        vrf_result: vrf_res3,
+        raw_praos_state: ps1,
+        ledger_state: ls,
+        pool_distrs: pds,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: fn _ -> :not_found end,
+        mempool_entries: []
+      })
+
+    tip3 = %{slot: 3, block_no: built3.block_no, hash: built3.header_hash}
+
+    assert {:ok, :adopted, ^tip3} =
+             ChainDB.add_block(db, built3.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+    {:ok, :leader, vrf_res4} = Consensus.check_leader(creds1.vrf_skey, 4, ps1.epoch_nonce, {1, 1}, {1, 1})
+
+    {:ok, built4, _} =
+      BlockBuilder.build_block(%{
+        credentials: creds1,
+        slot: 4,
+        tip: tip1,
+        vrf_result: vrf_res4,
+        raw_praos_state: ps1,
+        ledger_state: ls,
+        pool_distrs: pds,
+        clock: clock,
+        era_history: era_history,
+        network_id: 0,
+        utxo_lookup: fn _ -> :not_found end,
+        mempool_entries: []
+      })
+
+    {:ok, %Cbor.Annotated{term: {:array, [_, inner_a4]}}} = Cbor.decode(built4.raw_wrapped)
+    babbage_wrapped4 = Cbor.encode({:array, [{:uint, 6}, {:raw, inner_a4.raw}]})
+    assert {:error, {:wrong_block_era, :babbage, :conway}} =
+             ChainDB.add_block(db, babbage_wrapped4, validate_header: true, now_ms: now_ms)
+
+    assert {:ok, status4, _tip4} =
+             ChainDB.add_block(db, built4.raw_wrapped, validate_header: true, now_ms: now_ms)
+
+    assert status4 in [:kept_fork, :switched_fork]
+
+    assert {:error, {:wrong_block_era, :babbage, :conway}} =
+             ChainDB.add_block(db, babbage_wrapped2, validate_header: true, now_ms: now_ms)
+
+    GenServer.stop(db)
+  end
 end

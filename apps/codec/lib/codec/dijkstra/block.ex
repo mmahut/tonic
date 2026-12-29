@@ -131,7 +131,21 @@ defmodule Codec.Dijkstra.Block do
     with {:ok, [body_a, sig_a]} <- Helpers.decode_definite_array(ann, @dijkstra_opts),
          {:ok, body} <- decode_header_body(body_a),
          {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448, @dijkstra_opts) do
-      {:ok, %{body: body, body_signature: sig, body_raw: body_a.raw, raw: raw}}
+      body_signable =
+        if Map.has_key?(body, :has_leios_cert) do
+          Cbor.encode(encode_header_body(body))
+        else
+          Cbor.encode(Block.encode_header_body(body))
+        end
+
+      {:ok,
+       %{
+         body: body,
+         body_signature: sig,
+         body_raw: body_a.raw,
+         body_signable: body_signable,
+         raw: raw
+       }}
     else
       _ -> {:error, :invalid_dijkstra_header}
     end

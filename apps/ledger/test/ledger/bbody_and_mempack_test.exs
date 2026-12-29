@@ -68,6 +68,11 @@ defmodule Ledger.BbodyAndMempackTest do
 
     bad_hash = %{base_block | computed_body_hash: :binary.copy(<<0>>, 32)}
     assert {:error, {:wrong_block_body_hash, _, _}} = Bbody.apply_block(bad_hash, st, %{})
+
+    assert {:error, {:wrong_block_era, :babbage, :conway}} =
+             Bbody.apply_block(Map.put(base_block, :era, :babbage), st, %{})
+
+    assert {:ok, _} = Bbody.apply_block(Map.put(base_block, :era, :conway), st, %{})
   end
 
   test "M17 & Nit: MemPackTxOut roundtrips all tags, rejects trailing bytes, and preserves legacy pointers" do

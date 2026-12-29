@@ -508,6 +508,12 @@ defmodule Consensus.HeaderValidatorTest do
     pool_id = Crypto.blake2b_224(keys.cold_vk)
     pool_distr = %{SlotClock.slot_to_epoch(clock, slot) => %{pool_id => %{stake: 1, total_stake: 1, vrf_hash: Crypto.blake2b_256(keys.vrf_vk)}}}
     assert {:ok, _, _} = HeaderValidator.validate_header(canon_hdr, state, pool_distr, clock: clock, expected_prev: prev)
+
+    ref_signed_raw = Cbor.encode({:array, [{:raw, non_min_body_raw}, {:bytes, canon_hdr.body_signature}]})
+    {:ok, ref_signed_hdr} = HeaderValidator.decode_header(ref_signed_raw)
+    assert {:ok, _, h_ref} = HeaderValidator.validate_header(ref_signed_hdr, state, pool_distr, clock: clock, expected_prev: prev)
+    assert h_ref == Crypto.blake2b_256(ref_signed_raw)
+    assert byte_size(ref_signed_hdr.raw) == byte_size(canon_hdr.raw) + 1
   end
 
   test "MED-06 & MED-07: TPraos rejects header declaring PV major > max_major_pv and non-canonical KES" do

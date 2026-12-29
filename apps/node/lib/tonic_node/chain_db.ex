@@ -1961,100 +1961,104 @@ defmodule TonicNode.ChainDB do
               config.dijkstra_genesis
             )
 
-          avvm_deletes = compute_avvm_deletes(cur_ls, st1)
+          with :ok <- check_block_era(dw.era, st1) do
+            avvm_deletes = compute_avvm_deletes(cur_ls, st1)
 
-          next_eh =
-            if next_clock == cur_clock,
-              do: cur_eh,
-              else: TonicNode.Config.build_era_history(next_clock)
+            next_eh =
+              if next_clock == cur_clock,
+                do: cur_eh,
+                else: TonicNode.Config.build_era_history(next_clock)
 
-          st2 = maybe_compute_rupd(st1, next_clock, dw.slot, config.rupd_offset)
-          chain_tmp = ChainSelection.new(next_clock, cur_tip, cur_ps)
+            st2 = maybe_compute_rupd(st1, next_clock, dw.slot, config.rupd_offset)
+            chain_tmp = ChainSelection.new(next_clock, cur_tip, cur_ps)
 
-          {:ok, chain2} =
-            validate_and_step_chain(chain_tmp, hdr, %{}, st2, pds1, false, [])
+            {:ok, chain2} =
+              validate_and_step_chain(chain_tmp, hdr, %{}, st2, pds1, false, [])
 
-          ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh)
+            ctx = build_block_ctx(dw.slot, cur_tip, st2, next_clock, config.network_id, next_eh)
 
-          seen_fn =
-            if leios_store != nil do
-              fn tx_id -> LeiosStore.seen_tx?(leios_store, tx_id) end
-            else
-              fn _ -> false end
-            end
-
-          case apply_replay_block(
-                 bbody,
-                 dw,
-                 st2,
-                 ctx,
-                 leios_store,
-                 &fetch_needed_utxos(store, &1),
-                 seen_fn
-               ) do
-            {:ok, next_ls, fetched, eb_ids} ->
-              clean_ls = %{next_ls | utxo: %{}}
-              {dels, ins} = compute_utxo_delta(fetched, next_ls.utxo)
-              next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
-              final_step? = idx == last_idx
-
-              step_puts =
-                [{@extra_praos_state, :erlang.term_to_binary(chain2.praos_state)}]
-                |> maybe_prepend_checkpoint_puts(
-                  final_step?,
-                  clean_ls,
-                  next_tip,
-                  chain2.praos_state
-                )
-                |> maybe_prepend_epoch_puts(
-                  final_step? or clean_ls.epoch != cur_ls.epoch,
-                  clean_ls.snapshots,
-                  pds1
-                )
-                |> maybe_prepend_era_bounds(next_clock, cur_clock)
-
-              case LedgerStore.apply_block(
-                     store,
-                     next_tip,
-                     %{
-                       utxo_deletes: avvm_deletes ++ dels,
-                       utxo_inserts: ins,
-                       extra_puts: step_puts,
-                       epoch: clean_ls.epoch
-                     },
-                     sync: final_step?
-                   )
-                   |> check_storage_write(:apply_block, store.path) do
-                :ok ->
-                  persist_leios_block_effects(
-                    leios_store,
-                    dw.slot,
-                    dw.hash,
-                    bbody,
-                    eb_ids
-                  )
-
-                  next_vl =
-                    Map.put(acc_vl, dw.hash, %{
-                      tip: next_tip,
-                      ledger_state: clean_ls,
-                      praos_state: chain2.praos_state,
-                      pool_distrs: pds1
-                    })
-
-                  next_ps_map = Map.put(acc_ps, dw.hash, chain2.praos_state)
-
-                  {:cont,
-                   {:ok,
-                    {next_tip, clean_ls, chain2.praos_state, pds1, next_vl, next_ps_map,
-                     next_clock, next_eh}}}
-
-                {:error, _} = err ->
-                  {:halt, err}
+            seen_fn =
+              if leios_store != nil do
+                fn tx_id -> LeiosStore.seen_tx?(leios_store, tx_id) end
+              else
+                fn _ -> false end
               end
 
-            {:error, reason} ->
-              {:halt, {:error, reason}}
+            case apply_replay_block(
+                   bbody,
+                   dw,
+                   st2,
+                   ctx,
+                   leios_store,
+                   &fetch_needed_utxos(store, &1),
+                   seen_fn
+                 ) do
+              {:ok, next_ls, fetched, eb_ids} ->
+                clean_ls = %{next_ls | utxo: %{}}
+                {dels, ins} = compute_utxo_delta(fetched, next_ls.utxo)
+                next_tip = %{slot: dw.slot, block_no: dw.block_no, hash: dw.hash}
+                final_step? = idx == last_idx
+
+                step_puts =
+                  [{@extra_praos_state, :erlang.term_to_binary(chain2.praos_state)}]
+                  |> maybe_prepend_checkpoint_puts(
+                    final_step?,
+                    clean_ls,
+                    next_tip,
+                    chain2.praos_state
+                  )
+                  |> maybe_prepend_epoch_puts(
+                    final_step? or clean_ls.epoch != cur_ls.epoch,
+                    clean_ls.snapshots,
+                    pds1
+                  )
+                  |> maybe_prepend_era_bounds(next_clock, cur_clock)
+
+                case LedgerStore.apply_block(
+                       store,
+                       next_tip,
+                       %{
+                         utxo_deletes: avvm_deletes ++ dels,
+                         utxo_inserts: ins,
+                         extra_puts: step_puts,
+                         epoch: clean_ls.epoch
+                       },
+                       sync: final_step?
+                     )
+                     |> check_storage_write(:apply_block, store.path) do
+                  :ok ->
+                    persist_leios_block_effects(
+                      leios_store,
+                      dw.slot,
+                      dw.hash,
+                      bbody,
+                      eb_ids
+                    )
+
+                    next_vl =
+                      Map.put(acc_vl, dw.hash, %{
+                        tip: next_tip,
+                        ledger_state: clean_ls,
+                        praos_state: chain2.praos_state,
+                        pool_distrs: pds1
+                      })
+
+                    next_ps_map = Map.put(acc_ps, dw.hash, chain2.praos_state)
+
+                    {:cont,
+                     {:ok,
+                      {next_tip, clean_ls, chain2.praos_state, pds1, next_vl, next_ps_map,
+                       next_clock, next_eh}}}
+
+                  {:error, _} = err ->
+                    {:halt, err}
+                end
+
+              {:error, reason} ->
+                {:halt, {:error, reason}}
+            end
+          else
+            {:error, reason} -> {:halt, {:error, reason}}
           end
         else
           {:error, reason} -> {:halt, {:error, reason}}
@@ -3009,9 +3013,10 @@ defmodule TonicNode.ChainDB do
           extra_entropy: ls_for_slot.pparams.extra_entropy
         ]
 
-        case validate_header_for_era(consensus_hdr, parent_ps, pd_for_slot, val_opts) do
-          {:ok, _next_ps, _hash} -> :ok
-          {:error, _} = err -> err
+        with :ok <- check_block_era(decoded_wrap.era, ls_for_slot),
+             {:ok, _next_ps, _hash} <-
+               validate_header_for_era(consensus_hdr, parent_ps, pd_for_slot, val_opts) do
+          :ok
         end
 
       _ ->
@@ -3041,14 +3046,15 @@ defmodule TonicNode.ChainDB do
             extra_entropy: ls_for_slot.pparams.extra_entropy
           ]
 
-          case validate_header_for_era(
-                 consensus_hdr,
-                 hist_entry.praos_state,
-                 state.pool_distrs,
-                 val_opts
-               ) do
-            {:ok, _next_ps, _hash} -> :ok
-            {:error, _} = err -> err
+          with :ok <- check_block_era(decoded_wrap.era, ls_for_slot),
+               {:ok, _next_ps, _hash} <-
+                 validate_header_for_era(
+                   consensus_hdr,
+                   hist_entry.praos_state,
+                   state.pool_distrs,
+                   val_opts
+                 ) do
+            :ok
           end
         else
           prevalidate_stateless_orphan(true, consensus_hdr, state)
@@ -3074,12 +3080,11 @@ defmodule TonicNode.ChainDB do
              start_kes_period,
              ocert_sig
            ),
-         :ok <- HeaderValidator.check_canonical_header_body(consensus_hdr),
          :ok <-
            HeaderValidator.check_kes_signature(
              hot_vk,
              SlotClock.slot_to_kes_period(state.clock, slot) - start_kes_period,
-             consensus_hdr.body_raw,
+             HeaderValidator.header_body_signable(consensus_hdr),
              consensus_hdr.body_signature
            ) do
       :ok
@@ -3163,6 +3168,7 @@ defmodule TonicNode.ChainDB do
   defp permanent_invalid_reason?({:missing_pool_distr_for_epoch, _}), do: false
   defp permanent_invalid_reason?({:missing_leios_eb, _}), do: false
   defp permanent_invalid_reason?({:missing_leios_eb_tx, _, _}), do: false
+  defp permanent_invalid_reason?({:wrong_block_era, _, _}), do: false
   defp permanent_invalid_reason?(_reason), do: true
 
   defp maybe_record_invalid_block(state, hash, reason) do
@@ -3260,7 +3266,7 @@ defmodule TonicNode.ChainDB do
   defp fork_outcome_priority({:ok, :kept_fork, _}), do: 0
   defp fork_outcome_priority(_), do: 0
 
-  defp ranked_fork_leaves(vol, root_hash, clock) do
+  defp ranked_fork_leaves(vol, root_hash, _clock) do
     leaves = collect_fork_leaves(vol, root_hash)
     cands = Map.new(leaves, fn info -> {info.hash, leaf_selection_candidate(vol, info)} end)
 
@@ -3268,10 +3274,10 @@ defmodule TonicNode.ChainDB do
       c1 = Map.fetch!(cands, l1.hash)
       c2 = Map.fetch!(cands, l2.hash)
 
-      cond do
-        ChainSelection.prefer_candidate?(c2, c1, clock) -> true
-        ChainSelection.prefer_candidate?(c1, c2, clock) -> false
-        true -> {l1.block_no, -l1.slot, l1.hash} >= {l2.block_no, -l2.slot, l2.hash}
+      case ChainSelection.compare_candidates(c1, c2) do
+        :gt -> true
+        :lt -> false
+        :eq -> {l1.block_no, -l1.slot, l1.hash} >= {l2.block_no, -l2.slot, l2.hash}
       end
     end)
   end
@@ -3409,7 +3415,7 @@ defmodule TonicNode.ChainDB do
 
   defp sort_descendant_paths([single], _vol, _clock), do: [single]
 
-  defp sort_descendant_paths(paths, vol, clock) do
+  defp sort_descendant_paths(paths, vol, _clock) do
     cands =
       Map.new(paths, fn path ->
         leaf = List.last(path)
@@ -3422,10 +3428,10 @@ defmodule TonicNode.ChainDB do
       c1 = Map.fetch!(cands, l1.hash)
       c2 = Map.fetch!(cands, l2.hash)
 
-      cond do
-        ChainSelection.prefer_candidate?(c2, c1, clock) -> true
-        ChainSelection.prefer_candidate?(c1, c2, clock) -> false
-        true -> {l1.block_no, -l1.slot, l1.hash} >= {l2.block_no, -l2.slot, l2.hash}
+      case ChainSelection.compare_candidates(c1, c2) do
+        :gt -> true
+        :lt -> false
+        :eq -> {l1.block_no, -l1.slot, l1.hash} >= {l2.block_no, -l2.slot, l2.hash}
       end
     end)
   end
@@ -3488,6 +3494,18 @@ defmodule TonicNode.ChainDB do
     end)
   end
 
+  defp check_block_era(block_era, %Ledger.State{} = st) when is_atom(block_era) do
+    expected_era = Ledger.State.effective_era(st)
+
+    if block_era == expected_era do
+      :ok
+    else
+      {:error, {:wrong_block_era, block_era, expected_era}}
+    end
+  end
+
+  defp check_block_era(_block_era, _st), do: :ok
+
   defp apply_forward_block(decoded_wrap, consensus_hdr, body_parts, bbody_decoded, opts, state) do
     validate_hdr? = Keyword.get(opts, :validate_header, state.config.validate_headers)
     slot = decoded_wrap.slot
@@ -3513,6 +3531,7 @@ defmodule TonicNode.ChainDB do
              state.clock,
              state.config.dijkstra_genesis
            ),
+         :ok <- check_block_era(decoded_wrap.era, st1),
          avvm_deletes = compute_avvm_deletes(state.ledger_state, st1),
          era_history1 =
            if(clock1 == state.clock,
@@ -4166,7 +4185,14 @@ defmodule TonicNode.ChainDB do
   end
 
   defp eval_validated_fork_switch(intersection_hash, branch_blocks, opts, state) do
-    cand_headers = Enum.map(branch_blocks, &elem(&1, 1))
+    cand_headers =
+      Enum.map(branch_blocks, fn {bytes, hdr} ->
+        case Point.decode_wrapped_block(bytes) do
+          {:ok, %{era: era}} -> Map.put(hdr, :block_era, era)
+          _ -> hdr
+        end
+      end)
+
     {base_ls, base_pd} = resolve_fork_base_ledger(state, intersection_hash)
 
     max_fork_epoch =
@@ -4201,6 +4227,7 @@ defmodule TonicNode.ChainDB do
       next_opts =
         cur_opts
         |> Keyword.put(:clock, next_clock)
+        |> Keyword.put(:expected_era, Ledger.State.effective_era(next_ls))
         |> Keyword.put(:ledger_view, ledger_view_from_pp(next_ls.pparams))
         |> Keyword.put(:max_major_pv, next_clock.max_major_pv)
         |> Keyword.put(:gen_delegs, next_ls.gen_delegs)
@@ -4214,6 +4241,7 @@ defmodule TonicNode.ChainDB do
     val_opts = [
       clock: state.clock,
       now_ms: Keyword.get(opts, :now_ms, System.system_time(:millisecond)),
+      expected_era: Ledger.State.effective_era(base_ls),
       ledger_view: ledger_view_from_pp(base_ls.pparams),
       max_major_pv: state.clock.max_major_pv,
       gen_delegs: base_ls.gen_delegs,
@@ -4544,6 +4572,7 @@ defmodule TonicNode.ChainDB do
                     cur_clock,
                     config.dijkstra_genesis
                   ),
+                :ok <- check_block_era(dw.era, st1),
                 next_eh =
                   if(next_clock == cur_clock,
                     do: cur_eh,
@@ -5656,6 +5685,7 @@ defmodule TonicNode.ChainDB do
                  cur_clock,
                  config.dijkstra_genesis
                ),
+             :ok <- check_block_era(dw.era, st1),
              next_eh =
                if(next_clock == cur_clock,
                  do: cur_eh,

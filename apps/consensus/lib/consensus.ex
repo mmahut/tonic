@@ -29,6 +29,7 @@ defmodule Consensus do
   defdelegate extract_snapshot_file(path), to: SnapshotExtractor, as: :extract_file
   defdelegate extract_snapshot_binary(bin), to: SnapshotExtractor, as: :extract_binary
   defdelegate prefer_candidate?(ours, cand, clock), to: ChainSelection
+  defdelegate compare_candidates(a, b), to: ChainSelection
 
   defdelegate check_leader_nat_value(cert_nat, stake_ratio, active_slot_coeff),
     to: LeaderThreshold

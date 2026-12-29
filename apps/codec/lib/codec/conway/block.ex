@@ -82,14 +82,14 @@ defmodule Codec.Conway.Block do
     with {:ok, [body_a, sig_a]} <- Helpers.decode_definite_array(ann, opts),
          {:ok, body} <- decode_header_body(body_a, opts),
          {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448, opts) do
-      non_canonical_body? = body_a.raw != Cbor.encode(encode_header_body(body))
+      body_signable = Cbor.encode(encode_header_body(body))
 
       {:ok,
        %{
          body: body,
          body_signature: sig,
          body_raw: body_a.raw,
-         non_canonical_body?: non_canonical_body?,
+         body_signable: body_signable,
          raw: raw
        }}
     else

@@ -121,7 +121,7 @@ defmodule Codec.MultiEra.Block do
     with {:ok, [body_a, sig_a]} <- Helpers.decode_definite_array(ann),
          {:ok, body} <- decode_tpraos_header_body(body_a),
          {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448) do
-      non_canonical_body? = body_a.raw != Cbor.encode(encode_tpraos_header_body(body))
+      body_signable = Cbor.encode(encode_tpraos_header_body(body))
 
       {:ok,
        %{
@@ -129,7 +129,7 @@ defmodule Codec.MultiEra.Block do
          body: body,
          body_signature: sig,
          body_raw: body_a.raw,
-         non_canonical_body?: non_canonical_body?,
+         body_signable: body_signable,
          hash: Crypto.blake2b_256(raw),
          raw: raw
        }}

@@ -15,6 +15,7 @@ defmodule Consensus.Tpraos.HeaderValidator do
     expected_prev = Keyword.get(opts, :expected_prev)
     now_ms = Keyword.get(opts, :now_ms)
     max_major_pv = Keyword.get(opts, :max_major_pv, clock.max_major_pv)
+    expected_era = Keyword.get(opts, :expected_era)
     ledger_view = HeaderValidator.resolve_ledger_view(opts, clock)
     gen_delegs = Keyword.get(opts, :gen_delegs, %{})
     d = Keyword.get(opts, :d, {0, 1})
@@ -33,6 +34,7 @@ defmodule Consensus.Tpraos.HeaderValidator do
 
     with :ok <- HeaderValidator.check_future_slot(clock, slot, now_ms),
          :ok <- HeaderValidator.check_continuity(body, expected_prev),
+         :ok <- HeaderValidator.check_expected_era(header, expected_era),
          :ok <-
            HeaderValidator.check_envelope(
              header,
@@ -49,12 +51,11 @@ defmodule Consensus.Tpraos.HeaderValidator do
              start_kes_period,
              ocert_sig
            ),
-         :ok <- HeaderValidator.check_canonical_header_body(header),
          :ok <-
            HeaderValidator.check_kes_signature(
              hot_vk,
              SlotClock.slot_to_kes_period(clock, slot) - start_kes_period,
-             header.body_raw,
+             HeaderValidator.header_body_signable(header),
              header.body_signature
            ),
          {:ok, verified_nonce_output} <-

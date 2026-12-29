@@ -175,6 +175,43 @@ defmodule Consensus.ChainSelectionTest do
     refute ChainSelection.prefer_candidate?(cand, ours, clock)
   end
 
+  test "compare_candidates uses unrestricted VRF tiebreaker beyond 5 slots while prefer_candidate? stays restricted" do
+    clock = SlotClock.preprod()
+    vrf_low = :binary.copy(<<0x10>>, 64)
+    vrf_high = :binary.copy(<<0x20>>, 64)
+
+    cand_early = %{
+      slot: 140_100_003,
+      block_no: 100,
+      hash: :binary.copy(<<0x01>>, 32),
+      issuer_vkey: :binary.copy(<<0xAA>>, 32),
+      ocert_seq_no: 0,
+      vrf_output: vrf_high
+    }
+
+    cand_late = %{
+      slot: 140_100_014,
+      block_no: 100,
+      hash: :binary.copy(<<0x02>>, 32),
+      issuer_vkey: :binary.copy(<<0xBB>>, 32),
+      ocert_seq_no: 0,
+      vrf_output: vrf_low
+    }
+
+    assert ChainSelection.compare_candidates(cand_late, cand_early) == :gt
+    assert ChainSelection.compare_candidates(cand_early, cand_late) == :lt
+    refute ChainSelection.prefer_candidate?(cand_early, cand_late, clock)
+    refute ChainSelection.prefer_candidate?(cand_late, cand_early, clock)
+
+    assert ChainSelection.compare_candidates(%{cand_early | block_no: 101}, cand_late) == :gt
+    assert ChainSelection.compare_candidates(cand_late, %{cand_early | block_no: 101}) == :lt
+
+    same_slot_a = %{cand_early | slot: 140_100_005, ocert_seq_no: 1, vrf_output: vrf_low}
+    same_slot_b = %{cand_early | slot: 140_100_005, ocert_seq_no: 2, vrf_output: vrf_high}
+    assert ChainSelection.compare_candidates(same_slot_b, same_slot_a) == :gt
+    assert ChainSelection.compare_candidates(same_slot_a, same_slot_b) == :lt
+  end
+
   defp make_keys(seed_byte) do
     cold_seed = :binary.copy(<<seed_byte>>, 32)
     {:ok, cold_vk} = Crypto.ed25519_derive_public(cold_seed)

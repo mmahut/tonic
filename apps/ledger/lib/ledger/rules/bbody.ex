@@ -16,6 +16,9 @@ defmodule Ledger.Rules.Bbody do
         when k in [:array, :array_indef] and era_tag in 2..6 ->
           decode_multi_era_annotated(root, block_ann)
 
+        {k, [%Annotated{term: {:uint, 7}}, block_ann]} when k in [:array, :array_indef] ->
+          decode_block_annotated(block_ann, :conway)
+
         {k, [%Annotated{term: {:uint, _era}}, block_ann]} when k in [:array, :array_indef] ->
           decode_block_annotated(block_ann)
 
@@ -33,12 +36,17 @@ defmodule Ledger.Rules.Bbody do
          {:ok, aux_pairs} <- Helpers.decode_map(Enum.at(items, 3)) do
       hdr_a = Enum.at(items, 0)
       body_parts = Enum.drop(items, 1)
-      build_decoded_block(block, hdr_a, body_anns, wit_anns, aux_pairs, body_parts)
+
+      with {:ok, decoded} <- build_decoded_block(block, hdr_a, body_anns, wit_anns, aux_pairs, body_parts) do
+        {:ok, Map.put(decoded, :era, block.era)}
+      end
     end
   end
 
-  @spec decode_block_annotated(Annotated.t()) :: {:ok, map()} | {:error, term()}
-  def decode_block_annotated(%Annotated{term: {:array, [_hdr_a, _body_a]}} = ann) do
+  @spec decode_block_annotated(Annotated.t(), atom() | nil) :: {:ok, map()} | {:error, term()}
+  def decode_block_annotated(ann, era \\ nil)
+
+  def decode_block_annotated(%Annotated{term: {:array, [_hdr_a, _body_a]}} = ann, _era) do
     with {:ok, block} <- DijkstraBlock.decode_block(ann) do
       txs =
         Enum.map(block.transactions, fn tx ->
@@ -79,20 +87,22 @@ defmodule Ledger.Rules.Bbody do
     end
   end
 
-  def decode_block_annotated(%Annotated{} = ann) do
+  def decode_block_annotated(%Annotated{} = ann, era) do
     with {:ok, [hdr_a, bodies_a, wits_a, aux_a, invalid_a]} <- Helpers.decode_array(ann),
          {:ok, block} <- Block.decode_block(ann),
          {:ok, body_anns} <- Helpers.decode_array(bodies_a),
          {:ok, wit_anns} <- Helpers.decode_array(wits_a),
-         {:ok, aux_pairs} <- Helpers.decode_map(aux_a) do
-      build_decoded_block(
-        block,
-        hdr_a,
-        body_anns,
-        wit_anns,
-        aux_pairs,
-        [bodies_a, wits_a, aux_a, invalid_a]
-      )
+         {:ok, aux_pairs} <- Helpers.decode_map(aux_a),
+         {:ok, decoded} <-
+           build_decoded_block(
+             block,
+             hdr_a,
+             body_anns,
+             wit_anns,
+             aux_pairs,
+             [bodies_a, wits_a, aux_a, invalid_a]
+           ) do
+      {:ok, if(era == nil, do: decoded, else: Map.put(decoded, :era, era))}
     end
   end
 
@@ -154,7 +164,8 @@ defmodule Ledger.Rules.Bbody do
         state
       end
 
-    with :ok <- check_header_prot_ver_too_high(hb, state, pv_major),
+    with :ok <- check_block_era(decoded_block, state),
+         :ok <- check_header_prot_ver_too_high(hb, state, pv_major),
          :ok <- check_leios_cert_consistency(hb, decoded_block),
          :ok <- check_body_size(decoded_block, hb, pp),
          :ok <- check_body_hash(decoded_block, hb),
@@ -195,6 +206,18 @@ defmodule Ledger.Rules.Bbody do
   end
 
   defp maybe_update_eb_announcement(state, _decoded_block, _hb), do: state
+
+  defp check_block_era(%{era: block_era}, %State{} = state) when is_atom(block_era) do
+    expected_era = State.effective_era(state)
+
+    if block_era == expected_era do
+      :ok
+    else
+      {:error, {:wrong_block_era, block_era, expected_era}}
+    end
+  end
+
+  defp check_block_era(_decoded_block, _state), do: :ok
 
   defp check_header_prot_ver_too_high(
          %{protocol_version: {bh_major, _}},

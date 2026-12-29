@@ -45,6 +45,19 @@ defmodule Consensus.ChainSelection do
     end
   end
 
+  @spec compare_candidates(:origin | tip_info(), :origin | tip_info()) :: :gt | :lt | :eq
+  def compare_candidates(:origin, :origin), do: :eq
+  def compare_candidates(:origin, %{block_no: _}), do: :lt
+  def compare_candidates(%{block_no: _}, :origin), do: :gt
+
+  def compare_candidates(a, b) when is_map(a) and is_map(b) do
+    cond do
+      a.block_no > b.block_no -> :gt
+      a.block_no < b.block_no -> :lt
+      true -> compare_equal_height(a, b)
+    end
+  end
+
   @spec new(SlotClock.t(), :origin | tip_info(), State.t()) :: t()
   def new(%SlotClock{} = clock, tip, %State{} = praos_state) do
     norm_tip = normalize_tip(tip)
@@ -175,6 +188,36 @@ defmodule Consensus.ChainSelection do
   end
 
   defp vrf_tiebreak?(_ours, _cand, _clock), do: false
+
+  defp compare_equal_height(a, b) do
+    same_slot_same_issuer =
+      a.slot == b.slot and
+        is_binary(Map.get(a, :issuer_vkey)) and
+        Map.get(a, :issuer_vkey) == Map.get(b, :issuer_vkey) and
+        is_integer(Map.get(a, :ocert_seq_no)) and
+        is_integer(Map.get(b, :ocert_seq_no))
+
+    cond do
+      same_slot_same_issuer and a.ocert_seq_no > b.ocert_seq_no ->
+        :gt
+
+      same_slot_same_issuer and a.ocert_seq_no < b.ocert_seq_no ->
+        :lt
+
+      true ->
+        compare_vrf_unrestricted(Map.get(a, :vrf_output), Map.get(b, :vrf_output))
+    end
+  end
+
+  defp compare_vrf_unrestricted(<<v1::binary-size(64)>>, <<v2::binary-size(64)>>) do
+    cond do
+      v1 < v2 -> :gt
+      v1 > v2 -> :lt
+      true -> :eq
+    end
+  end
+
+  defp compare_vrf_unrestricted(_, _), do: :eq
 
   defp push_tip(%__MODULE__{} = chain, new_tip, next_state) do
     entry = %{tip: new_tip, praos_state: next_state}

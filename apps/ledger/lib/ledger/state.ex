@@ -81,6 +81,11 @@ defmodule Ledger.State do
   def era_for_pv_major(maj) when maj in [9, 10, 11], do: :conway
   def era_for_pv_major(maj) when maj >= 12, do: :dijkstra
 
+  @spec effective_era(t()) :: atom()
+  def effective_era(%__MODULE__{era: :dijkstra}), do: :dijkstra
+  def effective_era(%__MODULE__{era: :byron}), do: :byron
+  def effective_era(%__MODULE__{pparams: pp}), do: era_for_pv_major(PParams.major_version(pp))
+
   @spec from_byron_handoff(Byron.State.t(), map(), keyword()) :: {:ok, t()} | {:error, term()}
   def from_byron_handoff(%Byron.State{} = byron_state, shelley_genesis, opts \\ [])
       when is_map(shelley_genesis) and is_list(opts) do

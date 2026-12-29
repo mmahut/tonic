@@ -106,6 +106,7 @@ defmodule Consensus.Praos.HeaderValidator do
     expected_prev = Keyword.get(opts, :expected_prev)
     now_ms = Keyword.get(opts, :now_ms)
     max_major_pv = Keyword.get(opts, :max_major_pv, clock.max_major_pv)
+    expected_era = Keyword.get(opts, :expected_era)
     ledger_view = resolve_ledger_view(opts, clock)
 
     body = header.body
@@ -117,18 +118,18 @@ defmodule Consensus.Praos.HeaderValidator do
 
     with :ok <- check_future_slot(clock, slot, now_ms),
          :ok <- check_continuity(body, expected_prev),
+         :ok <- check_expected_era(header, expected_era),
          :ok <- check_envelope(header, ledger_view, max_major_pv),
          ticked = State.tick(state, slot, clock),
          {:ok, pool_distr} <- resolve_pool_distr(pool_distr_source, epoch),
          :ok <- check_kes_period(clock, slot, start_kes_period),
          :ok <-
            check_ocert_signature(body.issuer_vkey, hot_vk, seq_no, start_kes_period, ocert_sig),
-         :ok <- check_canonical_header_body(header),
          :ok <-
            check_kes_signature(
              hot_vk,
              SlotClock.slot_to_kes_period(clock, slot) - start_kes_period,
-             header.body_raw,
+             header_body_signable(header),
              header.body_signature
            ),
          :ok <- check_ocert_counter(ticked.ocert_counters, pool_distr, pool_id, seq_no),
@@ -387,6 +388,18 @@ defmodule Consensus.Praos.HeaderValidator do
   end
 
   @doc false
+  def check_expected_era(%{block_era: block_era}, expected_era)
+      when is_atom(block_era) and is_atom(expected_era) and not is_nil(expected_era) do
+    if block_era == expected_era do
+      :ok
+    else
+      {:error, {:wrong_block_era, block_era, expected_era}}
+    end
+  end
+
+  def check_expected_era(_header, _expected_era), do: :ok
+
+  @doc false
   def check_envelope(
         header,
         %{
@@ -479,10 +492,8 @@ defmodule Consensus.Praos.HeaderValidator do
   end
 
   @doc false
-  def check_canonical_header_body(%{non_canonical_body?: true}),
-    do: {:error, :invalid_kes_signature}
-
-  def check_canonical_header_body(_header), do: :ok
+  def header_body_signable(%{body_signable: bin}) when is_binary(bin), do: bin
+  def header_body_signable(%{body_raw: bin}) when is_binary(bin), do: bin
 
   @doc false
   def check_kes_signature(hot_vk, kes_t, body_raw, kes_sig) do
