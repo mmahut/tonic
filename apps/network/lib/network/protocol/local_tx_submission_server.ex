@@ -39,7 +39,8 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
     encode_reject_era(@conway_era_idx, reason_text)
   end
 
-  def encode_reject_era(era_idx, reason_text) when is_integer(era_idx) and is_binary(reason_text) do
+  def encode_reject_era(era_idx, reason_text)
+      when is_integer(era_idx) and is_binary(reason_text) do
     Cbor.encode(
       {:array,
        [

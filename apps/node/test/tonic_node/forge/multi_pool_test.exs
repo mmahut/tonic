@@ -320,13 +320,14 @@ defmodule TonicNode.Forge.MultiPoolTest do
 
       start_iso =
         DateTime.utc_now()
-        |> DateTime.add(-12, :second)
+        |> DateTime.add(-65, :second)
         |> DateTime.truncate(:second)
         |> DateTime.to_iso8601()
 
       write_multi_pool_genesis!(gdir, [p1, p2, p3], start_iso,
         active_slots_coeff: 0.99,
-        slots_per_kes_period: 10
+        epoch_length: 120,
+        slots_per_kes_period: 60
       )
 
       {:ok, cfg} =
@@ -341,6 +342,7 @@ defmodule TonicNode.Forge.MultiPoolTest do
       {:ok, sup} =
         TonicNode.start_link(
           config: cfg,
+          pool_lock_dir: Path.join(tmp, "pool_locks"),
           print_leader_schedule: true,
           forge_opts: [
             max_forge_slot_age_ms: 60_000,
@@ -435,6 +437,7 @@ defmodule TonicNode.Forge.MultiPoolTest do
       {:ok, sup} =
         TonicNode.start_link(
           config: cfg,
+          pool_lock_dir: Path.join(tmp, "pool_locks"),
           forge_opts: [
             max_forge_slot_age_ms: 60_000,
             poll_interval_ms: 20,
@@ -478,7 +481,7 @@ defmodule TonicNode.Forge.MultiPoolTest do
 
       boot_res =
         try do
-          TonicNode.start_link(config: cfg2)
+          TonicNode.start_link(config: cfg2, pool_lock_dir: Path.join(tmp, "pool_locks"))
         after
           Process.flag(:trap_exit, prev_trap)
         end
@@ -570,6 +573,7 @@ defmodule TonicNode.Forge.MultiPoolTest do
       {:ok, sup} =
         TonicNode.start_link(
           config: cfg,
+          pool_lock_dir: Path.join(tmp, "pool_locks"),
           forge_opts: [
             max_forge_slot_age_ms: 60_000,
             poll_interval_ms: 25,
@@ -773,7 +777,7 @@ defmodule TonicNode.Forge.MultiPoolTest do
           producer_id: 0
         )
 
-      {:ok, sup} = TonicNode.start_link(config: tonic_cfg)
+      {:ok, sup} = TonicNode.start_link(config: tonic_cfg, pool_lock_dir: Path.join(tmp_dir, "pool_locks"))
       on_exit(fn -> stop_sup(sup) end)
       pids = TonicNode.pids(sup)
 

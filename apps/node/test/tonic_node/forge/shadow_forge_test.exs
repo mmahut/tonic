@@ -155,6 +155,7 @@ defmodule TonicNode.Forge.ShadowForgeTest do
     {:ok, sup} =
       TonicNode.start_link(
         config: tonic_cfg,
+        pool_lock_dir: Path.join(tmp_dir, "pool_locks"),
         print_leader_schedule: true
       )
 

@@ -1683,7 +1683,8 @@ defmodule Network.N2CTest do
         value_raw: Cbor.encode({:uint, 10_000_000}),
         datum: nil,
         script_ref: nil,
-        raw: Cbor.encode({:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 10_000_000}}]})
+        raw:
+          Cbor.encode({:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 10_000_000}}]})
       }
     }
 
@@ -1692,7 +1693,8 @@ defmodule Network.N2CTest do
         {:map,
          [
            {{:uint, 0}, {:tag, 258, {:array, [{:array, [{:bytes, elem(in0, 0)}, {:uint, 0}]}]}}},
-           {{:uint, 1}, {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 9_800_000}}]}]}},
+           {{:uint, 1},
+            {:array, [{:map, [{{:uint, 0}, {:bytes, addr}}, {{:uint, 1}, {:uint, 9_800_000}}]}]}},
            {{:uint, 2}, {:uint, 200_000}},
            {{:uint, 14}, {:tag, 258, {:array, [{:array, [{:uint, 0}, {:bytes, pkh}]}]}}}
          ]}
@@ -1702,9 +1704,7 @@ defmodule Network.N2CTest do
     {:ok, sig} = Crypto.ed25519_sign(seed, tx_id)
 
     wits_raw =
-      Cbor.encode(
-        {:map, [{{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}}]}
-      )
+      Cbor.encode({:map, [{{:uint, 0}, {:array, [{:array, [{:bytes, pub}, {:bytes, sig}]}]}}]})
 
     dijkstra_raw_tx = Cbor.encode({:array, [{:raw, body_raw}, {:raw, wits_raw}, {:simple, 22}]})
 

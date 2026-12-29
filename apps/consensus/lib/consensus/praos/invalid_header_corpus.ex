@@ -112,7 +112,10 @@ defmodule Consensus.Praos.InvalidHeaderCorpus do
       {:real_tampered_body_raw,
        fn ->
          HeaderValidator.validate_header(
-           %{header | body_raw: flip(header.body_raw)},
+           Map.merge(header, %{
+             body_raw: flip(header.body_raw),
+             body_signable: flip(HeaderValidator.header_body_signable(header))
+           }),
            state,
            pool_distrs,
            clock: clock,

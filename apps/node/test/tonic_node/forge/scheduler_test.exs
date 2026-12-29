@@ -287,6 +287,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       kes_path: fix.kes_path,
       vrf_path: fix.vrf_path,
       ocert_path: fix.ocert_path,
+      pool_lock_dir: Path.join(tmp, "pool_locks"),
       producer_id: 66,
       auto_tick: false
     ]
@@ -501,6 +502,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       kes_path: fix.kes_path,
       vrf_path: fix.vrf_path,
       ocert_path: fix.ocert_path,
+      pool_lock_dir: Path.join(tmp, "pool_locks"),
       producer_id: 66,
       auto_tick: false
     ]
@@ -669,6 +671,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       kes_path: fix.kes_path,
       vrf_path: fix.vrf_path,
       ocert_path: fix.ocert_path,
+      pool_lock_dir: Path.join(tmp, "pool_locks"),
       producer_id: 66,
       auto_tick: false
     ]
@@ -844,6 +847,7 @@ defmodule TonicNode.Forge.SchedulerTest do
       kes_path: fix.kes_path,
       vrf_path: fix.vrf_path,
       ocert_path: fix.ocert_path,
+      pool_lock_dir: Path.join(tmp, "pool_locks"),
       producer_id: 66,
       cip0203_payload: true,
       auto_tick: false,
