@@ -1,6 +1,8 @@
 defmodule TonicNode.Forge.DoubleSignGuard do
   use GenServer
 
+  import Bitwise
+
   alias Storage.FileLock
   alias TonicNode.Config
 
@@ -57,9 +59,11 @@ defmodule TonicNode.Forge.DoubleSignGuard do
       opts
       |> Keyword.get(
         :pool_lock_dir,
-        System.get_env("TONIC_POOL_LOCK_DIR") || Path.join(System.tmp_dir!(), "tonic_pool_locks")
+        System.get_env("TONIC_POOL_LOCK_DIR") || Path.join(data_dir, "pool_locks")
       )
       |> Path.expand()
+
+    expected_uid = current_uid()
 
     {explicit_sync?, sync_bin} =
       if Keyword.has_key?(opts, :sync_bin) do
@@ -76,7 +80,7 @@ defmodule TonicNode.Forge.DoubleSignGuard do
              allow_mainnet_forging: allow_mainnet?,
              shadow_forge: shadow_forge?
            ),
-         :ok <- File.mkdir_p(data_dir),
+         :ok <- ensure_secure_dir(data_dir, expected_uid),
          :ok <- acquire_vm_lock(data_dir),
          :ok <- probe_sync(explicit_sync?, data_dir, sync_bin),
          {:ok, lock_port} <- acquire_flock(Path.join(data_dir, "forged_slots.lock"), data_dir) do
@@ -90,6 +94,7 @@ defmodule TonicNode.Forge.DoubleSignGuard do
              lock_port: lock_port,
              network_magic: network_magic,
              pool_lock_dir: pool_lock_dir,
+             expected_uid: expected_uid,
              pool_locks: %{},
              halted_pools: MapSet.new(),
              sync_bin: sync_bin,
@@ -283,15 +288,17 @@ defmodule TonicNode.Forge.DoubleSignGuard do
   defp check_reservation(_rec, _slot, _seq), do: :ok
 
   defp load_records(path) do
-    case File.read(path) do
-      {:ok, raw} ->
-        decode_records(raw)
+    with :ok <- reject_if_symlink(path) do
+      case File.read(path) do
+        {:ok, raw} ->
+          decode_records(raw)
 
-      {:error, :enoent} ->
-        {:ok, %{}}
+        {:error, :enoent} ->
+          {:ok, %{}}
 
-      {:error, reason} ->
-        {:error, {:forged_slots_read_error, reason}}
+        {:error, reason} ->
+          {:error, {:forged_slots_read_error, reason}}
+      end
     end
   end
 
@@ -313,15 +320,17 @@ defmodule TonicNode.Forge.DoubleSignGuard do
   end
 
   defp load_pool_record(path) do
-    case File.read(path) do
-      {:ok, raw} ->
-        decode_pool_record(raw)
+    with :ok <- reject_if_symlink(path) do
+      case File.read(path) do
+        {:ok, raw} ->
+          decode_pool_record(raw)
 
-      {:error, :enoent} ->
-        {:ok, nil}
+        {:error, :enoent} ->
+          {:ok, nil}
 
-      {:error, reason} ->
-        {:error, {:forged_slots_read_error, reason}}
+        {:error, reason} ->
+          {:error, {:forged_slots_read_error, reason}}
+      end
     end
   end
 
@@ -351,11 +360,13 @@ defmodule TonicNode.Forge.DoubleSignGuard do
   end
 
   defp write_atomic_term(path, term, sync_bin) do
-    tmp = path <> ".tmp"
+    tmp = "#{path}.tmp.#{System.unique_integer([:positive])}"
     payload = :erlang.term_to_binary(term)
 
     pre_rename_res =
-      with {:ok, fd} <- :file.open(tmp, [:write, :binary, :raw]),
+      with :ok <- reject_if_symlink(path),
+           {:ok, fd} <- :file.open(tmp, [:write, :exclusive, :binary, :raw]),
+           :ok <- File.chmod(tmp, 0o600),
            :ok <- write_and_sync(fd, payload),
            :ok <- :file.close(fd),
            :ok <- File.rename(tmp, path) do
@@ -431,8 +442,8 @@ defmodule TonicNode.Forge.DoubleSignGuard do
 
       case Registry.register(TonicNode.Registry, reg_key, self()) do
         {:ok, _} ->
-          with :ok <- File.mkdir_p(state.pool_lock_dir),
-               _ = File.chmod(state.pool_lock_dir, 0o700),
+          with :ok <- ensure_secure_dir(state.pool_lock_dir, Map.get(state, :expected_uid)),
+               :ok <- reject_if_symlink(lock_path),
                {:ok, port} <- FileLock.acquire(lock_path) do
             case load_pool_record(pool_record_path(state, pool_id)) do
               {:ok, shared_rec} ->
@@ -509,6 +520,72 @@ defmodule TonicNode.Forge.DoubleSignGuard do
     if Process.whereis(TonicNode.Registry) != nil do
       reg_key = {:double_sign_guard_pool_lock, state.pool_lock_dir, state.network_magic, pool_id}
       Registry.unregister(TonicNode.Registry, reg_key)
+    end
+  end
+
+  defp ensure_secure_dir(dir, expected_uid) do
+    parent = Path.dirname(dir)
+
+    with :ok <- if(parent != dir, do: reject_if_symlink(parent), else: :ok),
+         :ok <- reject_if_symlink(dir),
+         :ok <- File.mkdir_p(dir),
+         {:ok, stat} <- File.lstat(dir),
+         :ok <- verify_dir_stat(stat, expected_uid, dir),
+         :ok <- File.chmod(dir, 0o700),
+         {:ok, stat2} <- File.lstat(dir),
+         :ok <- verify_private_mode(stat2, dir) do
+      :ok
+    else
+      {:error, _} = err -> err
+    end
+  end
+
+  defp verify_dir_stat(%File.Stat{type: :directory, uid: uid}, expected_uid, _dir)
+       when expected_uid == nil or uid == expected_uid do
+    :ok
+  end
+
+  defp verify_dir_stat(%File.Stat{type: type, uid: uid}, _expected_uid, dir) do
+    {:error, {:insecure_directory, dir, type, uid}}
+  end
+
+  defp verify_private_mode(%File.Stat{type: :directory, mode: mode}, dir) do
+    if band(mode, 0o077) == 0 do
+      :ok
+    else
+      {:error, {:insecure_directory_mode, dir, mode}}
+    end
+  end
+
+  defp verify_private_mode(%File.Stat{type: type}, dir) do
+    {:error, {:insecure_directory, dir, type}}
+  end
+
+  defp reject_if_symlink(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :symlink}} -> {:error, {:insecure_symlink, path}}
+      {:ok, _} -> :ok
+      {:error, :enoent} -> :ok
+      {:error, reason} -> {:error, {:lstat_error, path, reason}}
+    end
+  end
+
+  defp current_uid do
+    case System.find_executable("id") do
+      nil ->
+        nil
+
+      id_bin ->
+        case System.cmd(id_bin, ["-u"], stderr_to_stdout: true) do
+          {out, 0} ->
+            case Integer.parse(String.trim(out)) do
+              {uid, ""} -> uid
+              _ -> nil
+            end
+
+          _ ->
+            nil
+        end
     end
   end
 end

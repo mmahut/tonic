@@ -1,5 +1,5 @@
 defmodule TonicNode.Forge.DoubleSignGuardTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias TonicNode.Forge.DoubleSignGuard
 
@@ -159,6 +159,35 @@ defmodule TonicNode.Forge.DoubleSignGuardTest do
 
       other ->
         other
+    end
+  end
+
+  test "SEC-04: defaults pool_lock_dir privately under data_dir and rejects symlinks" do
+    tmp = Path.join(System.tmp_dir!(), "tonic_dsg_sec04_#{System.unique_integer([:positive])}")
+    File.mkdir_p!(tmp)
+    on_exit(fn -> File.rm_rf!(tmp) end)
+
+    old_env = System.get_env("TONIC_POOL_LOCK_DIR")
+    System.delete_env("TONIC_POOL_LOCK_DIR")
+
+    try do
+      d1 = Path.join(tmp, "d1")
+      {:ok, pid} = DoubleSignGuard.start_link(data_dir: d1)
+      st = :sys.get_state(pid)
+      assert st.pool_lock_dir == Path.join(d1, "pool_locks")
+      GenServer.stop(pid)
+
+      d_sym = Path.join(tmp, "d_sym")
+      sym_target = Path.join(tmp, "real_target")
+      File.mkdir_p!(sym_target)
+      :ok = File.ln_s(sym_target, d_sym)
+
+      Process.flag(:trap_exit, true)
+      assert {:error, {:insecure_symlink, ^d_sym}} = DoubleSignGuard.start_link(data_dir: d_sym)
+    after
+      if old_env != nil do
+        System.put_env("TONIC_POOL_LOCK_DIR", old_env)
+      end
     end
   end
 end

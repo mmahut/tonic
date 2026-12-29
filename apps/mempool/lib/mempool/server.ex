@@ -10,7 +10,17 @@ defmodule Mempool.Server do
   @tx_id_registry :mempool_tx_id_tables
   @ticket_registry :mempool_ticket_tables
   @view_registry :mempool_view_tables
-  @max_rejected_txs 4_096
+  @max_rejected_local 2_048
+  @max_rejected_remote_light 1_024
+  @max_rejected_remote_heavy 1_024
+  @reject_ttl_ms 60_000
+  @default_max_remote_waiter_bytes 8_388_608
+  @default_remote_rate_burst 256
+  @default_remote_rate_interval_ms 10
+  @max_remote_add_workers 4
+  @max_total_add_workers 6
+  @max_pending_add_jobs 64
+  @max_peer_buckets 512
 
   def start_link(opts) do
     {gen_opts, server_opts} = Keyword.split(opts, [:name])
@@ -231,7 +241,10 @@ defmodule Mempool.Server do
       capacity: capacity,
       eval_timeout_ms: Keyword.get(opts, :eval_timeout_ms, 5_000),
       used: Measure.zero(),
-      entries: [],
+      entries_rev: [],
+      ticket_nos_rev: [],
+      entry_count: 0,
+      tx_ids: MapSet.new(),
       by_tx_id: %{},
       tx_id_table: tx_id_table,
       ticket_table: ticket_table,
@@ -239,25 +252,37 @@ defmodule Mempool.Server do
       by_ticket: %{},
       last_ticket_no: 0,
       mempool_gen: 0,
-      rejected_cache_key: nil,
       rejected_txs: %{},
-      rejected_order: :queue.new(),
+      rejected_orders: %{local: :queue.new(), remote_light: :queue.new(), remote_heavy: :queue.new()},
       subscribers: %{},
       on_change: on_change,
       on_reject: Keyword.get(opts, :on_reject),
       local_waiters: :queue.new(),
       remote_waiters: :queue.new(),
       waiter_count: 0,
+      remote_waiter_bytes: 0,
       max_waiters: max_waiters,
       max_local_waiters: max_local_waiters,
       max_remote_waiters: max_remote_waiters,
+      max_remote_waiter_bytes:
+        Keyword.get(opts, :max_remote_waiter_bytes, @default_max_remote_waiter_bytes),
       max_remote_waiter_age_ms: Keyword.get(opts, :max_remote_waiter_age_ms, 60_000),
       waiter_tx_ids: MapSet.new(),
       waiter_monitors: %{},
       next_drain_turn: :local,
       drain_timer_ref: nil,
       drain_interval_ms: Keyword.get(opts, :drain_interval_ms, 500),
-      recent_entries_by_tip: []
+      recent_entries_by_tip: [],
+      remote_rate_burst: Keyword.get(opts, :remote_rate_burst, @default_remote_rate_burst),
+      remote_rate_interval_ms:
+        Keyword.get(opts, :remote_rate_interval_ms, @default_remote_rate_interval_ms),
+      peer_rate_buckets: %{},
+      add_workers: %{},
+      worker_monitors: %{},
+      remote_worker_count: 0,
+      pending_local_jobs: :queue.new(),
+      pending_remote_jobs: :queue.new(),
+      pending_job_count: 0
     }
 
     {:ok, publish_read_view(state)}
@@ -265,6 +290,11 @@ defmodule Mempool.Server do
 
   @impl true
   def terminate(_reason, state) do
+    Enum.each(state.add_workers, fn {_ref, w} ->
+      Process.demonitor(w.mref, [:flush])
+      if Process.alive?(w.pid), do: Process.exit(w.pid, :kill)
+    end)
+
     if state.drain_timer_ref != nil do
       Process.cancel_timer(state.drain_timer_ref)
     end
@@ -301,74 +331,51 @@ defmodule Mempool.Server do
     block? = Keyword.get(opts, :block, true)
     active_idx = active_era_idx(state)
     era_idx = Keyword.get(opts, :era_idx, active_idx)
+    wire_size = Measure.tx_wire_size(raw_tx, era_idx)
 
-    if era_idx != active_idx do
-      notify_reject(state, source, {:unsupported_era, era_idx}, nil)
-      {:reply, {:error, {:unsupported_era, era_idx}}, state}
-    else
-      raw_hash = Crypto.blake2b_256(raw_tx)
-      cache_entry_key = {era_idx, source, raw_hash}
+    cond do
+      era_idx != active_idx ->
+        notify_reject(state, source, {:unsupported_era, era_idx}, nil)
+        {:reply, {:error, {:unsupported_era, era_idx}}, state}
 
-      case lookup_rejected_tx(state, cache_entry_key) do
-        {:hit, reason, tx_id} ->
-          notify_reject(state, source, reason, tx_id)
-          {:reply, {:error, reason}, state}
+      byte_size(raw_tx) > Measure.max_wire_tx_size() * 2 ->
+        reason = {:tx_wire_size_too_large, wire_size, Measure.max_wire_tx_size()}
+        notify_reject(state, source, reason, nil)
+        {:reply, {:error, reason}, state}
 
-        :miss ->
-          case precheck_tx(raw_tx, source, opts, state) do
-            {:error, reason, tx_id} ->
-              next_state = maybe_cache_rejected_tx(state, cache_entry_key, reason, tx_id)
-              notify_reject(next_state, source, reason, tx_id)
-              {:reply, {:error, reason}, next_state}
+      true ->
+        raw_hash = Crypto.blake2b_256(raw_tx)
+        cache_entry_key = {era_idx, source, raw_hash}
 
-            {:ok, prepared} ->
-              queue_non_empty? = queue_has_items?(state, source)
-              fits_used? = Measure.fits?(state.used, prepared.base_measure, state.capacity)
+        case lookup_rejected_tx(state, cache_entry_key) do
+          {:hit, reason, tx_id, pruned_state} ->
+            notify_reject(pruned_state, source, reason, tx_id)
+            {:reply, {:error, reason}, pruned_state}
 
-              if queue_non_empty? or not fits_used? do
-                if block? do
-                  maybe_park_waiter(prepared, from, source, opts, state)
-                else
-                  notify_reject(state, source, :mempool_full, prepared.tx_id)
-                  {:reply, {:error, :mempool_full}, state}
-                end
-              else
-                case complete_add_tx(prepared, state) do
-                  {:ok, entry, next_state} ->
-                    next_state = publish_read_view(next_state)
-                    notify_subscribers(next_state)
+          {:miss, pruned_state} ->
+            peer_id = Keyword.get(opts, :peer_id, elem(from, 0))
 
-                    drained =
-                      if(next_state.waiter_count > 0,
-                        do: drain_waiters(next_state),
-                        else: next_state
-                      )
+            case check_add_rate_limit(pruned_state, source, peer_id) do
+              {:ok, rate_state} ->
+                job = %{
+                  raw_tx: :binary.copy(raw_tx),
+                  raw_hash: raw_hash,
+                  cache_key: cache_entry_key,
+                  opts: opts,
+                  from: from,
+                  source: source,
+                  block?: block?,
+                  era_idx: era_idx,
+                  retries: 0
+                }
 
-                    {:reply, {:ok, entry}, drained}
+                dispatch_or_queue_add_job(job, rate_state)
 
-                  {:error, {:mempool_full, full_measure}} when block? ->
-                    maybe_park_waiter(
-                      %{prepared | base_measure: full_measure},
-                      from,
-                      source,
-                      opts,
-                      state
-                    )
-
-                  {:error, {:mempool_full, _full_measure}} ->
-                    notify_reject(state, source, :mempool_full, prepared.tx_id)
-                    {:reply, {:error, :mempool_full}, state}
-
-                  {:error, reason} ->
-                    next_state =
-                      maybe_cache_rejected_tx(state, cache_entry_key, reason, prepared.tx_id)
-
-                    notify_reject(next_state, source, reason, prepared.tx_id)
-                    {:reply, {:error, reason}, next_state}
-                end
-              end
-          end
-      end
+              {:error, :mempool_rate_limited, rate_state} ->
+                notify_reject(rate_state, source, :mempool_rate_limited, nil)
+                {:reply, {:error, :mempool_rate_limited}, rate_state}
+            end
+        end
     end
   end
 
@@ -379,9 +386,10 @@ defmodule Mempool.Server do
 
   def handle_call({:remove_txs, tx_ids}, _from, state) do
     drop_set = MapSet.new(tx_ids)
-    remaining = Enum.reject(state.entries, &MapSet.member?(drop_set, &1.tx_id))
+    cur_entries = ordered_entries(state)
+    remaining = Enum.reject(cur_entries, &MapSet.member?(drop_set, &1.tx_id))
 
-    if length(remaining) == length(state.entries) do
+    if length(remaining) == state.entry_count do
       drained = drain_waiters(state)
       {:reply, :ok, drained}
     else
@@ -391,7 +399,10 @@ defmodule Mempool.Server do
           spent_utxos: MapSet.new(),
           created_utxos: %{},
           used: Measure.zero(),
-          entries: [],
+          entries_rev: [],
+          ticket_nos_rev: [],
+          entry_count: 0,
+          tx_ids: MapSet.new(),
           by_tx_id: %{},
           by_ticket: %{},
           mempool_gen: state.mempool_gen + 1
@@ -419,7 +430,10 @@ defmodule Mempool.Server do
   end
 
   def handle_call({:txs_after, last_ticket_no, limit}, _from, state) do
-    after_entries = Enum.filter(state.entries, &(&1.ticket_no > last_ticket_no))
+    after_entries =
+      state
+      |> ordered_entries()
+      |> Enum.filter(&(&1.ticket_no > last_ticket_no))
 
     limited =
       case limit do
@@ -453,14 +467,14 @@ defmodule Mempool.Server do
      %{
        capacity_bytes: state.capacity.bytes,
        size_bytes: state.used.bytes,
-       count: length(state.entries)
+       count: state.entry_count
      }, state}
   end
 
   def handle_call(:measures, _from, state) do
     {:reply,
      %{
-       tx_count: length(state.entries),
+       tx_count: state.entry_count,
        measures: %{
          "transaction_bytes" => {state.used.bytes, state.capacity.bytes},
          "ex_units_memory" => {state.used.ex_units_mem, state.capacity.ex_units_mem},
@@ -565,7 +579,7 @@ defmodule Mempool.Server do
       epoch_rolled? = wall_epoch > state.base_state.epoch
 
       expired_any? =
-        Enum.any?(state.entries, fn entry ->
+        Enum.any?(state.entries_rev, fn entry ->
           ttl = entry.decoded_tx.body.ttl
           is_integer(ttl) and ttl <= cur_slot
         end)
@@ -587,22 +601,43 @@ defmodule Mempool.Server do
     end
   end
 
-  def handle_info({:DOWN, ref, :process, pid, _reason}, state) do
-    case Map.pop(state.waiter_monitors, ref) do
-      {{source, waiter_id}, rest_monitors} ->
-        next_state =
-          state
-          |> Map.put(:waiter_monitors, rest_monitors)
-          |> drop_waiter_by_id(source, waiter_id)
-          |> drain_waiters()
-          |> cancel_drain_timer_if_empty()
+  def handle_info({:add_worker_done, worker_ref, outcome}, state) do
+    case pop_add_worker(state, worker_ref) do
+      nil ->
+        {:noreply, state}
 
+      {worker_entry, popped_state} ->
+        pumped_state = maybe_pump_add_workers(popped_state)
+        next_state = handle_worker_outcome(worker_entry.job, outcome, pumped_state)
         {:noreply, next_state}
+    end
+  end
 
-      {nil, _} ->
-        case Map.get(state.subscribers, pid) do
-          ^ref -> {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
-          _ -> {:noreply, state}
+  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
+    case pop_add_worker_by_monitor(state, ref) do
+      {worker_entry, popped_state} ->
+        job = worker_entry.job
+        notify_reject(popped_state, job.source, {:validation_exception, reason}, nil)
+        GenServer.reply(job.from, {:error, {:validation_exception, reason}})
+        {:noreply, maybe_pump_add_workers(popped_state)}
+
+      nil ->
+        case Map.pop(state.waiter_monitors, ref) do
+          {{source, waiter_id}, rest_monitors} ->
+            next_state =
+              state
+              |> Map.put(:waiter_monitors, rest_monitors)
+              |> drop_waiter_by_id(source, waiter_id)
+              |> drain_waiters()
+              |> cancel_drain_timer_if_empty()
+
+            {:noreply, next_state}
+
+          {nil, _} ->
+            case Map.get(state.subscribers, pid) do
+              ^ref -> {:noreply, %{state | subscribers: Map.delete(state.subscribers, pid)}}
+              _ -> {:noreply, state}
+            end
         end
     end
   end
@@ -639,7 +674,7 @@ defmodule Mempool.Server do
               ledger_tx_size(decoded) > pp.max_tx_size ->
                 {:error, "MaxTxSizeUTxO", tx_id}
 
-              Map.has_key?(state.by_tx_id, tx_id) ->
+              MapSet.member?(state.tx_ids, tx_id) ->
                 {:error, :already_in_mempool, tx_id}
 
               check_phase1_ex_units(decoded, pp) != :ok ->
@@ -817,9 +852,13 @@ defmodule Mempool.Server do
     q_key = if source == :local, do: :local_waiters, else: :remote_waiters
     src_len = :queue.len(Map.fetch!(state, q_key))
     src_cap = if source == :local, do: state.max_local_waiters, else: state.max_remote_waiters
+    raw_bytes = byte_size(prepared.raw_tx)
 
     over_cap? =
-      src_len >= src_cap or (source == :remote and state.waiter_count >= state.max_waiters)
+      src_len >= src_cap or
+        (source == :remote and
+           (state.waiter_count >= state.max_waiters or
+              state.remote_waiter_bytes + raw_bytes > state.max_remote_waiter_bytes))
 
     already_queued? =
       if source == :remote do
@@ -846,7 +885,6 @@ defmodule Mempool.Server do
           id: waiter_id,
           from: from,
           raw_tx: prepared.raw_tx,
-          decoded: prepared.decoded,
           tx_id: prepared.tx_id,
           wire_size: prepared.wire_size,
           era_idx: prepared.era_idx,
@@ -874,9 +912,12 @@ defmodule Mempool.Server do
     q = Map.fetch!(state, q_key)
     updated_q = if order == :front, do: :queue.in_r(waiter, q), else: :queue.in(waiter, q)
 
+    added_bytes = if source == :remote, do: byte_size(waiter.raw_tx), else: 0
+
     %{
       state
       | waiter_count: state.waiter_count + 1,
+        remote_waiter_bytes: state.remote_waiter_bytes + added_bytes,
         waiter_monitors: Map.put(state.waiter_monitors, waiter.mon_ref, {source, waiter.id}),
         waiter_tx_ids: MapSet.put(state.waiter_tx_ids, waiter.tx_id)
     }
@@ -890,9 +931,10 @@ defmodule Mempool.Server do
     {dropped, kept} = Enum.split_with(list, fn w -> w.id == waiter_id end)
     filtered = :queue.from_list(kept)
 
-    next_tx_ids =
-      Enum.reduce(dropped, state.waiter_tx_ids, fn w, set ->
-        MapSet.delete(set, w.tx_id)
+    {next_tx_ids, dropped_bytes} =
+      Enum.reduce(dropped, {state.waiter_tx_ids, 0}, fn w, {set, bytes} ->
+        w_bytes = if source == :remote, do: byte_size(w.raw_tx), else: 0
+        {MapSet.delete(set, w.tx_id), bytes + w_bytes}
       end)
 
     new_count =
@@ -902,6 +944,7 @@ defmodule Mempool.Server do
     |> Map.put(q_key, filtered)
     |> Map.put(:waiter_tx_ids, next_tx_ids)
     |> Map.put(:waiter_count, max(new_count, 0))
+    |> Map.put(:remote_waiter_bytes, max(state.remote_waiter_bytes - dropped_bytes, 0))
   end
 
   defp expire_stale_remote_waiters(state) do
@@ -917,18 +960,23 @@ defmodule Mempool.Server do
     if expired == [] do
       state
     else
-      {next_monitors, next_tx_ids} =
-        Enum.reduce(expired, {state.waiter_monitors, state.waiter_tx_ids}, fn w, {mons, ids} ->
-          Process.demonitor(w.mon_ref, [:flush])
-          notify_reject(state, :remote, :mempool_waiter_timeout, w.tx_id)
-          GenServer.reply(w.from, {:error, :mempool_waiter_timeout})
-          {Map.delete(mons, w.mon_ref), MapSet.delete(ids, w.tx_id)}
-        end)
+      {next_monitors, next_tx_ids, expired_bytes} =
+        Enum.reduce(
+          expired,
+          {state.waiter_monitors, state.waiter_tx_ids, 0},
+          fn w, {mons, ids, bytes} ->
+            Process.demonitor(w.mon_ref, [:flush])
+            notify_reject(state, :remote, :mempool_waiter_timeout, w.tx_id)
+            GenServer.reply(w.from, {:error, :mempool_waiter_timeout})
+            {Map.delete(mons, w.mon_ref), MapSet.delete(ids, w.tx_id), bytes + byte_size(w.raw_tx)}
+          end
+        )
 
       %{
         state
         | remote_waiters: :queue.from_list(kept),
           waiter_count: max(state.waiter_count - length(expired), 0),
+          remote_waiter_bytes: max(state.remote_waiter_bytes - expired_bytes, 0),
           waiter_monitors: next_monitors,
           waiter_tx_ids: next_tx_ids
       }
@@ -962,23 +1010,40 @@ defmodule Mempool.Server do
         {state, changed?}
 
       {:ok, waiter, popped_state} ->
-        case complete_add_tx(waiter, popped_state) do
-          {:ok, entry, next_state} ->
-            GenServer.reply(waiter.from, {:ok, entry})
-            do_drain_waiters(next_state, true, blocked_sources)
+        case prepare_waiter(waiter, popped_state) do
+          {:ok, prepared} ->
+            case complete_add_tx(prepared, popped_state) do
+              {:ok, entry, next_state} ->
+                GenServer.reply(waiter.from, {:ok, entry})
+                do_drain_waiters(next_state, true, blocked_sources)
 
-          {:error, {:mempool_full, full_measure}} ->
-            {caller_pid, _} = waiter.from
-            re_mon = Process.monitor(caller_pid)
-            updated_waiter = %{waiter | base_measure: full_measure, mon_ref: re_mon}
-            reparked = enqueue_waiter(popped_state, waiter.source, updated_waiter, :front)
-            do_drain_waiters(reparked, changed?, MapSet.put(blocked_sources, waiter.source))
+              {:error, {:mempool_full, full_measure}} ->
+                {caller_pid, _} = waiter.from
+                re_mon = Process.monitor(caller_pid)
+                updated_waiter = %{waiter | base_measure: full_measure, mon_ref: re_mon}
+                reparked = enqueue_waiter(popped_state, waiter.source, updated_waiter, :front)
+                do_drain_waiters(reparked, changed?, MapSet.put(blocked_sources, waiter.source))
+
+              {:error, reason} ->
+                notify_reject(popped_state, waiter.source, reason, waiter.tx_id)
+                GenServer.reply(waiter.from, {:error, reason})
+                do_drain_waiters(popped_state, changed?, blocked_sources)
+            end
 
           {:error, reason} ->
             notify_reject(popped_state, waiter.source, reason, waiter.tx_id)
             GenServer.reply(waiter.from, {:error, reason})
             do_drain_waiters(popped_state, changed?, blocked_sources)
         end
+    end
+  end
+
+  defp prepare_waiter(%{decoded: decoded} = waiter, _state) when not is_nil(decoded),
+    do: {:ok, waiter}
+
+  defp prepare_waiter(waiter, state) do
+    with {:ok, decoded} <- decode_tx(waiter.raw_tx, active_era(state)) do
+      {:ok, Map.put(waiter, :decoded, decoded)}
     end
   end
 
@@ -1037,10 +1102,13 @@ defmodule Mempool.Server do
           {{:value, ^waiter}, rest_q} = :queue.out(q)
           Process.demonitor(waiter.mon_ref, [:flush])
 
+          removed_bytes = if source == :remote, do: byte_size(waiter.raw_tx), else: 0
+
           next_state =
             %{
               state
               | waiter_count: max(state.waiter_count - 1, 0),
+                remote_waiter_bytes: max(state.remote_waiter_bytes - removed_bytes, 0),
                 waiter_monitors: Map.delete(state.waiter_monitors, waiter.mon_ref),
                 waiter_tx_ids: MapSet.delete(state.waiter_tx_ids, waiter.tx_id)
             }
@@ -1071,15 +1139,15 @@ defmodule Mempool.Server do
 
   defp entries_for_base_tip(state, base_tip) do
     base_key = tip_key(base_tip)
+    cur_entries = ordered_entries(state)
 
     if tip_key(state.tip) == base_key do
-      state.entries
+      cur_entries
     else
       case Enum.find(state.recent_entries_by_tip, fn {k, _entries} -> k == base_key end) do
         {^base_key, base_entries} ->
           {merged_rev, _seen} =
-            Enum.reduce(base_entries ++ state.entries, {[], MapSet.new()}, fn entry,
-                                                                              {acc, seen} ->
+            Enum.reduce(base_entries ++ cur_entries, {[], MapSet.new()}, fn entry, {acc, seen} ->
               if MapSet.member?(seen, entry.tx_id) do
                 {acc, seen}
               else
@@ -1090,7 +1158,7 @@ defmodule Mempool.Server do
           merged_rev |> Enum.reverse() |> Enum.sort_by(& &1.ticket_no)
 
         nil ->
-          state.entries
+          cur_entries
       end
     end
   end
@@ -1167,7 +1235,7 @@ defmodule Mempool.Server do
         end
       end)
 
-    {%{st_rev | entries: Enum.reverse(st_rev.entries)}, dropped}
+    {st_rev, dropped}
   end
 
   defp apply_entry_state_rev(state, entry, next_ledger, next_spent, next_created, measure) do
@@ -1177,7 +1245,10 @@ defmodule Mempool.Server do
         spent_utxos: next_spent,
         created_utxos: next_created,
         used: Measure.add(state.used, measure),
-        entries: [entry | state.entries],
+        entries_rev: [entry | state.entries_rev],
+        ticket_nos_rev: [entry.ticket_no | state.ticket_nos_rev],
+        entry_count: state.entry_count + 1,
+        tx_ids: MapSet.put(state.tx_ids, entry.tx_id),
         by_tx_id: Map.put(state.by_tx_id, entry.tx_id, entry),
         by_ticket: Map.put(state.by_ticket, entry.ticket_no, entry)
     }
@@ -1193,7 +1264,10 @@ defmodule Mempool.Server do
         spent_utxos: next_spent,
         created_utxos: next_created,
         used: Measure.add(state.used, measure),
-        entries: state.entries ++ [entry],
+        entries_rev: [entry | state.entries_rev],
+        ticket_nos_rev: [entry.ticket_no | state.ticket_nos_rev],
+        entry_count: state.entry_count + 1,
+        tx_ids: MapSet.put(state.tx_ids, entry.tx_id),
         by_tx_id: Map.put(state.by_tx_id, entry.tx_id, entry),
         by_ticket: Map.put(state.by_ticket, entry.ticket_no, entry),
         mempool_gen: state.mempool_gen + 1
@@ -1234,7 +1308,7 @@ defmodule Mempool.Server do
   defp era_to_idx(_), do: @conway_era_idx
 
   defp check_not_duplicate(tx_id, state) do
-    if Map.has_key?(state.by_tx_id, tx_id) do
+    if MapSet.member?(state.tx_ids, tx_id) do
       {:error, :already_in_mempool}
     else
       :ok
@@ -1436,15 +1510,15 @@ defmodule Mempool.Server do
       era_idx: active_era_idx(state),
       capacity: state.capacity,
       used: state.used,
-      entries: state.entries,
-      ticket_nos: Enum.map(state.entries, & &1.ticket_no),
+      entries: ordered_entries(state),
+      ticket_nos: Enum.reverse(state.ticket_nos_rev),
       last_ticket_no: state.last_ticket_no,
-      tx_ids: MapSet.new(Map.keys(state.by_tx_id))
+      tx_ids: state.tx_ids
     }
   end
 
   defp do_sync_with_tip(new_tip, new_base_state, new_lookup, state) do
-    old_sig = {state.slot, Enum.map(state.entries, & &1.ticket_no)}
+    old_sig = {state.slot, Enum.reverse(state.ticket_nos_rev)}
 
     {lookup, next_releaser, old_releaser} =
       if new_lookup == nil do
@@ -1469,11 +1543,12 @@ defmodule Mempool.Server do
 
     old_key = tip_key(state.tip)
     new_key = tip_key(new_tip)
+    cur_entries = ordered_entries(state)
 
     recent_by_tip =
-      if old_key != new_key and state.entries != [] do
+      if old_key != new_key and cur_entries != [] do
         [
-          {old_key, state.entries}
+          {old_key, cur_entries}
           | Enum.reject(state.recent_entries_by_tip, fn {k, _} -> k == old_key end)
         ]
         |> Enum.take(4)
@@ -1494,22 +1569,25 @@ defmodule Mempool.Server do
         lookup_releaser: next_releaser,
         capacity: capacity,
         used: Measure.zero(),
-        entries: [],
+        entries_rev: [],
+        ticket_nos_rev: [],
+        entry_count: 0,
+        tx_ids: MapSet.new(),
         by_tx_id: %{},
         by_ticket: %{},
         recent_entries_by_tip: recent_by_tip,
         mempool_gen: state.mempool_gen + 1
     }
 
-    {revalidated, dropped_count} = revalidate_entries(state.entries, fresh)
+    {revalidated, dropped_count} = revalidate_entries(cur_entries, fresh)
     sync_entry_tables(state.by_tx_id, state.by_ticket, revalidated)
     safe_release_lookup(old_releaser)
     revalidated = publish_read_view(revalidated)
-    new_sig = {revalidated.slot, Enum.map(revalidated.entries, & &1.ticket_no)}
+    new_sig = {revalidated.slot, Enum.reverse(revalidated.ticket_nos_rev)}
     if new_sig != old_sig, do: notify_subscribers(revalidated)
     drained = drain_waiters(revalidated)
 
-    {{:ok, %{kept: length(drained.entries), dropped: dropped_count, slot: drained.slot}}, drained}
+    {{:ok, %{kept: drained.entry_count, dropped: dropped_count, slot: drained.slot}}, drained}
   end
 
   defp lookup_table(registry, server) do
@@ -1565,9 +1643,9 @@ defmodule Mempool.Server do
       era_idx: active_era_idx(state),
       capacity: state.capacity,
       used: state.used,
-      count: length(state.entries),
-      ticket_nos: Enum.map(state.entries, & &1.ticket_no),
-      tx_ids: MapSet.new(Map.keys(state.by_tx_id))
+      count: state.entry_count,
+      ticket_nos: Enum.reverse(state.ticket_nos_rev),
+      tx_ids: state.tx_ids
     }
   end
 
@@ -1583,9 +1661,9 @@ defmodule Mempool.Server do
       capacity: state.capacity,
       used: state.used,
       last_ticket_no: state.last_ticket_no,
-      count: length(state.entries),
-      ticket_nos: Enum.map(state.entries, & &1.ticket_no),
-      tx_ids: MapSet.new(Map.keys(state.by_tx_id))
+      count: state.entry_count,
+      ticket_nos: Enum.reverse(state.ticket_nos_rev),
+      tx_ids: state.tx_ids
     }
 
     :ets.insert(state.view_table, {:meta, meta})
@@ -1621,53 +1699,63 @@ defmodule Mempool.Server do
     end)
   end
 
-  defp current_reject_key(state) do
-    slot = if state.use_wall_clock, do: current_validation_slot(state), else: state.slot
-    {tip_key(state.tip), state.mempool_gen, slot}
-  end
+  defp lookup_rejected_tx(state, cache_key) do
+    now_ms = System.monotonic_time(:millisecond)
 
-  defp lookup_rejected_tx(state, raw_hash) do
-    cur_key = current_reject_key(state)
+    case Map.fetch(state.rejected_txs, cache_key) do
+      {:ok, entry} ->
+        if reject_entry_valid?(entry, state, now_ms) do
+          {:hit, entry.reason, entry.tx_id, state}
+        else
+          {:miss, %{state | rejected_txs: Map.delete(state.rejected_txs, cache_key)}}
+        end
 
-    if state.rejected_cache_key == cur_key do
-      case Map.fetch(state.rejected_txs, raw_hash) do
-        {:ok, {reason, tx_id}} -> {:hit, reason, tx_id}
-        :error -> :miss
-      end
-    else
-      :miss
+      :error ->
+        {:miss, state}
     end
   end
 
-  defp maybe_cache_rejected_tx(state, raw_hash, reason, tx_id) do
+  defp reject_entry_valid?(entry, state, now_ms) do
+    fresh? = now_ms - entry.cached_at_ms <= @reject_ttl_ms
+    cur_tip = tip_key(state.tip)
+    cur_slot = if state.use_wall_clock, do: current_validation_slot(state), else: state.slot
+
+    fresh? and
+      case entry.scope do
+        :static -> true
+        :tip -> entry.tip_key == cur_tip
+        :slot -> entry.tip_key == cur_tip and entry.slot == cur_slot
+      end
+  end
+
+  defp maybe_cache_rejected_tx(state, cache_key, reason, tx_id, heavy?) do
     if cacheable_rejection?(reason) do
-      cur_key = current_reject_key(state)
+      {_era_idx, source, _raw_hash} = cache_key
+      part = reject_partition(source, heavy?)
+      max_for_part = reject_partition_cap(part)
+      now_ms = System.monotonic_time(:millisecond)
+      cur_slot = if state.use_wall_clock, do: current_validation_slot(state), else: state.slot
 
-      {cache, order} =
-        if state.rejected_cache_key == cur_key do
-          {state.rejected_txs, state.rejected_order}
-        else
-          {%{}, :queue.new()}
-        end
+      entry = %{
+        reason: reason,
+        tx_id: tx_id,
+        tip_key: tip_key(state.tip),
+        slot: cur_slot,
+        cached_at_ms: now_ms,
+        scope: reject_scope(reason, heavy?),
+        part: part
+      }
 
-      if Map.has_key?(cache, raw_hash) do
-        %{state | rejected_cache_key: cur_key}
+      if Map.has_key?(state.rejected_txs, cache_key) do
+        %{state | rejected_txs: Map.put(state.rejected_txs, cache_key, entry)}
       else
-        {trimmed_cache, trimmed_order} =
-          if map_size(cache) >= @max_rejected_txs do
-            case :queue.out(order) do
-              {{:value, oldest}, rest} -> {Map.delete(cache, oldest), rest}
-              {:empty, empty} -> {cache, empty}
-            end
-          else
-            {cache, order}
-          end
+        order_q = Map.fetch!(state.rejected_orders, part)
+        {trimmed_map, trimmed_q} = trim_reject_partition(state.rejected_txs, order_q, max_for_part)
 
         %{
           state
-          | rejected_cache_key: cur_key,
-            rejected_txs: Map.put(trimmed_cache, raw_hash, {reason, tx_id}),
-            rejected_order: :queue.in(raw_hash, trimmed_order)
+          | rejected_txs: Map.put(trimmed_map, cache_key, entry),
+            rejected_orders: Map.put(state.rejected_orders, part, :queue.in(cache_key, trimmed_q))
         }
       end
     else
@@ -1675,12 +1763,46 @@ defmodule Mempool.Server do
     end
   end
 
+  defp trim_reject_partition(map, q, max_size) do
+    if :queue.len(q) >= max_size do
+      case :queue.out(q) do
+        {{:value, oldest_key}, rest_q} ->
+          next_map =
+            case Map.get(map, oldest_key) do
+              nil -> map
+              _ -> Map.delete(map, oldest_key)
+            end
+
+          trim_reject_partition(next_map, rest_q, max_size)
+
+        {:empty, empty} ->
+          {map, empty}
+      end
+    else
+      {map, q}
+    end
+  end
+
+  defp reject_partition(:local, _heavy?), do: :local
+  defp reject_partition(:remote, true), do: :remote_heavy
+  defp reject_partition(:remote, false), do: :remote_light
+
+  defp reject_partition_cap(:local), do: @max_rejected_local
+  defp reject_partition_cap(:remote_heavy), do: @max_rejected_remote_heavy
+  defp reject_partition_cap(:remote_light), do: @max_rejected_remote_light
+
+  defp reject_scope(:script_eval_timeout, _heavy?), do: :static
+  defp reject_scope({:validation_exception, _}, _heavy?), do: :static
+  defp reject_scope(_reason, false), do: :static
+  defp reject_scope("OutsideValidityIntervalUTxO", _heavy?), do: :slot
+  defp reject_scope(_reason, true), do: :tip
+
   defp cacheable_rejection?(:already_in_mempool), do: false
   defp cacheable_rejection?(:mempool_full), do: false
   defp cacheable_rejection?({:mempool_full, _}), do: false
   defp cacheable_rejection?(:mempool_waiter_queue_full), do: false
-  defp cacheable_rejection?(:script_eval_timeout), do: false
-  defp cacheable_rejection?({:validation_exception, _}), do: false
+  defp cacheable_rejection?(:mempool_rate_limited), do: false
+  defp cacheable_rejection?(:mempool_busy), do: false
   defp cacheable_rejection?(_), do: true
 
   defp normalize_lookup_opt({fun, rel}) when is_function(fun, 1) and is_function(rel, 0),
@@ -1793,6 +1915,7 @@ defmodule Mempool.Server do
   defp revalidate_for_slot_and_epoch(state, cur_slot) do
     next_base = tick_ledger_to_slot(state.base_state, state.clock, cur_slot)
     next_cap = Measure.mempool_capacity(next_base.pparams, state.capacity_override)
+    cur_entries = ordered_entries(state)
 
     fresh = %{
       state
@@ -1803,13 +1926,16 @@ defmodule Mempool.Server do
         spent_utxos: MapSet.new(),
         created_utxos: %{},
         used: Measure.zero(),
-        entries: [],
+        entries_rev: [],
+        ticket_nos_rev: [],
+        entry_count: 0,
+        tx_ids: MapSet.new(),
         by_tx_id: %{},
         by_ticket: %{},
         mempool_gen: state.mempool_gen + 1
     }
 
-    {revalidated, _dropped} = revalidate_entries(state.entries, fresh)
+    {revalidated, _dropped} = revalidate_entries(cur_entries, fresh)
     sync_entry_tables(state.by_tx_id, state.by_ticket, revalidated)
     revalidated = publish_read_view(revalidated)
     notify_subscribers(revalidated)
@@ -1848,9 +1974,9 @@ defmodule Mempool.Server do
   defp notify_subscribers(state) do
     summary = %{
       slot: state.slot,
-      count: length(state.entries),
+      count: state.entry_count,
       size_bytes: state.used.bytes,
-      ticket_nos: Enum.map(state.entries, & &1.ticket_no),
+      ticket_nos: Enum.reverse(state.ticket_nos_rev),
       last_ticket_no: state.last_ticket_no
     }
 
@@ -1861,6 +1987,462 @@ defmodule Mempool.Server do
     Enum.each(state.subscribers, fn {pid, _ref} ->
       send(pid, {:mempool_updated, summary})
     end)
+  end
+
+  defp ordered_entries(state), do: Enum.reverse(state.entries_rev)
+
+  defp check_add_rate_limit(state, :local, _peer_id), do: {:ok, state}
+
+  defp check_add_rate_limit(%{remote_rate_burst: burst} = state, :remote, _peer_id)
+       when burst <= 0 do
+    {:ok, state}
+  end
+
+  defp check_add_rate_limit(state, :remote, peer_id) do
+    now_ms = System.monotonic_time(:millisecond)
+    buckets = prune_stale_peer_buckets(state.peer_rate_buckets, now_ms)
+    interval = max(state.remote_rate_interval_ms, 1)
+
+    {tokens, last_ms} =
+      Map.get(buckets, peer_id, {state.remote_rate_burst * 1.0, now_ms})
+
+    elapsed = max(now_ms - last_ms, 0)
+    refilled = min(state.remote_rate_burst * 1.0, tokens + elapsed / interval)
+
+    if refilled >= 1.0 do
+      next_buckets = Map.put(buckets, peer_id, {refilled - 1.0, now_ms})
+      {:ok, %{state | peer_rate_buckets: next_buckets}}
+    else
+      {:error, :mempool_rate_limited, %{state | peer_rate_buckets: buckets}}
+    end
+  end
+
+  defp prune_stale_peer_buckets(buckets, now_ms) do
+    if map_size(buckets) < @max_peer_buckets do
+      buckets
+    else
+      kept =
+        Enum.reduce(buckets, %{}, fn {pid, {_tok, ts} = v}, acc ->
+          if now_ms - ts < 60_000, do: Map.put(acc, pid, v), else: acc
+        end)
+
+      if map_size(kept) >= @max_peer_buckets, do: %{}, else: kept
+    end
+  end
+
+  defp dispatch_or_queue_add_job(job, state) do
+    cond do
+      can_start_worker?(job.source, state) ->
+        {:noreply, start_add_worker(job, state)}
+
+      state.pending_job_count < @max_pending_add_jobs ->
+        {:noreply, enqueue_pending_add_job(job, state)}
+
+      true ->
+        notify_reject(state, job.source, :mempool_busy, nil)
+        {:reply, {:error, :mempool_busy}, state}
+    end
+  end
+
+  defp can_start_worker?(:local, state) do
+    map_size(state.add_workers) < @max_total_add_workers
+  end
+
+  defp can_start_worker?(:remote, state) do
+    map_size(state.add_workers) < @max_total_add_workers and
+      state.remote_worker_count < @max_remote_add_workers
+  end
+
+  defp enqueue_pending_add_job(job, state) do
+    q_key = if job.source == :local, do: :pending_local_jobs, else: :pending_remote_jobs
+    q = Map.fetch!(state, q_key)
+
+    %{state | pending_job_count: state.pending_job_count + 1}
+    |> Map.put(q_key, :queue.in(job, q))
+  end
+
+  defp start_add_worker(job, state) do
+    parent = self()
+    worker_ref = make_ref()
+    snap = build_worker_snapshot(state)
+
+    {pid, mref} =
+      spawn_monitor(fn ->
+        outcome = validate_job_in_worker(snap, job)
+        send(parent, {:add_worker_done, worker_ref, outcome})
+      end)
+
+    entry = %{job: job, pid: pid, mref: mref, source: job.source}
+
+    remote_inc = if job.source == :remote, do: 1, else: 0
+
+    %{
+      state
+      | add_workers: Map.put(state.add_workers, worker_ref, entry),
+        worker_monitors: Map.put(state.worker_monitors, mref, worker_ref),
+        remote_worker_count: state.remote_worker_count + remote_inc
+    }
+  end
+
+  defp pop_add_worker(state, worker_ref) do
+    case Map.pop(state.add_workers, worker_ref) do
+      {nil, _} ->
+        nil
+
+      {entry, rest_workers} ->
+        Process.demonitor(entry.mref, [:flush])
+        remote_dec = if entry.source == :remote, do: 1, else: 0
+
+        next_state = %{
+          state
+          | add_workers: rest_workers,
+            worker_monitors: Map.delete(state.worker_monitors, entry.mref),
+            remote_worker_count: max(state.remote_worker_count - remote_dec, 0)
+        }
+
+        {entry, next_state}
+    end
+  end
+
+  defp pop_add_worker_by_monitor(state, mref) do
+    case Map.pop(state.worker_monitors, mref) do
+      {nil, _} ->
+        nil
+
+      {worker_ref, rest_mons} ->
+        {entry, rest_workers} = Map.pop(state.add_workers, worker_ref)
+        remote_dec = if entry && entry.source == :remote, do: 1, else: 0
+
+        next_state = %{
+          state
+          | add_workers: rest_workers,
+            worker_monitors: rest_mons,
+            remote_worker_count: max(state.remote_worker_count - remote_dec, 0)
+        }
+
+        {entry, next_state}
+    end
+  end
+
+  defp maybe_pump_add_workers(%{pending_job_count: 0} = state), do: state
+
+  defp maybe_pump_add_workers(state) do
+    cond do
+      not :queue.is_empty(state.pending_local_jobs) and can_start_worker?(:local, state) ->
+        {{:value, job}, rest_q} = :queue.out(state.pending_local_jobs)
+
+        %{
+          state
+          | pending_local_jobs: rest_q,
+            pending_job_count: max(state.pending_job_count - 1, 0)
+        }
+        |> start_add_worker_and_continue(job)
+
+      not :queue.is_empty(state.pending_remote_jobs) and can_start_worker?(:remote, state) ->
+        {{:value, job}, rest_q} = :queue.out(state.pending_remote_jobs)
+
+        %{
+          state
+          | pending_remote_jobs: rest_q,
+            pending_job_count: max(state.pending_job_count - 1, 0)
+        }
+        |> start_add_worker_and_continue(job)
+
+      true ->
+        state
+    end
+  end
+
+  defp start_add_worker_and_continue(state, job) do
+    state
+    |> (&start_add_worker(job, &1)).()
+    |> maybe_pump_add_workers()
+  end
+
+  defp build_worker_snapshot(state) do
+    cur_slot = current_validation_slot(state)
+
+    base_state =
+      if state.use_wall_clock and
+           SlotClock.slot_to_epoch(state.clock, cur_slot) > state.base_state.epoch do
+        tick_ledger_to_slot(state.base_state, state.clock, cur_slot)
+      else
+        state.base_state
+      end
+
+    working_state =
+      if state.entry_count == 0 do
+        base_state
+      else
+        state.working_state
+      end
+
+    %{
+      clock: state.clock,
+      network_id: state.network_id,
+      era_history: state.era_history,
+      tip: state.tip,
+      slot: cur_slot,
+      forecast_slot: state.forecast_slot,
+      base_state: base_state,
+      working_state: working_state,
+      spent_utxos: state.spent_utxos,
+      created_utxos: state.created_utxos,
+      utxo_lookup: state.utxo_lookup,
+      capacity: state.capacity,
+      used: state.used,
+      eval_timeout_ms: state.eval_timeout_ms,
+      tx_ids: state.tx_ids,
+      mempool_gen: state.mempool_gen,
+      local_queue_non_empty: queue_has_items?(state, :local),
+      remote_queue_non_empty: queue_has_items?(state, :remote)
+    }
+  end
+
+  defp validate_job_in_worker(snap, job) do
+    case precheck_tx(job.raw_tx, job.source, job.opts, snap) do
+      {:error, reason, tx_id} ->
+        {:error, reason, tx_id, false}
+
+      {:ok, prepared} ->
+        queue_non_empty? =
+          if job.source == :local,
+            do: snap.local_queue_non_empty,
+            else: snap.remote_queue_non_empty
+
+        fits_used? = Measure.fits?(snap.used, prepared.base_measure, snap.capacity)
+
+        if queue_non_empty? or not fits_used? do
+          {:park_candidate, Map.delete(prepared, :decoded)}
+        else
+          pp = snap.base_state.pparams
+
+          try do
+            with :ok <-
+                   if(ledger_tx_size(prepared.decoded) <= pp.max_tx_size,
+                     do: :ok,
+                     else: {:error, "MaxTxSizeUTxO"}
+                   ),
+                 :ok <- check_phase1_ex_units(prepared.decoded, pp),
+                 {:ok, fetched} <- fetch_tx_utxos(prepared.decoded, snap),
+                 {:ok, final_raw, final_wire_size, final_decoded, final_measure, next_ledger,
+                  next_spent, next_created} <-
+                   admit_for_source(prepared, job.source, fetched, snap, pp) do
+              phase2_key =
+                compute_phase2_key(
+                  final_decoded,
+                  fetched,
+                  pp,
+                  snap.era_history,
+                  snap.forecast_slot
+                )
+
+              {:admitted, snap.mempool_gen, snap.slot, prepared.tx_id,
+               Map.drop(prepared, [:decoded]),
+               {final_raw, final_wire_size, final_decoded, final_measure, next_ledger, next_spent,
+                next_created, phase2_key}}
+            else
+              {:error, {:mempool_full, full_measure}} ->
+                {:park_candidate,
+                 prepared |> Map.delete(:decoded) |> Map.put(:base_measure, full_measure)}
+
+              {:error, reason} ->
+                {:error, reason, prepared.tx_id, true}
+            end
+          rescue
+            e -> {:error, {:validation_exception, Exception.message(e)}, prepared.tx_id, true}
+          catch
+            :exit, reason -> {:error, {:validation_exception, reason}, prepared.tx_id, true}
+          end
+        end
+    end
+  end
+
+  defp handle_worker_outcome(job, {:error, reason, tx_id, heavy?}, state) do
+    if heavy? and reason != :already_in_mempool and is_binary(tx_id) and
+         Map.has_key?(state.by_tx_id, tx_id) do
+      notify_reject(state, job.source, :already_in_mempool, tx_id)
+      GenServer.reply(job.from, {:error, :already_in_mempool})
+      state
+    else
+      next_state = maybe_cache_rejected_tx(state, job.cache_key, reason, tx_id, heavy?)
+      notify_reject(next_state, job.source, reason, tx_id)
+      GenServer.reply(job.from, {:error, reason})
+      next_state
+    end
+  end
+
+  defp handle_worker_outcome(job, {:park_candidate, prepared}, state) do
+    cond do
+      job.era_idx != active_era_idx(state) ->
+        notify_reject(state, job.source, {:unsupported_era, job.era_idx}, prepared.tx_id)
+        GenServer.reply(job.from, {:error, {:unsupported_era, job.era_idx}})
+        state
+
+      Map.has_key?(state.by_tx_id, prepared.tx_id) ->
+        notify_reject(state, job.source, :already_in_mempool, prepared.tx_id)
+        GenServer.reply(job.from, {:error, :already_in_mempool})
+        state
+
+      queue_has_items?(state, job.source) or
+          not Measure.fits?(state.used, prepared.base_measure, state.capacity) ->
+        if job.block? do
+          case maybe_park_waiter(prepared, job.from, job.source, job.opts, state) do
+            {:noreply, parked_state} ->
+              parked_state
+
+            {:reply, reply, rej_state} ->
+              GenServer.reply(job.from, reply)
+              rej_state
+          end
+        else
+          notify_reject(state, job.source, :mempool_full, prepared.tx_id)
+          GenServer.reply(job.from, {:error, :mempool_full})
+          state
+        end
+
+      job.retries < 2 ->
+        dispatch_or_requeue_in_handler(%{job | retries: job.retries + 1}, state)
+
+      true ->
+        fallback_sync_add(job, state)
+    end
+  end
+
+  defp handle_worker_outcome(
+         job,
+         {:admitted, snap_gen, snap_slot, tx_id, prepared_meta, res},
+         state
+       ) do
+    {final_raw, final_wire_size, final_decoded, final_measure, next_ledger, next_spent,
+     next_created, phase2_key} = res
+
+    cur_slot = current_validation_slot(state)
+
+    cond do
+      job.era_idx != active_era_idx(state) ->
+        notify_reject(state, job.source, {:unsupported_era, job.era_idx}, tx_id)
+        GenServer.reply(job.from, {:error, {:unsupported_era, job.era_idx}})
+        state
+
+      Map.has_key?(state.by_tx_id, tx_id) ->
+        notify_reject(state, job.source, :already_in_mempool, tx_id)
+        GenServer.reply(job.from, {:error, :already_in_mempool})
+        state
+
+      queue_has_items?(state, job.source) or
+          not Measure.fits?(state.used, final_measure, state.capacity) ->
+        if job.block? do
+          park_meta = %{prepared_meta | base_measure: final_measure}
+
+          case maybe_park_waiter(park_meta, job.from, job.source, job.opts, state) do
+            {:noreply, parked_state} ->
+              parked_state
+
+            {:reply, reply, rej_state} ->
+              GenServer.reply(job.from, reply)
+              rej_state
+          end
+        else
+          notify_reject(state, job.source, :mempool_full, tx_id)
+          GenServer.reply(job.from, {:error, :mempool_full})
+          state
+        end
+
+      state.mempool_gen == snap_gen and cur_slot == snap_slot ->
+        ticket_no = state.last_ticket_no + 1
+
+        entry = %Entry{
+          tx_id: tx_id,
+          ticket_no: ticket_no,
+          raw_tx: final_raw,
+          wire_size: final_wire_size,
+          decoded_tx: final_decoded,
+          measure: final_measure,
+          era_idx: job.era_idx,
+          inserted_at_ms: System.monotonic_time(:millisecond),
+          phase2_key: phase2_key
+        }
+
+        next_state =
+          state
+          |> apply_entry_state(entry, next_ledger, next_spent, next_created, final_measure)
+          |> Map.put(:last_ticket_no, ticket_no)
+          |> publish_read_view()
+
+        notify_subscribers(next_state)
+
+        drained =
+          if next_state.waiter_count > 0 do
+            drain_waiters(next_state)
+          else
+            next_state
+          end
+
+        GenServer.reply(job.from, {:ok, entry})
+        drained
+
+      job.retries < 2 ->
+        dispatch_or_requeue_in_handler(%{job | retries: job.retries + 1}, state)
+
+      true ->
+        fallback_sync_add(job, state)
+    end
+  end
+
+  defp dispatch_or_requeue_in_handler(job, state) do
+    case dispatch_or_queue_add_job(job, state) do
+      {:noreply, next_state} ->
+        next_state
+
+      {:reply, reply, rej_state} ->
+        GenServer.reply(job.from, reply)
+        rej_state
+    end
+  end
+
+  defp fallback_sync_add(job, state) do
+    case precheck_tx(job.raw_tx, job.source, job.opts, state) do
+      {:error, reason, tx_id} ->
+        next_state = maybe_cache_rejected_tx(state, job.cache_key, reason, tx_id, false)
+        notify_reject(next_state, job.source, reason, tx_id)
+        GenServer.reply(job.from, {:error, reason})
+        next_state
+
+      {:ok, prepared} ->
+        case complete_add_tx(prepared, state) do
+          {:ok, entry, next_state} ->
+            next_state = publish_read_view(next_state)
+            notify_subscribers(next_state)
+            GenServer.reply(job.from, {:ok, entry})
+            next_state
+
+          {:error, {:mempool_full, full_measure}} when job.block? ->
+            park_meta = prepared |> Map.delete(:decoded) |> Map.put(:base_measure, full_measure)
+
+            case maybe_park_waiter(park_meta, job.from, job.source, job.opts, state) do
+              {:noreply, parked} ->
+                parked
+
+              {:reply, reply, rej} ->
+                GenServer.reply(job.from, reply)
+                rej
+            end
+
+          {:error, {:mempool_full, _}} ->
+            notify_reject(state, job.source, :mempool_full, prepared.tx_id)
+            GenServer.reply(job.from, {:error, :mempool_full})
+            state
+
+          {:error, reason} ->
+            next_state =
+              maybe_cache_rejected_tx(state, job.cache_key, reason, prepared.tx_id, true)
+
+            notify_reject(next_state, job.source, reason, prepared.tx_id)
+            GenServer.reply(job.from, {:error, reason})
+            next_state
+        end
+    end
   end
 
   defp ledger_tx_size(decoded) do

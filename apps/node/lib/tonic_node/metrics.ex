@@ -48,6 +48,7 @@ defmodule TonicNode.Metrics do
   ]
 
   @latency_buckets [1, 2, 5, 10, 20, 50, 100, 250, 1_000]
+  @max_labeled_entries 512
 
   def start_link(opts \\ []) do
     {gen_opts, server_opts} = Keyword.split(opts, [:name])
@@ -87,7 +88,15 @@ defmodule TonicNode.Metrics do
     table = table_for(server)
     sorted_labels = labels |> Enum.map(fn {k, v} -> {to_string(k), to_string(v)} end) |> Enum.sort()
     ets_key = {:labeled_counter, Atom.to_string(metric), sorted_labels}
-    :ets.update_counter(table, ets_key, {2, delta}, {ets_key, 0})
+
+    bounded_key =
+      if :ets.member(table, ets_key) or :ets.info(table, :size) < @max_labeled_entries do
+        ets_key
+      else
+        {:labeled_counter, Atom.to_string(metric), [{"overflow", "true"}]}
+      end
+
+    :ets.update_counter(table, bounded_key, {2, delta}, {bounded_key, 0})
     :ok
   catch
     _, _ -> :ok
@@ -100,7 +109,11 @@ defmodule TonicNode.Metrics do
     table = table_for(server)
     sorted_labels = labels |> Enum.map(fn {k, v} -> {to_string(k), to_string(v)} end) |> Enum.sort()
     ets_key = {:labeled_gauge, Atom.to_string(metric), sorted_labels}
-    :ets.insert(table, {ets_key, value})
+
+    if :ets.member(table, ets_key) or :ets.info(table, :size) < @max_labeled_entries do
+      :ets.insert(table, {ets_key, value})
+    end
+
     :ok
   catch
     _, _ -> :ok
@@ -152,8 +165,7 @@ defmodule TonicNode.Metrics do
   end
 
   def snapshot(server) do
-    table = table_for(server)
-    started_ms = GenServer.call(server, :started_at_ms)
+    {table, started_ms} = table_and_start_for(server)
 
     values =
       (@gauge_keys ++ @counter_keys)
@@ -204,6 +216,7 @@ defmodule TonicNode.Metrics do
     Process.flag(:trap_exit, true)
     table = :ets.new(:tonic_node_metrics, [:set, :public, read_concurrency: true, write_concurrency: true])
     started_at_ms = System.monotonic_time(:millisecond)
+    :persistent_term.put({__MODULE__, self()}, {table, started_at_ms})
     conn_counter = :atomics.new(1, signed: true)
 
     Enum.each(@gauge_keys ++ @counter_keys, fn k ->
@@ -296,6 +309,7 @@ defmodule TonicNode.Metrics do
 
   @impl true
   def terminate(_reason, state) do
+    :persistent_term.erase({__MODULE__, self()})
     if state.listen_socket, do: :gen_tcp.close(state.listen_socket)
     :ok
   catch
@@ -303,18 +317,43 @@ defmodule TonicNode.Metrics do
   end
 
   defp table_for(pid) when is_pid(pid) do
-    case Process.get({__MODULE__, :table_cache, pid}) do
-      nil ->
-        t = GenServer.call(pid, :table)
-        Process.put({__MODULE__, :table_cache, pid}, t)
-        t
+    case :persistent_term.get({__MODULE__, pid}, nil) do
+      {table, _started_ms} ->
+        table
 
-      t ->
-        t
+      nil ->
+        case Process.get({__MODULE__, :table_cache, pid}) do
+          nil ->
+            t = GenServer.call(pid, :table)
+            Process.put({__MODULE__, :table_cache, pid}, t)
+            t
+
+          t ->
+            t
+        end
     end
   end
 
-  defp table_for(name), do: GenServer.call(name, :table)
+  defp table_for(name) do
+    case GenServer.whereis(name) do
+      pid when is_pid(pid) -> table_for(pid)
+      nil -> GenServer.call(name, :table)
+    end
+  end
+
+  defp table_and_start_for(pid) when is_pid(pid) do
+    case :persistent_term.get({__MODULE__, pid}, nil) do
+      {table, started_ms} -> {table, started_ms}
+      nil -> {table_for(pid), GenServer.call(pid, :started_at_ms)}
+    end
+  end
+
+  defp table_and_start_for(name) do
+    case GenServer.whereis(name) do
+      pid when is_pid(pid) -> table_and_start_for(pid)
+      nil -> {table_for(name), GenServer.call(name, :started_at_ms)}
+    end
+  end
 
   defp accept_loop(listen_socket, server_pid, conn_counter) do
     case :gen_tcp.accept(listen_socket) do

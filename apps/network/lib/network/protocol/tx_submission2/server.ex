@@ -11,6 +11,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
   @short_wait_ms TxSubmission2.short_wait_ms()
   @default_max_ids_req 3
   @default_max_txs_req 2
+  @default_rate_limit_burst 64
+  @default_rate_limit_interval_ms 20
 
   def child_spec(opts) do
     %{
@@ -49,6 +51,11 @@ defmodule Network.Protocol.TxSubmission2.Server do
            one_by_one: true
          ) do
       :ok ->
+        rate_limit_burst = Keyword.get(opts, :rate_limit_burst, @default_rate_limit_burst)
+
+        rate_limit_interval_ms =
+          Keyword.get(opts, :rate_limit_interval_ms, @default_rate_limit_interval_ms)
+
         data = %{
           mux: mux,
           provider_mod: provider_mod,
@@ -57,6 +64,11 @@ defmodule Network.Protocol.TxSubmission2.Server do
           max_ids_req: max_ids_req,
           max_txs_req: max_txs_req,
           short_wait_ms: short_wait_ms,
+          rate_limit_burst: rate_limit_burst,
+          rate_limit_interval_ms: rate_limit_interval_ms,
+          rate_tokens: rate_limit_burst * 1.0,
+          rate_last_refill_ms: System.monotonic_time(:millisecond),
+          rejected_streak: 0,
           unacked: [],
           pending_req_count: 0,
           requested_batch: %{},
@@ -173,8 +185,8 @@ defmodule Network.Protocol.TxSubmission2.Server do
 
         {worker_pid, mref} =
           spawn_monitor(fn ->
-            add_validated_txs(validated, data)
-            send(parent, {:txs_added, req_ref})
+            {accepted, rejected} = add_validated_txs(validated, data, parent)
+            send(parent, {:txs_added, req_ref, accepted, rejected})
           end)
 
         {:next_state, :st_adding_txs,
@@ -199,7 +211,11 @@ defmodule Network.Protocol.TxSubmission2.Server do
     {:stop, {:shutdown, {:mux_closed, reason}}, data}
   end
 
-  def st_adding_txs(:info, {:txs_added, req_ref}, %{pending_worker: {_pid, mref, req_ref}} = data) do
+  def st_adding_txs(
+        :info,
+        {:txs_added, req_ref, accepted, rejected},
+        %{pending_worker: {_pid, mref, req_ref}} = data
+      ) do
     Process.demonitor(mref, [:flush])
 
     Mux.ack(data.mux, @protocol_id, data.pending_txs_bytes,
@@ -209,13 +225,31 @@ defmodule Network.Protocol.TxSubmission2.Server do
 
     updated = mark_batch_done(data.unacked, data.requested_batch)
 
-    drive_idle(%{
-      data
-      | unacked: updated,
-        requested_batch: %{},
-        pending_worker: nil,
-        pending_txs_bytes: 0
-    })
+    next_streak =
+      if accepted == 0 and rejected > 0 do
+        data.rejected_streak + rejected
+      else
+        0
+      end
+
+    {next_data, cooldown_ms} =
+      consume_tx_budget(
+        %{
+          data
+          | unacked: updated,
+            requested_batch: %{},
+            pending_worker: nil,
+            pending_txs_bytes: 0,
+            rejected_streak: next_streak
+        },
+        accepted + rejected
+      )
+
+    if cooldown_ms > 0 do
+      {:next_state, :st_cooldown, next_data, [{:state_timeout, cooldown_ms, :cooldown_done}]}
+    else
+      drive_idle(next_data)
+    end
   end
 
   def st_adding_txs(
@@ -250,6 +284,24 @@ defmodule Network.Protocol.TxSubmission2.Server do
 
     {:stop, {:shutdown, {:agency_violation, :st_adding_txs, ann.raw}},
      %{data | pending_worker: nil}}
+  end
+
+  def st_cooldown(:state_timeout, :cooldown_done, data) do
+    drive_idle(data)
+  end
+
+  def st_cooldown(:info, {:mux_closed, @protocol_id, reason}, data) do
+    {:stop, {:shutdown, {:mux_closed, reason}}, data}
+  end
+
+  def st_cooldown(:info, {:mux_raw, @protocol_id, raw}, data) do
+    Mux.ack(data.mux, @protocol_id, byte_size(raw), role: :responder)
+    {:stop, {:shutdown, {:agency_violation, :st_idle, raw}}, data}
+  end
+
+  def st_cooldown(:info, {:mux_msg, @protocol_id, ann}, data) do
+    Mux.ack(data.mux, @protocol_id, byte_size(ann.raw), role: :responder)
+    {:stop, {:shutdown, {:agency_violation, :st_idle, ann.raw}}, data}
   end
 
   def st_done(:info, {:mux_closed, @protocol_id, _reason}, data) do
@@ -452,13 +504,14 @@ defmodule Network.Protocol.TxSubmission2.Server do
     end
   end
 
-  defp add_validated_txs(validated, data) do
-    Enum.each(validated, fn {era_idx, tx_id, raw_tx} ->
+  defp add_validated_txs(validated, data, peer_pid) do
+    Enum.reduce(validated, {0, 0}, fn {era_idx, tx_id, raw_tx}, {acc_ok, acc_rej} ->
       case data.provider_mod.add_tx(
              data.provider_arg,
              raw_tx,
              era_idx: era_idx,
              source: :remote,
+             peer_id: peer_pid,
              call_timeout: :infinity
            ) do
         {:ok, entry} ->
@@ -466,12 +519,45 @@ defmodule Network.Protocol.TxSubmission2.Server do
             data.on_tx_accepted.(entry)
           end
 
+          {acc_ok + 1, acc_rej}
+
         {:error, reason} ->
           if is_function(data.on_tx_rejected, 1) do
             data.on_tx_rejected.(%{tx_id: tx_id, reason: reason})
           end
+
+          {acc_ok, acc_rej + 1}
       end
     end)
+  end
+
+  defp consume_tx_budget(%{rate_limit_burst: burst} = data, _count) when burst <= 0 do
+    {data, 0}
+  end
+
+  defp consume_tx_budget(data, count) do
+    now_ms = System.monotonic_time(:millisecond)
+    elapsed = max(now_ms - data.rate_last_refill_ms, 0)
+    interval = max(data.rate_limit_interval_ms, 1)
+    refilled = min(data.rate_limit_burst * 1.0, data.rate_tokens + elapsed / interval)
+    remaining = refilled - count
+
+    token_delay =
+      if remaining < 0.0 do
+        min(trunc((-remaining + 1.0) * interval), 2_000)
+      else
+        0
+      end
+
+    streak_delay =
+      if data.rejected_streak >= 3 do
+        min(data.rejected_streak * 25, 1_000)
+      else
+        0
+      end
+
+    next_data = %{data | rate_tokens: max(remaining, 0.0), rate_last_refill_ms: now_ms}
+    {next_data, max(token_delay, streak_delay)}
   end
 
   defp mark_batch_done(unacked, requested_batch) do

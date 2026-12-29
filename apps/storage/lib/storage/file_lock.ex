@@ -12,7 +12,11 @@ defmodule Storage.FileLock do
         {:error, :sh_executable_not_found}
 
       true ->
-        with :ok <- File.mkdir_p(Path.dirname(lock_path)) do
+        parent = Path.dirname(lock_path)
+
+        with :ok <- reject_if_symlink(parent),
+             :ok <- File.mkdir_p(parent),
+             :ok <- reject_if_symlink(lock_path) do
           port =
             Port.open({:spawn_executable, flock_bin}, [
               :binary,
@@ -20,8 +24,24 @@ defmodule Storage.FileLock do
               args: ["-n", lock_path, sh_bin, "-c", "echo locked; read _"]
             ])
 
-          wait_locked(port, <<>>, lock_path)
+          case wait_locked(port, <<>>, lock_path) do
+            {:ok, locked_port} ->
+              _ = File.chmod(lock_path, 0o600)
+              {:ok, locked_port}
+
+            err ->
+              err
+          end
         end
+    end
+  end
+
+  defp reject_if_symlink(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :symlink}} -> {:error, {:insecure_symlink, path}}
+      {:ok, _} -> :ok
+      {:error, :enoent} -> :ok
+      {:error, reason} -> {:error, reason}
     end
   end
 

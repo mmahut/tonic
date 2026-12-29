@@ -1815,4 +1815,89 @@ defmodule Mempool.MempoolTest do
 
     GenServer.stop(mp)
   end
+
+  test "SEC-01: async worker validation does not block GenServer, reject cache survives mempool_gen, and remote waiter bytes are capped" do
+    seed = :binary.copy(<<0xD1>>, 32)
+    {_, _, addr} = key_addr(seed)
+    in_slow = {:binary.copy(<<0xD2>>, 32), 0}
+    in_fast = {:binary.copy(<<0xD3>>, 32), 0}
+    in_bad = {:binary.copy(<<0xD4>>, 32), 0}
+
+    test_pid = self()
+
+    slow_lookup = fn
+      ^in_slow ->
+        send(test_pid, :slow_lookup_started)
+
+        receive do
+          :release_slow -> :not_found
+        after
+          500 -> :not_found
+        end
+
+      ^in_fast ->
+        {:ok, make_utxo_out(addr, 10_000_000)}
+
+      _ ->
+        :not_found
+    end
+
+    {:ok, mp} =
+      Mempool.start_link(
+        clock: SlotClock.preprod(),
+        network_id: 0,
+        tip: %{slot: 100, block_no: 5, hash: <<5::256>>},
+        base_state: State.new(network_id: 0, pparams: base_pparams()),
+        utxo_lookup: slow_lookup,
+        max_remote_waiter_bytes: 500
+      )
+
+    {_, slow_raw} = build_signed_tx([in_slow], [{addr, 9_800_000}], 200_000, [seed])
+    {_, fast_raw} = build_signed_tx([in_fast], [{addr, 9_800_000}], 200_000, [seed])
+    {_, bad_raw} = build_signed_tx([in_bad], [{addr, 9_800_000}], 200_000, [seed])
+
+    slow_task = Task.async(fn -> Mempool.add_tx(mp, slow_raw, source: :remote) end)
+    assert_receive :slow_lookup_started, 1_000
+
+    snap_during = Mempool.snapshot(mp)
+    assert snap_during.slot == 101
+
+    assert {:error, "BadInputsUTxO"} = Mempool.add_tx(mp, bad_raw, source: :remote)
+    assert {:ok, _fast_entry} = Mempool.add_tx(mp, fast_raw, source: :local)
+    assert {:error, "BadInputsUTxO"} = Mempool.add_tx(mp, bad_raw, source: :remote)
+
+    st = :sys.get_state(mp)
+    assert Enum.any?(st.rejected_txs, fn {{_era, src, _hash}, _v} -> src == :remote end)
+
+    assert {:error, "BadInputsUTxO"} = Task.await(slow_task, 2_000)
+
+    seed2 = :binary.copy(<<0xD5>>, 32)
+    {_, _, addr2} = key_addr(seed2)
+    in_w1 = {:binary.copy(<<0xD6>>, 32), 0}
+    in_w2 = {:binary.copy(<<0xD7>>, 32), 0}
+    w_utxos = %{in_w1 => make_utxo_out(addr2, 10_000_000), in_w2 => make_utxo_out(addr2, 10_000_000)}
+    {_, w1_raw} = build_signed_tx([in_w1], [{addr2, 9_800_000}], 200_000, [seed2])
+    {_, w2_raw} = build_signed_tx([in_w2], [{addr2, 9_800_000}], 200_000, [seed2])
+
+    {:ok, mp_cap} =
+      Mempool.start_link(
+        clock: SlotClock.preprod(),
+        network_id: 0,
+        tip: %{slot: 100, block_no: 5, hash: <<5::256>>},
+        base_state: State.new(network_id: 0, pparams: base_pparams()),
+        utxo_lookup: fn k -> Map.fetch(w_utxos, k) end,
+        capacity_override: byte_size(w1_raw) + 10,
+        max_remote_waiter_bytes: byte_size(w2_raw) + 5
+      )
+
+    assert {:ok, _} = Mempool.add_tx(mp_cap, w1_raw, source: :local)
+    w2_task = Task.async(fn -> Mempool.add_tx(mp_cap, w2_raw, source: :remote) end)
+    Process.sleep(30)
+    assert {:error, :already_in_mempool} = Mempool.add_tx(mp_cap, w2_raw, source: :remote)
+    assert {:error, :mempool_waiter_queue_full} = Mempool.add_tx(mp_cap, fast_raw, source: :remote)
+
+    Task.shutdown(w2_task, :brutal_kill)
+    GenServer.stop(mp_cap)
+    GenServer.stop(mp)
+  end
 end

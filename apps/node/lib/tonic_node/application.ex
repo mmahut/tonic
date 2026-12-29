@@ -7,6 +7,16 @@ defmodule TonicNode.Application do
       :ets.new(:tonic_sync_manager_ps, [:named_table, :set, :public, {:read_concurrency, true}])
     end
 
+    if :ets.whereis(:tonic_log_throttle) == :undefined do
+      :ets.new(:tonic_log_throttle, [
+        :named_table,
+        :set,
+        :public,
+        {:read_concurrency, true},
+        {:write_concurrency, true}
+      ])
+    end
+
     children = [
       {Registry, keys: :unique, name: TonicNode.Registry}
     ]

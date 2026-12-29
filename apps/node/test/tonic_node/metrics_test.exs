@@ -62,4 +62,39 @@ defmodule TonicNode.MetricsTest do
       other -> other
     end
   end
+
+  test "SEC-08: registry-named Metrics resolves lock-free via persistent_term and throttles remote logs" do
+    reg_name = :"sec08_reg_#{System.unique_integer([:positive])}"
+    {:ok, _} = Registry.start_link(keys: :unique, name: reg_name)
+    via_name = {:via, Registry, {reg_name, :metrics}}
+    {:ok, m} = Metrics.start_link(name: via_name)
+
+    assert is_tuple(:persistent_term.get({Metrics, m}, nil))
+
+    :sys.suspend(m)
+
+    task =
+      Task.async(fn ->
+        Metrics.inc_counter(via_name, :tonic_blocks_applied_total, 2)
+        Metrics.set_gauge(via_name, :tonic_peers_inbound, 3)
+        Metrics.snapshot(via_name)
+      end)
+
+    snap = Task.await(task, 1_000)
+    :sys.resume(m)
+    assert snap.tonic_blocks_applied_total == 2
+    assert snap.tonic_peers_inbound == 3
+
+    key = {:sec08_test, System.unique_integer([:positive])}
+
+    log =
+      capture_log(fn ->
+        for i <- 1..5 do
+          TonicNode.Log.warning_throttled("txsub", "tx_dropped", key, 60_000, %{seq: i})
+        end
+      end)
+
+    assert length(String.split(log, "tx_dropped")) == 2
+    GenServer.stop(m)
+  end
 end

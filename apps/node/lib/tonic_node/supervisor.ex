@@ -121,17 +121,30 @@ defmodule TonicNode.Supervisor do
          utxo_lookup: fn tx_in -> ChainDB.get_utxo(chain_db_name, tx_in) end,
          on_reject: fn source, reason, tx_id ->
            Metrics.inc_counter(metrics_name, :tonic_mempool_rejected_total, 1)
+           short = short_reason(reason)
 
            Metrics.inc_labeled_counter(metrics_name, :tonic_mempool_rejected_by_reason_total, %{
              source: Atom.to_string(source),
-             reason: short_reason(reason)
+             reason: short
            })
 
-           Log.warning("mempool", "tx_rejected", %{
+           fields = %{
              source: source,
-             reason: short_reason(reason),
+             reason: short,
              tx_id: if(is_binary(tx_id), do: Base.encode16(tx_id, case: :lower), else: nil)
-           })
+           }
+
+           if source == :remote do
+             Log.warning_throttled(
+               "mempool",
+               "tx_rejected",
+               {:mempool_reject, :remote, short},
+               5_000,
+               fields
+             )
+           else
+             Log.warning("mempool", "tx_rejected", fields)
+           end
          end,
          on_change: fn summary ->
            Metrics.set_gauge(metrics_name, :tonic_mempool_txs, summary.count)
@@ -295,32 +308,46 @@ defmodule TonicNode.Supervisor do
              end,
              on_tx_rejected: fn %{tx_id: tx_id, reason: reason} ->
                Metrics.inc_counter(metrics_name, :tonic_txsub_dropped_total, 1)
+               short = short_reason(reason)
 
                Metrics.inc_labeled_counter(metrics_name, :tonic_txsub_dropped_by_reason_total, %{
-                 reason: short_reason(reason)
+                 reason: short
                })
 
-               Log.warning("txsub", "tx_dropped", %{
-                 reason: short_reason(reason),
-                 tx_id: Base.encode16(tx_id, case: :lower)
-               })
+               Log.warning_throttled(
+                 "txsub",
+                 "tx_dropped",
+                 {:txsub_drop, short},
+                 5_000,
+                 %{
+                   reason: short,
+                   tx_id: Base.encode16(tx_id, case: :lower)
+                 }
+               )
              end,
              on_peer_disconnect: fn ip, reason ->
                Metrics.inc_counter(metrics_name, :tonic_peer_disconnects_total, 1)
+               short = short_reason(reason)
 
                Metrics.inc_labeled_counter(
                  metrics_name,
                  :tonic_peer_disconnects_by_reason_total,
                  %{
                    direction: "inbound",
-                   reason: short_reason(reason)
+                   reason: short
                  }
                )
 
-               Log.warning("n2n_server", "inbound_peer_disconnected", %{
-                 peer: inspect(ip),
-                 reason: inspect(reason)
-               })
+               Log.warning_throttled(
+                 "n2n_server",
+                 "inbound_peer_disconnected",
+                 {:inbound_dc, short},
+                 5_000,
+                 %{
+                   peer: inspect(ip),
+                   reason: inspect(reason)
+                 }
+               )
              end
            ] ++ extra_n2n_opts}
         ]
