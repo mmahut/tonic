@@ -6,7 +6,7 @@ defmodule Network.Protocol.PeerSharing do
 
   @protocol_id 10
   @max_msg_size 5_760
-  @max_shared_peers 230
+  @max_shared_peers 10
   @busy_timeout_ms 60_000
 
   def protocol_id, do: @protocol_id

@@ -41,7 +41,7 @@ defmodule Consensus.Praos.SnapshotExtractor do
 
   @spec extract_binary(binary()) :: {:ok, extracted()} | {:error, term()}
   def extract_binary(bin) when is_binary(bin) do
-    with {:ok, root} <- Cbor.decode(bin),
+    with {:ok, root} <- Cbor.decode(bin, max_nodes: :infinity),
          {:array, [ver_a, ext_a]} <- unwrap(root),
          {:uint, version} when version in [1, 2] <- unwrap(ver_a),
          {:array, [ls_a, hs_a | _]} <- unwrap(ext_a),

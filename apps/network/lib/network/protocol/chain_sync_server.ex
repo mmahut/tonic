@@ -68,6 +68,15 @@ defmodule Network.Protocol.ChainSyncServer do
     idle_timeout_ms = Keyword.get(opts, :idle_timeout_ms, default_idle)
     on_served = Keyword.get(opts, :on_served)
 
+    default_max_requests =
+      case mode do
+        :blocks -> :infinity
+        _ -> 20_000
+      end
+
+    max_requests_per_window = Keyword.get(opts, :max_requests_per_window, default_max_requests)
+    budget_window_ms = Keyword.get(opts, :budget_window_ms, 60_000)
+
     case Mux.register(mux, protocol_id, self(),
            role: :responder,
            max_msg_size: @max_msg_size,
@@ -91,6 +100,10 @@ defmodule Network.Protocol.ChainSyncServer do
           mode: mode,
           idle_timeout_ms: idle_timeout_ms,
           on_served: on_served,
+          max_requests_per_window: max_requests_per_window,
+          budget_window_ms: budget_window_ms,
+          budget_window_start_ms: System.monotonic_time(:millisecond),
+          budget_requests: 0,
           cursor: init_cursor,
           pending_rollback: init_cursor,
           awaiting_ack_bytes: nil
@@ -119,10 +132,21 @@ defmodule Network.Protocol.ChainSyncServer do
       case {decoded, next_state} do
         {{:find_intersect, points}, :st_intersect} ->
           Mux.ack(data.mux, proto_id, msg_bytes, role: :responder)
-          handle_find_intersect(points, data)
+
+          case consume_request_budget(data) do
+            {:ok, next_data} -> handle_find_intersect(points, next_data)
+            {:error, reason} -> {:stop, {:shutdown, reason}, data}
+          end
 
         {:request_next, :st_next_can_await} ->
-          handle_request_next(msg_bytes, data)
+          case consume_request_budget(data) do
+            {:ok, next_data} ->
+              handle_request_next(msg_bytes, next_data)
+
+            {:error, reason} ->
+              Mux.ack(data.mux, proto_id, msg_bytes, role: :responder)
+              {:stop, {:shutdown, reason}, data}
+          end
 
         {:done, :st_done} ->
           Mux.ack(data.mux, proto_id, msg_bytes, role: :responder)
@@ -150,6 +174,27 @@ defmodule Network.Protocol.ChainSyncServer do
 
   def st_idle(:info, {:mux_closed, proto_id, reason}, %{protocol_id: proto_id} = data) do
     {:stop, {:shutdown, {:mux_closed, reason}}, data}
+  end
+
+  defp consume_request_budget(%{max_requests_per_window: :infinity} = data), do: {:ok, data}
+
+  defp consume_request_budget(data) do
+    now_ms = System.monotonic_time(:millisecond)
+
+    {win_start, reqs} =
+      if now_ms - data.budget_window_start_ms >= data.budget_window_ms do
+        {now_ms, 0}
+      else
+        {data.budget_window_start_ms, data.budget_requests}
+      end
+
+    next_reqs = reqs + 1
+
+    if is_integer(data.max_requests_per_window) and next_reqs > data.max_requests_per_window do
+      {:error, :request_budget_exceeded}
+    else
+      {:ok, %{data | budget_window_start_ms: win_start, budget_requests: next_reqs}}
+    end
   end
 
   def st_next_must_reply(:info, {:chain_update, _tip}, data) do

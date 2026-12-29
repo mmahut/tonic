@@ -174,7 +174,7 @@ defmodule Network.Protocol.HandshakeN2C do
   end
 
   def accept(socket, opts \\ []) do
-    timeout_ms = Keyword.get(opts, :timeout_ms, :infinity)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
 
     versions =
       opts

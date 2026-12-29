@@ -340,10 +340,17 @@ defmodule Network.Protocol.LeiosNotify do
 
   defp decode_announcement_header(%Annotated{
          term: {:tag, 24, %Annotated{term: {:bytes, inner_raw}}}
-       }) do
-    with {:ok, inner_ann} <- Cbor.decode(inner_raw, max_depth: Cbor.block_max_depth()) do
+       })
+       when byte_size(inner_raw) <= 65_535 do
+    with {:ok, inner_ann} <- Cbor.decode(inner_raw, max_depth: 32, max_nodes: 256) do
       Point.decode_wrapped_header(inner_ann)
     end
+  end
+
+  defp decode_announcement_header(%Annotated{
+         term: {:tag, 24, %Annotated{term: {:bytes, _inner_raw}}}
+       }) do
+    {:error, :leios_header_too_large}
   end
 
   defp decode_announcement_header(header_ann) do
@@ -381,7 +388,7 @@ defmodule Network.Protocol.LeiosNotify do
   end
 
   defp decode_raw_message(raw) do
-    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+    with {:ok, ann} <- Cbor.decode(raw, max_depth: 64, max_nodes: 4_096) do
       decode_message(ann)
     end
   end

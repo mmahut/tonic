@@ -2,7 +2,7 @@ defmodule Network.Protocol.LocalStateQueryServer do
   @behaviour :gen_statem
 
   alias Network.{Mux, Point}
-  alias Network.Protocol.LocalStateQuery
+  alias Network.Protocol.{HandshakeN2C, LocalStateQuery}
 
   @protocol_id 7
   @max_msg_size 16_777_216
@@ -59,6 +59,7 @@ defmodule Network.Protocol.LocalStateQueryServer do
           provider_mod: provider_mod,
           provider_arg: provider_arg,
           acquired: nil,
+          n2c_version: resolve_n2c_version(opts, mux),
           acquire_timeout_ms: Keyword.get(opts, :acquire_timeout_ms, @acquire_timeout_ms)
         }
 
@@ -249,11 +250,19 @@ defmodule Network.Protocol.LocalStateQueryServer do
   end
 
   defp evaluate_shelley_inner(inner, data) do
-    case data.provider_mod.query_state(data.provider_arg, data.acquired, {:shelley, inner}) do
-      {:ok, value} -> {:ok, encode_shelley_result(inner, value)}
-      {:error, _} = err -> err
+    if v21_query?(inner) and is_integer(data.n2c_version) and data.n2c_version < 21 do
+      {:error, {:unsupported_in_version, inner, data.n2c_version}}
+    else
+      case data.provider_mod.query_state(data.provider_arg, data.acquired, {:shelley, inner}) do
+        {:ok, value} -> {:ok, encode_shelley_result(inner, value)}
+        {:error, _} = err -> err
+      end
     end
   end
+
+  defp v21_query?({:get_pool_distr2, _}), do: true
+  defp v21_query?(:get_stake_distribution2), do: true
+  defp v21_query?(_), do: false
 
   defp encode_top_level_result(:get_system_start, system_start_ms)
        when is_integer(system_start_ms) do
@@ -434,6 +443,23 @@ defmodule Network.Protocol.LocalStateQueryServer do
 
   defp acquire_timeout_actions(ms) when is_integer(ms),
     do: [{:state_timeout, ms, :acquire_timeout}]
+
+  defp resolve_n2c_version(opts, mux) do
+    case Keyword.get(opts, :n2c_version) do
+      v when is_integer(v) ->
+        HandshakeN2C.decode_version(v)
+
+      _ ->
+        try do
+          case Mux.negotiated(mux) do
+            {:ok, %{version: v}} when is_integer(v) -> HandshakeN2C.decode_version(v)
+            _ -> nil
+          end
+        catch
+          :exit, _ -> nil
+        end
+    end
+  end
 
   defp safe_send(mux, payload) do
     Mux.send_payload(mux, @protocol_id, :responder, payload, 300_000)

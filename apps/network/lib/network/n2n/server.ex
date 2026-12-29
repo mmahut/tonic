@@ -25,6 +25,9 @@ defmodule Network.N2N.Server do
     max_per_subnet = Keyword.get(opts, :max_per_subnet, 16)
     max_handshakes = Keyword.get(opts, :max_handshakes, 32)
     handshake_timeout_ms = Keyword.get(opts, :handshake_timeout_ms, 15_000)
+    max_conn_lifetime_ms = Keyword.get(opts, :max_conn_lifetime_ms, 86_400_000)
+    max_accepts_per_ip_window = Keyword.get(opts, :max_accepts_per_ip_window, 60)
+    accept_churn_window_ms = Keyword.get(opts, :accept_churn_window_ms, 60_000)
 
     handshake_evict_grace_ms =
       Keyword.get(opts, :handshake_evict_grace_ms, min(2_000, div(handshake_timeout_ms, 2)))
@@ -72,6 +75,10 @@ defmodule Network.N2N.Server do
          max_handshakes_per_ip: max_handshakes_per_ip,
          handshake_timeout_ms: handshake_timeout_ms,
          handshake_evict_grace_ms: handshake_evict_grace_ms,
+         max_conn_lifetime_ms: max_conn_lifetime_ms,
+         max_accepts_per_ip_window: max_accepts_per_ip_window,
+         accept_churn_window_ms: accept_churn_window_ms,
+         accept_churn_by_ip: %{},
          connections: %{},
          handshakes: %{},
          child_monitors: %{},
@@ -143,10 +150,14 @@ defmodule Network.N2N.Server do
     ip_hs_count = Enum.count(state.handshakes, fn {_t, h} -> h.ip == ip end)
     skey = subnet_key(ip)
     subnet_count = if skey, do: Map.get(state.by_subnet, skey, 0), else: 0
+    {churn_exceeded?, next_churn} = check_accept_churn(ip, now_ms, state)
 
     cond do
       state.loopback_only and not loopback_ip?(ip) ->
         {:reply, {:reject, :loopback_only}, state}
+
+      churn_exceeded? ->
+        {:reply, {:reject, :ip_churn_limit}, %{state | accept_churn_by_ip: next_churn}}
 
       active + in_hs >= state.hard_limit ->
         {:reply, {:reject, :hard_limit}, state}
@@ -194,10 +205,31 @@ defmodule Network.N2N.Server do
           state
           | handshakes: Map.put(state.handshakes, token, entry),
             by_ip: Map.put(state.by_ip, ip, ip_count + 1),
-            by_subnet: next_subnets
+            by_subnet: next_subnets,
+            accept_churn_by_ip: next_churn
         }
 
         {:reply, {:ok, token, delay_ms}, next}
+    end
+  end
+
+  defp check_accept_churn(_ip, _now_ms, %{max_accepts_per_ip_window: cap} = state)
+       when not is_integer(cap) or cap <= 0 do
+    {false, state.accept_churn_by_ip}
+  end
+
+  defp check_accept_churn(ip, now_ms, state) do
+    cutoff = now_ms - state.accept_churn_window_ms
+
+    recent =
+      state.accept_churn_by_ip
+      |> Map.get(ip, [])
+      |> Enum.filter(&(&1 >= cutoff))
+
+    if length(recent) >= state.max_accepts_per_ip_window do
+      {true, Map.put(state.accept_churn_by_ip, ip, recent)}
+    else
+      {false, Map.put(state.accept_churn_by_ip, ip, [now_ms | recent])}
     end
   end
 
@@ -242,12 +274,34 @@ defmodule Network.N2N.Server do
     end
   end
 
+  def handle_info({:conn_lifetime_expired, conn_ref}, state) do
+    case Map.get(state.connections, conn_ref) do
+      {_token, conn_sup, _ip, _lt_ref} ->
+        DynamicSupervisor.terminate_child(state.conn_sup_pool, conn_sup)
+        {:noreply, state}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
+
   def handle_info({:accepted_connection, token, conn_sup}, state) do
     case Map.pop(state.handshakes, token) do
       {%{ref: hs_ref, ip: ip, timer_ref: timer_ref}, handshakes} ->
         if is_reference(timer_ref), do: Process.cancel_timer(timer_ref)
         if is_reference(hs_ref), do: Process.demonitor(hs_ref, [:flush])
         conn_ref = Process.monitor(conn_sup)
+
+        lt_ref =
+          if is_integer(state.max_conn_lifetime_ms) and state.max_conn_lifetime_ms > 0 do
+            Process.send_after(
+              self(),
+              {:conn_lifetime_expired, conn_ref},
+              state.max_conn_lifetime_ms
+            )
+          else
+            nil
+          end
 
         child_pids =
           try do
@@ -268,7 +322,7 @@ defmodule Network.N2N.Server do
         next = %{
           state
           | handshakes: handshakes,
-            connections: Map.put(state.connections, conn_ref, {token, conn_sup, ip}),
+            connections: Map.put(state.connections, conn_ref, {token, conn_sup, ip, lt_ref}),
             child_monitors: child_monitors,
             total_accepted: state.total_accepted + 1
         }
@@ -284,7 +338,8 @@ defmodule Network.N2N.Server do
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
     case Map.pop(state.connections, ref) do
-      {{_token, conn_sup, ip}, rest} ->
+      {{_token, conn_sup, ip, lt_ref}, rest} ->
+        if is_reference(lt_ref), do: Process.cancel_timer(lt_ref)
         {cause, next_causes} = Map.pop(state.conn_causes, conn_sup)
         effective_reason = if reason == :shutdown and cause != nil, do: cause, else: reason
 

@@ -389,7 +389,7 @@ defmodule Network.PeerAndTopologyTest do
       Task.async(fn ->
         {:ok, s} = :gen_tcp.accept(listen, 5_000)
         {:initiator, 0, _} = recv_one_sdu(s)
-        send_sdu(s, 0, :responder, Handshake.encode_accept_version(17, vd))
+        send_sdu(s, 0, :responder, Handshake.encode_accept_version(16, vd))
 
         wait_cs = fn loop, seen_fi? ->
           case recv_one_sdu(s) do

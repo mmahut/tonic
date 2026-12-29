@@ -6,13 +6,15 @@ defmodule Network.Protocol.Handshake do
   @default_timeout_ms 10_000
   @supported_versions [14, 15]
   @supported_responder_versions [14, 15, 16]
-  @leios_versions [14, 15, 16, 17]
+  @leios_versions [14, 15, 16]
+  @peras_versions [14, 15, 16, 17]
 
   def max_msg_size, do: @max_msg_size
   def default_timeout_ms, do: @default_timeout_ms
   def supported_versions, do: @supported_versions
   def supported_responder_versions, do: @supported_responder_versions
   def leios_versions, do: @leios_versions
+  def peras_versions, do: @peras_versions
 
   def version_data(opts \\ []) do
     base = %{
@@ -279,25 +281,15 @@ defmodule Network.Protocol.Handshake do
               }
 
               agreed_vd =
-                cond do
-                  chosen_v >= 17 ->
-                    Map.put(
-                      base_agreed,
-                      :peras_support,
-                      Map.get(local_vd, :peras_support, false) and
-                        Map.get(remote_vd, :peras_support, false)
-                    )
-
-                  chosen_v == 16 and Map.has_key?(remote_vd, :peras_support) ->
-                    Map.put(
-                      base_agreed,
-                      :peras_support,
-                      Map.get(local_vd, :peras_support, false) and
-                        Map.get(remote_vd, :peras_support, false)
-                    )
-
-                  true ->
-                    base_agreed
+                if chosen_v >= 17 do
+                  Map.put(
+                    base_agreed,
+                    :peras_support,
+                    Map.get(local_vd, :peras_support, false) and
+                      Map.get(remote_vd, :peras_support, false)
+                  )
+                else
+                  base_agreed
                 end
 
               if agreed_vd.query do
@@ -526,19 +518,12 @@ defmodule Network.Protocol.Handshake do
           Map.get(local_vd, :peras_support, false) and Map.get(remote_vd, :peras_support, false)
         )
 
-      chosen_v == 16 and Map.has_key?(remote_vd, :peras_support) ->
-        Map.put(
-          base_agreed,
-          :peras_support,
-          Map.get(local_vd, :peras_support, false) and Map.get(remote_vd, :peras_support, false)
-        )
-
       true ->
         base_agreed
     end
   end
 
-  defp encode_version_data(version, vd) when version in [14, 15] do
+  defp encode_version_data(version, vd) when version in [14, 15, 16] do
     {:array,
      [
        {:uint, vd.network_magic},
@@ -546,14 +531,6 @@ defmodule Network.Protocol.Handshake do
        {:uint, vd.peer_sharing},
        encode_bool(vd.query)
      ]}
-  end
-
-  defp encode_version_data(16, vd) do
-    if Map.has_key?(vd, :peras_support) do
-      encode_v16_plus_vd(vd)
-    else
-      encode_version_data(15, vd)
-    end
   end
 
   defp encode_version_data(version, vd) when version >= 17 do
@@ -622,7 +599,7 @@ defmodule Network.Protocol.Handshake do
               peras_ann
             ]}
        })
-       when version >= 16 and magic <= 0xFFFFFFFF and ps in [0, 1] do
+       when version >= 17 and magic <= 0xFFFFFFFF and ps in [0, 1] do
     with {:ok, init_only} <- decode_bool(init_ann),
          {:ok, query} <- decode_bool(query_ann),
          {:ok, peras} <- decode_bool(peras_ann) do

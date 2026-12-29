@@ -42,14 +42,16 @@ defmodule Network.N2C.Connection do
         :handshake,
         :network_magic,
         :versions,
+        :handshake_timeout_ms,
         :sdu_timeout_ms,
         :inactivity_timeout_ms
       ])
       |> Keyword.put(:name, mux_name)
       |> Keyword.put(:protocol_family, :n2c)
       |> Keyword.put(:handshake_mod, HandshakeN2C)
-      |> Keyword.put_new(:sdu_timeout_ms, :infinity)
-      |> Keyword.put_new(:inactivity_timeout_ms, :infinity)
+      |> Keyword.put_new(:handshake_timeout_ms, HandshakeN2C.default_timeout_ms())
+      |> Keyword.put_new(:sdu_timeout_ms, 60_000)
+      |> Keyword.put_new(:inactivity_timeout_ms, 300_000)
       |> Keyword.put_new(:handshake_role, :responder)
       |> Keyword.put(:auto_activate, false)
 

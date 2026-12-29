@@ -799,7 +799,7 @@ defmodule Network.N2CTest do
       ])
 
     hs_payload =
-      HandshakeN2C.encode_propose_versions(%{32791 => %{network_magic: 1, query: false}})
+      HandshakeN2C.encode_propose_versions(%{32789 => %{network_magic: 1, query: false}})
 
     {:ok, hs_frames} = SDU.encode_chunks(0, :initiator, hs_payload)
     :ok = :gen_tcp.send(c, hs_frames)
@@ -927,7 +927,7 @@ defmodule Network.N2CTest do
       ])
 
     hs_payload =
-      HandshakeN2C.encode_propose_versions(%{32791 => %{network_magic: 1, query: false}})
+      HandshakeN2C.encode_propose_versions(%{32789 => %{network_magic: 1, query: false}})
 
     :ok = :gen_tcp.send(c, SDU.encode_chunks(0, :initiator, hs_payload) |> elem(1))
     {:ok, _, <<>>} = recv_msg(c, 0)
@@ -1483,7 +1483,7 @@ defmodule Network.N2CTest do
     {:ok, c} = unix_connect(sock_path)
 
     hs_payload =
-      HandshakeN2C.encode_propose_versions(%{32791 => %{network_magic: 1, query: false}})
+      HandshakeN2C.encode_propose_versions(%{32789 => %{network_magic: 1, query: false}})
 
     :ok = send_msg(c, 0, hs_payload)
     {:ok, _, <<>>} = recv_msg(c, 0)
@@ -1546,14 +1546,21 @@ defmodule Network.N2CTest do
     GenServer.stop(mp)
   end
 
-  test "LocalStateQuery enforces 28B pool hashes, rejects invalid proposal sets, and preserves zero stake snapshot totals" do
+  test "LocalStateQuery enforces 28B pool hashes, rejects obsolete/invalid queries, and preserves zero stake snapshot totals" do
     alias Network.Protocol.LocalStateQuery
 
     bad_hash = {:tag, 258, {:array, [{:bytes, :binary.copy(<<1>>, 27)}]}}
 
-    for tag <- [19, 20, 21, 36] do
+    for tag <- [19, 20, 36] do
       {:ok, ann} = Cbor.decode(Cbor.encode({:array, [{:uint, tag}, bad_hash]}))
       assert {:error, :invalid_hash28} = LocalStateQuery.decode_shelley_query(ann)
+    end
+
+    for removed_tag <- [5, 21] do
+      {:ok, ann} = Cbor.decode(Cbor.encode({:array, [{:uint, removed_tag}]}))
+
+      assert {:error, {:unsupported_shelley_query, ^removed_tag}} =
+               LocalStateQuery.decode_shelley_query(ann)
     end
 
     {:ok, bad_props} = Cbor.decode(Cbor.encode({:array, [{:uint, 30}, {:uint, 99}]}))
@@ -1568,7 +1575,7 @@ defmodule Network.N2CTest do
              })
   end
 
-  test "N2C.Connection keeps :infinity timeouts and LocalTxMonitorServer serves immutable snapshots" do
+  test "N2C.Connection applies finite timeouts by default and LocalTxMonitorServer serves immutable snapshots" do
     seed = :binary.copy(<<0xC1>>, 32)
     {:ok, pub} = Crypto.ed25519_derive_public(seed)
     pkh = Crypto.blake2b_224(pub)
@@ -1630,7 +1637,7 @@ defmodule Network.N2CTest do
     {:ok, c} = unix_connect(sock_path)
 
     hs_payload =
-      HandshakeN2C.encode_propose_versions(%{32791 => %{network_magic: 1, query: false}})
+      HandshakeN2C.encode_propose_versions(%{32789 => %{network_magic: 1, query: false}})
 
     :ok = send_msg(c, 0, hs_payload)
     {:ok, _, <<>>} = recv_msg(c, 0)
@@ -1639,7 +1646,7 @@ defmodule Network.N2CTest do
     assert [{_, conn_pid, _, _} | _] = conns
     %{mux: mux_pid} = Network.N2C.Connection.pids(conn_pid)
 
-    assert %{sdu_timeout_ms: :infinity, inactivity_timeout_ms: :infinity} =
+    assert %{sdu_timeout_ms: 60_000, inactivity_timeout_ms: 300_000} =
              :sys.get_state(mux_pid)
 
     :ok = send_msg(c, 9, Cbor.encode({:array, [{:uint, 1}]}))
@@ -1738,7 +1745,7 @@ defmodule Network.N2CTest do
     {:ok, c} = unix_connect(sock_path)
 
     hs_payload =
-      HandshakeN2C.encode_propose_versions(%{32791 => %{network_magic: 1, query: false}})
+      HandshakeN2C.encode_propose_versions(%{32789 => %{network_magic: 1, query: false}})
 
     :ok = send_msg(c, 0, hs_payload)
     {:ok, _, <<>>} = recv_msg(c, 0)
@@ -1865,6 +1872,57 @@ defmodule Network.N2CTest do
                },
                total_stake: 150
              })
+
+    :gen_tcp.close(c)
+    GenServer.stop(server)
+    GenServer.stop(mp)
+    File.rm(sock_path)
+  end
+
+  test "SEC-11 & SEC-12: HandshakeN2C uses finite default timeout and LocalStateQueryServer gates V21 queries below V21" do
+    assert HandshakeN2C.default_timeout_ms() == 10_000
+
+    sock_path =
+      Path.join(System.tmp_dir!(), "n2c_v20_gate_#{System.unique_integer([:positive])}.sock")
+
+    File.rm(sock_path)
+
+    {:ok, mp} = Mempool.start_link(base_state: Ledger.State.new(network_id: 0))
+
+    {:ok, server} =
+      Network.N2C.Server.start_link(
+        socket_path: sock_path,
+        network_magic: 1,
+        chain_provider: {MockN2CChainProvider, %{}},
+        state_provider: {MockN2CStateProvider, %{}},
+        mempool_provider: {Mempool, mp}
+      )
+
+    {:ok, c} = unix_connect(sock_path)
+
+    hs_payload =
+      HandshakeN2C.encode_propose_versions(%{32788 => %{network_magic: 1, query: false}})
+
+    :ok = send_msg(c, 0, hs_payload)
+    {:ok, acc_hs, <<>>} = recv_msg(c, 0)
+    assert {:array, [%{term: {:uint, 1}}, %{term: {:uint, 32788}}, _]} = acc_hs.term
+
+    :ok = send_msg(c, 7, Cbor.encode({:array, [{:uint, 8}]}))
+    {:ok, acq_ann, <<>>} = recv_msg(c, 7)
+    assert {:array, [%{term: {:uint, 1}}]} = acq_ann.term
+
+    q_v21 =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 3},
+           {:array,
+            [{:uint, 0}, {:array, [{:uint, 0}, {:array, [{:uint, 6}, {:array, [{:uint, 37}]}]}]}]}
+         ]}
+      )
+
+    :ok = send_msg(c, 7, q_v21)
+    assert {:error, :closed} = :gen_tcp.recv(c, 0, 2_000)
 
     :gen_tcp.close(c)
     GenServer.stop(server)

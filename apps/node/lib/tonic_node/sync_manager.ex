@@ -23,6 +23,9 @@ defmodule TonicNode.SyncManager do
   @max_discovered_peers 256
   @default_share_request_amount 10
 
+  @peer_sharing_table :tonic_sync_manager_ps
+  @peer_sharing_salt_ttl_ms 823_000
+
   def start_link(opts) do
     {gen_opts, mgr_opts} = Keyword.split(opts, [:name])
     GenServer.start_link(__MODULE__, mgr_opts, gen_opts)
@@ -32,7 +35,27 @@ defmodule TonicNode.SyncManager do
   def dynamic_peer_pids(manager), do: GenServer.call(manager, :dynamic_peer_pids)
 
   def share_peers(manager, amount, opts \\ []) do
-    GenServer.call(manager, {:share_peers, amount, opts})
+    remote_ip = Keyword.get(opts, :remote_ip)
+    max_allowed = Network.Protocol.PeerSharing.max_shared_peers()
+    limit = max(0, min(amount, max_allowed))
+
+    case resolve_manager_pid(manager) do
+      pid when is_pid(pid) ->
+        if :ets.whereis(@peer_sharing_table) != :undefined do
+          case :ets.lookup(@peer_sharing_table, pid) do
+            [{^pid, entry}] ->
+              select_share_peers_from_entry(entry, limit, remote_ip)
+
+            [] ->
+              GenServer.call(pid, {:share_peers, amount, opts})
+          end
+        else
+          GenServer.call(pid, {:share_peers, amount, opts})
+        end
+
+      nil ->
+        []
+    end
   catch
     :exit, _ -> []
   end
@@ -142,6 +165,9 @@ defmodule TonicNode.SyncManager do
       last_peer_sharing_refresh_ms: now_ms,
       last_ledger_peer_refresh_ms: nil,
       connected_peer_addrs: %{},
+      ledger_peer_addrs: MapSet.new(),
+      peer_sharing_salt: :crypto.strong_rand_bytes(16),
+      peer_sharing_salt_expires_ms: now_ms + @peer_sharing_salt_ttl_ms,
       discovered_peers: MapSet.new(),
       pending_by_peer: %{},
       pending_counts: %{},
@@ -196,11 +222,19 @@ defmodule TonicNode.SyncManager do
       end
     end
 
-    {:ok, %{base_state | peers: peers, peer_last_progress_ms: peer_progress}}
+    init_state =
+      %{base_state | peers: peers, peer_last_progress_ms: peer_progress}
+      |> publish_share_peers()
+
+    {:ok, init_state}
   end
 
   @impl true
   def terminate(_reason, state) do
+    if :ets.whereis(@peer_sharing_table) != :undefined do
+      :ets.delete(@peer_sharing_table, self())
+    end
+
     Enum.each(state.peers, fn {pid, _info} ->
       if Process.alive?(pid) do
         try do
@@ -227,15 +261,18 @@ defmodule TonicNode.SyncManager do
 
   def handle_call({:share_peers, amount, opts}, _from, state) do
     remote_ip = Keyword.get(opts, :remote_ip)
-    limit = max(0, min(amount, 230))
+    max_allowed = Network.Protocol.PeerSharing.max_shared_peers()
+    limit = max(0, min(amount, max_allowed))
+    state = maybe_rotate_peer_sharing_salt(state)
 
-    candidates =
-      (Map.values(state.connected_peer_addrs) ++ MapSet.to_list(state.discovered_peers))
-      |> Enum.uniq()
-      |> Enum.filter(&shareable_peer?(&1, remote_ip, state))
-      |> Enum.take_random(limit)
-      |> Enum.map(fn {ip, port} -> %{ip: ip, port: port} end)
+    entry = %{
+      addrs: shareable_connected_addrs(state),
+      allow_private_peers: state.allow_private_peers,
+      network: Map.get(state.config, :network),
+      salt: state.peer_sharing_salt
+    }
 
+    candidates = select_share_peers_from_entry(entry, limit, remote_ip)
     {:reply, candidates, state}
   end
 
@@ -411,6 +448,7 @@ defmodule TonicNode.SyncManager do
                   state
                   | connected_peer_addrs: Map.put(state.connected_peer_addrs, peer_pid, addr)
                 }
+                |> publish_share_peers()
 
               :error ->
                 state
@@ -456,7 +494,17 @@ defmodule TonicNode.SyncManager do
   end
 
   def handle_info({:ledger_peers_discovered, peers}, state) when is_list(peers) do
-    {:noreply, merge_discovered_peers(peers, state)}
+    next_ledger =
+      Enum.reduce(peers, state.ledger_peer_addrs, fn
+        %{ip: ip, port: port}, acc when is_tuple(ip) and is_integer(port) ->
+          MapSet.put(acc, {ip, port})
+
+        _, acc ->
+          acc
+      end)
+
+    next = %{state | ledger_peer_addrs: next_ledger} |> publish_share_peers()
+    {:noreply, merge_discovered_peers(peers, next)}
   end
 
   def handle_info(:refresh_ledger_peers, state) do
@@ -488,18 +536,21 @@ defmodule TonicNode.SyncManager do
       nil ->
         if ref = Map.get(state.timer_refs, pid_for_dyn), do: Process.cancel_timer(ref)
 
-        next = %{
-          state
-          | pending_by_peer: Map.delete(state.pending_by_peer, pid_for_dyn),
-            pending_counts: Map.delete(state.pending_counts, pid_for_dyn),
-            pending_oldest_slot: Map.delete(state.pending_oldest_slot, pid_for_dyn),
-            fetch_inflight: MapSet.delete(state.fetch_inflight, pid_for_dyn),
-            peer_paused: MapSet.delete(state.peer_paused, pid_for_dyn),
-            timer_refs: Map.delete(state.timer_refs, pid_for_dyn),
-            sync_throttled: MapSet.delete(state.sync_throttled, pid_for_dyn),
-            non_extending_batches: Map.delete(state.non_extending_batches, pid_for_dyn),
-            genesis: next_genesis
-        }
+        next =
+          %{
+            state
+            | connected_peer_addrs: Map.delete(state.connected_peer_addrs, pid_for_dyn),
+              pending_by_peer: Map.delete(state.pending_by_peer, pid_for_dyn),
+              pending_counts: Map.delete(state.pending_counts, pid_for_dyn),
+              pending_oldest_slot: Map.delete(state.pending_oldest_slot, pid_for_dyn),
+              fetch_inflight: MapSet.delete(state.fetch_inflight, pid_for_dyn),
+              peer_paused: MapSet.delete(state.peer_paused, pid_for_dyn),
+              timer_refs: Map.delete(state.timer_refs, pid_for_dyn),
+              sync_throttled: MapSet.delete(state.sync_throttled, pid_for_dyn),
+              non_extending_batches: Map.delete(state.non_extending_batches, pid_for_dyn),
+              genesis: next_genesis
+          }
+          |> publish_share_peers()
 
         {:noreply,
          if(next.genesis != nil or had_fetch?, do: dispatch_all_ready_peers(next), else: next)}
@@ -520,24 +571,26 @@ defmodule TonicNode.SyncManager do
         rest_peers = Map.delete(state.peers, peer_pid)
         rest_dynamic = Map.delete(state.dynamic_peers, peer_pid)
 
-        next = %{
-          state
-          | peers: rest_peers,
-            dynamic_peers: rest_dynamic,
-            genesis: next_genesis,
-            peer_sharing_capable: MapSet.delete(state.peer_sharing_capable, peer_pid),
-            connected_peer_addrs: Map.delete(state.connected_peer_addrs, peer_pid),
-            pending_by_peer: Map.delete(state.pending_by_peer, peer_pid),
-            pending_counts: Map.delete(state.pending_counts, peer_pid),
-            pending_oldest_slot: Map.delete(state.pending_oldest_slot, peer_pid),
-            fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid),
-            timer_refs: Map.delete(state.timer_refs, peer_pid),
-            peer_paused: MapSet.delete(state.peer_paused, peer_pid),
-            sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
-            peer_strikes: Map.delete(state.peer_strikes, peer_pid),
-            peer_last_progress_ms: Map.delete(state.peer_last_progress_ms, peer_pid),
-            non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)
-        }
+        next =
+          %{
+            state
+            | peers: rest_peers,
+              dynamic_peers: rest_dynamic,
+              genesis: next_genesis,
+              peer_sharing_capable: MapSet.delete(state.peer_sharing_capable, peer_pid),
+              connected_peer_addrs: Map.delete(state.connected_peer_addrs, peer_pid),
+              pending_by_peer: Map.delete(state.pending_by_peer, peer_pid),
+              pending_counts: Map.delete(state.pending_counts, peer_pid),
+              pending_oldest_slot: Map.delete(state.pending_oldest_slot, peer_pid),
+              fetch_inflight: MapSet.delete(state.fetch_inflight, peer_pid),
+              timer_refs: Map.delete(state.timer_refs, peer_pid),
+              peer_paused: MapSet.delete(state.peer_paused, peer_pid),
+              sync_throttled: MapSet.delete(state.sync_throttled, peer_pid),
+              peer_strikes: Map.delete(state.peer_strikes, peer_pid),
+              peer_last_progress_ms: Map.delete(state.peer_last_progress_ms, peer_pid),
+              non_extending_batches: Map.delete(state.non_extending_batches, peer_pid)
+          }
+          |> publish_share_peers()
 
         Metrics.set_gauge(state.metrics, :tonic_peers_outbound, map_size(rest_peers))
         next = handle_dynamic_peer_down(dyn_info, next)
@@ -818,6 +871,7 @@ defmodule TonicNode.SyncManager do
               non_extending_batches: Map.delete(state.non_extending_batches, pid)
           }
           |> release_fetching_peer(pid)
+          |> publish_share_peers()
 
         Metrics.set_gauge(state.metrics, :tonic_peers_outbound, map_size(rest_peers))
 
@@ -2085,6 +2139,63 @@ defmodule TonicNode.SyncManager do
     Enum.reduce(Map.keys(state.peers), state, fn pid, acc ->
       maybe_dispatch_fetches(acc, pid, loe_limit)
     end)
+  end
+
+  defp resolve_manager_pid(pid) when is_pid(pid), do: pid
+  defp resolve_manager_pid(name), do: GenServer.whereis(name)
+
+  defp maybe_rotate_peer_sharing_salt(state) do
+    now_ms = System.monotonic_time(:millisecond)
+
+    if now_ms >= state.peer_sharing_salt_expires_ms do
+      %{
+        state
+        | peer_sharing_salt: :crypto.strong_rand_bytes(16),
+          peer_sharing_salt_expires_ms: now_ms + @peer_sharing_salt_ttl_ms
+      }
+      |> publish_share_peers()
+    else
+      state
+    end
+  end
+
+  defp shareable_connected_addrs(state) do
+    state.connected_peer_addrs
+    |> Map.values()
+    |> Enum.uniq()
+    |> Enum.reject(&MapSet.member?(state.ledger_peer_addrs, &1))
+  end
+
+  defp publish_share_peers(state) do
+    if :ets.whereis(@peer_sharing_table) != :undefined do
+      entry = %{
+        addrs: shareable_connected_addrs(state),
+        allow_private_peers: state.allow_private_peers,
+        network: Map.get(state.config, :network),
+        salt: state.peer_sharing_salt
+      }
+
+      :ets.insert(@peer_sharing_table, {self(), entry})
+    end
+
+    state
+  end
+
+  defp select_share_peers_from_entry(_entry, limit, _remote_ip) when limit <= 0, do: []
+
+  defp select_share_peers_from_entry(entry, limit, remote_ip) do
+    state_ctx = %{
+      allow_private_peers: entry.allow_private_peers,
+      config: %{network: entry.network}
+    }
+
+    entry.addrs
+    |> Enum.filter(&shareable_peer?(&1, remote_ip, state_ctx))
+    |> Enum.sort_by(fn {ip, port} ->
+      Crypto.blake2b_256(entry.salt <> :erlang.term_to_binary({ip, port}))
+    end)
+    |> Enum.take(limit)
+    |> Enum.map(fn {ip, port} -> %{ip: ip, port: port} end)
   end
 
   defp peer_sharing_enabled?(state) do

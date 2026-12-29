@@ -555,7 +555,16 @@ defmodule Network.Mux do
   defp activate_state(%{pending_handshake: %{role: :responder, opts: opts}} = state) do
     hs_mod = Keyword.get(opts, :handshake_mod, Handshake)
 
-    case hs_mod.accept(state.socket, opts) do
+    hs_opts =
+      case Keyword.fetch(opts, :handshake_timeout_ms) do
+        {:ok, timeout_ms} ->
+          Keyword.put(opts, :timeout_ms, timeout_ms)
+
+        :error ->
+          Keyword.put_new(opts, :timeout_ms, hs_mod.default_timeout_ms())
+      end
+
+    case hs_mod.accept(state.socket, hs_opts) do
       {:ok, hs} ->
         next = %{
           state
@@ -648,7 +657,14 @@ defmodule Network.Mux do
       end
 
     buf_size = byte_size(combined)
-    buf_limit = min(framer.ingress_limit, max(framer.max_msg_size, 65_536) * 2)
+
+    buf_limit =
+      if framer.max_msg_size >= 1_048_576 do
+        framer.ingress_limit
+      else
+        min(framer.ingress_limit, max(framer.max_msg_size, 65_536) * 2)
+      end
+
     total = buf_size + framer.unacked_bytes
 
     cond do

@@ -16,7 +16,7 @@ defmodule Ledger.SnapshotLoader do
     tables_path = Snapshot.resolve_tables_path(snapshot_dir)
 
     with {:ok, snap} <- Snapshot.parse_state_file(state_path),
-         {:ok, root} <- Cbor.decode(snap.raw_state),
+         {:ok, root} <- Cbor.decode(snap.raw_state, max_nodes: :infinity),
          {:ok, era, nes_a} <- extract_nes(root),
          {:ok, state, stake_distr} <-
            parse_nes(

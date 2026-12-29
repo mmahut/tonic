@@ -46,6 +46,8 @@ defmodule Network.Protocol.PeerSharingServer do
     remote_ip = Keyword.get(opts, :remote_ip)
     on_peers_shared = Keyword.get(opts, :on_peers_shared)
     max_msg_size = Keyword.get(opts, :max_msg_size, @max_msg_size)
+    rate_limit_burst = Keyword.get(opts, :rate_limit_burst, 4)
+    rate_limit_interval_ms = Keyword.get(opts, :rate_limit_interval_ms, 1_000)
 
     case Mux.register(mux, @protocol_id, self(),
            role: :responder,
@@ -60,7 +62,11 @@ defmodule Network.Protocol.PeerSharingServer do
           provider: provider,
           remote_ip: remote_ip,
           on_peers_shared: on_peers_shared,
-          max_msg_size: max_msg_size
+          max_msg_size: max_msg_size,
+          rate_limit_burst: rate_limit_burst,
+          rate_limit_interval_ms: rate_limit_interval_ms,
+          tokens: rate_limit_burst * 1.0,
+          last_refill_ms: System.monotonic_time(:millisecond)
         }
 
         {:ok, :ps_idle, data}
@@ -80,7 +86,13 @@ defmodule Network.Protocol.PeerSharingServer do
          {:ok, next_state} <- transition(:ps_idle, {:recv, msg}) do
       case {msg, next_state} do
         {{:share_request, amount}, :ps_busy} ->
-          handle_share_request(amount, data)
+          case take_rate_token(data) do
+            {:ok, next_data} ->
+              handle_share_request(amount, next_data)
+
+            {:error, :rate_limit_exceeded} ->
+              {:stop, {:shutdown, :rate_limit_exceeded}, data}
+          end
 
         {:done, :ps_done} ->
           {:next_state, :ps_done, data}
@@ -105,12 +117,21 @@ defmodule Network.Protocol.PeerSharingServer do
       max_msg_size: data.max_msg_size
     )
 
-    case PeerSharing.decode_message(ann) do
-      {:ok, {:share_request, amount}} ->
-        handle_share_request(amount, data)
+    {:stop, {:shutdown, {:agency_violation, :ps_done, ann.raw}}, data}
+  end
 
-      _ ->
-        {:stop, {:shutdown, {:agency_violation, :ps_done, ann.raw}}, data}
+  defp take_rate_token(%{rate_limit_burst: burst} = data) when burst <= 0, do: {:ok, data}
+
+  defp take_rate_token(data) do
+    now_ms = System.monotonic_time(:millisecond)
+    elapsed_ms = max(now_ms - data.last_refill_ms, 0)
+    interval = max(data.rate_limit_interval_ms, 1)
+    refilled = min(data.rate_limit_burst * 1.0, data.tokens + elapsed_ms / interval)
+
+    if refilled >= 1.0 do
+      {:ok, %{data | tokens: refilled - 1.0, last_refill_ms: now_ms}}
+    else
+      {:error, :rate_limit_exceeded}
     end
   end
 

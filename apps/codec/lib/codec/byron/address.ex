@@ -8,12 +8,13 @@ defmodule Codec.Byron.Address do
                    |> Map.new()
 
   def decode(raw_addr) when is_binary(raw_addr) do
-    with {:ok, ann} <- Cbor.decode(raw_addr),
+    with true <- byte_size(raw_addr) <= 4_096,
+         {:ok, ann} <- Cbor.decode(raw_addr, max_depth: 32, max_nodes: 256),
          {:ok, [tag_a, crc_a]} <- Helpers.decode_definite_array(ann),
          %Annotated{term: {:tag, 24, %Annotated{term: {:bytes, payload}}}} <- tag_a,
          {:ok, crc} <- Helpers.decode_uint(crc_a),
          true <- :erlang.crc32(payload) == crc,
-         {:ok, inner} <- Cbor.decode(payload),
+         {:ok, inner} <- Cbor.decode(payload, max_depth: 32, max_nodes: 256),
          {:ok, [root_a, attrs_a, type_a]} <- Helpers.decode_definite_array(inner),
          {:ok, root} <- Helpers.decode_fixed_bytes(root_a, 28),
          {:ok, attrs_pairs} <- decode_definite_map(attrs_a),

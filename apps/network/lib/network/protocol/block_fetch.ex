@@ -140,7 +140,7 @@ defmodule Network.Protocol.BlockFetch do
     mux = Keyword.fetch!(opts, :mux)
 
     case Mux.register(mux, @protocol_id, self(),
-           max_msg_size: @small_msg_limit,
+           max_msg_size: @large_msg_limit,
            max_depth: 32,
            max_nodes: 256,
            raw: true,
@@ -288,7 +288,7 @@ defmodule Network.Protocol.BlockFetch do
              [{:state_timeout, data.streaming_timeout_ms, :streaming_timeout}]}
 
           {:no_blocks, :bf_idle} ->
-            Mux.ack(data.mux, @protocol_id, byte_size(raw), max_msg_size: @small_msg_limit)
+            Mux.ack(data.mux, @protocol_id, byte_size(raw), max_msg_size: @large_msg_limit)
 
             next = %{
               data
@@ -303,7 +303,7 @@ defmodule Network.Protocol.BlockFetch do
         end
       else
         {:error, reason} ->
-          Mux.ack(data.mux, @protocol_id, byte_size(raw), max_msg_size: @small_msg_limit)
+          Mux.ack(data.mux, @protocol_id, byte_size(raw), max_msg_size: @large_msg_limit)
           reply_if_present(data.pending_from, {:error, reason})
           {:stop, {:shutdown, reason}, data}
       end
@@ -324,7 +324,7 @@ defmodule Network.Protocol.BlockFetch do
           {{:block, block}, :bf_streaming} ->
             if data.batch_blocks + 1 > data.max_batch_blocks or
                  data.batch_bytes + raw_size > data.max_batch_bytes do
-              Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @small_msg_limit)
+              Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @large_msg_limit)
               err = {:batch_limit_exceeded, data.batch_blocks + 1, data.batch_bytes + raw_size}
               reply_if_present(data.pending_from, {:error, err})
               {:stop, {:shutdown, err}, data}
@@ -343,7 +343,7 @@ defmodule Network.Protocol.BlockFetch do
             end
 
           {:batch_done, :bf_idle} ->
-            Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @small_msg_limit)
+            Mux.ack(data.mux, @protocol_id, raw_size, max_msg_size: @large_msg_limit)
             blocks = Enum.reverse(data.blocks)
             {from_pt, to_pt} = data.requested_range
 

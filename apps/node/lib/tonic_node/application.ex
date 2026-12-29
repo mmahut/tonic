@@ -3,6 +3,10 @@ defmodule TonicNode.Application do
 
   @impl true
   def start(_type, _args) do
+    if :ets.whereis(:tonic_sync_manager_ps) == :undefined do
+      :ets.new(:tonic_sync_manager_ps, [:named_table, :set, :public, {:read_concurrency, true}])
+    end
+
     children = [
       {Registry, keys: :unique, name: TonicNode.Registry}
     ]

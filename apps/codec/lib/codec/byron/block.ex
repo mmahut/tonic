@@ -13,24 +13,48 @@ defmodule Codec.Byron.Block do
   def decode_header(0, raw_header, opts) when is_binary(raw_header) do
     epoch_slots = Keyword.get(opts, :epoch_slots, @default_epoch_slots)
 
-    with {:ok, ann} <- Cbor.decode(raw_header, max_depth: Cbor.block_max_depth()) do
+    with true <- byte_size(raw_header) <= 2_000_000,
+         {:ok, ann} <-
+           Cbor.decode(raw_header,
+             max_depth: Cbor.block_max_depth(),
+             max_nodes: Cbor.tx_max_nodes()
+           ) do
       decode_ebb_header(ann, epoch_slots)
+    else
+      false -> {:error, :byron_header_too_large}
+      err -> err
     end
   end
 
   def decode_header(1, raw_header, opts) when is_binary(raw_header) do
     epoch_slots = Keyword.get(opts, :epoch_slots, @default_epoch_slots)
 
-    with {:ok, ann} <- Cbor.decode(raw_header, max_depth: Cbor.block_max_depth()) do
+    with true <- byte_size(raw_header) <= 2_000_000,
+         {:ok, ann} <-
+           Cbor.decode(raw_header,
+             max_depth: Cbor.block_max_depth(),
+             max_nodes: Cbor.tx_max_nodes()
+           ) do
       decode_main_header(ann, epoch_slots)
+    else
+      false -> {:error, :byron_header_too_large}
+      err -> err
     end
   end
 
   def decode_header(_, _, _), do: {:error, :invalid_byron_header_type}
 
   def decode_wrapped_block(raw, opts \\ []) when is_binary(raw) do
-    with {:ok, ann} <- Cbor.decode(raw, max_depth: Cbor.block_max_depth()) do
+    with true <- byte_size(raw) <= 2_500_000,
+         {:ok, ann} <-
+           Cbor.decode(raw,
+             max_depth: Cbor.block_max_depth(),
+             max_nodes: Cbor.block_max_nodes()
+           ) do
       decode_wrapped_block_annotated(ann, opts)
+    else
+      false -> {:error, :byron_block_too_large}
+      err -> err
     end
   end
 

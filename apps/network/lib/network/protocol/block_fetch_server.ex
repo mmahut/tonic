@@ -55,7 +55,13 @@ defmodule Network.Protocol.BlockFetchServer do
           mux: mux,
           provider_mod: provider_mod,
           provider_arg: provider_arg,
-          on_blocks_served: on_blocks_served
+          on_blocks_served: on_blocks_served,
+          max_blocks_per_window: Keyword.get(opts, :max_blocks_per_window, 4_096),
+          max_bytes_per_window: Keyword.get(opts, :max_bytes_per_window, 128_000_000),
+          budget_window_ms: Keyword.get(opts, :budget_window_ms, 60_000),
+          window_start_ms: System.monotonic_time(:millisecond),
+          window_blocks: 0,
+          window_bytes: 0
         }
 
         {:ok, :bf_idle, data}
@@ -72,12 +78,12 @@ defmodule Network.Protocol.BlockFetchServer do
          {:ok, next_state} <- transition(:bf_idle, {:recv, msg}) do
       case {msg, next_state} do
         {{:request_range, from_pt, to_pt}, :bf_busy} ->
-          res = handle_request_range(from_pt, to_pt, data)
-          Mux.ack(data.mux, @protocol_id, msg_bytes, role: :responder)
+          {res, next_data} = handle_request_range(from_pt, to_pt, data)
+          Mux.ack(next_data.mux, @protocol_id, msg_bytes, role: :responder)
 
           case res do
-            :ok -> {:keep_state, data}
-            {:error, reason} -> {:stop, {:shutdown, reason}, data}
+            :ok -> {:keep_state, next_data}
+            {:error, reason} -> {:stop, {:shutdown, reason}, next_data}
           end
 
         {:client_done, :bf_done} ->
@@ -134,46 +140,92 @@ defmodule Network.Protocol.BlockFetchServer do
   end
 
   defp send_no_blocks(data) do
-    with {:ok, :bf_idle} <- transition(:bf_busy, {:send, :no_blocks}) do
-      safe_send(data.mux, BlockFetch.encode_no_blocks())
+    with {:ok, :bf_idle} <- transition(:bf_busy, {:send, :no_blocks}),
+         :ok <- safe_send(data.mux, BlockFetch.encode_no_blocks()) do
+      {:ok, data}
+    else
+      {:error, reason} -> {{:error, reason}, data}
     end
   end
 
   defp stream_block_refs(pt_refs, data) do
     with {:ok, :bf_streaming} <- transition(:bf_busy, {:send, :start_batch}),
          :ok <- safe_send(data.mux, BlockFetch.encode_start_batch()) do
-      result =
-        Enum.reduce_while(pt_refs, {:ok, 0}, fn pt_ref, {:ok, count} ->
-          with {:ok, raw} <- data.provider_mod.get_block_by_point(data.provider_arg, pt_ref),
+      {result, next_data} =
+        Enum.reduce_while(pt_refs, {{:ok, 0}, data}, fn pt_ref, {{:ok, count}, cur_data} ->
+          with {:ok, raw} <-
+                 cur_data.provider_mod.get_block_by_point(cur_data.provider_arg, pt_ref),
+               wrapped = extract_wrapped(raw),
+               payload = BlockFetch.encode_block(wrapped),
+               {:ok, updated_data} <- consume_serving_budget(byte_size(payload), cur_data),
                {:ok, :bf_streaming} <- transition(:bf_streaming, {:send, :block}),
-               :ok <- safe_send(data.mux, BlockFetch.encode_block(extract_wrapped(raw))) do
-            {:cont, {:ok, count + 1}}
+               :ok <- safe_send(updated_data.mux, payload) do
+            {:cont, {{:ok, count + 1}, updated_data}}
           else
-            :not_found -> {:halt, {:error, :block_missing}}
-            {:error, reason} -> {:halt, {:error, reason}}
+            :not_found -> {:halt, {{:error, :block_missing}, cur_data}}
+            {:error, reason} -> {:halt, {{:error, reason}, cur_data}}
           end
         end)
 
-      finish_stream_blocks(result, data)
+      {finish_stream_blocks(result, next_data), next_data}
+    else
+      {:error, reason} -> {{:error, reason}, data}
     end
   end
 
   defp stream_blocks(blocks, data) do
     with {:ok, :bf_streaming} <- transition(:bf_busy, {:send, :start_batch}),
          :ok <- safe_send(data.mux, BlockFetch.encode_start_batch()) do
-      result =
-        Enum.reduce_while(blocks, {:ok, 0}, fn block, {:ok, count} ->
+      {result, next_data} =
+        Enum.reduce_while(blocks, {{:ok, 0}, data}, fn block, {{:ok, count}, cur_data} ->
           raw_wrapped = extract_wrapped(block)
+          payload = BlockFetch.encode_block(raw_wrapped)
 
-          with {:ok, :bf_streaming} <- transition(:bf_streaming, {:send, :block}),
-               :ok <- safe_send(data.mux, BlockFetch.encode_block(raw_wrapped)) do
-            {:cont, {:ok, count + 1}}
+          with {:ok, updated_data} <- consume_serving_budget(byte_size(payload), cur_data),
+               {:ok, :bf_streaming} <- transition(:bf_streaming, {:send, :block}),
+               :ok <- safe_send(updated_data.mux, payload) do
+            {:cont, {{:ok, count + 1}, updated_data}}
           else
-            {:error, reason} -> {:halt, {:error, reason}}
+            {:error, reason} -> {:halt, {{:error, reason}, cur_data}}
           end
         end)
 
-      finish_stream_blocks(result, data)
+      {finish_stream_blocks(result, next_data), next_data}
+    else
+      {:error, reason} -> {{:error, reason}, data}
+    end
+  end
+
+  defp consume_serving_budget(_bytes, %{max_blocks_per_window: :infinity} = data), do: {:ok, data}
+
+  defp consume_serving_budget(bytes, data) do
+    now_ms = System.monotonic_time(:millisecond)
+
+    {win_start, blocks, used_bytes} =
+      if now_ms - data.window_start_ms >= data.budget_window_ms do
+        {now_ms, 0, 0}
+      else
+        {data.window_start_ms, data.window_blocks, data.window_bytes}
+      end
+
+    next_blocks = blocks + 1
+    next_bytes = used_bytes + bytes
+
+    cond do
+      is_integer(data.max_blocks_per_window) and next_blocks > data.max_blocks_per_window ->
+        {:error, :serving_budget_exceeded}
+
+      is_integer(data.max_bytes_per_window) and next_bytes > data.max_bytes_per_window ->
+        {:error, :serving_budget_exceeded}
+
+      true ->
+        {:ok,
+         %{
+           data
+           | window_start_ms: win_start,
+             window_blocks: next_blocks,
+             window_bytes: next_bytes
+         }}
     end
   end
 

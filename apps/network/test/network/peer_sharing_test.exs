@@ -105,7 +105,7 @@ defmodule Network.PeerSharingTest do
     end
   end
 
-  test "encode_share_peers_within_limit enforces 230 peer cap and 5760 byte limit" do
+  test "encode_share_peers_within_limit enforces 10 peer cap and 5760 byte limit" do
     peers =
       for i <- 1..250 do
         %{ip: {198, 51, 100, rem(i, 254) + 1}, port: 3000 + i}
@@ -114,7 +114,7 @@ defmodule Network.PeerSharingTest do
     {bin_default, sent_default} = PeerSharing.encode_share_peers_within_limit(peers)
     assert byte_size(bin_default) <= PeerSharing.max_msg_size()
     assert length(sent_default) <= PeerSharing.max_shared_peers()
-    assert length(sent_default) == 230
+    assert length(sent_default) == 10
 
     {:ok, ann_default} = Cbor.decode(bin_default)
     assert {:ok, {:share_peers, ^sent_default}} = PeerSharing.decode_message(ann_default)
@@ -200,7 +200,10 @@ defmodule Network.PeerSharingTest do
       )
 
     assert {:ok, %{version: 15, version_data: %{peer_sharing: 1}}} = Mux.negotiated(client_mux)
-    {:ok, ps_client} = PeerSharing.start_link(mux: client_mux, enabled: true)
+
+    {:ok, ps_client} =
+      PeerSharing.start_link(mux: client_mux, enabled: true, busy_timeout_ms: 200)
+
     :ok = Mux.activate(client_mux)
 
     assert {:ok, received} = PeerSharing.share_request(ps_client, 5)
@@ -221,14 +224,63 @@ defmodule Network.PeerSharingTest do
     Process.sleep(10)
     {:ok, _} = Mux.negotiated(client_mux)
 
-    {:ok, ps_client2} = PeerSharing.start_link(mux: client_mux, enabled: true)
-    assert {:ok, received2} = PeerSharing.share_request(ps_client2, 5)
-    assert received2 == received
-    assert_receive {:shared_count, 2}, 1_000
-    assert :ok = PeerSharing.stop(ps_client2)
+    assert :ok = Mux.send_payload(client_mux, 10, :initiator, PeerSharing.encode_share_request(5))
+    assert :ok = Task.await(server_task, 5_000)
 
     Mux.close(client_mux)
-    Task.await(server_task, 5_000)
+  end
+
+  test "PeerSharingServer enforces rate limit and PeerSharing enforces sticky max cap" do
+    peers = [%{ip: {198, 51, 100, 1}, port: 3001}]
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    server_task =
+      Task.async(fn ->
+        {:ok, s} = :gen_tcp.accept(listen, 2_000)
+        {:ok, hs} = Handshake.accept(s, network_magic: 1, peer_sharing: 1, initiator_only: false)
+        {:ok, m} = Mux.start_link(socket: s, handshake: hs, versions: [15])
+        :ok = :gen_tcp.controlling_process(s, m)
+
+        {:ok, ps_srv} =
+          PeerSharingServer.start_link(
+            mux: m,
+            enabled: true,
+            provider: fn amt -> Enum.take(peers, amt) end,
+            rate_limit_burst: 2,
+            rate_limit_interval_ms: 60_000
+          )
+
+        :ok = Mux.activate(m)
+        {m, ps_srv}
+      end)
+
+    {:ok, client_mux} =
+      Mux.start_link(
+        host: "127.0.0.1",
+        port: port,
+        network_magic: 1,
+        peer_sharing: 1,
+        initiator_only: false
+      )
+
+    {:ok, ps_client} =
+      PeerSharing.start_link(mux: client_mux, enabled: true, busy_timeout_ms: 200)
+
+    :ok = Mux.activate(client_mux)
+    {server_mux, ps_srv} = Task.await(server_task, 5_000)
+
+    ref = Process.monitor(ps_srv)
+    assert {:ok, _} = PeerSharing.share_request(ps_client, 5)
+    assert {:ok, _} = PeerSharing.share_request(ps_client, 5)
+
+    Process.flag(:trap_exit, true)
+    assert {:error, _} = PeerSharing.share_request(ps_client, 5)
+    assert_receive {:DOWN, ^ref, :process, ^ps_srv, {:shutdown, :rate_limit_exceeded}}, 1_000
+
+    Mux.close(client_mux)
+    Mux.close(server_mux)
+    :gen_tcp.close(listen)
   end
 
   test "disabled gating returns peer_sharing_disabled on client and empty list on server" do

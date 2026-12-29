@@ -169,10 +169,6 @@ defmodule Network.Protocol.LocalStateQuery do
     {:ok, :get_current_pparams}
   end
 
-  def decode_shelley_query(%Annotated{term: {:array, [%Annotated{term: {:uint, 5}}]}}) do
-    {:ok, :get_stake_distribution}
-  end
-
   def decode_shelley_query(%Annotated{
         term: {:array, [%Annotated{term: {:uint, 6}}, set_ann]}
       }) do
@@ -230,14 +226,6 @@ defmodule Network.Protocol.LocalStateQuery do
       }) do
     with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_hash28/1) do
       {:ok, {:get_stake_snapshots, pool_ids}}
-    end
-  end
-
-  def decode_shelley_query(%Annotated{
-        term: {:array, [%Annotated{term: {:uint, 21}}, maybe_set_ann]}
-      }) do
-    with {:ok, pool_ids} <- decode_maybe_set_items(maybe_set_ann, &decode_hash28/1) do
-      {:ok, {:get_pool_distr, pool_ids}}
     end
   end
 

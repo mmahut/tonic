@@ -2,12 +2,14 @@ defmodule Cbor.Decoder do
   alias Cbor.Annotated
 
   @default_max_depth 256
+  @default_max_nodes 262_144
 
   def default_max_depth, do: @default_max_depth
+  def default_max_nodes, do: @default_max_nodes
 
   def decode(binary, opts \\ []) when is_binary(binary) and is_list(opts) do
     max_depth = Keyword.get(opts, :max_depth, @default_max_depth)
-    max_nodes = Keyword.get(opts, :max_nodes, :infinity)
+    max_nodes = Keyword.get(opts, :max_nodes, @default_max_nodes)
 
     case decode_item(binary, 0, byte_size(binary), max_depth, max_nodes) do
       {:ok, annotated, offset, _rem} when offset == byte_size(binary) ->
@@ -24,7 +26,7 @@ defmodule Cbor.Decoder do
   def decode_prefix(binary, opts \\ []) when is_binary(binary) and is_list(opts) do
     size = byte_size(binary)
     max_depth = Keyword.get(opts, :max_depth, @default_max_depth)
-    max_nodes = Keyword.get(opts, :max_nodes, :infinity)
+    max_nodes = Keyword.get(opts, :max_nodes, @default_max_nodes)
 
     case decode_item(binary, 0, size, max_depth, max_nodes) do
       {:ok, annotated, offset, _rem} ->

@@ -102,26 +102,33 @@ defmodule Network.HandshakeAndKeepAliveTest do
     assert_receive {:EXIT, ^mux, {:shutdown, :tcp_closed}}, 1_000
   end
 
-  test "Handshake v16 encodes and decodes both 4-element and 5-element version data" do
+  test "Handshake v16 enforces 4-element version data and rejects 5-element version data" do
     vd15 = Handshake.version_data(network_magic: 42, initiator_only: false, peer_sharing: 0)
     vd16_5 = Map.put(vd15, :peras_support, false)
-    encoded = Handshake.encode_propose_versions(%{15 => vd15, 16 => vd16_5})
-    {:ok, ann} = Cbor.decode(encoded)
+    encoded_4 = Handshake.encode_propose_versions(%{15 => vd15, 16 => vd16_5})
+    {:ok, ann_4} = Cbor.decode(encoded_4)
 
-    assert {:ok, {:propose_versions, %{15 => ^vd15, 16 => ^vd16_5}}} =
-             Handshake.decode_message(ann)
+    assert {:ok, {:propose_versions, %{15 => ^vd15, 16 => ^vd15}}} =
+             Handshake.decode_message(ann_4)
 
     accept16 = Handshake.encode_accept_version(16, vd16_5)
     {:ok, acc_ann} = Cbor.decode(accept16)
-    assert {:ok, {:accept_version, 16, ^vd16_5}} = Handshake.decode_message(acc_ann)
+    assert {:ok, {:accept_version, 16, ^vd15}} = Handshake.decode_message(acc_ann)
 
-    encoded_4 = Handshake.encode_propose_versions(%{16 => vd15})
-    {:ok, ann_4} = Cbor.decode(encoded_4)
-    assert {:ok, {:propose_versions, %{16 => ^vd15}}} = Handshake.decode_message(ann_4)
+    raw_v16_5elem =
+      Cbor.encode(
+        {:array,
+         [
+           {:uint, 0},
+           {:map,
+            [
+              {{:uint, 16}, {:array, [{:uint, 42}, false, {:uint, 0}, false, false]}}
+            ]}
+         ]}
+      )
 
-    accept16_4 = Handshake.encode_accept_version(16, vd15)
-    {:ok, acc_ann_4} = Cbor.decode(accept16_4)
-    assert {:ok, {:accept_version, 16, ^vd15}} = Handshake.decode_message(acc_ann_4)
+    {:ok, bad_v16_ann} = Cbor.decode(raw_v16_5elem)
+    assert {:error, :invalid_version_data} = Handshake.decode_message(bad_v16_ann)
   end
 
   test "Handshake v17 negotiates 5-element version data with peras_support" do

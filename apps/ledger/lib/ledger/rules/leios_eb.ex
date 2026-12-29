@@ -6,21 +6,29 @@ defmodule Ledger.Rules.LeiosEb do
 
   @spec decode_eb_tx(binary()) :: {:ok, map()} | {:error, term()}
   def decode_eb_tx(raw_tx) when is_binary(raw_tx) do
-    with {:ok, ann} <- Cbor.decode(raw_tx, max_depth: Cbor.block_max_depth()),
-         {:ok, dtx} <- DijkstraBlock.decode_tx(ann) do
-      tx =
-        TxDecoder.build_tx_from_parts(
-          dtx.body,
-          dtx.body_ann,
-          dtx.witness_set,
-          dtx.wits_ann,
-          dtx.is_valid,
-          dtx.auxiliary_data,
-          dtx.aux_raw,
-          raw_tx
-        )
+    if byte_size(raw_tx) > 65_536 do
+      {:error, :eb_tx_too_large}
+    else
+      with {:ok, ann} <-
+             Cbor.decode(raw_tx,
+               max_depth: Cbor.block_max_depth(),
+               max_nodes: Cbor.tx_max_nodes()
+             ),
+           {:ok, dtx} <- DijkstraBlock.decode_tx(ann) do
+        tx =
+          TxDecoder.build_tx_from_parts(
+            dtx.body,
+            dtx.body_ann,
+            dtx.witness_set,
+            dtx.wits_ann,
+            dtx.is_valid,
+            dtx.auxiliary_data,
+            dtx.aux_raw,
+            raw_tx
+          )
 
-      {:ok, tx}
+        {:ok, tx}
+      end
     end
   end
 
