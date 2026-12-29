@@ -8,8 +8,15 @@ defmodule TonicNode.SnapshotUtil do
           {:ok, %{praos_state: PraosState.t(), era_bounds: [map()]}} | {:error, term()}
   def extract_praos_and_bounds(state_path) when is_binary(state_path) do
     with {:ok, bin} <- File.read(state_path),
-         {:ok, root} <- Cbor.decode(bin, max_nodes: :infinity),
-         {:array, [ver_a, ext_a]} <- unwrap(root),
+         {:ok, root} <- Cbor.decode(bin, max_nodes: :infinity) do
+      extract_praos_and_bounds_from_root(root)
+    end
+  end
+
+  @spec extract_praos_and_bounds_from_root(Cbor.Annotated.t()) ::
+          {:ok, %{praos_state: PraosState.t(), era_bounds: [map()]}} | {:error, term()}
+  def extract_praos_and_bounds_from_root(%Cbor.Annotated{} = root) do
+    with {:array, [ver_a, ext_a]} <- unwrap(root),
          {:uint, version} when version in [1, 2] <- unwrap(ver_a),
          {:array, [ls_a, hs_a | _]} <- unwrap(ext_a),
          {:array, telescope} when length(telescope) in @supported_telescope_lens <- unwrap(ls_a),

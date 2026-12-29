@@ -37,17 +37,30 @@ defmodule Storage.Snapshot do
     end
   end
 
-  @spec parse_state_file(String.t()) :: {:ok, map()} | {:error, term()}
-  def parse_state_file(state_path) when is_binary(state_path) do
+  @spec parse_state_file(String.t(), keyword()) ::
+          {:ok, map()} | {:ok, map(), Cbor.Annotated.t()} | {:error, term()}
+  def parse_state_file(state_path, opts \\ []) when is_binary(state_path) and is_list(opts) do
     with {:ok, bin} <- File.read(state_path) do
-      parse_state_binary(bin)
+      parse_state_binary(bin, opts)
     end
   end
 
-  @spec parse_state_binary(binary()) :: {:ok, map()} | {:error, term()}
-  def parse_state_binary(bin) when is_binary(bin) do
+  @spec parse_state_binary(binary(), keyword()) ::
+          {:ok, map()} | {:ok, map(), Cbor.Annotated.t()} | {:error, term()}
+  def parse_state_binary(bin, opts \\ []) when is_binary(bin) and is_list(opts) do
     with {:ok, root} <- Cbor.decode(bin, max_nodes: :infinity),
-         {:array, [ver_a, ext_a]} <- unwrap(root),
+         {:ok, parsed} <- parse_state_from_root(root, bin) do
+      if Keyword.get(opts, :return_root, false) do
+        {:ok, parsed, root}
+      else
+        {:ok, parsed}
+      end
+    end
+  end
+
+  @spec parse_state_from_root(Cbor.Annotated.t(), binary()) :: {:ok, map()} | {:error, term()}
+  def parse_state_from_root(%Cbor.Annotated{} = root, bin) when is_binary(bin) do
+    with {:array, [ver_a, ext_a]} <- unwrap(root),
          {:uint, version} when version in [1, 2] <- unwrap(ver_a),
          {:array, [ls_a | _]} <- unwrap(ext_a),
          {:array, telescope} when telescope != [] <- unwrap(ls_a),
@@ -81,6 +94,7 @@ defmodule Storage.Snapshot do
     wipe? = Keyword.get(opts, :wipe, false)
     sync = Keyword.get(opts, :sync, false)
     defer_commit? = Keyword.get(opts, :defer_commit, false)
+    return_root? = Keyword.get(opts, :return_decoded_root, false)
 
     cond do
       is_integer(max_utxos) and not allow_partial? ->
@@ -88,7 +102,7 @@ defmodule Storage.Snapshot do
 
       true ->
         with {:ok, meta} <- maybe_parse_meta(meta_path, verify_meta?),
-             {:ok, state} <- parse_state_file(state_path),
+             {:ok, state, decoded_root} <- parse_state_file(state_path, return_root: true),
              :ok <- verify_dir_slot_matches_tip(snapshot_dir, state.tip),
              :ok <- LedgerStore.begin_import(store),
              :ok <- ensure_clean_target(store, wipe?),
@@ -151,6 +165,13 @@ defmodule Storage.Snapshot do
                 Map.put(base_stats, :commit_meta, commit_meta)
               else
                 base_stats
+              end
+
+            stats =
+              if return_root? do
+                Map.put(stats, :decoded_root, decoded_root)
+              else
+                stats
               end
 
             {:ok, stats}
@@ -615,6 +636,7 @@ defmodule Storage.Snapshot do
              stakes: stakes
            }}
         else
+          {:error, _} = err -> err
           _ -> {:error, :invalid_new_epoch_state}
         end
 
@@ -634,6 +656,7 @@ defmodule Storage.Snapshot do
              stakes: stakes
            }}
         else
+          {:error, _} = err -> err
           _ -> {:error, :invalid_new_epoch_state}
         end
 
@@ -662,17 +685,18 @@ defmodule Storage.Snapshot do
       {:array, [cert_a | _]} ->
         case unwrap(cert_a) do
           {:array, [vstate_a, pstate_a, dstate_a]} ->
-            dreps = extract_raw_map_at(vstate_a, 0)
-            pools = extract_pstate_pools(pstate_a)
-            accounts = extract_dstate_accounts(dstate_a)
-            {:ok, %{dreps: dreps, pools: pools, accounts: accounts}}
+            with {:ok, dreps} <- extract_raw_map_at(vstate_a, 0),
+                 {:ok, pools} <- extract_pstate_pools(pstate_a),
+                 {:ok, accounts} <- extract_dstate_accounts(dstate_a) do
+              {:ok, %{dreps: dreps, pools: pools, accounts: accounts}}
+            end
 
           _ ->
-            {:ok, %{dreps: [], pools: [], accounts: []}}
+            {:error, :malformed_cert_state}
         end
 
       _ ->
-        {:ok, %{dreps: [], pools: [], accounts: []}}
+        {:error, :malformed_ledger_state}
     end
   end
 
@@ -680,7 +704,7 @@ defmodule Storage.Snapshot do
     case unwrap(pstate_a) do
       {:array, fields} when length(fields) >= 4 -> extract_raw_map(Enum.at(fields, 1))
       {:array, fields} when fields != [] -> extract_raw_map(Enum.at(fields, 0))
-      _ -> []
+      _ -> {:error, :malformed_pstate}
     end
   end
 
@@ -691,26 +715,25 @@ defmodule Storage.Snapshot do
           {:array, [rd_a | _]} -> extract_raw_map(rd_a)
           {:map, _} -> extract_raw_map(um_a)
           {:map_indef, _} -> extract_raw_map(um_a)
-          _ -> []
+          _ -> {:error, :malformed_dstate}
         end
 
       _ ->
-        []
+        {:error, :malformed_dstate}
     end
   end
 
   defp parse_snapshots(snaps_a) do
     case unwrap(snaps_a) do
       {:array, [mark_a, set_a, go_a | _]} ->
-        {:ok,
-         %{
-           mark: extract_snapshot_stakes(mark_a),
-           set: extract_snapshot_stakes(set_a),
-           go: extract_snapshot_stakes(go_a)
-         }}
+        with {:ok, mark} <- extract_snapshot_stakes(mark_a),
+             {:ok, set} <- extract_snapshot_stakes(set_a),
+             {:ok, go} <- extract_snapshot_stakes(go_a) do
+          {:ok, %{mark: mark, set: set, go: go}}
+        end
 
       _ ->
-        {:ok, %{mark: [], set: [], go: []}}
+        {:error, :malformed_snapshots}
     end
   end
 
@@ -723,28 +746,28 @@ defmodule Storage.Snapshot do
         end
 
       _ ->
-        []
+        {:error, :malformed_snapshot_stakes}
     end
   end
 
   defp extract_raw_map_at(container_a, idx) do
     case unwrap(container_a) do
       {:array, fields} when length(fields) > idx -> extract_raw_map(Enum.at(fields, idx))
-      _ -> []
+      _ -> {:error, {:missing_snapshot_field, idx}}
     end
   end
 
   defp extract_raw_map(map_a) do
-    entries =
-      case unwrap(map_a) do
-        {:map, pairs} -> pairs
-        {:map_indef, pairs} -> pairs
-        _ -> []
-      end
+    case unwrap(map_a) do
+      {:map, pairs} ->
+        {:ok, Enum.map(pairs, fn {k_a, v_a} -> {raw_key(k_a), raw_bytes(v_a)} end)}
 
-    Enum.map(entries, fn {k_a, v_a} ->
-      {raw_key(k_a), raw_bytes(v_a)}
-    end)
+      {:map_indef, pairs} ->
+        {:ok, Enum.map(pairs, fn {k_a, v_a} -> {raw_key(k_a), raw_bytes(v_a)} end)}
+
+      _ ->
+        {:error, :malformed_snapshot_map}
+    end
   end
 
   defp raw_key(%Cbor.Annotated{term: {:bytes, b}}), do: b

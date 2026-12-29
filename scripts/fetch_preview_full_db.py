@@ -284,7 +284,23 @@ def main():
 
     with open(snap_marker, "w", encoding="utf-8") as fh:
         fh.write(dst_snap + "\n")
+    verify_downloaded_snapshot(db_dir, dst_snap, AGGREGATOR, latest_hash)
     print(f"Ready: db={db_dir} snapshot={dst_snap}", flush=True)
+
+
+def verify_downloaded_snapshot(db_dir, snap_copy_dir, aggregator, snap_hash):
+    elixir_expr = (
+        f"Storage.Mithril.verify_downloaded_db(:preview, {json.dumps(db_dir)}, "
+        f"{json.dumps(snap_copy_dir)}, aggregator_url: {json.dumps(aggregator)}, "
+        f"snapshot_hash: {json.dumps(snap_hash)}) |> case do :ok -> :ok; {{:error, r}} -> "
+        f"IO.puts(:stderr, inspect(r)); System.halt(1) end"
+    )
+    if shutil.which("mix"):
+        cmd = ["mix", "run", "--no-start", "-e", elixir_expr]
+    else:
+        cmd = ["nix", "develop", "--command", "mix", "run", "--no-start", "-e", elixir_expr]
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.run(cmd, cwd=repo_root, check=True)
 
 
 if __name__ == "__main__":

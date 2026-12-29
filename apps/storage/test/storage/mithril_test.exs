@@ -494,4 +494,84 @@ defmodule Storage.MithrilTest do
                expected_network: :mainnet
              )
   end
+
+  test "SEC-13: verify_cached_snapshot/3 binds mithril_provenance.json network, slot, and manifest SHA-256" do
+    base =
+      Path.join(System.tmp_dir!(), "tonic_mithril_prov_#{System.unique_integer([:positive])}")
+
+    snap_dir = Path.join(base, "54321")
+    File.mkdir_p!(snap_dir)
+
+    try do
+      seed = :binary.copy(<<7>>, 32)
+      {:ok, vkey} = Crypto.ed25519_derive_public(seed)
+
+      File.write!(Path.join(snap_dir, "meta"), "meta-b")
+      File.write!(Path.join(snap_dir, "state"), "state-b")
+      File.write!(Path.join(snap_dir, "tables"), "tables-b")
+
+      files = %{
+        "ledger/54321/meta" => "meta-b" |> Crypto.sha2_256() |> Base.encode16(case: :lower),
+        "ledger/54321/state" => "state-b" |> Crypto.sha2_256() |> Base.encode16(case: :lower),
+        "ledger/54321/tables" => "tables-b" |> Crypto.sha2_256() |> Base.encode16(case: :lower)
+      }
+
+      hash_bytes =
+        files
+        |> Enum.sort_by(fn {p, _} -> Path.split(p) end)
+        |> Enum.flat_map(fn {p, d} -> [p, d] end)
+        |> IO.iodata_to_binary()
+        |> Crypto.sha2_256()
+
+      {:ok, sig} = Crypto.ed25519_sign(seed, hash_bytes)
+
+      manifest_bin =
+        JSON.encode!(%{"files" => files, "signature" => Base.encode16(sig, case: :lower)})
+
+      File.write!(Path.join(snap_dir, "ancillary_manifest.json"), manifest_bin)
+
+      assert {:error, :missing_mithril_provenance} =
+               Mithril.verify_cached_snapshot(snap_dir, vkey,
+                 expected_network: :preprod,
+                 require_provenance: true
+               )
+
+      manifest_sha = manifest_bin |> Crypto.sha2_256() |> Base.encode16(case: :lower)
+
+      prov = %{
+        "network" => "preprod",
+        "certificate_hash" => String.duplicate("aa", 32),
+        "merkle_root" => String.duplicate("bb", 32),
+        "slot" => "54321",
+        "ancillary_manifest_sha256" => manifest_sha
+      }
+
+      File.write!(Path.join(snap_dir, "mithril_provenance.json"), JSON.encode!(prov))
+
+      assert :ok =
+               Mithril.verify_cached_snapshot(snap_dir, vkey,
+                 expected_network: :preprod,
+                 require_provenance: true
+               )
+
+      assert {:error, {:provenance_network_mismatch, "preprod", :mainnet}} =
+               Mithril.verify_cached_snapshot(snap_dir, vkey,
+                 expected_network: :mainnet,
+                 require_provenance: true
+               )
+
+      File.write!(
+        Path.join(snap_dir, "mithril_provenance.json"),
+        JSON.encode!(%{prov | "ancillary_manifest_sha256" => String.duplicate("00", 32)})
+      )
+
+      assert {:error, :provenance_manifest_mismatch} =
+               Mithril.verify_cached_snapshot(snap_dir, vkey,
+                 expected_network: :preprod,
+                 require_provenance: true
+               )
+    after
+      File.rm_rf(base)
+    end
+  end
 end

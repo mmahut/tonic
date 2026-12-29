@@ -175,9 +175,13 @@ do_start() {
     rm -f "$TONIC_SOCK" "$TONIC_PID_FILE"
     local snap_args=()
     if [ ! -f "$TONIC_DIR/ledger/CURRENT" ]; then
-      snap_args=(--snapshot-dir "$snap_dir")
-      if [ ! -f "$snap_dir/ancillary_manifest.json" ]; then
-        snap_args+=(--allow-unverified-snapshot)
+      if [ "${ALLOW_UNVERIFIED_SNAPSHOT:-0}" = "1" ]; then
+        snap_args=(--snapshot-dir "$snap_dir" --allow-unverified-snapshot)
+      elif [ -f "$snap_dir/ancillary_manifest.json" ] && [ -f "$snap_dir/mithril_provenance.json" ]; then
+        snap_args=(--snapshot-dir "$snap_dir")
+      else
+        echo "Refusing unverified snapshot at $snap_dir: missing ancillary_manifest.json or mithril_provenance.json" >&2
+        exit 1
       fi
     fi
     local soak_args=()

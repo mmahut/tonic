@@ -40,6 +40,7 @@ defmodule TonicNode.ChainDB do
   @max_invalid_blocks 4_096
   @max_acquired_snapshots 16
   @max_concurrent_heavy_queries 2
+  @max_wildcard_query_entries 50_000
   @read_view_registry :tonic_chain_db_read_views
 
   def start_link(opts) do
@@ -302,9 +303,10 @@ defmodule TonicNode.ChainDB do
 
             heavy_query_counter = :atomics.new(1, [])
 
-            with {:ok, imm} <- Immutable.open(imm_dir, index_hashes: true, recover: true),
+            with {:ok, imm0} <- Immutable.open(imm_dir, index_hashes: false, recover: true),
                  {:ok, vol} <- Volatile.open(vol_dir, recover_corrupt_files: true),
                  {:ok, store} <- open_ledger_store(ledger_dir, config, ledger_store_opts),
+                 imm = %{imm0 | engine: {store.engine, store.db}},
                  {:ok, initial_leios_store} <- maybe_open_leios_store_early(leios_dir, config),
                  {:ok, boot} <-
                    bootstrap_state(
@@ -1627,17 +1629,15 @@ defmodule TonicNode.ChainDB do
   end
 
   defp load_and_reconcile_imm_index(store, imm, imm_by_slot, imm_by_hash) do
-    case StoreAccess.list_prefix(store, @imm_slot_prefix) do
-      {:ok, kvs} ->
-        Enum.each(kvs, fn {<<@imm_slot_prefix, slot::64-big>>, val} ->
-          {block_no, hash} = safe_binary_to_term(val)
-          :ets.insert(imm_by_slot, {slot, block_no, hash})
-          :ets.insert(imm_by_hash, {hash, slot, block_no})
-        end)
-
-      _ ->
+    _ =
+      StoreAccess.fold_prefix(store, @imm_slot_prefix, :ok, fn {<<@imm_slot_prefix,
+                                                                 slot::64-big>>, val},
+                                                               :ok ->
+        {block_no, hash} = safe_binary_to_term(val)
+        :ets.insert(imm_by_slot, {slot, block_no, hash})
+        :ets.insert(imm_by_hash, {hash, slot, block_no})
         :ok
-    end
+      end)
 
     with :ok <-
            (if :ets.info(imm_by_slot, :size) == 0 do
@@ -2147,14 +2147,18 @@ defmodule TonicNode.ChainDB do
                  batch_size: 16_384,
                  wipe: true,
                  verify_meta: Keyword.get(opts, :verify_meta, true),
-                 defer_commit: true
+                 defer_commit: true,
+                 return_decoded_root: true
                ),
              {:ok, extracted} <-
-               SnapshotUtil.extract_praos_and_bounds(Path.join(snap_dir, "state")),
+               SnapshotUtil.extract_praos_and_bounds_from_root(import_stats.decoded_root),
              {:ok, clock} <- SlotClock.with_era_bounds(config.clock, extracted.era_bounds),
              final_params = network_state_params(config, clock),
              {:ok, loaded} <-
-               Ledger.SnapshotLoader.load(snap_dir,
+               Ledger.SnapshotLoader.load_from_root(
+                 import_stats.decoded_root,
+                 snap_dir,
+                 import_stats.tip,
                  network_id: config.network_id,
                  slots_per_epoch: final_params.slots_per_epoch || net_params.slots_per_epoch,
                  active_slot_coeff: final_params.active_slot_coeff,
@@ -2230,7 +2234,11 @@ defmodule TonicNode.ChainDB do
 
       true ->
         with {:ok, mcfg} <- Storage.Mithril.network_config(config.network),
-             :ok <- Storage.Mithril.verify_cached_snapshot(snap_dir, mcfg.ancillary_vkey) do
+             :ok <-
+               Storage.Mithril.verify_cached_snapshot(snap_dir, mcfg.ancillary_vkey,
+                 expected_network: config.network,
+                 require_provenance: true
+               ) do
           :ok
         else
           {:error, reason} -> {:error, {:unverified_snapshot, reason}}
@@ -4483,7 +4491,7 @@ defmodule TonicNode.ChainDB do
         if Map.has_key?(cand, :issuer_vkey) do
           cand
         else
-          case Storage.Immutable.get_by_hash(state.imm, hash) do
+          case immutable_get_by_hash(state.imm, state.imm_by_hash, hash) do
             {:ok, raw, _entry} ->
               case Consensus.decode_block_header(raw) do
                 {:ok, hdr, _} -> selection_tip_from_header(hdr)
@@ -5795,7 +5803,8 @@ defmodule TonicNode.ChainDB do
                                                              {:ok,
                                                               {cur_tip, cur_ls, cur_ps, cur_pds,
                                                                ov, cur_clock, cur_eh}} ->
-        with {:ok, raw_wrapped, _entry} <- Immutable.get_by_hash(imm, info.hash),
+        with {:ok, raw_wrapped, _entry} <-
+               immutable_get_by_hash(imm, nil, info.hash, info.slot),
              {:ok, dw} <- Point.decode_wrapped_block(raw_wrapped),
              {:ok, hdr, _body_parts} <- Consensus.decode_block_header(raw_wrapped),
              {:ok, bbody} <- Bbody.decode_block_raw(raw_wrapped),
@@ -6296,7 +6305,7 @@ defmodule TonicNode.ChainDB do
   end
 
   defp serve_imm_entry(imm, entry, mode, net_tip) do
-    case Immutable.get_by_hash(imm, entry.hash) do
+    case immutable_get_by_hash(imm, nil, entry.hash, entry.slot) do
       {:ok, bytes, _sec} ->
         item = format_served_item(bytes, mode)
         {:ok, {:roll_forward, item, {entry.slot, entry.hash}, net_tip}}
@@ -6447,8 +6456,8 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp read_block_by_ref_result(state, {:imm, _slot, hash}) do
-    case Immutable.get_by_hash(state.imm, hash) do
+  defp read_block_by_ref_result(state, {:imm, slot, hash}) do
+    case immutable_get_by_hash(state.imm, state.imm_by_hash, hash, slot) do
       {:ok, bytes, _sec} -> {:ok, {:ok, bytes}}
       _ -> {:retry, :imm_not_found}
     end
@@ -6462,7 +6471,7 @@ defmodule TonicNode.ChainDB do
     end
   end
 
-  defp read_block_by_ref_result(state, {_slot, hash}) do
+  defp read_block_by_ref_result(state, {slot, hash}) do
     case Volatile.get_block(state.vol, hash) do
       {:ok, bytes, _meta} ->
         {:ok, {:ok, bytes}}
@@ -6471,7 +6480,7 @@ defmodule TonicNode.ChainDB do
         {:retry, reason}
 
       :not_found ->
-        case Immutable.get_by_hash(state.imm, hash) do
+        case immutable_get_by_hash(state.imm, state.imm_by_hash, hash, slot) do
           {:ok, bytes, _sec} -> {:ok, {:ok, bytes}}
           _ -> {:ok, :not_found}
         end
@@ -6735,91 +6744,108 @@ defmodule TonicNode.ChainDB do
   end
 
   defp run_shelley_query(_store, acq, {:get_filtered_delegations_and_rewards, creds}) do
-    target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
+    if creds == [] and map_size(acq.ledger_state.accounts) > @max_wildcard_query_entries do
+      {:error, :query_too_large}
+    else
+      target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
 
-    {delegs, rewards} =
-      Enum.reduce(target, {%{}, %{}}, fn cred, {d_acc, r_acc} ->
-        case Map.get(acq.ledger_state.accounts, cred) do
-          nil ->
-            {d_acc, r_acc}
+      {delegs, rewards} =
+        Enum.reduce(target, {%{}, %{}}, fn cred, {d_acc, r_acc} ->
+          case Map.get(acq.ledger_state.accounts, cred) do
+            nil ->
+              {d_acc, r_acc}
 
-          acct ->
-            d_acc2 = if acct.pool, do: Map.put(d_acc, cred, acct.pool), else: d_acc
-            r_acc2 = Map.put(r_acc, cred, acct.rewards)
-            {d_acc2, r_acc2}
-        end
-      end)
+            acct ->
+              d_acc2 = if acct.pool, do: Map.put(d_acc, cred, acct.pool), else: d_acc
+              r_acc2 = Map.put(r_acc, cred, acct.rewards)
+              {d_acc2, r_acc2}
+          end
+        end)
 
-    {:ok, {delegs, rewards}}
+      {:ok, {delegs, rewards}}
+    end
   end
 
   defp run_shelley_query(_store, acq, {:get_stake_deleg_deposits, creds}) do
-    target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
+    if creds == [] and map_size(acq.ledger_state.accounts) > @max_wildcard_query_entries do
+      {:error, :query_too_large}
+    else
+      target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
 
-    deps =
-      Enum.reduce(target, %{}, fn cred, acc ->
-        case Map.get(acq.ledger_state.accounts, cred) do
-          nil ->
-            acc
+      deps =
+        Enum.reduce(target, %{}, fn cred, acc ->
+          case Map.get(acq.ledger_state.accounts, cred) do
+            nil ->
+              acc
 
-          acct ->
-            Map.put(acc, cred, Map.get(acct, :deposit, acq.ledger_state.pparams.key_deposit))
-        end
-      end)
+            acct ->
+              Map.put(acc, cred, Map.get(acct, :deposit, acq.ledger_state.pparams.key_deposit))
+          end
+        end)
 
-    {:ok, deps}
+      {:ok, deps}
+    end
   end
 
   defp run_shelley_query(_store, acq, {:get_filtered_vote_delegatees, creds}) do
-    target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
+    if creds == [] and map_size(acq.ledger_state.accounts) > @max_wildcard_query_entries do
+      {:error, :query_too_large}
+    else
+      target = if creds == [], do: Map.keys(acq.ledger_state.accounts), else: creds
 
-    vote_delegs =
-      Enum.reduce(target, %{}, fn cred, acc ->
-        case Map.get(acq.ledger_state.accounts, cred) do
-          %{drep: drep} when not is_nil(drep) -> Map.put(acc, cred, drep)
-          _ -> acc
-        end
-      end)
+      vote_delegs =
+        Enum.reduce(target, %{}, fn cred, acc ->
+          case Map.get(acq.ledger_state.accounts, cred) do
+            %{drep: drep} when not is_nil(drep) -> Map.put(acc, cred, drep)
+            _ -> acc
+          end
+        end)
 
-    {:ok, vote_delegs}
+      {:ok, vote_delegs}
+    end
   end
 
   defp run_shelley_query(_store, acq, {:get_drep_state, creds}) do
     ls = acq.ledger_state
-    target = if creds == [], do: Map.keys(ls.dreps), else: creds
-    dormant = ls.drep_dormant_epochs
 
-    res =
-      Enum.reduce(target, %{}, fn cred, acc ->
-        case Map.get(ls.dreps, cred) do
-          nil ->
-            acc
+    if creds == [] and map_size(ls.dreps) > @max_wildcard_query_entries do
+      {:error, :query_too_large}
+    else
+      target = if creds == [], do: Map.keys(ls.dreps), else: creds
+      dormant = ls.drep_dormant_epochs
 
-          drep ->
-            stored_expiry = Map.get(drep, :expiry, 0)
-            actual_expiry = stored_expiry + dormant
+      res =
+        Enum.reduce(target, %{}, fn cred, acc ->
+          case Map.get(ls.dreps, cred) do
+            nil ->
+              acc
 
-            effective_expiry =
-              if dormant == 0 or actual_expiry < ls.epoch,
-                do: stored_expiry,
-                else: actual_expiry
+            drep ->
+              stored_expiry = Map.get(drep, :expiry, 0)
+              actual_expiry = stored_expiry + dormant
 
-            delegators =
-              case Map.get(drep, :delegators) do
-                list when is_list(list) -> list
-                _ -> drep |> Map.get(:delegs, MapSet.new()) |> Enum.to_list()
-              end
+              effective_expiry =
+                if dormant == 0 or actual_expiry < ls.epoch,
+                  do: stored_expiry,
+                  else: actual_expiry
 
-            info =
-              drep
-              |> Map.put(:expiry, effective_expiry)
-              |> Map.put(:delegators, delegators)
+              delegators =
+                case Map.get(drep, :delegators) do
+                  list when is_list(list) -> list
+                  _ -> drep |> Map.get(:delegs, MapSet.new()) |> Enum.to_list()
+                end
 
-            Map.put(acc, cred, info)
-        end
-      end)
+              info =
+                drep
+                |> Map.put(:expiry, effective_expiry)
+                |> Map.put(:delegators, delegators)
 
-    {:ok, res}
+              Map.put(acc, cred, info)
+          end
+        end)
+
+      {:ok, res}
+    end
   end
 
   defp run_shelley_query(_store, acq, :get_account_state) do
@@ -6829,68 +6855,83 @@ defmodule TonicNode.ChainDB do
   defp run_shelley_query(_store, acq, {:get_pool_state, filter_ids}) do
     ls = acq.ledger_state
 
-    filter_map = fn m ->
-      case filter_ids do
-        nil -> m
-        [] -> %{}
-        ids -> Map.take(m, ids)
-      end
-    end
+    total_pools =
+      map_size(ls.pools) + map_size(ls.future_pools) + map_size(ls.retiring)
 
-    {:ok,
-     %{
-       pools: filter_map.(ls.pools),
-       future_pools: filter_map.(ls.future_pools),
-       retiring: filter_map.(ls.retiring)
-     }}
+    if filter_ids == nil and total_pools > @max_wildcard_query_entries do
+      {:error, :query_too_large}
+    else
+      filter_map = fn m ->
+        case filter_ids do
+          nil -> m
+          [] -> %{}
+          ids -> Map.take(m, ids)
+        end
+      end
+
+      {:ok,
+       %{
+         pools: filter_map.(ls.pools),
+         future_pools: filter_map.(ls.future_pools),
+         retiring: filter_map.(ls.retiring)
+       }}
+    end
   end
 
   defp run_shelley_query(_store, acq, {:get_drep_stake_distr, filter_dreps}) do
     ls = acq.ledger_state
 
-    all_distr =
-      Enum.reduce(ls.accounts, %{}, fn {cred, acct}, acc ->
-        case Map.get(acct, :drep) do
-          nil ->
-            acc
+    if filter_dreps == [] and map_size(ls.dreps) > @max_wildcard_query_entries do
+      {:error, :query_too_large}
+    else
+      all_distr =
+        Enum.reduce(ls.accounts, %{}, fn {cred, acct}, acc ->
+          case Map.get(acct, :drep) do
+            nil ->
+              acc
 
-          drep ->
-            stake = Map.get(ls.stake_distr, cred, 0) + Map.get(acct, :rewards, 0)
-            Map.update(acc, drep, stake, &(&1 + stake))
+            drep ->
+              stake = Map.get(ls.stake_distr, cred, 0) + Map.get(acct, :rewards, 0)
+              Map.update(acc, drep, stake, &(&1 + stake))
+          end
+        end)
+
+      filtered =
+        case filter_dreps do
+          [] -> all_distr
+          list -> Map.take(all_distr, list)
         end
-      end)
 
-    filtered =
-      case filter_dreps do
-        [] -> all_distr
-        list -> Map.take(all_distr, list)
-      end
-
-    {:ok, filtered}
+      {:ok, filtered}
+    end
   end
 
   defp run_shelley_query(_store, acq, {:get_spo_stake_distr, filter_pools}) do
     ls = acq.ledger_state
 
-    mark_pd = SnapshotUtil.pool_distr_from_snapshot(ls.snapshots.mark)
+    if filter_pools == [] and map_size(ls.pools) > @max_wildcard_query_entries do
+      {:error, :query_too_large}
+    else
+      mark_pd = SnapshotUtil.pool_distr_from_snapshot(ls.snapshots.mark)
 
-    base_pd =
-      if map_size(mark_pd) > 0 do
-        mark_pd
-      else
-        {cur_pd, _total} = build_current_stake_distribution(ls)
-        cur_pd
-      end
+      base_pd =
+        if map_size(mark_pd) > 0 do
+          mark_pd
+        else
+          {cur_pd, _total} = build_current_stake_distribution(ls)
+          cur_pd
+        end
 
-    all_distr = Map.new(base_pd, fn {pid, info} -> {pid, info.stake} end)
+      all_distr = Map.new(base_pd, fn {pid, info} -> {pid, info.stake} end)
 
-    filtered =
-      case filter_pools do
-        [] -> all_distr
-        list -> Map.take(all_distr, list)
-      end
+      filtered =
+        case filter_pools do
+          [] -> all_distr
+          list -> Map.take(all_distr, list)
+        end
 
-    {:ok, filtered}
+      {:ok, filtered}
+    end
   end
 
   defp run_shelley_query(_store, _acq, _unsupported) do
@@ -8175,7 +8216,7 @@ defmodule TonicNode.ChainDB do
       (imm_part ++ vol_part)
       |> Enum.reduce_while({:ok, []}, fn
         {:imm, h}, {:ok, acc} ->
-          case Immutable.get_by_hash(imm, h) do
+          case immutable_get_by_hash(imm, imm_by_hash, h) do
             {:ok, bytes, _} -> {:cont, {:ok, [bytes | acc]}}
             :not_found -> {:halt, {:error, {:missing_block, :imm, h}}}
             {:error, reason} -> {:halt, {:error, reason}}
@@ -8278,5 +8319,37 @@ defmodule TonicNode.ChainDB do
       lab_nonce: :neutral,
       last_epoch_block_nonce: :neutral
     }
+  end
+
+  defp immutable_get_by_hash(imm, imm_by_hash, hash, slot_hint \\ nil) do
+    case Immutable.get_by_hash(imm, hash) do
+      {:ok, _, _} = ok ->
+        ok
+
+      :not_found ->
+        slot =
+          cond do
+            is_integer(slot_hint) ->
+              slot_hint
+
+            imm_by_hash != nil ->
+              case :ets.lookup(imm_by_hash, hash) do
+                [{^hash, s, _bno}] -> s
+                [] -> nil
+              end
+
+            true ->
+              nil
+          end
+
+        if is_integer(slot) do
+          Immutable.get_by_slot(imm, slot)
+        else
+          :not_found
+        end
+
+      other ->
+        other
+    end
   end
 end

@@ -33,6 +33,11 @@ defmodule TonicNode.StoreAccess do
     engine.range_iter(db, nil, prefix: prefix)
   end
 
+  def fold_prefix(%LedgerStore{engine: engine, db: db}, prefix, acc, fun)
+      when is_binary(prefix) and is_function(fun, 2) do
+    engine.range_fold(db, nil, acc, fun, prefix: prefix)
+  end
+
   def acquire_snapshot(%LedgerStore{engine: engine, db: db}) do
     engine.snapshot(db)
   end

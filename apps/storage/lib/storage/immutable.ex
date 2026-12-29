@@ -4,7 +4,7 @@ defmodule Storage.Immutable do
   @primary_version 1
   @bh_prefix "bh"
 
-  defstruct [:dir, :chunk_size, :tip, :hash_index, :engine]
+  defstruct [:dir, :chunk_size, :tip, :hash_index, :engine, index_hashes: false]
 
   @type secondary_entry :: %{
           block_offset: non_neg_integer(),
@@ -62,7 +62,8 @@ defmodule Storage.Immutable do
        chunk_size: chunk_size,
        tip: tip,
        hash_index: hash_index,
-       engine: engine
+       engine: engine,
+       index_hashes: index_hashes?
      }}
   end
 
@@ -134,10 +135,17 @@ defmodule Storage.Immutable do
           is_ebb: is_ebb
         }
 
+        next_hash_index =
+          if db.index_hashes do
+            Map.put(db.hash_index, hash, {chunk_no, rel_slot})
+          else
+            db.hash_index
+          end
+
         new_db = %{
           db
           | tip: entry,
-            hash_index: Map.put(db.hash_index, hash, {chunk_no, rel_slot})
+            hash_index: next_hash_index
         }
 
         {:ok, new_db, entry}

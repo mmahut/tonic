@@ -177,6 +177,12 @@ defmodule TonicNode.Phase2SecurityTest do
     {:ok, mainnet_cfg} = Config.load(network: :mainnet)
     assert mainnet_cfg.max_utxo_whole == 250_000
 
+    {:ok, preview_cfg} = Config.load(network: :preview)
+    assert preview_cfg.max_utxo_whole == 250_000
+
+    {:ok, preprod_cfg} = Config.load(network: :preprod)
+    assert preprod_cfg.max_utxo_whole == 250_000
+
     {:ok, node_opts, _} = CLI.parse_run_opts(["--network", "mainnet", "--allow-whole-utxo"])
     {:ok, allowed_cfg} = Config.load(node_opts)
     assert allowed_cfg.max_utxo_whole == :infinity

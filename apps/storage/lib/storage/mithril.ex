@@ -190,7 +190,14 @@ defmodule Storage.Mithril do
         |> Keyword.get(:max_ancillary_bytes, @hard_max_archive_bytes)
         |> min(@hard_max_archive_bytes)
 
-      with {:ok, snap} <- fetch_latest_snapshot(aggregator),
+      with {:ok, snap} <-
+             (case Keyword.get(opts, :snapshot_hash) do
+                h when is_binary(h) and h != "" ->
+                  http_get_json("#{aggregator}/artifact/cardano-database/#{h}")
+
+                _ ->
+                  fetch_latest_snapshot(aggregator)
+              end),
            cert_hash when is_binary(cert_hash) <- snap["certificate_hash"],
            {:ok, chain_info} <-
              verify_certificate_chain(cert_hash, &fetch_certificate(&1, aggregator),
@@ -215,8 +222,25 @@ defmodule Storage.Mithril do
                :ok <- verify_ancillary_ledger_binding(anc_stage, ledger_dir, manifest),
                slot_name = Path.basename(ledger_dir),
                dest_dir = Path.join(out_root, slot_name),
+               provenance =
+                 build_provenance(
+                   network,
+                   cert_hash,
+                   snap["hash"],
+                   mmr_root,
+                   chain_info.leaf_cert["epoch"],
+                   imm_num,
+                   slot_name,
+                   manifest_bin
+                 ),
                :ok <-
-                 install_verified_snapshot(ledger_dir, manifest_bin, dest_dir, ancillary_vkey) do
+                 install_verified_snapshot(
+                   ledger_dir,
+                   manifest_bin,
+                   dest_dir,
+                   ancillary_vkey,
+                   provenance
+                 ) do
             {:ok, dest_dir,
              %{
                snapshot_hash: snap["hash"],
@@ -237,9 +261,9 @@ defmodule Storage.Mithril do
     end
   end
 
-  @spec verify_cached_snapshot(String.t(), binary()) :: :ok | {:error, term()}
-  def verify_cached_snapshot(snapshot_dir, ancillary_vkey)
-      when is_binary(snapshot_dir) and is_binary(ancillary_vkey) do
+  @spec verify_cached_snapshot(String.t(), binary(), keyword()) :: :ok | {:error, term()}
+  def verify_cached_snapshot(snapshot_dir, ancillary_vkey, opts \\ [])
+      when is_binary(snapshot_dir) and is_binary(ancillary_vkey) and is_list(opts) do
     manifest_path = Path.join(snapshot_dir, "ancillary_manifest.json")
 
     with {:ok, manifest_bin} <- File.read(manifest_path),
@@ -247,7 +271,6 @@ defmodule Storage.Mithril do
          :ok <- verify_ancillary_manifest(manifest, ancillary_vkey),
          files when is_map(files) <- manifest["files"] do
       slot_name = Path.basename(snapshot_dir)
-
       expected_prefix = "ledger/" <> slot_name <> "/"
 
       required =
@@ -261,25 +284,71 @@ defmodule Storage.Mithril do
           end
         end)
 
-      Enum.reduce_while(required, :ok, fn
-        {:ok, name, expected_hex}, :ok ->
-          case File.read(Path.join(snapshot_dir, name)) do
-            {:ok, bytes} ->
-              actual = bytes |> Crypto.sha2_256() |> Base.encode16(case: :lower)
+      with :ok <-
+             Enum.reduce_while(required, :ok, fn
+               {:ok, name, expected_hex}, :ok ->
+                 case stream_sha256_hex(Path.join(snapshot_dir, name)) do
+                   {:ok, actual} ->
+                     if actual == expected_hex do
+                       {:cont, :ok}
+                     else
+                       {:halt,
+                        {:error, {:cached_snapshot_digest_mismatch, name, expected_hex, actual}}}
+                     end
 
-              if actual == expected_hex do
-                {:cont, :ok}
-              else
-                {:halt, {:error, {:cached_snapshot_digest_mismatch, name, expected_hex, actual}}}
-              end
+                   {:error, reason} ->
+                     {:halt, {:error, {:cached_snapshot_unreadable, name, reason}}}
+                 end
 
-            {:error, reason} ->
-              {:halt, {:error, {:cached_snapshot_unreadable, name, reason}}}
+               {:error, _} = err, :ok ->
+                 {:halt, err}
+             end) do
+        verify_cached_provenance(snapshot_dir, manifest_bin, slot_name, opts)
+      end
+    end
+  end
+
+  defp verify_cached_provenance(snapshot_dir, manifest_bin, slot_name, opts) do
+    prov_path = Path.join(snapshot_dir, "mithril_provenance.json")
+    require? = Keyword.get(opts, :require_provenance, false)
+    expected_network = Keyword.get(opts, :expected_network)
+    expected_manifest_sha = manifest_bin |> Crypto.sha2_256() |> Base.encode16(case: :lower)
+
+    case File.read(prov_path) do
+      {:error, :enoent} ->
+        if require? do
+          {:error, :missing_mithril_provenance}
+        else
+          :ok
+        end
+
+      {:error, reason} ->
+        {:error, {:mithril_provenance_unreadable, reason}}
+
+      {:ok, prov_bin} ->
+        with {:ok, prov} when is_map(prov) <- JSON.decode(prov_bin) do
+          cond do
+            prov["ancillary_manifest_sha256"] != expected_manifest_sha ->
+              {:error, :provenance_manifest_mismatch}
+
+            prov["slot"] != slot_name ->
+              {:error, {:provenance_slot_mismatch, prov["slot"], slot_name}}
+
+            expected_network != nil and prov["network"] != to_string(expected_network) ->
+              {:error, {:provenance_network_mismatch, prov["network"], expected_network}}
+
+            not is_binary(prov["certificate_hash"]) or prov["certificate_hash"] == "" ->
+              {:error, :invalid_mithril_provenance}
+
+            not is_binary(prov["merkle_root"]) or prov["merkle_root"] == "" ->
+              {:error, :invalid_mithril_provenance}
+
+            true ->
+              :ok
           end
-
-        {:error, _} = err, :ok ->
-          {:halt, err}
-      end)
+        else
+          _ -> {:error, :invalid_mithril_provenance}
+        end
     end
   end
 
@@ -321,9 +390,24 @@ defmodule Storage.Mithril do
              {:ok, ledger_dir} <-
                find_latest_ledger_snapshot_dir(Path.join(anc_stage, "ledger")),
              :ok <- verify_ancillary_ledger_binding(anc_stage, ledger_dir, manifest),
+             :ok <- verify_immutable_tree_if_present(anc_stage, digests),
              :ok <- move_staged_tree(anc_stage, target_dir),
              {:ok, final_ledger_dir} <-
                find_latest_ledger_snapshot_dir(Path.join(target_dir, "ledger")),
+             :ok <-
+               verify_immutable_tree_if_present(target_dir, digests),
+             provenance =
+               build_provenance(
+                 expected_network,
+                 cert_hash,
+                 snap["hash"],
+                 mmr_root,
+                 chain_info.leaf_cert["epoch"],
+                 imm_num,
+                 Path.basename(final_ledger_dir),
+                 manifest_bin
+               ),
+             :ok <- write_provenance(final_ledger_dir, provenance),
              {:ok, import_stats} <- Snapshot.import_snapshot(ledger_store, final_ledger_dir, opts) do
           {:ok,
            %{
@@ -463,10 +547,14 @@ defmodule Storage.Mithril do
     end
   end
 
-  defp install_verified_snapshot(ledger_dir, manifest_bin, dest_dir, ancillary_vkey) do
+  defp install_verified_snapshot(ledger_dir, manifest_bin, dest_dir, ancillary_vkey, provenance) do
     manifest_dst = Path.join(dest_dir, "ancillary_manifest.json")
 
-    if File.regular?(manifest_dst) and verify_cached_snapshot(dest_dir, ancillary_vkey) == :ok do
+    if File.regular?(manifest_dst) and
+         verify_cached_snapshot(dest_dir, ancillary_vkey,
+           expected_network: provenance["network"],
+           require_provenance: true
+         ) == :ok do
       :ok
     else
       File.rm_rf(dest_dir)
@@ -477,8 +565,159 @@ defmodule Storage.Mithril do
       end
 
       File.write!(manifest_dst, manifest_bin)
-      :ok
+      write_provenance(dest_dir, provenance)
     end
+  end
+
+  @spec verify_downloaded_db(
+          :mainnet | :preview | :preprod,
+          String.t(),
+          String.t(),
+          keyword()
+        ) :: :ok | {:error, term()}
+  def verify_downloaded_db(network, db_dir, snap_copy_dir, opts \\ [])
+      when network in [:mainnet, :preview, :preprod] and is_binary(db_dir) and
+             is_binary(snap_copy_dir) do
+    with {:ok, net_cfg} <- network_config(network) do
+      aggregator = Keyword.get(opts, :aggregator_url, net_cfg.aggregator_url)
+      genesis_vkey = Keyword.get(opts, :genesis_vkey, net_cfg.genesis_vkey)
+      ancillary_vkey = Keyword.get(opts, :ancillary_vkey, net_cfg.ancillary_vkey)
+
+      with {:ok, snap} <-
+             (case Keyword.get(opts, :snapshot_hash) do
+                h when is_binary(h) and h != "" ->
+                  http_get_json("#{aggregator}/artifact/cardano-database/#{h}")
+
+                _ ->
+                  fetch_latest_snapshot(aggregator)
+              end),
+           cert_hash when is_binary(cert_hash) <- snap["certificate_hash"],
+           {:ok, chain_info} <-
+             verify_certificate_chain(cert_hash, &fetch_certificate(&1, aggregator),
+               genesis_vkey: genesis_vkey,
+               expected_network: network
+             ),
+           {:ok, imm_num} <-
+             verify_snapshot_certificate_binding(snap, chain_info.leaf_cert, network),
+           {:ok, digests} <- fetch_digests(aggregator),
+           {:ok, mmr_root} <-
+             verify_digests_against_certificate(digests, imm_num, chain_info.leaf_cert),
+           :ok <-
+             verify_immutable_files_against_digests(
+               Path.join(db_dir, "immutable"),
+               digests,
+               0..imm_num
+             ),
+           {:ok, manifest_bin} <- File.read(Path.join(db_dir, "ancillary_manifest.json")),
+           {:ok, manifest} <- JSON.decode(manifest_bin),
+           :ok <- verify_ancillary_files(db_dir, manifest, ancillary_vkey),
+           slot_name = Path.basename(snap_copy_dir),
+           ledger_dir = Path.join(db_dir, Path.join("ledger", slot_name)),
+           :ok <- verify_ancillary_ledger_binding(db_dir, ledger_dir, manifest) do
+        provenance =
+          build_provenance(
+            network,
+            cert_hash,
+            snap["hash"],
+            mmr_root,
+            chain_info.leaf_cert["epoch"],
+            imm_num,
+            slot_name,
+            manifest_bin
+          )
+
+        File.write!(Path.join(snap_copy_dir, "ancillary_manifest.json"), manifest_bin)
+        :ok = write_provenance(snap_copy_dir, provenance)
+
+        verify_cached_snapshot(snap_copy_dir, ancillary_vkey,
+          expected_network: network,
+          require_provenance: true
+        )
+      else
+        {:error, _} = err -> err
+        _ -> {:error, :malformed_snapshot_response}
+      end
+    end
+  end
+
+  defp build_provenance(
+         network,
+         cert_hash,
+         snapshot_hash,
+         merkle_root,
+         epoch,
+         imm_num,
+         slot_name,
+         manifest_bin
+       ) do
+    %{
+      "network" => to_string(network),
+      "certificate_hash" => cert_hash,
+      "snapshot_hash" => snapshot_hash,
+      "merkle_root" => merkle_root,
+      "epoch" => epoch,
+      "immutable_file_number" => imm_num,
+      "slot" => slot_name,
+      "ancillary_manifest_sha256" =>
+        manifest_bin |> Crypto.sha2_256() |> Base.encode16(case: :lower)
+    }
+  end
+
+  defp write_provenance(dir, provenance) do
+    File.write(Path.join(dir, "mithril_provenance.json"), JSON.encode!(provenance))
+  end
+
+  defp verify_immutable_tree_if_present(root_dir, digests) do
+    imm_dir = Path.join(root_dir, "immutable")
+
+    case File.ls(imm_dir) do
+      {:ok, entries} ->
+        chunk_nos =
+          entries
+          |> Enum.filter(&String.ends_with?(&1, ".chunk"))
+          |> Enum.flat_map(fn f ->
+            case Integer.parse(Path.rootname(f)) do
+              {n, ""} -> [n]
+              _ -> []
+            end
+          end)
+
+        case chunk_nos do
+          [] ->
+            :ok
+
+          list ->
+            verify_immutable_files_against_digests(
+              imm_dir,
+              digests,
+              Enum.min(list)..Enum.max(list)
+            )
+        end
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  defp stream_sha256_hex(path) do
+    if File.regular?(path) do
+      digest =
+        File.stream!(path, 65_536)
+        |> Enum.reduce(:crypto.hash_init(:sha256), fn chunk, acc ->
+          :crypto.hash_update(acc, chunk)
+        end)
+        |> :crypto.hash_final()
+        |> Base.encode16(case: :lower)
+
+      {:ok, digest}
+    else
+      case File.lstat(path) do
+        {:ok, _} -> {:error, :not_regular_file}
+        {:error, reason} -> {:error, reason}
+      end
+    end
+  rescue
+    e in File.Error -> {:error, e.reason}
   end
 
   defp create_private_staging_dir(prefix) do
@@ -665,10 +904,8 @@ defmodule Storage.Mithril do
         {:ok, expected_hex} ->
           path = Path.join(immutable_dir, name)
 
-          case File.read(path) do
-            {:ok, bytes} ->
-              actual = bytes |> Crypto.sha2_256() |> Base.encode16(case: :lower)
-
+          case stream_sha256_hex(path) do
+            {:ok, actual} ->
               if actual == expected_hex do
                 {:cont, :ok}
               else
@@ -768,10 +1005,8 @@ defmodule Storage.Mithril do
       Enum.reduce_while(files, :ok, fn {rel_path, expected_hex}, :ok ->
         full_path = Path.join(dir, rel_path)
 
-        case File.read(full_path) do
-          {:ok, bytes} ->
-            actual = bytes |> Crypto.sha2_256() |> Base.encode16(case: :lower)
-
+        case stream_sha256_hex(full_path) do
+          {:ok, actual} ->
             if actual == expected_hex do
               {:cont, :ok}
             else

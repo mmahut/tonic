@@ -563,4 +563,42 @@ defmodule Storage.LedgerAndSnapshotTest do
       end
     end
   end
+
+  test "SEC-14: parse_state_binary fails closed on malformed cert_state and snapshots sections" do
+    bad_es = {:array, [{:array, [{:uint, 10}, {:uint, 20}]}, {:uint, 0}, {:uint, 0}]}
+    bad_nes = {:array, [{:uint, 5}, {:uint, 0}, {:uint, 0}, bad_es]}
+    bad_era_st = {:array, [{:array, []}, bad_nes]}
+    bad_era_wrap = {:array, [{:uint, 6}, bad_era_st]}
+
+    bad_telescope =
+      {:array, [{:array, [{:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}]}, bad_era_wrap]}]}
+
+    bad_bin = Cbor.encode({:array, [{:uint, 1}, {:array, [bad_telescope]}]})
+
+    assert {:error, :malformed_ledger_state} = Snapshot.parse_state_binary(bad_bin)
+
+    empty_map = {:map, []}
+
+    valid_cert =
+      {:array,
+       [
+         {:array,
+          [
+            {:array, [empty_map]},
+            {:array, [empty_map, empty_map, empty_map, empty_map]},
+            {:array, [{:array, [empty_map]}]}
+          ]}
+       ]}
+
+    bad_snaps_es = {:array, [{:array, [{:uint, 10}, {:uint, 20}]}, valid_cert, {:uint, 0}]}
+    bad_snaps_nes = {:array, [{:uint, 5}, {:uint, 0}, {:uint, 0}, bad_snaps_es]}
+    bad_snaps_era_wrap = {:array, [{:uint, 6}, {:array, [{:array, []}, bad_snaps_nes]}]}
+
+    bad_snaps_tel =
+      {:array, [{:array, [{:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}]}, bad_snaps_era_wrap]}]}
+
+    assert {:error, :malformed_snapshots} =
+             Cbor.encode({:array, [{:uint, 1}, {:array, [bad_snaps_tel]}]})
+             |> Snapshot.parse_state_binary()
+  end
 end

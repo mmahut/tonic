@@ -224,7 +224,7 @@ defmodule TonicNode.Config do
              Keyword.get(
                opts,
                :max_utxo_whole,
-               if(network == :mainnet and not allow_whole_utxo, do: 250_000, else: :infinity)
+               if(allow_whole_utxo, do: :infinity, else: 250_000)
              )
          }}
       end

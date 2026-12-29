@@ -8,16 +8,25 @@ defmodule Ledger.SnapshotLoader do
           {:ok, %{state: State.t(), stake_distr: map(), tip: map(), tables_path: String.t()}}
           | {:error, term()}
   def load(snapshot_dir, opts \\ []) when is_binary(snapshot_dir) do
+    state_path = Path.join(snapshot_dir, "state")
+
+    with {:ok, snap, root} <- Snapshot.parse_state_file(state_path, return_root: true) do
+      load_from_root(root, snapshot_dir, snap.tip, opts)
+    end
+  end
+
+  @spec load_from_root(Annotated.t(), String.t(), map(), keyword()) ::
+          {:ok, %{state: State.t(), stake_distr: map(), tip: map(), tables_path: String.t()}}
+          | {:error, term()}
+  def load_from_root(%Annotated{} = root, snapshot_dir, tip, opts \\ [])
+      when is_binary(snapshot_dir) and is_list(opts) do
     network_id = Keyword.get(opts, :network_id, 0)
     slots_per_epoch = Keyword.get(opts, :slots_per_epoch, 432_000)
     active_slot_coeff = Keyword.get(opts, :active_slot_coeff, {1, 20})
     max_lovelace_supply = Keyword.get(opts, :max_lovelace_supply, 45_000_000_000_000_000)
-    state_path = Path.join(snapshot_dir, "state")
     tables_path = Snapshot.resolve_tables_path(snapshot_dir)
 
-    with {:ok, snap} <- Snapshot.parse_state_file(state_path),
-         {:ok, root} <- Cbor.decode(snap.raw_state, max_nodes: :infinity),
-         {:ok, era, nes_a} <- extract_nes(root),
+    with {:ok, era, nes_a} <- extract_nes(root),
          {:ok, state, stake_distr} <-
            parse_nes(
              nes_a,
@@ -27,7 +36,7 @@ defmodule Ledger.SnapshotLoader do
              active_slot_coeff,
              max_lovelace_supply
            ) do
-      {:ok, %{state: state, stake_distr: stake_distr, tip: snap.tip, tables_path: tables_path}}
+      {:ok, %{state: state, stake_distr: stake_distr, tip: tip, tables_path: tables_path}}
     end
   end
 
