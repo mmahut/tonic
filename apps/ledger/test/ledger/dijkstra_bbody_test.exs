@@ -33,7 +33,7 @@ defmodule Ledger.DijkstraBbodyTest do
     assert {:error, {:block_body_hash_mismatch, _, _}} = Point.verify_block_body(corrupted)
   end
 
-  test "Bbody and HeaderValidator verify 10-field header inside era-8 Dijkstra block" do
+  test "Bbody, Point, and HeaderValidator reject 10-field header inside era-8 Dijkstra block" do
     body_bytes = Cbor.encode({:array, [{:array, []}, {:simple, 22}, {:simple, 22}]})
     body_hash = Crypto.blake2b_256(body_bytes)
 
@@ -59,19 +59,32 @@ defmodule Ledger.DijkstraBbodyTest do
     block_bytes = Cbor.encode({:array, [{:raw, hdr_bytes}, {:raw, body_bytes}]})
     wrapped_raw = Cbor.encode({:array, [{:uint, 8}, {:raw, block_bytes}]})
 
-    expected_hdr_hash = Crypto.blake2b_256(hdr_bytes)
-    assert {:ok, wb} = Point.decode_wrapped_block(wrapped_raw, verify_body: true)
-    assert wb.era == :dijkstra
-    assert wb.hash == expected_hdr_hash
+    assert {:error, _} = Point.decode_wrapped_block(wrapped_raw, verify_body: true)
+    assert {:error, _} = HeaderValidator.decode_block_header(wrapped_raw)
+    assert {:error, :invalid_dijkstra_block} = Bbody.decode_block_raw(wrapped_raw)
+  end
 
-    assert {:ok, hdr, [body_ann]} = HeaderValidator.decode_block_header(wrapped_raw)
-    assert :ok = HeaderValidator.validate_block_body(hdr, [body_ann])
-    assert HeaderValidator.header_hash(hdr) == expected_hdr_hash
+  test "Bbody rejects Dijkstra blocks with HeaderProtVerTooLow or non-nil peras_cert" do
+    raw = Base.decode16!(@real_dijkstra_rb_hex, case: :lower)
+    assert {:ok, blk} = Bbody.decode_block_raw(raw)
 
-    assert {:ok, blk} = Bbody.decode_block_raw(wrapped_raw)
-    assert blk.era == :dijkstra
-    assert blk.has_leios_cert == false
-    assert blk.eb_announcement == nil
-    assert blk.header_hash == expected_hdr_hash
+    st =
+      Ledger.State.new(
+        era: :dijkstra,
+        pparams: %Ledger.PParams{protocol_version: {12, 0}}
+      )
+
+    low_pv_blk =
+      blk
+      |> put_in([:header, :body, :protocol_version], {11, 0})
+      |> put_in([:header, :body, :version_info], {11, 0})
+
+    assert {:error, {:header_prot_ver_too_low, 11, 12}} =
+             Bbody.apply_block(low_pv_blk, st, %{is_overlay: false})
+
+    peras_blk = Map.put(blk, :peras_cert, %{raw: <<0x80>>})
+
+    assert {:error, :peras_cert_validation_failed} =
+             Bbody.apply_block(peras_blk, st, %{is_overlay: false})
   end
 end

@@ -30,8 +30,8 @@ defmodule Codec.DijkstraBlockTest do
   test "round-trips 11-element Dijkstra pool registration certificate with optional Leios BLS key" do
     op = :binary.copy(<<1>>, 28)
     vrf = :binary.copy(<<2>>, 32)
-    pk = :binary.copy(<<3>>, 192)
-    pop = :binary.copy(<<4>>, 96)
+    pk = :binary.copy(<<3>>, 96)
+    pop = :binary.copy(<<4>>, 48)
     reward = <<0xE0>> <> :binary.copy(<<5>>, 28)
 
     cert_with_key =
@@ -42,6 +42,13 @@ defmodule Codec.DijkstraBlockTest do
     {:ok, ann} = Cbor.decode(bin)
     assert {:error, :invalid_certificate_variant} = Certificates.decode_certificate(ann)
     assert {:ok, ^cert_with_key} = Certificates.decode_certificate(ann, era: :dijkstra)
+
+    bad_192_cert =
+      {:pool_reg_dijkstra, op, vrf, {:binary.copy(<<3>>, 192), pop}, 100, 170_000_000, {1, 20},
+       reward, {true, []}, [], nil}
+
+    {:ok, bad_ann} = Cbor.decode(Cbor.encode(Certificates.encode_certificate(bad_192_cert)))
+    assert {:error, :invalid_leios_key} = Certificates.decode_certificate(bad_ann, era: :dijkstra)
 
     cert_nil_key =
       {:pool_reg_dijkstra, op, vrf, nil, 100, 170_000_000, {1, 20}, reward, {true, []}, [], nil}
@@ -227,7 +234,7 @@ defmodule Codec.DijkstraBlockTest do
              Transaction.decode_transaction_body(sub_fee_ann, :dijkstra_sub)
   end
 
-  test "decodes 10-field standard Praos header inside era-8 Dijkstra block" do
+  test "rejects 10-field standard Praos header inside era-8 Dijkstra block" do
     body_bytes = Cbor.encode({:array, [{:array, []}, {:simple, 22}, {:simple, 22}]})
     body_hash = Crypto.blake2b_256(body_bytes)
 
@@ -258,13 +265,7 @@ defmodule Codec.DijkstraBlockTest do
     block_bytes = Cbor.encode({:array, [{:raw, hdr_bytes}, {:raw, body_bytes}]})
     {:ok, block_ann} = Cbor.decode(block_bytes, max_depth: Cbor.block_max_depth())
 
-    assert {:ok, blk} = DijkstraBlock.decode_block(block_ann)
-    assert blk.header.body.block_number == 64_739
-    assert blk.header.body.protocol_version == {12, 0}
-    refute Map.has_key?(blk.header.body, :has_leios_cert)
-    refute Map.has_key?(blk.header.body, :eb_announcement)
-    assert blk.leios_cert == nil
-    assert blk.peras_cert == nil
+    assert {:error, :invalid_dijkstra_block} = DijkstraBlock.decode_block(block_ann)
   end
 
   test "decodes Dijkstra proposal_procedures with pparam keys 45..48 while Conway rejects them" do
@@ -332,5 +333,44 @@ defmodule Codec.DijkstraBlockTest do
 
     assert {:array, [{:uint, 4}, {:bytes, ^v4_script}]} =
              Codec.Conway.Plutus.encode_script({:plutus_v4, v4_script})
+  end
+
+  test "Dijkstra header decodes uint32 version info > 13 and keeps raw body_signable" do
+    {:ok, root} =
+      Cbor.decode(Base.decode16!(@real_dijkstra_rb_hex, case: :lower),
+        max_depth: Cbor.block_max_depth()
+      )
+
+    {:array, [%{term: {:uint, 8}}, real_blk_ann]} = root.term
+    {:ok, real_blk} = DijkstraBlock.decode_block(real_blk_ann)
+
+    hb = %{
+      real_blk.header.body
+      | block_number: 1,
+        protocol_version: {14, 7},
+        version_info: {14, 7}
+    }
+
+    non_canon_body =
+      <<0x9F>> <>
+        (Cbor.encode(DijkstraBlock.encode_header_body(hb))
+         |> binary_part(1, byte_size(Cbor.encode(DijkstraBlock.encode_header_body(hb))) - 1)) <>
+        <<0xFF>>
+
+    _ = non_canon_body
+
+    canon_body = Cbor.encode(DijkstraBlock.encode_header_body(hb))
+    body_payload = binary_part(canon_body, 1, byte_size(canon_body) - 1)
+    non_canonical_hb = <<0x98, 12>> <> body_payload
+
+    hdr_bin =
+      Cbor.encode({:array, [{:raw, non_canonical_hb}, {:bytes, :binary.copy(<<9>>, 448)}]})
+
+    {:ok, hdr_ann} = Cbor.decode(hdr_bin)
+
+    assert {:ok, hdr} = DijkstraBlock.decode_header(hdr_ann)
+    assert hdr.body.protocol_version == {14, 7}
+    assert hdr.body.version_info == {14, 7}
+    assert hdr.body_signable == non_canonical_hb
   end
 end

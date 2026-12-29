@@ -399,6 +399,12 @@ defmodule Consensus.Praos.HeaderValidator do
 
   def check_expected_era(_header, _expected_era), do: :ok
 
+  def header_size(%{body: %{has_leios_cert: _}, body_raw: body_raw, body_signature: sig})
+      when is_binary(body_raw) and is_binary(sig),
+      do: byte_size(body_raw) + byte_size(sig)
+
+  def header_size(%{raw: raw}) when is_binary(raw), do: byte_size(raw)
+
   @doc false
   def check_envelope(
         header,
@@ -409,7 +415,7 @@ defmodule Consensus.Praos.HeaderValidator do
         },
         max_major_pv
       ) do
-    hdr_size = byte_size(header.raw)
+    hdr_size = header_size(header)
     body_size = header.body.block_body_size
 
     cond do

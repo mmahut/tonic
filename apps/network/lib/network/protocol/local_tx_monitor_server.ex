@@ -215,8 +215,8 @@ defmodule Network.Protocol.LocalTxMonitorServer do
             end
 
           {{:has_tx, era_idx, tx_id}, {:st_busy, :has_tx}} ->
-            has? =
-              era_idx == @conway_era_idx and MapSet.member?(data.snap.tx_ids, tx_id)
+            snap_era_idx = Map.get(data.snap, :era_idx, @conway_era_idx)
+            has? = era_idx == snap_era_idx and MapSet.member?(data.snap.tx_ids, tx_id)
 
             with {:ok, :st_acquired} <- transition({:st_busy, :has_tx}, {:send, :reply}),
                  :ok <- safe_send(data.mux, encode_reply_has_tx(has?)) do

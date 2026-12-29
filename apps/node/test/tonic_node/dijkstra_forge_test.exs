@@ -359,7 +359,7 @@ defmodule TonicNode.DijkstraForgeTest do
     {:ok, pk1} = BlsCert.derive_vkey(sk1)
     {:ok, pk2} = BlsCert.derive_vkey(sk2)
     {:ok, pk3} = BlsCert.derive_vkey(sk3)
-    {:ok, pk3_comp} = Crypto.Pure.Bls12381.G2.compress_bytes(pk3)
+    pk3_comp = pk3
 
     {:ok, comm} =
       Committee.from_seats([

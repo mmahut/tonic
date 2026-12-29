@@ -537,10 +537,8 @@ defmodule Codec.Conway.Certificates do
 
   defp decode_leios_key(%Annotated{} = ann, opts) do
     with {:ok, [pk_a, pop_a]} <- Helpers.decode_array(ann),
-         {:ok, pk} <- Helpers.decode_bytes(pk_a, opts),
-         true <- byte_size(pk) in [96, 192],
-         {:ok, pop} <- Helpers.decode_bytes(pop_a, opts),
-         true <- byte_size(pop) in [48, 96] do
+         {:ok, pk} <- Helpers.decode_fixed_bytes(pk_a, 96, opts),
+         {:ok, pop} <- Helpers.decode_fixed_bytes(pop_a, 48, opts) do
       {:ok, {pk, pop}}
     else
       _ -> {:error, :invalid_leios_key}

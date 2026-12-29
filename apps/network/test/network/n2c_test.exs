@@ -1765,13 +1765,106 @@ defmodule Network.N2CTest do
     assert {:array,
             [
               %{term: {:uint, 2}},
-              %{term: {:array, [%{term: {:array, [%{term: {:uint, 7}}, _]}}]}}
+              %{
+                term:
+                  {:array,
+                   [
+                     %{
+                       term:
+                         {:array,
+                          [
+                            %{term: {:uint, 7}},
+                            %{
+                              term:
+                                {:array,
+                                 [%{term: {:array, [%{term: {:uint, 2}}, %{term: {:text, _}}]}}]}
+                            }
+                          ]}
+                     }
+                   ]}
+              }
             ]} = rej_ann.term
+
+    {:ok, bad_era_ann} = Cbor.decode(LocalTxSubmissionServer.encode_submit_tx(99, <<1, 2>>))
+
+    assert {:error, :invalid_local_tx_submission_message} =
+             LocalTxSubmissionServer.decode_message(bad_era_ann)
 
     :ok = send_msg(c, 6, LocalTxSubmissionServer.encode_submit_tx(7, dijkstra_raw_tx))
     {:ok, acc_ann, <<>>} = recv_msg(c, 6)
     assert {:array, [%{term: {:uint, 1}}]} = acc_ann.term
     assert Mempool.has_tx?(mp, tx_id)
+
+    :ok = send_msg(c, 9, Cbor.encode({:array, [{:uint, 1}]}))
+    {:ok, ltm_acq, <<>>} = recv_msg(c, 9)
+    assert {:array, [%{term: {:uint, 2}}, _]} = ltm_acq.term
+
+    :ok =
+      send_msg(c, 9, Cbor.encode({:array, [{:uint, 7}, {:array, [{:uint, 7}, {:bytes, tx_id}]}]}))
+
+    {:ok, has7_ann, <<>>} = recv_msg(c, 9)
+    assert {:array, [%{term: {:uint, 8}}, %{term: {:simple, 21}}]} = has7_ann.term
+
+    :ok =
+      send_msg(c, 9, Cbor.encode({:array, [{:uint, 7}, {:array, [{:uint, 6}, {:bytes, tx_id}]}]}))
+
+    {:ok, has6_ann, <<>>} = recv_msg(c, 9)
+    assert {:array, [%{term: {:uint, 8}}, %{term: {:simple, 20}}]} = has6_ann.term
+
+    :ok = send_msg(c, 9, Cbor.encode({:array, [{:uint, 5}]}))
+    {:ok, next7_ann, <<>>} = recv_msg(c, 9)
+
+    assert {:array,
+            [
+              %{term: {:uint, 6}},
+              %{
+                term:
+                  {:array,
+                   [%{term: {:uint, 7}}, %{term: {:tag, 24, %{term: {:bytes, ^dijkstra_raw_tx}}}}]}
+              }
+            ]} = next7_ann.term
+
+    assert {:map,
+            [{{:uint, 0}, {:array, [{:int, 1}]}}, {{:uint, 3}, {:array, [{:int, 2}, {:int, 3}]}}]} =
+             Network.Protocol.LocalStateQuery.encode_cost_models(%{v1: [1], v4: [2, 3]})
+
+    pid_a = :binary.copy(<<0xA1>>, 28)
+    pid_b = :binary.copy(<<0xB2>>, 28)
+    vrf = :binary.copy(<<0xC3>>, 32)
+    bls_pk = :binary.copy(<<0xD4>>, 96)
+    bls_pop = :binary.copy(<<0xE5>>, 48)
+
+    pid_a_key = {:bytes, pid_a}
+    pid_b_key = {:bytes, pid_b}
+
+    assert {:array,
+            [
+              {:map,
+               [
+                 {^pid_a_key,
+                  {:array,
+                   [
+                     _,
+                     {:uint, 100},
+                     {:bytes, ^vrf},
+                     {:array, [{:bytes, ^bls_pk}, {:bytes, ^bls_pop}]}
+                   ]}},
+                 {^pid_b_key, {:array, [_, {:uint, 50}, {:bytes, ^vrf}]}}
+               ]},
+              {:uint, 150}
+            ]} =
+             Network.Protocol.LocalStateQuery.encode_stake_distribution2(%{
+               pools: %{
+                 pid_a => %{
+                   stake: 100,
+                   total_stake: 150,
+                   vrf_hash: vrf,
+                   bls_key: {bls_pk, bls_pop}
+                 },
+                 pid_b => %{stake: 50, total_stake: 150, vrf_hash: vrf, bls_key: nil}
+               },
+               total_stake: 150
+             })
 
     :gen_tcp.close(c)
     GenServer.stop(server)

@@ -3,7 +3,6 @@ defmodule TonicNode.Forge.Credentials do
   alias Codec.Conway.Block
   alias Consensus.Leios.BlsCert
   alias Consensus.Praos.HeaderValidator
-  alias Crypto.Pure.Bls12381.G2
 
   @bls_envelope_type "BlsSigningKey_bls12-381-BLS-Signature-Minimal-Signature-Size"
 
@@ -308,9 +307,8 @@ defmodule TonicNode.Forge.Credentials do
          {:ok, bin} <- decode_hex(hex),
          {:ok, %Annotated{term: {:bytes, <<sk_bytes::binary-size(32)>>}}} <- Cbor.decode(bin),
          sk = :binary.decode_unsigned(sk_bytes, :big),
-         {:ok, vkey} <- BlsCert.derive_vkey(sk),
-         {:ok, vkey_compressed} <- G2.compress_bytes(vkey) do
-      {:ok, %{skey: sk, vkey: vkey, vkey_compressed: vkey_compressed}}
+         {:ok, vkey} <- BlsCert.derive_vkey(sk) do
+      {:ok, %{skey: sk, vkey: vkey, vkey_compressed: vkey}}
     else
       {:error, _} = err -> err
       _ -> {:error, {:invalid_envelope, path}}

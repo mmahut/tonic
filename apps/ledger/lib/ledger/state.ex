@@ -56,6 +56,7 @@ defmodule Ledger.State do
             reward_update: nil,
             drep_pulser_ratify: nil,
             pool_bls_keys: %{},
+            pool_bls_pops: %{},
             leios_set_seats: [],
             leios_seen_txs: MapSet.new(),
             leios_pending_ebs: %{},

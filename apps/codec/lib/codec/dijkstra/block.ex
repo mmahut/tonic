@@ -7,7 +7,7 @@ defmodule Codec.Dijkstra.Block do
   def decode_eb_announcement(%Annotated{} = ann) do
     with {:ok, [hash_a, size_a]} <- Helpers.decode_array(ann),
          {:ok, eb_hash} <- Helpers.decode_fixed_bytes(hash_a, 32, @dijkstra_opts),
-         {:ok, eb_size} <- Helpers.decode_uint(size_a) do
+         {:ok, eb_size} <- Helpers.decode_uint_range(size_a, 0, Helpers.max_uint32()) do
       {:ok, {eb_hash, eb_size}}
     else
       _ -> {:error, :invalid_eb_announcement}
@@ -18,6 +18,20 @@ defmodule Codec.Dijkstra.Block do
 
   def encode_eb_announcement({eb_hash, eb_size}) do
     {:array, [{:bytes, eb_hash}, {:uint, eb_size}]}
+  end
+
+  def decode_version_info(%Annotated{} = ann) do
+    with {:ok, [maj_a, tag_a]} <- Helpers.decode_definite_array(ann, @dijkstra_opts),
+         {:ok, maj} <- Helpers.decode_uint_range(maj_a, 0, Helpers.max_uint32()),
+         {:ok, tag} <- Helpers.decode_uint_range(tag_a, 0, Helpers.max_uint32()) do
+      {:ok, {maj, tag}}
+    else
+      _ -> {:error, :invalid_version_info}
+    end
+  end
+
+  def encode_version_info({maj, tag}) do
+    {:array, [{:uint, maj}, {:uint, tag}]}
   end
 
   def decode_leios_cert(%Annotated{raw: raw} = ann) do
@@ -40,9 +54,6 @@ defmodule Codec.Dijkstra.Block do
 
   def decode_header_body(%Annotated{} = ann) do
     case Helpers.decode_definite_array(ann, @dijkstra_opts) do
-      {:ok, [_, _, _, _, _, _, _, _, _, _]} ->
-        Block.decode_header_body(ann, @dijkstra_opts)
-
       {:ok,
        [
          bn_a,
@@ -71,7 +82,7 @@ defmodule Codec.Dijkstra.Block do
              {:ok, bsize} <- Helpers.decode_uint_range(bsize_a, 0, Helpers.max_uint32()),
              {:ok, bhash} <- Helpers.decode_fixed_bytes(bhash_a, 32, @dijkstra_opts),
              {:ok, ocert} <- Block.decode_operational_cert(ocert_a, @dijkstra_opts),
-             {:ok, pv} <- Codec.Conway.Governance.decode_protocol_version(pv_a, @dijkstra_opts),
+             {:ok, pv} <- decode_version_info(pv_a),
              {:ok, has_leios_cert} <- Helpers.decode_bool(has_cert_a),
              {:ok, eb_announcement} <-
                Helpers.decode_nullable(eb_ann_a, &decode_eb_announcement/1) do
@@ -87,6 +98,7 @@ defmodule Codec.Dijkstra.Block do
              block_body_hash: bhash,
              operational_cert: ocert,
              protocol_version: pv,
+             version_info: pv,
              has_leios_cert: has_leios_cert,
              eb_announcement: eb_announcement
            }}
@@ -121,7 +133,7 @@ defmodule Codec.Dijkstra.Block do
        {:uint, hb.block_body_size},
        {:bytes, hb.block_body_hash},
        Block.encode_operational_cert(hb.operational_cert),
-       Codec.Conway.Governance.encode_protocol_version(hb.protocol_version),
+       encode_version_info(Map.get(hb, :version_info) || hb.protocol_version),
        Map.get(hb, :has_leios_cert, false),
        encode_eb_announcement(Map.get(hb, :eb_announcement))
      ]}
@@ -131,19 +143,12 @@ defmodule Codec.Dijkstra.Block do
     with {:ok, [body_a, sig_a]} <- Helpers.decode_definite_array(ann, @dijkstra_opts),
          {:ok, body} <- decode_header_body(body_a),
          {:ok, sig} <- Helpers.decode_fixed_bytes(sig_a, 448, @dijkstra_opts) do
-      body_signable =
-        if Map.has_key?(body, :has_leios_cert) do
-          Cbor.encode(encode_header_body(body))
-        else
-          Cbor.encode(Block.encode_header_body(body))
-        end
-
       {:ok,
        %{
          body: body,
          body_signature: sig,
          body_raw: body_a.raw,
-         body_signable: body_signable,
+         body_signable: body_a.raw,
          raw: raw
        }}
     else

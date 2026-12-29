@@ -535,6 +535,51 @@ defmodule Network.TxSubmission2Test do
     :gen_tcp.close(listen)
   end
 
+  test "TxSubmission2.Client preserves entry era_idx 7 on wire ReplyTxIds" do
+    tx1 = make_dummy_raw_tx(77)
+    {:ok, mp} = MockMempoolProvider.start_link([])
+    {:ok, entry} = MockMempoolProvider.add_tx(mp, tx1, era_idx: 7)
+    tx1_id = entry.tx_id
+    wire_size = entry.wire_size
+
+    {:ok, listen} = :gen_tcp.listen(0, [:binary, active: false, packet: :raw, reuseaddr: true])
+    {:ok, port} = :inet.port(listen)
+
+    task =
+      Task.async(fn ->
+        {:ok, s} = :gen_tcp.accept(listen, 2_000)
+        {:ok, hs} = Network.Protocol.Handshake.accept(s, network_magic: 1, initiator_only: false)
+        {:ok, m} = Mux.start_link(socket: s, handshake: hs)
+        :ok = :gen_tcp.controlling_process(s, m)
+
+        {:ok, cli} =
+          TxSubmission2.Client.start_link(mux: m, provider: {MockMempoolProvider, mp})
+
+        :ok = Mux.activate(m)
+        {m, cli}
+      end)
+
+    {:ok, c_mux} =
+      Mux.start_link(host: "127.0.0.1", port: port, network_magic: 1, initiator_only: false)
+
+    :ok = Mux.register(c_mux, 4, self(), role: :responder, max_msg_size: 2_500_000)
+    :ok = Mux.activate(c_mux)
+    {_s_mux, cli} = Task.await(task, 2_000)
+
+    assert_receive {:mux_msg, 4, init_ann}, 2_000
+    assert {:ok, :init} = TxSubmission2.decode_message(init_ann)
+
+    :ok = Mux.send_payload(c_mux, 4, :responder, TxSubmission2.encode_request_tx_ids(true, 0, 1))
+    assert_receive {:mux_msg, 4, ids_ann}, 2_000
+
+    assert {:ok, {:reply_tx_ids, [{7, ^tx1_id, ^wire_size}]}} =
+             TxSubmission2.decode_message(ids_ann)
+
+    GenServer.stop(cli)
+    Mux.close(c_mux)
+    :gen_tcp.close(listen)
+  end
+
   defp wait_until(fun, attempts \\ 60) do
     if fun.() do
       :ok

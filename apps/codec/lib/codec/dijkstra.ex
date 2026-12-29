@@ -283,7 +283,7 @@ defmodule Codec.Dijkstra do
        {:uint, hb.block_body_size},
        {:bytes, hb.block_body_hash},
        Block.encode_operational_cert(hb.operational_cert),
-       Governance.encode_protocol_version(hb.protocol_version),
+       DijkstraBlock.encode_version_info(Map.get(hb, :version_info) || hb.protocol_version),
        if(hb.has_eb, do: {:simple, 21}, else: {:simple, 20}),
        Helpers.encode_nullable(hb.eb_announcement, &encode_rule("eb-announcement", &1))
      ]}
@@ -385,7 +385,7 @@ defmodule Codec.Dijkstra do
          {:ok, sz} <- Helpers.decode_uint_range(sz_a, 0, Helpers.max_uint32()),
          {:ok, bh} <- decode_flex_fixed_bytes(bh_a, 32),
          {:ok, ocert} <- Block.decode_operational_cert(ocert_a, @rule_opts),
-         {:ok, pv} <- Governance.decode_protocol_version(pv_a, @rule_opts),
+         {:ok, pv} <- DijkstraBlock.decode_version_info(pv_a),
          {:ok, has_eb} <- Helpers.decode_bool(has_eb_a),
          {:ok, eb} <- Helpers.decode_nullable(eb_a, &decode_eb_announcement/1) do
       {:ok,

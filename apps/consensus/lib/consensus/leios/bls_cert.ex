@@ -89,8 +89,7 @@ defmodule Consensus.Leios.BlsCert do
   def verify_pop(pk_bytes, pop_bytes) when is_binary(pk_bytes) and is_binary(pop_bytes) do
     with {:ok, pk_pt} <- decode_g2_pubkey(pk_bytes),
          {:ok, pop_pt} <- decode_g1_sig(pop_bytes, :invalid_bls_pop) do
-      compressed_pk = G2.compress(pk_pt)
-      verify_pairing_eq(compressed_pk, @pop_dst, pk_pt, pop_pt, :invalid_bls_pop)
+      verify_pairing_eq(pk_bytes, @pop_dst, pk_pt, pop_pt, :invalid_bls_pop)
     end
   end
 
@@ -98,21 +97,21 @@ defmodule Consensus.Leios.BlsCert do
 
   @spec key_hash(binary()) :: {:ok, <<_::224>>} | {:error, term()}
   def key_hash(pk_bytes) when is_binary(pk_bytes) do
-    with {:ok, pk_pt} <- decode_g2_pubkey(pk_bytes) do
-      {:ok, pk_pt |> G2.compress() |> Crypto.blake2b_224()}
+    with {:ok, _pk_pt} <- decode_g2_pubkey(pk_bytes) do
+      {:ok, Crypto.blake2b_224(pk_bytes)}
     end
   end
 
   def key_hash(_), do: {:error, :invalid_bls_key}
 
-  @spec derive_vkey(non_neg_integer() | <<_::256>>) :: {:ok, <<_::1536>>} | {:error, term()}
+  @spec derive_vkey(non_neg_integer() | <<_::256>>) :: {:ok, <<_::768>>} | {:error, term()}
   def derive_vkey(<<sk_bytes::binary-size(32)>>) do
     derive_vkey(:binary.decode_unsigned(sk_bytes, :big))
   end
 
   def derive_vkey(scalar) when is_integer(scalar) and scalar >= 0 do
     with {:ok, g2_gen} <- g2_generator() do
-      {:ok, g2_gen |> G2.scalar_mul(scalar) |> G2.serialize()}
+      {:ok, g2_gen |> G2.scalar_mul(scalar) |> G2.compress()}
     end
   end
 
@@ -269,15 +268,6 @@ defmodule Consensus.Leios.BlsCert do
     end
   end
 
-  defp decode_g2_pubkey(bytes) when byte_size(bytes) == 192 do
-    with {:ok, pt} <- G2.deserialize(bytes),
-         :ok <- ensure_non_zero_g2(pt, :invalid_bls_key) do
-      {:ok, pt}
-    else
-      _ -> {:error, :invalid_bls_key}
-    end
-  end
-
   defp decode_g2_pubkey(_), do: {:error, :invalid_bls_key}
 
   defp ensure_non_zero_g2(pt, err_reason) do
@@ -286,13 +276,6 @@ defmodule Consensus.Leios.BlsCert do
 
   defp decode_g1_sig(bytes, err_reason) when byte_size(bytes) == 48 do
     case G1.uncompress(bytes) do
-      {:ok, pt} -> if G1.is_zero?(pt), do: {:error, err_reason}, else: {:ok, pt}
-      _ -> {:error, err_reason}
-    end
-  end
-
-  defp decode_g1_sig(bytes, err_reason) when byte_size(bytes) == 96 do
-    case G1.deserialize(bytes) do
       {:ok, pt} -> if G1.is_zero?(pt), do: {:error, err_reason}, else: {:ok, pt}
       _ -> {:error, err_reason}
     end

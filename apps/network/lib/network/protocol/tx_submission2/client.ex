@@ -237,8 +237,10 @@ defmodule Network.Protocol.TxSubmission2.Client do
   end
 
   defp send_tx_ids_reply(state, entries, data) do
-    wire_items = Enum.map(entries, fn e -> {6, e.tx_id, e.wire_size} end)
-    normalized_entries = Enum.map(entries, fn e -> Map.put(e, :era_idx, 6) end)
+    wire_items = Enum.map(entries, fn e -> {Map.get(e, :era_idx, 6), e.tx_id, e.wire_size} end)
+
+    normalized_entries =
+      Enum.map(entries, fn e -> Map.put(e, :era_idx, Map.get(e, :era_idx, 6)) end)
 
     new_last =
       Enum.reduce(normalized_entries, data.last_ticket, fn e, acc -> max(acc, e.ticket_no) end)

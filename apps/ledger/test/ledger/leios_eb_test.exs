@@ -163,9 +163,9 @@ defmodule Ledger.LeiosEbTest do
     p1 = <<1::224>>
     p2 = <<2::224>>
     p3 = <<3::224>>
-    k1 = :crypto.strong_rand_bytes(192)
-    k2 = :crypto.strong_rand_bytes(192)
-    k3 = :crypto.strong_rand_bytes(192)
+    k1 = :crypto.strong_rand_bytes(96)
+    k2 = :crypto.strong_rand_bytes(96)
+    k3 = :crypto.strong_rand_bytes(96)
 
     c1 = {0, <<11::224>>}
     c2 = {0, <<12::224>>}
@@ -260,8 +260,8 @@ defmodule Ledger.LeiosEbTest do
     p1 = <<1::224>>
     p2 = <<2::224>>
     p_zero = <<4::224>>
-    k1 = :crypto.strong_rand_bytes(192)
-    k2 = :crypto.strong_rand_bytes(192)
+    k1 = :crypto.strong_rand_bytes(96)
+    k2 = :crypto.strong_rand_bytes(96)
     c1 = {0, <<11::224>>}
     c2 = {0, <<12::224>>}
 
@@ -400,5 +400,36 @@ defmodule Ledger.LeiosEbTest do
     assert not Map.has_key?(next_st.utxo, tx_in1)
     assert Map.has_key?(next_st.utxo, tx_in2)
     assert Map.has_key?(next_st.utxo, {tx1.tx_id, 0})
+  end
+
+  test "PParams.apply_update handles Dijkstra keys 38 and 49..56" do
+    pp = %Ledger.PParams{protocol_version: {12, 0}}
+
+    updated =
+      Ledger.PParams.apply_update(pp, %{
+        38 => {3, 2},
+        49 => 10,
+        50 => {2, 1},
+        51 => 5,
+        52 => 100,
+        53 => 42,
+        54 => {1, 10},
+        55 => 7,
+        56 => 9
+      })
+
+    assert updated.max_pledge_leverage == {3, 2}
+    assert updated.peras.min_candidate_block_age == 10
+    assert updated.peras.healing_factor == {2, 1}
+    assert updated.peras.cert_boost == 5
+    assert updated.peras.target_committee_size == 100
+    assert updated.peras.bootstrap_round == 42
+    assert updated.peras.quorum_threshold_safety_margin == {1, 10}
+    assert updated.ref_inputs_cost_per_multi_asset_byte == 7
+    assert updated.ref_inputs_cost_per_datum_byte == 9
+
+    cleared = Ledger.PParams.apply_update(updated, %{38 => nil, 53 => nil})
+    assert cleared.max_pledge_leverage == nil
+    assert cleared.peras.bootstrap_round == nil
   end
 end

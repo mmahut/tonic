@@ -189,7 +189,7 @@ defmodule Network.Point do
       when k in [:array, :array_indef] and era_tag in 1..7 do
     era = Map.fetch!(@header_eras, era_tag)
 
-    with {:ok, meta} <- extract_shelley_header_meta(raw_header) do
+    with {:ok, meta} <- extract_shelley_header_meta(raw_header, nil, era) do
       {:ok,
        %{
          era: era,
@@ -250,7 +250,7 @@ defmodule Network.Point do
           end
 
         tag ->
-          with {:ok, meta} <- extract_shelley_header_meta(header_raw, tag),
+          with {:ok, meta} <- extract_shelley_header_meta(header_raw, tag, era),
                :ok <-
                  if(verify_body,
                    do: verify_body_parts(tag, meta, body_parts_raw),
@@ -275,9 +275,9 @@ defmodule Network.Point do
     end
   end
 
-  defp extract_shelley_header_meta(raw_header, era_tag \\ nil) do
+  defp extract_shelley_header_meta(raw_header, era_tag, era) do
     with {:ok, ann} <- Cbor.decode(raw_header, max_depth: 32, max_nodes: 256) do
-      extract_shelley_header_meta_ann(ann, raw_header, era_tag)
+      extract_shelley_header_meta_ann(ann, raw_header, era_tag, era)
     end
   end
 
@@ -300,7 +300,8 @@ defmodule Network.Point do
               ]}
          },
          raw_header,
-         era_tag
+         era_tag,
+         era
        )
        when k1 in [:array, :array_indef] and k2 in [:array, :array_indef] do
     prev_hash =
@@ -310,7 +311,7 @@ defmodule Network.Point do
         _ -> :invalid
       end
 
-    if prev_hash == :invalid do
+    if prev_hash == :invalid or (era == :dijkstra and length(hb_items) != 12) do
       {:error, :invalid_header_prev_hash}
     else
       {body_size, body_hash} = extract_body_commitment(hb_items, era_tag)
@@ -336,7 +337,7 @@ defmodule Network.Point do
     end
   end
 
-  defp extract_shelley_header_meta_ann(_, _, _), do: {:error, :invalid_shelley_header}
+  defp extract_shelley_header_meta_ann(_, _, _, _), do: {:error, :invalid_shelley_header}
 
   defp extract_body_commitment(hb_items, era_tag) when era_tag in 2..5 do
     case {Enum.at(hb_items, 7), Enum.at(hb_items, 8)} do

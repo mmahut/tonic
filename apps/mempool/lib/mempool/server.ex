@@ -1433,6 +1433,7 @@ defmodule Mempool.Server do
     %{
       tip: state.tip,
       slot: state.slot,
+      era_idx: active_era_idx(state),
       capacity: state.capacity,
       used: state.used,
       entries: state.entries,
@@ -1561,6 +1562,7 @@ defmodule Mempool.Server do
   defp build_snapshot_meta(state) do
     %{
       slot: state.slot,
+      era_idx: active_era_idx(state),
       capacity: state.capacity,
       used: state.used,
       count: length(state.entries),
@@ -1570,7 +1572,7 @@ defmodule Mempool.Server do
   end
 
   defp build_snapshot_meta_from_ets(meta) do
-    Map.take(meta, [:slot, :capacity, :used, :count, :ticket_nos, :tx_ids])
+    Map.take(meta, [:slot, :era_idx, :capacity, :used, :count, :ticket_nos, :tx_ids])
   end
 
   defp publish_read_view(state) do

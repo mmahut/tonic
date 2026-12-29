@@ -62,14 +62,7 @@ defmodule Ledger.Rules.Bbody do
           )
         end)
 
-      leios_hdr? = Map.has_key?(block.header.body, :has_leios_cert)
-
-      header_hash =
-        if leios_hdr? do
-          Crypto.blake2b_256(block.header.body_raw <> block.header.body_signature)
-        else
-          Crypto.blake2b_256(block.header.raw)
-        end
+      header_hash = Crypto.blake2b_256(block.header.body_raw <> block.header.body_signature)
 
       {:ok,
        %{
@@ -79,8 +72,8 @@ defmodule Ledger.Rules.Bbody do
          txs: txs,
          leios_cert: block.leios_cert,
          peras_cert: block.peras_cert,
-         has_leios_cert: Map.get(block.header.body, :has_leios_cert, false),
-         eb_announcement: Map.get(block.header.body, :eb_announcement),
+         has_leios_cert: block.header.body.has_leios_cert,
+         eb_announcement: block.header.body.eb_announcement,
          computed_body_size: block.computed_body_size,
          computed_body_hash: Crypto.blake2b_256(block.body_raw)
        }}
@@ -166,6 +159,8 @@ defmodule Ledger.Rules.Bbody do
 
     with :ok <- check_block_era(decoded_block, state),
          :ok <- check_header_prot_ver_too_high(hb, state, pv_major),
+         :ok <- check_header_prot_ver_too_low(hb, decoded_block, pv_major),
+         :ok <- check_peras_cert(decoded_block),
          :ok <- check_leios_cert_consistency(hb, decoded_block),
          :ok <- check_body_size(decoded_block, hb, pp),
          :ok <- check_body_hash(decoded_block, hb),
@@ -229,6 +224,28 @@ defmodule Ledger.Rules.Bbody do
   end
 
   defp check_header_prot_ver_too_high(_hb, _state, _pv_major), do: :ok
+
+  defp check_header_prot_ver_too_low(
+         hb,
+         %{era: :dijkstra},
+         pv_major
+       ) do
+    case Map.get(hb, :version_info) || Map.get(hb, :protocol_version) do
+      {bh_major, _} when is_integer(bh_major) and bh_major < pv_major ->
+        {:error, {:header_prot_ver_too_low, bh_major, pv_major}}
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp check_header_prot_ver_too_low(_hb, _decoded_block, _pv_major), do: :ok
+
+  defp check_peras_cert(%{era: :dijkstra, peras_cert: cert}) when not is_nil(cert) do
+    {:error, :peras_cert_validation_failed}
+  end
+
+  defp check_peras_cert(_decoded_block), do: :ok
 
   defp check_leios_cert_consistency(%{has_leios_cert: has_cert?}, %{
          leios_cert: cert,

@@ -64,7 +64,11 @@ defmodule Ledger.PParams do
             protocol_version: {10, 0},
             cost_models: %{},
             unknown_cost_models: %{},
-            leios: nil
+            leios: nil,
+            max_pledge_leverage: nil,
+            peras: nil,
+            ref_inputs_cost_per_multi_asset_byte: 0,
+            ref_inputs_cost_per_datum_byte: 0
 
   @type t :: %__MODULE__{}
 
@@ -205,6 +209,12 @@ defmodule Ledger.PParams do
             end
         end
 
+      max_pledge_leverage =
+        case Enum.at(fields, 35) do
+          nil -> nil
+          ann -> decode_cbor_strict_maybe_rat(ann)
+        end
+
       leios_pp =
         if length(fields) >= 44 do
           with {:uint, ann_ms} <- u.(Enum.at(fields, 37)),
@@ -238,6 +248,41 @@ defmodule Ledger.PParams do
           end
         else
           nil
+        end
+
+      peras_pp =
+        if length(fields) >= 52 do
+          with {:uint, min_age} <- u.(Enum.at(fields, 46)),
+               {:ok, healing} <- decode_cbor_rat(Enum.at(fields, 47)),
+               {:uint, cert_boost} <- u.(Enum.at(fields, 48)),
+               {:uint, target_comm} <- u.(Enum.at(fields, 49)),
+               {:ok, boot_round} <- decode_cbor_strict_maybe_uint(Enum.at(fields, 50)),
+               {:ok, safety_margin} <- decode_cbor_rat(Enum.at(fields, 51)) do
+            %{
+              min_candidate_block_age: min_age,
+              healing_factor: healing,
+              cert_boost: cert_boost,
+              target_committee_size: target_comm,
+              bootstrap_round: boot_round,
+              quorum_threshold_safety_margin: safety_margin
+            }
+          else
+            _ -> nil
+          end
+        else
+          nil
+        end
+
+      ref_ma_cost =
+        case Enum.at(fields, 52) do
+          nil -> 0
+          ann -> case u.(ann), do: ({:uint, n} -> n; _ -> 0)
+        end
+
+      ref_datum_cost =
+        case Enum.at(fields, 53) do
+          nil -> 0
+          ann -> case u.(ann), do: ({:uint, n} -> n; _ -> 0)
         end
 
       {:ok,
@@ -278,7 +323,11 @@ defmodule Ledger.PParams do
          ref_script_base: ref_base,
          max_ref_scripts_size_per_block: max_ref_blk,
          max_ref_scripts_size_per_tx: max_ref_tx,
-         leios: leios_pp
+         leios: leios_pp,
+         max_pledge_leverage: max_pledge_leverage,
+         peras: peras_pp,
+         ref_inputs_cost_per_multi_asset_byte: ref_ma_cost,
+         ref_inputs_cost_per_datum_byte: ref_datum_cost
        }}
     else
       _ -> {:error, :invalid_pparams_cbor}
@@ -408,6 +457,9 @@ defmodule Ledger.PParams do
         37 ->
           %{acc | ref_script_multiplier: to_rat(v)}
 
+        38 ->
+          %{acc | max_pledge_leverage: if(v == nil, do: nil, else: to_rat(v))}
+
         39 ->
           %{acc | min_pool_margin: to_rat(v)}
 
@@ -437,6 +489,30 @@ defmodule Ledger.PParams do
 
         48 ->
           %{acc | leios: Map.put(acc.leios || %{}, :max_ref_script_size_per_eb, v)}
+
+        49 ->
+          %{acc | peras: Map.put(acc.peras || %{}, :min_candidate_block_age, v)}
+
+        50 ->
+          %{acc | peras: Map.put(acc.peras || %{}, :healing_factor, to_rat(v))}
+
+        51 ->
+          %{acc | peras: Map.put(acc.peras || %{}, :cert_boost, v)}
+
+        52 ->
+          %{acc | peras: Map.put(acc.peras || %{}, :target_committee_size, v)}
+
+        53 ->
+          %{acc | peras: Map.put(acc.peras || %{}, :bootstrap_round, v)}
+
+        54 ->
+          %{acc | peras: Map.put(acc.peras || %{}, :quorum_threshold_safety_margin, to_rat(v))}
+
+        55 ->
+          %{acc | ref_inputs_cost_per_multi_asset_byte: v}
+
+        56 ->
+          %{acc | ref_inputs_cost_per_datum_byte: v}
 
         _ ->
           acc
@@ -1013,4 +1089,36 @@ defmodule Ledger.PParams do
 
   defp unwrap(%Cbor.Annotated{term: t}), do: t
   defp unwrap(t), do: t
+
+  defp decode_cbor_strict_maybe_rat(ann) do
+    case unwrap(ann) do
+      {:simple, 22} ->
+        nil
+
+      {:array, []} ->
+        nil
+
+      {:array, [inner]} ->
+        case decode_cbor_rat(inner) do
+          {:ok, r} -> r
+          _ -> nil
+        end
+
+      _ ->
+        case decode_cbor_rat(ann) do
+          {:ok, r} -> r
+          _ -> nil
+        end
+    end
+  end
+
+  defp decode_cbor_strict_maybe_uint(ann) do
+    case unwrap(ann) do
+      {:simple, 22} -> {:ok, nil}
+      {:array, []} -> {:ok, nil}
+      {:array, [inner]} -> case unwrap(inner), do: ({:uint, n} -> {:ok, n}; _ -> :error)
+      {:uint, n} -> {:ok, n}
+      _ -> :error
+    end
+  end
 end

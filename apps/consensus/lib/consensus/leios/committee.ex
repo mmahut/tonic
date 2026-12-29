@@ -119,12 +119,6 @@ defmodule Consensus.Leios.Committee do
     end
   end
 
-  defp decode_bls_vkey(bin) when is_binary(bin) and byte_size(bin) == 192 do
-    with {:ok, pt} <- G2.deserialize(bin) do
-      if G2.is_zero?(pt), do: {:error, :invalid_bls_vkey}, else: {:ok, pt}
-    end
-  end
-
   defp decode_bls_vkey(_), do: {:error, :invalid_bls_vkey_size}
 
   defp maybe_verify_seat_pop(_vkey, nil), do: :ok

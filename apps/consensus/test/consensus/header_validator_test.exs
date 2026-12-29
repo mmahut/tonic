@@ -380,7 +380,7 @@ defmodule Consensus.HeaderValidatorTest do
   test "SnapshotExtractor parses 8-era Dijkstra snapshots with pool BLS keys and set_seats" do
     pool_id = :binary.copy(<<0x11>>, 28)
     vrf_hash = :binary.copy(<<0x22>>, 32)
-    bls_pk = :binary.copy(<<0x33>>, 192)
+    bls_pk = :binary.copy(<<0x33>>, 96)
     zero_bound = {:array, [{:uint, 0}, {:uint, 0}, {:uint, 0}, {:uint, 0}]}
 
     dijkstra_bound =
@@ -579,6 +579,28 @@ defmodule Consensus.HeaderValidatorTest do
                max_major_pv: 11,
                ledger_view: %{max_header_size: 1100, max_body_size: 90_112, protocol_version_major: 2}
              )
+  end
+
+  test "Dijkstra header envelope size excludes 4-byte CBOR wrapper overhead" do
+    body_raw = :binary.copy(<<1>>, 652)
+    sig = :binary.copy(<<2>>, 448)
+    raw = <<0x82>> <> body_raw <> <<0x59, 0x01, 0xC0>> <> sig
+
+    hdr = %{
+      body: %{block_body_size: 0, has_leios_cert: false},
+      body_raw: body_raw,
+      body_signature: sig,
+      raw: raw
+    }
+
+    assert byte_size(raw) == 1_104
+    assert HeaderValidator.header_size(hdr) == 1_100
+
+    view = %{max_header_size: 1_100, max_body_size: 90_112, protocol_version_major: 12}
+    assert :ok = HeaderValidator.check_envelope(hdr, view, 12)
+
+    too_big_hdr = %{hdr | body_raw: :binary.copy(<<1>>, 653), raw: <<0x82>> <> :binary.copy(<<1>>, 653) <> <<0x59, 0x01, 0xC0>> <> sig}
+    assert {:error, {:header_too_large, 1_101, 1_100}} = HeaderValidator.check_envelope(too_big_hdr, view, 12)
   end
 
   defp flip(<<b::8, rest::binary>>), do: <<Bitwise.bxor(b, 0xFF)::8, rest::binary>>

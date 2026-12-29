@@ -542,6 +542,7 @@ defmodule Network.Protocol.LocalStateQuery do
         {:v1, vals} -> {0, vals}
         {:v2, vals} -> {1, vals}
         {:v3, vals} -> {2, vals}
+        {:v4, vals} -> {3, vals}
         {k, vals} when is_integer(k) -> {k, vals}
       end)
       |> Enum.sort_by(&elem(&1, 0))
@@ -600,9 +601,19 @@ defmodule Network.Protocol.LocalStateQuery do
     sorted =
       entries
       |> Enum.sort_by(fn {pid, _} -> pid end)
-      |> Enum.map(fn {pid, %{stake: stake, total_stake: total, vrf_hash: vrf}} ->
-        {{:bytes, pid},
-         {:array, [encode_rational({stake, max(total, 1)}), {:uint, stake}, {:bytes, vrf}]}}
+      |> Enum.map(fn {pid, %{stake: stake, total_stake: total, vrf_hash: vrf} = entry} ->
+        base = [encode_rational({stake, max(total, 1)}), {:uint, stake}, {:bytes, vrf}]
+
+        elems =
+          case Map.get(entry, :bls_key) do
+            {pk, pop} when is_binary(pk) and is_binary(pop) ->
+              base ++ [{:array, [{:bytes, pk}, {:bytes, pop}]}]
+
+            _ ->
+              base
+          end
+
+        {{:bytes, pid}, {:array, elems}}
       end)
 
     {:array, [{:map, sorted}, {:uint, total_active}]}

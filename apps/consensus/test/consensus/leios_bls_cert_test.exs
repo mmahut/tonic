@@ -17,9 +17,9 @@ defmodule Consensus.LeiosBlsCertTest do
 
   test "Committee selection orders by descending stake and tiebreaks by pool_id" do
     {:ok, g2_gen} = G2.uncompress(@g2_gen_compressed)
-    k1 = g2_gen |> G2.scalar_mul(11) |> G2.serialize()
-    k2 = g2_gen |> G2.scalar_mul(22) |> G2.serialize()
-    k3 = g2_gen |> G2.scalar_mul(33) |> G2.serialize()
+    k1 = g2_gen |> G2.scalar_mul(11) |> G2.compress()
+    k2 = g2_gen |> G2.scalar_mul(22) |> G2.compress()
+    k3 = g2_gen |> G2.scalar_mul(33) |> G2.compress()
 
     pools = [
       {<<2::224>>, 300, k2},
@@ -45,7 +45,7 @@ defmodule Consensus.LeiosBlsCertTest do
 
     seats =
       Enum.map(sks, fn sk ->
-        pk = g2_gen |> G2.scalar_mul(sk) |> G2.serialize()
+        pk = g2_gen |> G2.scalar_mul(sk) |> G2.compress()
         %{bls_vkey: pk, weight: {1, 4}}
       end)
 
@@ -130,7 +130,7 @@ defmodule Consensus.LeiosBlsCertTest do
     seats =
       Enum.map([sk1, sk2, sk3, sk4], fn sk ->
         {:ok, pk} = BlsCert.derive_vkey(sk)
-        assert byte_size(pk) == 192
+        assert byte_size(pk) == 96
         %{bls_vkey: pk, weight: {1, 4}}
       end)
 

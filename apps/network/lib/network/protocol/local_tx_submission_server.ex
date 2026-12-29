@@ -39,8 +39,25 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
     encode_reject_era(@conway_era_idx, reason_text)
   end
 
+  def encode_reject_era(7, reason_text) when is_binary(reason_text) do
+    Cbor.encode(
+      {:array,
+       [
+         {:uint, 2},
+         {:array,
+          [
+            {:array,
+             [
+               {:uint, 7},
+               {:array, [encode_dijkstra_predicate_failure(reason_text)]}
+             ]}
+          ]}
+       ]}
+    )
+  end
+
   def encode_reject_era(era_idx, reason_text)
-      when is_integer(era_idx) and is_binary(reason_text) do
+      when is_integer(era_idx) and era_idx in 0..6 and is_binary(reason_text) do
     Cbor.encode(
       {:array,
        [
@@ -55,6 +72,10 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
           ]}
        ]}
     )
+  end
+
+  def encode_dijkstra_predicate_failure(reason_text) when is_binary(reason_text) do
+    {:array, [{:uint, 2}, {:text, reason_text}]}
   end
 
   def encode_conway_predicate_failure(reason_text) when is_binary(reason_text) do
@@ -94,7 +115,8 @@ defmodule Network.Protocol.LocalTxSubmissionServer do
                   ]}
              }
            ]}
-      }) do
+      })
+      when era_idx in 0..7 do
     {:ok, {:submit_tx, era_idx, raw_tx}}
   end
 

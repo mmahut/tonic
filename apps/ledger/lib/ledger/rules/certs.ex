@@ -474,9 +474,10 @@ defmodule Ledger.Rules.Certs do
     else
       with {:ok, next_bls} <-
              validate_and_update_pool_bls(st.pool_bls_keys || %{}, pool_id, leios_key, st.epoch),
+           next_pops = update_pool_bls_pops(st.pool_bls_pops || %{}, pool_id, leios_key),
            {:ok, next_st, refund} <-
              apply_cert(
-               %{st | pool_bls_keys: next_bls},
+               %{st | pool_bls_keys: next_bls, pool_bls_pops: next_pops},
                {:pool_reg, pool_id, vrf, pledge, cost, margin, reward_acct, owners, relays, meta}
              ) do
         {:ok, next_st, refund}
@@ -681,6 +682,14 @@ defmodule Ledger.Rules.Certs do
   defp validate_and_update_pool_bls(_pool_bls_keys, _pool_id, _other, _epoch) do
     {:error, "BlsKeyInvalidProofOfPossession"}
   end
+
+  defp update_pool_bls_pops(pops, pool_id, nil), do: Map.delete(pops, pool_id)
+
+  defp update_pool_bls_pops(pops, pool_id, {pk, pop})
+       when is_binary(pk) and is_binary(pop),
+       do: Map.put(pops, pool_id, {pk, pop})
+
+  defp update_pool_bls_pops(pops, _pool_id, _other), do: pops
 
   defp verify_pool_bls_pop(pk, pop) do
     case BlsCert.verify_pop(pk, pop) do

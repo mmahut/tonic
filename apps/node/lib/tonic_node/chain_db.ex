@@ -6836,10 +6836,24 @@ defmodule TonicNode.ChainDB do
           allow = MapSet.new(ids)
           Map.filter(raw, fn {pid, _info} -> MapSet.member?(allow, pid) end)
       end
+      |> attach_pool_bls_keys(ls)
 
     total_active = Enum.reduce(raw, 0, fn {_pid, info}, acc -> acc + info.stake end)
     {filtered, total_active}
   end
+
+  defp attach_pool_bls_keys(entries, %Ledger.State{era: :dijkstra} = ls) do
+    pops = ls.pool_bls_pops || %{}
+
+    Map.new(entries, fn {pid, info} ->
+      case Map.get(pops, pid) do
+        {pk, pop} -> {pid, Map.put(info, :bls_key, {pk, pop})}
+        _ -> {pid, info}
+      end
+    end)
+  end
+
+  defp attach_pool_bls_keys(entries, _ls), do: entries
 
   defp build_stake_snapshots(ls, filter_pool_ids) do
     mark = SnapshotUtil.pool_distr_from_snapshot(ls.snapshots.mark)
@@ -7889,16 +7903,64 @@ defmodule TonicNode.ChainDB do
             _ -> next_pp
           end
 
-        case Map.get(dijkstra_gen, "refScriptCostMultiplier") do
-          nil ->
-            next_pp
-
-          mult ->
-            %{
+        next_pp =
+          case Map.get(dijkstra_gen, "refScriptCostMultiplier") do
+            nil ->
               next_pp
-              | ref_script_multiplier:
-                  dijkstra_genesis_rat(mult, next_pp.ref_script_multiplier)
-            }
+
+            mult ->
+              %{
+                next_pp
+                | ref_script_multiplier:
+                    dijkstra_genesis_rat(mult, next_pp.ref_script_multiplier)
+              }
+          end
+
+        next_pp =
+          case Map.get(dijkstra_gen, "maxPledgeLeverage") do
+            nil -> next_pp
+            mpl -> %{next_pp | max_pledge_leverage: dijkstra_genesis_rat(mpl, nil)}
+          end
+
+        next_pp =
+          case {
+            Map.get(dijkstra_gen, "perasMinCandidateBlockAge"),
+            Map.get(dijkstra_gen, "perasHealingFactor"),
+            Map.get(dijkstra_gen, "perasCertBoost"),
+            Map.get(dijkstra_gen, "perasTargetCommitteeSize"),
+            Map.get(dijkstra_gen, "perasQuorumThresholdSafetyMargin")
+          } do
+            {nil, nil, nil, nil, nil} ->
+              next_pp
+
+            _ ->
+              %{
+                next_pp
+                | peras: %{
+                    min_candidate_block_age: Map.get(dijkstra_gen, "perasMinCandidateBlockAge", 0),
+                    healing_factor:
+                      dijkstra_genesis_rat(Map.get(dijkstra_gen, "perasHealingFactor"), {1, 1}),
+                    cert_boost: Map.get(dijkstra_gen, "perasCertBoost", 0),
+                    target_committee_size: Map.get(dijkstra_gen, "perasTargetCommitteeSize", 0),
+                    bootstrap_round: Map.get(dijkstra_gen, "perasBootstrapRound"),
+                    quorum_threshold_safety_margin:
+                      dijkstra_genesis_rat(
+                        Map.get(dijkstra_gen, "perasQuorumThresholdSafetyMargin"),
+                        {0, 1}
+                      )
+                  }
+              }
+          end
+
+        next_pp =
+          case Map.get(dijkstra_gen, "refInputsCostPerMultiAssetByte") do
+            v when is_integer(v) -> %{next_pp | ref_inputs_cost_per_multi_asset_byte: v}
+            _ -> next_pp
+          end
+
+        case Map.get(dijkstra_gen, "refInputsCostPerDatumByte") do
+          v when is_integer(v) -> %{next_pp | ref_inputs_cost_per_datum_byte: v}
+          _ -> next_pp
         end
       end
     end)
